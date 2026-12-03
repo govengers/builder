@@ -30,6 +30,7 @@ func toRunItem(run model.Run) api.RunItem {
 		State: api.RunState(run.State), ExitCode: run.ExitCode,
 		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
+		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))

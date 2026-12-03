@@ -52,14 +52,21 @@ type Run struct {
 	StartedAt   *time.Time `json:"startedAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
+	// Replayed is a run answered from the record (design B74): green from SourceRun, which saved
+	// SavedSeconds of execution.
+	Replayed     bool   `json:"replayed"`
+	SourceRun    string `json:"sourceRun,omitempty"`
+	SavedSeconds *int   `json:"savedSeconds,omitempty"`
 }
 
 // RunRequest asks for a run of a project's recipe; Ref is a commit on the project's origin, or
-// empty for a run that waits for its snapshot (B11).
+// empty for a run that waits for its snapshot (B11). Fresh executes the run even when the record
+// could answer it (B74).
 type RunRequest struct {
 	Project string
 	Recipe  string
 	Ref     string
+	Fresh   bool
 }
 
 // RequestedRun is a run just requested: the ref its snapshot goes to and the push token, which

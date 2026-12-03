@@ -47,6 +47,7 @@ type ExecutionService struct {
 	sandboxes Sandboxes
 	logs      *runlog.Logs
 	caches    string
+	policy    string
 	emitter   wideevent.Emitter
 	metrics   executionMetrics
 	mutex     sync.Mutex
@@ -54,16 +55,18 @@ type ExecutionService struct {
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
-// DataDirectory holds the caches at cache/<project id>/<name>.
+// DataDirectory holds the caches at cache/<project id>/<name>; ExecutionPolicy is the fingerprint
+// of what the runs execute under (model.ExecutionPolicy), recorded on each (B74).
 type ExecutionServiceOptions struct {
-	RunService    *RunService
-	Remote        Remote
-	Sandboxes     Sandboxes
-	Logs          *runlog.Logs
-	DataDirectory string
-	Emitter       wideevent.Emitter
-	Registerer    prometheus.Registerer
-	Namespace     string
+	RunService      *RunService
+	Remote          Remote
+	Sandboxes       Sandboxes
+	Logs            *runlog.Logs
+	DataDirectory   string
+	ExecutionPolicy string
+	Emitter         wideevent.Emitter
+	Registerer      prometheus.Registerer
+	Namespace       string
 }
 
 // executionMetrics are the runs' RED metrics (B41 in M1).
@@ -75,8 +78,8 @@ type executionMetrics struct {
 // NewExecutionService fails without a dependency or when its metrics are registered already.
 func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, error) {
 	if options == nil || options.RunService == nil || options.Remote == nil || options.Sandboxes == nil || options.Logs == nil ||
-		!filepath.IsAbs(options.DataDirectory) || options.Emitter == nil || options.Registerer == nil {
-		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, Emitter and Registerer are required")
+		!filepath.IsAbs(options.DataDirectory) || options.ExecutionPolicy == "" || options.Emitter == nil || options.Registerer == nil {
+		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, ExecutionPolicy, Emitter and Registerer are required")
 	}
 	metrics := executionMetrics{
 		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -96,7 +99,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	}
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
-		caches: filepath.Join(options.DataDirectory, "cache"), emitter: options.Emitter, metrics: metrics,
+		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{},
 	}, nil
 }
@@ -197,6 +200,9 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		wideevent.FromContext(ctx).Err("run.error", err)
 		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
 	}
+	// Closed on every way out, a panic too: an open writer would refuse the run's next attempt
+	// (runlog.ErrWriting). Closing twice is harmless.
+	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
 	termination, err := s.sandbox(ctx, run, workspace, log)
@@ -248,7 +254,12 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	if err := removeTree(workspace); err != nil {
 		return model.Termination{}, err
 	}
-	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
+	commit, err := s.workspaceCommit(ctx, run)
+	if err != nil {
+		return model.Termination{}, err
+	}
+	tree, err := s.remote.Checkout(ctx, run.ProjectID, commit, workspace)
+	if err != nil {
 		return model.Termination{}, err
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
@@ -265,7 +276,9 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		return model.Termination{}, err
 	}
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
-	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, model.Start{
+		ImageDigest: sandbox.ImageDigest, Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: s.policy,
+	}); err != nil {
 		if errors.Is(err, model.ErrConflict) {
 			return model.Termination{Kind: model.TerminationCancelled}, nil
 		}
@@ -276,6 +289,20 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
 	}
 	return s.sandboxes.Run(ctx, sandbox, log)
+}
+
+// workspaceCommit is the commit a run's workspace is checked out at: P(T) of a pushed snapshot,
+// whatever parent it was pushed on, so equal trees give an equal workspace (B67, B74); the commit
+// of a run with a ref.
+func (s *ExecutionService) workspaceCommit(ctx context.Context, run *model.Run) (string, error) {
+	return workspaceCommitOf(ctx, s.remote, *run)
+}
+
+func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (string, error) {
+	if run.Pushed {
+		return remote.SnapshotCommit(ctx, run.ProjectID, run.Tree)
+	}
+	return run.Commit, nil
 }
 
 // ensureCaches creates the project's cache directories, owned by the server's user, which is
