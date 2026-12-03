@@ -29,3 +29,12 @@ WHERE id = @id AND state = @expected_state;
 
 -- name: GetRunPushTokenHash :one
 SELECT push_token_hash FROM runs WHERE id = @id;
+
+-- name: ListRunsInStates :many
+-- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
+-- oldest first.
+SELECT sqlc.embed(runs), projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.state = ANY(@states::text[])
+ORDER BY runs.created_at, runs.id
+LIMIT @maximum;

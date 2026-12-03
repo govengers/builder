@@ -93,6 +93,12 @@ type Run struct {
 	CancelledAt *time.Time
 }
 
+// The summaries of a run the server ended on its own (B66).
+const (
+	SummaryNoPush          = "no push received"
+	SummaryServerRestarted = "the server restarted"
+)
+
 // RefName is the ref a run's snapshot is pushed to (B10).
 func (r Run) RefName() string { return "refs/runs/" + r.ID.String() }
 

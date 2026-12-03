@@ -86,6 +86,16 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
 }
 
+// ByID answers one run, or model.ErrNotFound.
+func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	return s.runs.ByID(ctx, id)
+}
+
+// InStates answers the runs in the states, oldest first.
+func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
+	return s.runs.InStates(ctx, states...)
+}
+
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an
 // admin (model.CanCancel).
 func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, error) {

@@ -1,0 +1,266 @@
+package service_test
+
+import (
+	"context"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/auth"
+	"github.com/govengers/livewire"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+)
+
+// project creates the project builder with its check recipe and seeds its repository with a
+// commit, which a run requested with that ref executes (B69).
+func project(t *testing.T, application *testapplication.Application) (uuid.UUID, string) {
+	t.Helper()
+	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "builder", Image: "example.com/sandbox:1",
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	commit := caller.Snapshot()
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(created.ID), commit+":refs/bases/seed")
+	return created.ID, commit
+}
+
+// requestRef requests a run of a commit the repository has: it is queued at once.
+func requestRef(t *testing.T, application *testapplication.Application, commit string) uuid.UUID {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+	require.NoError(t, err)
+	return requested.ID
+}
+
+func awaitExecution(t *testing.T, application *testapplication.Application, run uuid.UUID) *model.Run {
+	t.Helper()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
+	finished, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	return finished
+}
+
+func TestTheVerdictComesFromHowTheSandboxEnded(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		script  testapplication.Script
+		failure error
+		verdict model.Verdict
+		summary string
+		code    *int
+	}{
+		{name: "exit 0", script: testapplication.Exits("ok\n", 0), verdict: model.VerdictGreen, code: new(0)},
+		{name: "exit 2", script: testapplication.Exits("FAIL\n", 2), verdict: model.VerdictRed, summary: "exit status 2", code: new(2)},
+		{name: "timeout", script: testapplication.Ends(model.Termination{Kind: model.TerminationTimedOut, ExitCode: 137}), verdict: model.VerdictRed, summary: "timed out after 600 s"},
+		{name: "memory", script: testapplication.Ends(model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}), verdict: model.VerdictErrored, summary: "the sandbox was killed for memory"},
+		{name: "not started", script: testapplication.Ends(model.Termination{Kind: model.TerminationNotStarted, Detail: "exec: just: not found"}), verdict: model.VerdictErrored, summary: "the sandbox did not start: exec: just: not found"},
+		{name: "lost", script: testapplication.Ends(model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}), verdict: model.VerdictErrored, summary: "the sandbox was lost: the container was removed"},
+		{name: "missing image", failure: model.ErrImageMissing, verdict: model.VerdictErrored, summary: "the image is missing"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.New(t, postgres)
+			_, commit := project(t, application)
+			application.Execution.Sandboxes.SetScript(testCase.script)
+			if testCase.failure != nil {
+				application.Execution.Sandboxes.FailCreate(testCase.failure)
+			}
+			run := awaitExecution(t, application, requestRef(t, application, commit))
+			require.Equal(t, model.RunStateFinished, run.State)
+			require.Equal(t, testCase.verdict, run.Verdict)
+			require.True(t, strings.HasPrefix(run.Summary, testCase.summary), run.Summary)
+			require.Equal(t, testCase.code, run.ExitCode)
+		})
+	}
+}
+
+func TestARunOfACommitTheRepositoryLacksIsErrored(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project(t, application)
+	run := awaitExecution(t, application, requestRef(t, application, strings.Repeat("c", 40)))
+	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.Equal(t, "the commit is not in the project's repository", run.Summary)
+	require.Empty(t, application.Execution.Sandboxes.Jobs(), "no sandbox for a commit that is not there")
+}
+
+func TestARunWithARefRecordsItsDigest(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.Equal(t, testapplication.DigestOf("example.com/sandbox:1"), run.ImageDigest)
+}
+
+// asAdmin is a context acting as the bootstrap admin.
+func asAdmin(t *testing.T, application *testapplication.Application) context.Context {
+	t.Helper()
+	key, err := application.Keys.Authenticate(t.Context(), testapplication.AdminKey)
+	require.NoError(t, err)
+	return auth.WithIdentity(t.Context(), actor.IdentityOf(*key))
+}
+
+func TestALaunchThatFindsItsRunCancelledRemovesWhatItCreated(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	var ran atomic.Bool
+	application.Execution.Sandboxes.SetScript(func(context.Context, model.Job, io.Writer) model.Termination {
+		ran.Store(true)
+		return model.Termination{Kind: model.TerminationExited}
+	})
+	admin := asAdmin(t, application)
+	application.Execution.Sandboxes.OnCreate(func(job model.Job) {
+		_, err := application.Runs.Cancel(admin, job.Run)
+		require.NoError(t, err)
+	})
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.RunStateCancelled, run.State, "the cancel won")
+	require.Empty(t, run.Verdict)
+	require.False(t, ran.Load(), "the sandbox never started")
+	require.Contains(t, application.Execution.Sandboxes.Removed(), run.ID)
+}
+
+func TestAnExecutionOfARunCancelledBeforeItStartedDoesNothing(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Slots: 1})
+	_, commit := project(t, application)
+	started := make(chan uuid.UUID, 1)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
+	blocking := requestRef(t, application, commit)
+	require.Equal(t, blocking, <-started)
+	waiting := requestRef(t, application, commit)
+	_, err := application.Runs.Cancel(asAdmin(t, application), waiting)
+	require.NoError(t, err, "a queued run waiting for a slot is cancelled")
+
+	application.Execution.Executions.Execute(t.Context(), waiting)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": waiting.String(), "run.skipped": "no longer queued"})
+	require.Len(t, application.Execution.Sandboxes.Jobs(), 1, "the cancelled run got no sandbox")
+	_, err = application.Runs.Cancel(asAdmin(t, application), blocking)
+	require.NoError(t, err)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": blocking.String(), "run.verdict": "cancelled"})
+}
+
+// clock arms the dispatcher's deadlines for the test to fire.
+type clock struct {
+	mutex  sync.Mutex
+	armed  chan time.Duration
+	work   []func()
+	cancel []bool
+}
+
+func newClock() *clock { return &clock{armed: make(chan time.Duration, 16)} }
+
+func (c *clock) AfterFunc(delay time.Duration, work func()) func() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	index := len(c.work)
+	c.work = append(c.work, work)
+	c.cancel = append(c.cancel, false)
+	c.armed <- delay
+	return func() bool {
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+		c.cancel[index] = true
+		return true
+	}
+}
+
+func (c *clock) fireAll() {
+	c.mutex.Lock()
+	var due []func()
+	for index, work := range c.work {
+		if !c.cancel[index] {
+			due = append(due, work)
+		}
+	}
+	c.mutex.Unlock()
+	for _, work := range due {
+		work()
+	}
+}
+
+func TestAWaitingRunWithoutPushIsCancelledAtItsDeadline(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{WaitingDeadline: 10 * time.Minute, AfterFunc: timer.AfterFunc})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	delay := <-timer.armed
+	require.InDelta(t, (10 * time.Minute).Seconds(), delay.Seconds(), 60, "the deadline counts from the request")
+
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, run.State)
+	require.Equal(t, model.SummaryNoPush, run.Summary)
+	require.Nil(t, run.CancelledBy, "builder cancelled it, no key")
+
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "the run moved on"})
+}
+
+// silentFeed is a change feed that reports nothing until ctx ends: the reconciliation alone.
+type silentFeed struct{}
+
+func (silentFeed) Run(ctx context.Context, _ func(livewire.Change), _ func()) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, commit := project(t, application)
+	started := make(chan uuid.UUID, 1)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
+	running := requestRef(t, application, commit)
+	<-started
+	pushed, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":"+pushed.RefName)
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("", 0))
+
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.running_errored": "1", "reconcile.waiting_queued": "1"})
+	stop()
+	require.NoError(t, <-stopped)
+
+	errored, err := application.Runs.ByID(t.Context(), running)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, errored.Verdict)
+	require.Equal(t, model.SummaryServerRestarted, errored.Summary)
+	require.Contains(t, application.Execution.Sandboxes.Removed(), running, "its container was removed")
+	green := awaitExecution(t, application, pushed.ID)
+	require.Equal(t, model.VerdictGreen, green.Verdict, "the waiting run whose push arrived was queued and ran")
+}

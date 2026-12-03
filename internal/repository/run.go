@@ -210,6 +210,23 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 	return run, nil
 }
 
+// maximumOpenRuns bounds a read of the open runs: a guard, not a page; builder holds a few
+// hundred open runs at most.
+const maximumOpenRuns = 10000
+
+// InStates reads the runs in the states, oldest first.
+func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunsInStates(ctx, sqlc.ListRunsInStatesParams{States: enumValues(states), Maximum: maximumOpenRuns})
+	if err != nil {
+		return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *toRun(row.Run, row.Project))
+	}
+	return runs, nil
+}
+
 func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
 	row, err := queries.GetRun(ctx, id)
 	if err != nil {

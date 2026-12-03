@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,7 @@ import (
 var postgres = testdatabase.NewServer()
 
 func TestMain(m *testing.M) {
+	gin.SetMode(gin.ReleaseMode) // the test applications' routers print no route table
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 

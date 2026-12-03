@@ -63,12 +63,8 @@ type Termination struct {
 	Detail   string
 }
 
-// timedOutExitCode is the exit status of a timed-out command that was stopped and still
-// reported 0.
-const timedOutExitCode = 124
-
 // Outcome is the verdict of the termination (B63): exit status 0 is green, any other and a
-// timeout are red, a kill for memory, a command that never started and a lost container are
+// timeout are red (a timeout without exit code: the server stopped the command), a kill for memory, a command that never started and a lost container are
 // errored. A cancelled command has no outcome: its run is cancelled.
 func (t Termination) Outcome(timeout time.Duration) (Outcome, bool) {
 	switch t.Kind {
@@ -78,11 +74,7 @@ func (t Termination) Outcome(timeout time.Duration) (Outcome, bool) {
 		}
 		return Outcome{Verdict: VerdictRed, ExitCode: new(t.ExitCode), Summary: fmt.Sprintf("exit status %d", t.ExitCode)}, true
 	case TerminationTimedOut:
-		code := t.ExitCode
-		if code == 0 {
-			code = timedOutExitCode
-		}
-		return Outcome{Verdict: VerdictRed, ExitCode: &code, Summary: fmt.Sprintf("timed out after %d s", int(timeout/time.Second))}, true
+		return TimedOut(timeout), true
 	case TerminationOutOfMemory:
 		return Errored("the sandbox was killed for memory"), true
 	case TerminationNotStarted:

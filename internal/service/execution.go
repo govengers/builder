@@ -1,0 +1,290 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// Sandboxes run jobs: the boundary an agent takes over in version 2 (design "Parts", B50);
+// internal/client/docker is the one of M1.
+type Sandboxes interface {
+	Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error)
+	Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error)
+	Remove(ctx context.Context, run uuid.UUID) error
+}
+
+// CacheNames are the caches every sandbox mounts, at /cache/<name> (B21, B70).
+var CacheNames = []string{"go-build", "go-mod", "bun"}
+
+// errRunCancelled is the cause of an execution's end when its run was cancelled.
+var errRunCancelled = errors.New("the run was cancelled")
+
+// ExecutionService executes one queued run end to end: it moves it to running, checks out its
+// workspace, creates and runs its sandbox with the log written, records the verdict, and
+// removes the sandbox and the workspace (B20, B61 to B63, B69 to B71). The log stays.
+type ExecutionService struct {
+	runs      *RunService
+	remote    Remote
+	sandboxes Sandboxes
+	logs      *runlog.Logs
+	caches    string
+	emitter   wideevent.Emitter
+	metrics   executionMetrics
+	mutex     sync.Mutex
+	cancels   map[uuid.UUID]context.CancelCauseFunc
+}
+
+// ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
+// DataDirectory holds the caches at cache/<project id>/<name>.
+type ExecutionServiceOptions struct {
+	RunService    *RunService
+	Remote        Remote
+	Sandboxes     Sandboxes
+	Logs          *runlog.Logs
+	DataDirectory string
+	Emitter       wideevent.Emitter
+	Registerer    prometheus.Registerer
+	Namespace     string
+}
+
+// executionMetrics are the runs' RED metrics (B41 in M1).
+type executionMetrics struct {
+	finished *prometheus.CounterVec
+	duration *prometheus.HistogramVec
+}
+
+// NewExecutionService fails without a dependency or when its metrics are registered already.
+func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, error) {
+	if options == nil || options.RunService == nil || options.Remote == nil || options.Sandboxes == nil || options.Logs == nil ||
+		!filepath.IsAbs(options.DataDirectory) || options.Emitter == nil || options.Registerer == nil {
+		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, Emitter and Registerer are required")
+	}
+	metrics := executionMetrics{
+		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "finished_total",
+			Help: "Runs the server executed to their end, by verdict (green, red, errored) or cancelled.",
+		}, []string{"verdict"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "execution_duration_seconds",
+			Help:    "Time from a run's start to its verdict, checkout and sandbox included, by verdict.",
+			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 3600},
+		}, []string{"verdict"}),
+	}
+	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration} {
+		if err := options.Registerer.Register(collector); err != nil {
+			return nil, fmt.Errorf("execution service: register metrics: %w", err)
+		}
+	}
+	return &ExecutionService{
+		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
+		caches: filepath.Join(options.DataDirectory, "cache"), emitter: options.Emitter, metrics: metrics,
+		cancels: map[uuid.UUID]context.CancelCauseFunc{},
+	}, nil
+}
+
+// Cancel ends the execution of a run that was cancelled; a run that does not execute here is
+// left alone.
+func (s *ExecutionService) Cancel(run uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if cancel, found := s.cancels[run]; found {
+		cancel(errRunCancelled)
+	}
+}
+
+// Execute executes a queued run, a unit of work with its own wide event (LOG-001). The run stays
+// queued while its workspace is checked out and its sandbox created, and becomes running with
+// the sandbox's image digest (B61). A run that is no longer queued is left alone; a run cancelled
+// meanwhile stops and leaves nothing behind (B62). When ctx ends, the server is stopping: the
+// sandbox is removed and the run stays as it is for the reconciliation at the next start (B66).
+func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
+	we := wideevent.Begin(s.emitter, "run.execute")
+	defer we.Emit()
+	we.UUID("run.id", id)
+	ctx = wideevent.NewContext(ctx, we)
+	started := time.Now()
+	runContext, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	s.track(id, cancel)
+	defer s.untrack(id)
+	run, err := s.runs.ByID(ctx, id)
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	if run.State != model.RunStateQueued {
+		we.String("run.skipped", "no longer queued").String("run.state", string(run.State)).Success()
+		return
+	}
+	we.String("project.name", run.Project).String("run.recipe", run.Recipe.Name).String("run.commit", run.Commit)
+	verdict := s.execute(runContext, run)
+	we.String("run.verdict", verdict)
+	s.metrics.finished.WithLabelValues(verdict).Inc()
+	s.metrics.duration.WithLabelValues(verdict).Observe(time.Since(started).Seconds())
+	if !we.HasError() {
+		we.Success()
+	}
+}
+
+func (s *ExecutionService) track(run uuid.UUID, cancel context.CancelCauseFunc) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.cancels[run] = cancel
+}
+
+func (s *ExecutionService) untrack(run uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.cancels, run)
+}
+
+// The verdict label of an execution that ended without one.
+const (
+	verdictCancelled = "cancelled"
+	verdictStopped   = "stopped"
+)
+
+// execute runs the queued run and answers the label of how it ended.
+func (s *ExecutionService) execute(ctx context.Context, run *model.Run) string {
+	we := wideevent.FromContext(ctx)
+	log, err := s.logs.Create(run.ID)
+	if err != nil {
+		return s.finish(ctx, run, nil, model.Errored("the log could not be written"), err)
+	}
+	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
+	defer s.removeWorkspace(ctx, workspace)
+	termination, err := s.sandbox(ctx, run, workspace, log)
+	defer func() {
+		if removeError := s.sandboxes.Remove(ctx, run.ID); removeError != nil {
+			we.Err("sandbox.remove_error", removeError).Bool("degraded", true)
+		}
+	}()
+	switch {
+	case errors.Is(context.Cause(ctx), errRunCancelled):
+		closeLog(ctx, log)
+		return verdictCancelled
+	case ctx.Err() != nil:
+		closeLog(ctx, log)
+		we.String("run.stopped", "the server stopped")
+		return verdictStopped
+	case err != nil:
+		return s.finish(ctx, run, log, failureOutcome(err), err)
+	}
+	outcome, decided := termination.Outcome(run.Recipe.Timeout)
+	if !decided {
+		closeLog(ctx, log)
+		return verdictCancelled
+	}
+	we.String("sandbox.termination", string(termination.Kind))
+	return s.finish(ctx, run, log, outcome, nil)
+}
+
+// sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
+// and runs the sandbox. A sandbox an earlier server left for the run is removed first.
+func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
+	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
+		return model.Termination{}, err
+	}
+	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
+	caches, err := s.ensureCaches(run.ProjectID)
+	if err != nil {
+		return model.Termination{}, err
+	}
+	job.Caches = caches
+	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
+		return model.Termination{}, err
+	}
+	sandbox, err := s.sandboxes.Create(ctx, job, log)
+	if err != nil {
+		return model.Termination{}, err
+	}
+	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
+	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+		if errors.Is(err, model.ErrConflict) {
+			return model.Termination{Kind: model.TerminationCancelled}, nil
+		}
+		return model.Termination{}, err
+	}
+	if ctx.Err() != nil {
+		// The run was cancelled meanwhile, or the server stops: the launch ends here (B62).
+		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
+	}
+	return s.sandboxes.Run(ctx, sandbox, log)
+}
+
+// ensureCaches creates the project's cache directories, owned by the server's user, which is
+// the sandbox's (B70).
+func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error) {
+	caches := make([]model.Cache, 0, len(CacheNames))
+	for _, name := range CacheNames {
+		path := filepath.Join(s.caches, project.String(), name)
+		if err := os.MkdirAll(path, 0o750); err != nil {
+			return nil, fmt.Errorf("create the cache %s: %w", name, err)
+		}
+		caches = append(caches, model.Cache{Name: name, Path: path})
+	}
+	return caches, nil
+}
+
+// failureOutcome is the errored outcome of a run that failed before its command ended (B63,
+// B69).
+func failureOutcome(err error) model.Outcome {
+	switch {
+	case errors.Is(err, model.ErrCommitNotFound):
+		return model.Errored(model.ErrCommitNotFound.Error())
+	case errors.Is(err, model.ErrImageMissing):
+		return model.Errored("the image is missing: " + err.Error())
+	case errors.Is(err, model.ErrSandboxNotStarted):
+		return model.Errored("the sandbox did not start: " + err.Error())
+	default:
+		return model.Errored("the infrastructure failed: " + err.Error())
+	}
+}
+
+// finish closes the log, so its every byte is written before the verdict is, and records the
+// outcome (B72). A run cancelled meanwhile keeps its cancel.
+func (s *ExecutionService) finish(ctx context.Context, run *model.Run, log *runlog.Writer, outcome model.Outcome, cause error) string {
+	we := wideevent.FromContext(ctx)
+	if cause != nil {
+		we.Err("run.error", cause)
+	}
+	if log != nil {
+		if outcome.Verdict == model.VerdictErrored {
+			fmt.Fprintf(log, "\n[builder] errored: %s\n", outcome.Summary)
+		}
+		closeLog(ctx, log)
+	}
+	we.String("run.summary", outcome.Summary)
+	if _, err := s.runs.Finish(context.WithoutCancel(ctx), run.ID, outcome); err != nil {
+		if errors.Is(err, model.ErrConflict) {
+			return verdictCancelled
+		}
+		we.Failure(err)
+	}
+	return string(outcome.Verdict)
+}
+
+func closeLog(ctx context.Context, log *runlog.Writer) {
+	if err := log.Close(); err != nil {
+		wideevent.FromContext(ctx).Err("log.error", err).Bool("degraded", true)
+	}
+}
+
+func (s *ExecutionService) removeWorkspace(ctx context.Context, workspace string) {
+	if err := os.RemoveAll(workspace); err != nil {
+		wideevent.FromContext(ctx).Err("workspace.remove_error", err).Bool("degraded", true)
+	}
+}

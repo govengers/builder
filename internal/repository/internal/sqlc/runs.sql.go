@@ -157,6 +157,70 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 	return items, nil
 }
 
+const listRunsInStates = `-- name: ListRunsInStates :many
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.state = ANY($1::text[])
+ORDER BY runs.created_at, runs.id
+LIMIT $2
+`
+
+type ListRunsInStatesParams struct {
+	States  []string
+	Maximum int32
+}
+
+type ListRunsInStatesRow struct {
+	Run     Run
+	Project string
+}
+
+// The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
+// oldest first.
+func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesParams) ([]ListRunsInStatesRow, error) {
+	rows, err := q.db.Query(ctx, listRunsInStates, arg.States, arg.Maximum)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunsInStatesRow{}
+	for rows.Next() {
+		var i ListRunsInStatesRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.ProjectID,
+			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
+			&i.Run.State,
+			&i.Run.Verdict,
+			&i.Run.CommitHash,
+			&i.Run.TreeHash,
+			&i.Run.ExitCode,
+			&i.Run.Summary,
+			&i.Run.PushTokenHash,
+			&i.Run.RequestedBy,
+			&i.Run.CancelledBy,
+			&i.Run.CreatedAt,
+			&i.Run.QueuedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CancelledAt,
+			&i.Project,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const moveRun = `-- name: MoveRun :execrows
 UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
