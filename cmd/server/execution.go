@@ -97,6 +97,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords,
 		Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
+		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 	})
 	if err != nil {
 		return nil, err

@@ -312,7 +312,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": options.Pool.Ping}, OnCheckFailure: recordUnready(options.Emitter)})
+	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": options.Pool.Ping, "sandboxes": executing.dispatcher.Ready}, OnCheckFailure: recordUnready(options.Emitter)})
 	if err != nil {
 		return nil, err
 	}

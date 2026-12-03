@@ -19,6 +19,7 @@ type Scheduler struct {
 	mutex   sync.Mutex
 	running map[uuid.UUID]bool
 	waiting []waitingRun
+	blocked bool
 }
 
 // waitingRun is a queued run without a slot, ordered by when it was queued.
@@ -50,7 +51,7 @@ func (s *Scheduler) Offer(run uuid.UUID, queuedAt time.Time) {
 		s.mutex.Unlock()
 		return
 	}
-	if len(s.running) < s.slots {
+	if len(s.running) < s.slots && !s.blocked {
 		s.running[run] = true
 		s.mutex.Unlock()
 		s.start(run)
@@ -61,6 +62,32 @@ func (s *Scheduler) Offer(run uuid.UUID, queuedAt time.Time) {
 	s.mutex.Unlock()
 }
 
+// Reserve takes a slot for something that is not a run but occupies the runtime: a leftover
+// sandbox that could not be removed yet. Done frees it.
+func (s *Scheduler) Reserve(holder uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.running[holder] = true
+}
+
+// Block holds every free slot while blocked, and on release starts the oldest waiting runs in
+// the free slots.
+func (s *Scheduler) Block(blocked bool) {
+	s.mutex.Lock()
+	s.blocked = blocked
+	var starts []uuid.UUID
+	for !s.blocked && len(s.running) < s.slots && len(s.waiting) > 0 {
+		next := s.waiting[0].run
+		s.waiting = s.waiting[1:]
+		s.running[next] = true
+		starts = append(starts, next)
+	}
+	s.mutex.Unlock()
+	for _, run := range starts {
+		s.start(run)
+	}
+}
+
 // Done frees the slot of a run that ended and starts the oldest waiting run in it.
 func (s *Scheduler) Done(run uuid.UUID) {
 	s.mutex.Lock()
@@ -69,7 +96,7 @@ func (s *Scheduler) Done(run uuid.UUID) {
 		return
 	}
 	delete(s.running, run)
-	if len(s.waiting) == 0 {
+	if len(s.waiting) == 0 || s.blocked || len(s.running) >= s.slots {
 		s.mutex.Unlock()
 		return
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -53,6 +54,10 @@ type Dispatcher struct {
 	closing sync.Once
 	work    sync.WaitGroup
 	stopped bool
+	// stuck are leftover sandboxes whose removal failed, each holding a slot; unknownLeftovers is
+	// a runtime that could not list them, which holds every slot.
+	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
+	unknownLeftovers bool
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -85,7 +90,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
-		starts: make(chan uuid.UUID), closed: make(chan struct{}),
+		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -161,6 +166,7 @@ func (d *Dispatcher) stop() {
 	d.mutex.Lock()
 	d.stopped = true
 	d.closeStarts()
+	d.intake.Stop()
 	for run, stop := range d.deadlines {
 		stop()
 		delete(d.deadlines, run)
@@ -200,22 +206,58 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 	we := wideevent.Begin(d.emitter, "startup.reconcile")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	failures := d.reconcileSandboxes(ctx)
+	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	failures = append(failures, d.reconcileRunning(ctx, running)...)
+	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	failures = append(failures, d.reconcileWaiting(ctx, waiting)...)
+	we.Int("reconcile.running_finished", len(running)).Int("reconcile.waiting", len(waiting))
+	if err := errors.Join(failures...); err != nil {
+		we.Err("reconcile.error", err).Bool("degraded", true)
+	}
+	we.Success()
+	return nil
+}
+
+// reconcileSandboxes removes every leftover sandbox and workspace; a leftover the runtime does
+// not remove holds a slot (holdLeftover), a runtime that cannot be asked holds them all.
+func (d *Dispatcher) reconcileSandboxes(ctx context.Context) []error {
 	var failures []error
 	leftovers, err := d.sandboxes.Leftovers(ctx)
-	failures = append(failures, err)
+	if err != nil {
+		failures = append(failures, err)
+		d.retryLeftovers(ctx, 1)
+	}
+	stuck := 0
 	for _, run := range leftovers {
-		failures = append(failures, d.sandboxes.Remove(ctx, run))
+		if err := d.sandboxes.Remove(ctx, run); err != nil {
+			failures = append(failures, err)
+			stuck++
+			d.holdLeftover(ctx, run, 1)
+		}
 	}
 	workspaces, err := filepath.Glob(filepath.Join(d.logs.Root(), "*", "workspace"))
 	failures = append(failures, err)
 	for _, workspace := range workspaces {
 		failures = append(failures, removeTree(workspace))
 	}
-	running, err := d.runs.InStates(ctx, model.RunStateRunning)
-	if err != nil {
-		we.Failure(err)
-		return err
-	}
+	wideevent.FromContext(ctx).Int("reconcile.leftover_sandboxes", len(leftovers)).Int("reconcile.leftovers_stuck", stuck).
+		Int("reconcile.workspaces", len(workspaces))
+	return failures
+}
+
+// reconcileRunning finishes each run a stopped server left running: with the verdict kept beside
+// its log, else errored; the file stays until the record holds the end.
+func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) []error {
+	var failures []error
 	kept := 0
 	for _, run := range running {
 		outcome, found := loadOutcome(d.logs.Directory(run.ID))
@@ -226,34 +268,144 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 		}
 		if _, err := d.runs.Finish(ctx, run.ID, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
 			failures = append(failures, err)
+			d.goOwned(func() { d.finishLater(ctx, run.ID, outcome) })
+			continue
 		}
 		removeOutcome(d.logs.Directory(run.ID))
 	}
-	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
-	if err != nil {
-		we.Failure(err)
-		return err
-	}
+	wideevent.FromContext(ctx).Int("reconcile.running_with_verdict", kept)
+	return failures
+}
+
+// reconcileWaiting queues each waiting run whose push landed and gives every other its deadline.
+func (d *Dispatcher) reconcileWaiting(ctx context.Context, waiting []model.Run) []error {
+	var failures []error
 	queued := 0
 	for _, run := range waiting {
 		taken, err := d.intake.Reconcile(ctx, run)
-		if !errors.Is(err, ErrPushInFlight) {
+		switch {
+		case taken:
+			queued++
+		case err == nil, errors.Is(err, ErrPushInFlight):
+			d.arm(ctx, run)
+		default:
 			failures = append(failures, err)
 		}
-		if taken {
-			queued++
-		} else if err == nil || errors.Is(err, ErrPushInFlight) {
-			d.arm(ctx, run)
-		}
 	}
-	we.Int("reconcile.leftover_sandboxes", len(leftovers)).Int("reconcile.workspaces", len(workspaces)).
-		Int("reconcile.running_finished", len(running)).Int("reconcile.running_with_verdict", kept).
-		Int("reconcile.waiting", len(waiting)).Int("reconcile.waiting_queued", queued)
-	if err := errors.Join(failures...); err != nil {
-		we.Err("reconcile.error", err).Bool("degraded", true)
+	wideevent.FromContext(ctx).Int("reconcile.waiting_queued", queued)
+	return failures
+}
+
+// finishLater writes a recovered verdict to the record with backoff while the server lives, and
+// removes its file once the record holds it (B66).
+func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, outcome model.Outcome) {
+	we := wideevent.Begin(d.emitter, "startup.finish_recovered")
+	defer we.Emit()
+	we.UUID("run.id", run)
+	attempts, err := retry(ctx, func() error {
+		attempt, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), recordAttemptTimeout)
+		defer cancel()
+		_, err := d.runs.Finish(attempt, run, outcome)
+		return err
+	}, finalError)
+	we.Int("run.finish_attempts", attempts)
+	if err != nil && !errors.Is(err, model.ErrConflict) {
+		we.Failure(err)
+		return
 	}
+	removeOutcome(d.logs.Directory(run))
+	d.logs.End(run)
 	we.Success()
-	return nil
+}
+
+// leftoverRetryCap bounds the wait between two attempts to remove a leftover sandbox.
+const leftoverRetryCap = 5 * time.Minute
+
+// holdLeftover keeps one slot taken for a leftover sandbox the runtime did not remove and tries
+// again after a backoff, a deadline timer each time; the slot is freed once it is gone, so the
+// runs executing and the sandboxes alive never exceed the slots (B71). Readiness reports it.
+func (d *Dispatcher) holdLeftover(ctx context.Context, run uuid.UUID, attempt int) {
+	d.mutex.Lock()
+	holder, held := d.stuck[run]
+	if !held {
+		// A slot of its own, not the run's: a queued run of that id is still offered.
+		holder = uuid.New()
+		d.stuck[run] = holder
+	}
+	d.mutex.Unlock()
+	if !held {
+		d.scheduler.Reserve(holder)
+	}
+	d.afterFunc(backoff(attempt), func() {
+		d.goOwned(func() {
+			we := wideevent.Begin(d.emitter, "startup.leftover")
+			defer we.Emit()
+			we.UUID("run.id", run).Int("leftover.attempt", attempt+1)
+			if err := d.sandboxes.Remove(wideevent.NewContext(ctx, we), run); err != nil {
+				we.Err("leftover.error", err).Bool("degraded", true).Success()
+				d.holdLeftover(ctx, run, attempt+1)
+				return
+			}
+			d.mutex.Lock()
+			delete(d.stuck, run)
+			d.mutex.Unlock()
+			d.scheduler.Done(holder)
+			we.Success()
+		})
+	})
+}
+
+// retryLeftovers asks the runtime for the leftovers again after a backoff while it could not
+// answer; meanwhile every slot stays taken.
+func (d *Dispatcher) retryLeftovers(ctx context.Context, attempt int) {
+	d.mutex.Lock()
+	d.unknownLeftovers = true
+	d.mutex.Unlock()
+	d.scheduler.Block(true)
+	d.afterFunc(backoff(attempt), func() {
+		d.goOwned(func() {
+			we := wideevent.Begin(d.emitter, "startup.leftovers")
+			defer we.Emit()
+			leftovers, err := d.sandboxes.Leftovers(wideevent.NewContext(ctx, we))
+			if err != nil {
+				we.Err("leftover.error", err).Bool("degraded", true).Success()
+				d.retryLeftovers(ctx, attempt+1)
+				return
+			}
+			for _, run := range leftovers {
+				if err := d.sandboxes.Remove(ctx, run); err != nil {
+					d.holdLeftover(ctx, run, 1)
+				}
+			}
+			d.mutex.Lock()
+			d.unknownLeftovers = false
+			d.mutex.Unlock()
+			d.scheduler.Block(false)
+			we.Int("reconcile.leftover_sandboxes", len(leftovers)).Success()
+		})
+	})
+}
+
+// backoff is the wait before attempt (1, 2, ...): exponential with jitter, capped.
+func backoff(attempt int) time.Duration {
+	wait := min(retryFirst<<min(attempt-1, 8), leftoverRetryCap)
+	return wait + rand.N(wait/5+1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+}
+
+// Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
+// the runtime did not remove holds one, or while the runtime cannot be asked for them
+// (readiness, design B66).
+func (d *Dispatcher) Ready(context.Context) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	switch {
+	case d.unknownLeftovers:
+		return errors.New("the runtime cannot be asked for leftover sandboxes; no run starts")
+	case len(d.stuck) > 0:
+		return fmt.Errorf("%d leftover sandboxes could not be removed; each holds a slot", len(d.stuck))
+	default:
+		return nil
+	}
 }
 
 // onChange notes a changed run for the handling goroutine; the feed's callbacks must return at

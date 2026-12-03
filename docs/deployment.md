@@ -65,6 +65,9 @@ The projects' repositories use SHA-1 object ids. A caller whose repository uses 
 after the discovery, with "the receiving end does not support this repository's hash algorithm": the server
 advertises `object-format=sha1`, and the push never reaches it.
 
+The bounds of M1 are the pack's size, the tree's size and its file count (design B71); there is no quota on the
+file system, so put the data directory on a volume of its own, where a full disk stops builder and nothing else.
+
 Known limit of M1: nothing prunes the data directory. Every run keeps its log and leaves a ref under
 `refs/accepted/` and its objects in the project's repository, and nothing runs `git gc` (receive-pack's own
 gc is off): the data directory grows with the runs. Watch its size; the housekeeping package of M2
@@ -72,7 +75,9 @@ gc is off): the data directory grows with the runs. Watch its size; the housekee
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
-every container and network labelled `builder.run` before it dispatches anything.
+every container and network of this server (labels `builder.run` and `builder.instance`) before it dispatches
+anything; a leftover it cannot remove keeps a slot, is tried again on a timer, and `/api/ready` answers 503 with
+the check `sandboxes` failing until it is gone.
 
 ## Shutdown
 

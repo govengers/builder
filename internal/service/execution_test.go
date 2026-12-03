@@ -466,3 +466,58 @@ func TestAVerdictAnEarlierAttemptLeftIsNotThisAttempts(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
 	require.NoFileExists(t, filepath.Join(directory, "outcome.json"))
 }
+
+// A leftover the runtime does not remove holds a slot, and readiness says so, until a later
+// attempt removes it; the queued run then gets the slot (B66, B71).
+func TestALeftoverThatCannotBeRemovedHoldsASlot(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	queued := requestRef(t, application, commit)
+	leftover := uuid.New()
+	application.Execution.Sandboxes.LeaveBehind(leftover, errors.New("the runtime refused"))
+
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(ctx) }()
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.leftovers_stuck": "1"})
+	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports the held slot")
+	<-timer.armed
+
+	application.Execution.Sandboxes.LeaveBehind(leftover, nil)
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.leftover", "run.id": leftover.String(), "outcome": "success"})
+	require.NoError(t, dispatcher.Ready(t.Context()))
+	stop()
+	require.NoError(t, <-stopped)
+	run, err := application.Runs.ByID(t.Context(), queued)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, run.State, "the silent feed offered nothing; the slot is free again for the next offer")
+}
+
+// A push that completes after its run's deadline is refused, and the run is cancelled as its
+// deadline says (B66).
+func TestAPushAfterTheDeadlineIsRefused(t *testing.T) {
+	t.Parallel()
+	later := func() time.Time { return time.Now().Add(time.Hour) }
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Now: later})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, "git took the pack: %s", output)
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, run.State)
+	require.Equal(t, model.SummaryNoPush, run.Summary)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "late", "run.id": requested.ID.String()})
+}

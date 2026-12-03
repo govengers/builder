@@ -181,7 +181,9 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
 	termination, err := s.sandbox(ctx, run, workspace, log)
-	defer s.removeSandbox(server, run.ID)
+	// The sandbox goes before anything is written: a container a failed stop left alive never
+	// waits behind the database (B71).
+	s.removeSandbox(server, run.ID)
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled):
 		closeLog(ctx, log)
@@ -277,6 +279,8 @@ func failureOutcome(err error) model.Outcome {
 	switch {
 	case errors.Is(err, model.ErrCommitNotFound):
 		return model.Errored(model.ErrCommitNotFound.Error())
+	case errors.Is(err, model.ErrSubmodules):
+		return model.Errored(model.ErrSubmodules.Error())
 	case errors.Is(err, model.ErrWorkspaceTooLarge):
 		return model.Errored(model.ErrWorkspaceTooLarge.Error() + ": " + err.Error())
 	case errors.Is(err, model.ErrImageMissing):
@@ -305,7 +309,11 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 		we.Err("run.outcome_error", err).Bool("degraded", true)
 	}
 	attempts, err := retry(server, func() error {
-		_, err := s.runs.Finish(context.WithoutCancel(ctx), run.ID, outcome)
+		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
+		// the server could not write over to its next start.
+		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
+		defer cancel()
+		_, err := s.runs.Finish(attempt, run.ID, outcome)
 		return err
 	}, finalError)
 	if attempts > 1 {
@@ -337,6 +345,9 @@ func (s *ExecutionService) removeWorkspace(ctx context.Context, workspace string
 		wideevent.FromContext(ctx).Err("workspace.remove_error", err).Bool("degraded", true)
 	}
 }
+
+// recordAttemptTimeout bounds one write of a verdict to the record.
+const recordAttemptTimeout = 10 * time.Second
 
 // finalError says whether a write of the record failed for good: the run moved on, the write
 // broke a rule or names nothing. Anything else (the database, the network) is tried again.

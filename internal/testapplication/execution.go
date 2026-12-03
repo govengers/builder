@@ -43,6 +43,7 @@ type Sandboxes struct {
 	jobs        []model.Job
 	removed     []uuid.UUID
 	live        map[uuid.UUID]bool // created and not removed since
+	removeError map[uuid.UUID]error
 }
 
 // Ends is a Script whose command ends as termination says, without output.
@@ -135,13 +136,39 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	return script(ctx, sandbox.Job, log), nil
 }
 
+// LeaveBehind makes the run's sandbox a leftover an earlier server left, whose removal fails
+// with err until err is nil.
+func (s *Sandboxes) LeaveBehind(run uuid.UUID, err error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.live == nil {
+		s.live = map[uuid.UUID]bool{}
+	}
+	if s.removeError == nil {
+		s.removeError = map[uuid.UUID]error{}
+	}
+	s.live[run] = true
+	s.removeError[run] = err
+}
+
 // Remove implements service.Sandboxes.
 func (s *Sandboxes) Remove(_ context.Context, run uuid.UUID) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	if err := s.removeError[run]; err != nil {
+		return err
+	}
 	s.removed = append(s.removed, run)
 	delete(s.live, run)
 	return nil
+}
+
+// waitingDeadline is the run's waiting deadline of a test application.
+func waitingDeadline(options ExecutionOptions) time.Duration {
+	if options.WaitingDeadline > 0 {
+		return options.WaitingDeadline
+	}
+	return 10 * time.Minute
 }
 
 // DigestOf is the digest the fake runtime reports for an image.
@@ -179,6 +206,7 @@ type ExecutionOptions struct {
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
+	Now              func() time.Time // the intake's clock, nil for the real one
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
@@ -196,7 +224,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: execution.Remote,
-		Registerer: metrics, Namespace: server.Namespace,
+		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 	})
 	require.NoError(t, err)
 	execution.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{

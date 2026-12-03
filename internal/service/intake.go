@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
@@ -32,6 +33,8 @@ type Remote interface {
 type Push struct {
 	Project uuid.UUID
 	Run     uuid.UUID
+	// Deadline is the run's waiting deadline (B66): a push must be taken by then.
+	Deadline time.Time
 }
 
 // IntakeService takes the pushed snapshot of a run (B10, B64 to B66): it authenticates the push
@@ -47,6 +50,11 @@ type IntakeService struct {
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
 	mutex      sync.Mutex
 	admissions map[uuid.UUID]*admission
+	deadline   time.Duration
+	now        func() time.Time
+	// stopping ends the bounded recoveries of pushes at the server's shutdown (Stop).
+	stopping chan struct{}
+	stopOnce sync.Once
 }
 
 // admission is the lock of one run's pushes, a channel so a wait can end with its context, and
@@ -66,12 +74,14 @@ type IntakeServiceOptions struct {
 	Remote            Remote
 	Registerer        prometheus.Registerer
 	Namespace         string
+	WaitingDeadline   time.Duration    // positive: how long a run waits for its push (B66)
+	Now               func() time.Time // nil: time.Now
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
 func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
-	if options == nil || options.RunService == nil || options.ProjectRepository == nil || options.Remote == nil || options.Registerer == nil {
-		return nil, errors.New("intake service: RunService, ProjectRepository, Remote and Registerer are required")
+	if options == nil || options.RunService == nil || options.ProjectRepository == nil || options.Remote == nil || options.Registerer == nil || options.WaitingDeadline <= 0 {
+		return nil, errors.New("intake service: RunService, ProjectRepository, Remote, Registerer and a positive WaitingDeadline are required")
 	}
 	pushes := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Subsystem: "git", Name: "pushes_total",
@@ -81,8 +91,8 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		return nil, fmt.Errorf("intake service: register metrics: %w", err)
 	}
 	return &IntakeService{
-		admissions: map[uuid.UUID]*admission{},
-		runs:       options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
+		admissions: map[uuid.UUID]*admission{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
 	}, nil
 }
 
@@ -124,7 +134,7 @@ func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, to
 		we.String("authn.reason", "the run is of another project")
 		return Push{}, auth.ErrUnauthenticated
 	}
-	return Push{Project: project.ID, Run: run}, nil
+	return Push{Project: project.ID, Run: run, Deadline: waiting.CreatedAt.Add(s.deadline)}, nil
 }
 
 // Advertise writes the refs a push of the run sees (B68).
@@ -142,8 +152,11 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		return err
 	}
 	defer unlock()
+	// A receive still in flight at the run's deadline ends there (B66).
+	receiving, cancel := context.WithDeadline(ctx, push.Deadline)
+	defer cancel()
 	counted := &countingReader{reader: input}
-	receiveError := s.remote.Receive(ctx, push.Project, push.Run, counted, output)
+	receiveError := s.remote.Receive(receiving, push.Project, push.Run, counted, output)
 	if receiveError == nil && counted.count <= len(flushPacket) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
 		we.String("git.push", "probe")
@@ -154,7 +167,9 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		// reported): it is taken all the same, so a retry finds the run queued.
 		we.Err("git.receive_error", receiveError)
 	}
-	queued, err := s.take(context.WithoutCancel(ctx), push)
+	recovering, stopRecovering := s.recovery(ctx)
+	defer stopRecovering()
+	queued, err := s.take(recovering, push, push.Deadline)
 	switch {
 	case errors.Is(err, model.ErrNotFound) && receiveError != nil:
 		s.pushes.WithLabelValues("failed").Inc()
@@ -175,6 +190,40 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	s.pushes.WithLabelValues("accepted").Inc()
 	we.String("git.push", "accepted").String("run.commit", queued.Commit).String("run.tree", queued.Tree).String("run.state", string(queued.State))
 	return nil
+}
+
+// recoveryTimeout bounds taking a push after its client went (B66).
+const recoveryTimeout = 30 * time.Second
+
+// recovery is the context of taking a push once the request may be gone: the request's values,
+// at most recoveryTimeout, and ended by the server's shutdown (Stop).
+func (s *IntakeService) recovery(ctx context.Context) (context.Context, func()) {
+	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.stopping:
+			cancel()
+		case <-done:
+		}
+	}()
+	return recovering, func() {
+		close(done)
+		cancel()
+	}
+}
+
+// Stop ends the recoveries of pushes in flight: the server stops. A push it cut off is taken by
+// the next start's reconciliation (B66).
+func (s *IntakeService) Stop() {
+	s.stopOnce.Do(func() { close(s.stopping) })
+}
+
+func (s *IntakeService) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // admit holds the run's admission until the returned function releases it.
@@ -239,7 +288,7 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		return false, err
 	}
 	defer unlock()
-	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
+	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID}, time.Time{})
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
 	}
@@ -248,12 +297,24 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 
 // take reads the run's snapshot from the repository, never from the caller (B12), queues the
 // run, then moves the snapshot out of the advertisement and makes P(T) of its tree a base;
-// model.ErrNotFound when no push created the run's ref. A run that no longer waits (cancelled
+// model.ErrNotFound when no push created the run's ref. A push taken after deadline (when it is
+// not zero) is refused and its run cancelled (B66): its ref is dropped and model.ErrConflict
+// answered. A run that no longer waits (cancelled
 // while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
-func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
+func (s *IntakeService) take(ctx context.Context, push Push, deadline time.Time) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
 		return nil, err
+	}
+	if !deadline.IsZero() && s.clock().After(deadline) {
+		// Admitted only by the deadline: the run is cancelled as its deadline says, the push
+		// dropped (B66).
+		_, abortError := s.runs.Abort(ctx, push.Run, model.SummaryNoPush)
+		if abortError != nil && !errors.Is(abortError, model.ErrConflict) {
+			return nil, errors.Join(abortError, s.remote.Discard(ctx, push.Project, push.Run))
+		}
+		return nil, errors.Join(fmt.Errorf("the push of run %s completed after its deadline: %w", push.Run, model.ErrConflict),
+			s.remote.Discard(ctx, push.Project, push.Run))
 	}
 	queued, err := s.runs.Queue(ctx, push.Run, snapshot)
 	if errors.Is(err, model.ErrConflict) {
