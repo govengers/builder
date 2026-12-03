@@ -25,3 +25,14 @@ func TraceMeAndStop() int {
 	fmt.Println("continued")
 	return 3
 }
+
+// TraceMeIsAllowed is a job that only asks for PTRACE_TRACEME: a kernel or a seccomp profile
+// that refuses it (Yama's ptrace_scope 3, a profile without ptrace) leaves a job no way to stop
+// as the runner's tracee.
+func TraceMeIsAllowed() int {
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_PTRACE, syscall.PTRACE_TRACEME, 0, 0); errno != 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "traceme:", errno)
+		return 1
+	}
+	return 0
+}

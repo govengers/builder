@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -19,18 +20,51 @@ func faultSignals() []syscall.Signal {
 	return []syscall.Signal{syscall.SIGILL, syscall.SIGTRAP, syscall.SIGBUS, syscall.SIGFPE, syscall.SIGSEGV, syscall.SIGSTKFLT, syscall.SIGSYS}
 }
 
-// Harden makes the process non-dumpable, so a process of the job (same uid, no capability) can
-// neither trace it nor read its memory, and has the kernel drop the fault signals (B87). A real
-// fault of the runner then kills it instead of panicking, which B88 already reads as `errored`.
-// The command does not inherit the ignored dispositions: Go's runtime resets every signal it
-// handled to the default in the child before execve.
+// Harden keeps every descriptor the runner inherited away from the command, makes the process
+// non-dumpable, so a process of the job (same uid, no capability) can neither trace it nor read
+// its memory, and has the kernel drop the fault signals (B87). A real fault of the runner then
+// kills it instead of panicking, which B88 already reads as `errored`. The command does not
+// inherit the ignored dispositions: Go's runtime resets every signal it handled to the default in
+// the child before execve.
 func Harden() error {
+	if err := closeInheritedOnExec(); err != nil {
+		return fmt.Errorf("keep inherited descriptors from the command: %w", err)
+	}
 	if err := prctl(syscall.PR_SET_DUMPABLE, 0); err != nil {
 		return fmt.Errorf("make the runner non-dumpable: %w", err)
 	}
 	for _, faultSignal := range faultSignals() {
 		if err := ignoreInKernel(faultSignal); err != nil {
 			return fmt.Errorf("ignore %s: %w", faultSignal, err)
+		}
+	}
+	return nil
+}
+
+const (
+	sysCloseRange     = 436    // close_range(2), Linux 5.11
+	closeRangeOnExec  = 1 << 2 // CLOSE_RANGE_CLOEXEC
+	highestDescriptor = ^uint(0)
+)
+
+// closeInheritedOnExec marks every descriptor above standard error close-on-exec: whatever the
+// runner's own starter left open must not reach the command, whose descriptors are its standard
+// input, output and error only (B87). A kernel before 5.11 gets the same from /proc/self/fd.
+func closeInheritedOnExec() error {
+	_, _, errno := syscall.RawSyscall(sysCloseRange, 3, uintptr(highestDescriptor), closeRangeOnExec)
+	if errno == 0 {
+		return nil
+	}
+	if errno != syscall.ENOSYS && errno != syscall.EINVAL {
+		return errno
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return fmt.Errorf("list descriptors: %w", err)
+	}
+	for _, entry := range entries {
+		if descriptor, err := strconv.Atoi(entry.Name()); err == nil && descriptor > 2 {
+			syscall.CloseOnExec(descriptor)
 		}
 	}
 	return nil

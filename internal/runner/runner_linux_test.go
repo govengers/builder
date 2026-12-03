@@ -41,8 +41,11 @@ const (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv(variableJob) == "traceme" {
+	switch os.Getenv(variableJob) {
+	case "traceme":
 		os.Exit(runnertest.TraceMeAndStop())
+	case "traceme-allowed":
+		os.Exit(runnertest.TraceMeIsAllowed())
 	}
 	if socket := os.Getenv(variableSocket); socket != "" {
 		os.Exit(runAsRunner(socket))
@@ -156,9 +159,10 @@ type testAgent struct {
 }
 
 type runnerSettings struct {
-	drain  time.Duration
-	write  time.Duration
-	spared string
+	drain     time.Duration
+	write     time.Duration
+	spared    string
+	inherited *os.File // a descriptor the runner's starter leaves open to it, without close-on-exec
 }
 
 func startRunner(t *testing.T, settings runnerSettings) *testAgent {
@@ -173,6 +177,9 @@ func startRunner(t *testing.T, settings runnerSettings) *testAgent {
 	// GORACE: a binary built with -race sleeps 1 s before it exits unless told otherwise
 	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared, variableWrite+"="+strconv.Itoa(int(settings.write/time.Millisecond)))
 	process.Stderr = os.Stderr
+	if settings.inherited != nil {
+		process.ExtraFiles = []*os.File{settings.inherited}
+	}
 	require.NoError(t, process.Start())
 	exited := make(chan error, 1)
 	go func() { exited <- process.Wait() }()
@@ -438,7 +445,10 @@ func testJob(name string) protocol.Job {
 
 func TestTheCommandInheritsOnlyItsStandardDescriptors(t *testing.T) {
 	t.Parallel()
-	agent := startRunner(t, runnerSettings{})
+	inherited, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, inherited.Close()) })
+	agent := startRunner(t, runnerSettings{inherited: inherited})
 	_, output, exited := agent.Run(runnertest.Shell(runnertest.DescriptorsScript))
 	require.Equal(t, 0, exited.Status, output)
 	require.Equal(t, runnertest.DescriptorsOutput, output)
@@ -448,6 +458,11 @@ func TestTheCommandInheritsOnlyItsStandardDescriptors(t *testing.T) {
 // and it stays stopped until it is continued, or until `stop`, which continues it after SIGTERM.
 func TestACommandThatTracesItselfAndStopsIsNotAnEnd(t *testing.T) {
 	t.Parallel()
+	probe := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary
+	probe.Env = append(os.Environ(), variableJob+"=traceme-allowed")
+	if output, err := probe.CombinedOutput(); err != nil {
+		t.Skipf("PTRACE_TRACEME is refused here (%s), so no job can stop as the runner's tracee; the container test covers it", strings.TrimSpace(string(output)))
+	}
 	continued := startRunner(t, runnerSettings{})
 	continued.Send(testJob("traceme"))
 	started := runnertest.Expect[protocol.Started](continued.Agent)
