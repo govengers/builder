@@ -773,6 +773,9 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 	require.NoError(t, <-stopped)
 
 	for _, run := range []uuid.UUID{empty, cutOff} {
+		// The first dispatcher sees the run end and stops its execution, which keeps the stages it
+		// passed in the outcome file until the record refuses them (B8): it has to be done first.
+		application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
 		errored, err := application.Runs.ByID(t.Context(), run)
 		require.NoError(t, err)
 		require.Equal(t, model.RunStateFinished, errored.State)
