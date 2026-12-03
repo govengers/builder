@@ -1,0 +1,209 @@
+package controller_test
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/client"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testdatabase"
+	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// The controllers are tested through the router, the engine and the generated Go client
+// (TST-012), on a database of each test's own.
+
+var postgres = testdatabase.NewServer()
+
+func TestMain(m *testing.M) {
+	gin.SetMode(gin.ReleaseMode)
+	goleak.VerifyTestMain(postgres.Main(m))
+}
+
+const commitHash = "0123456789abcdef0123456789abcdef01234567"
+
+func projectRequest(name string) api.CreateProjectRequest {
+	return api.CreateProjectRequest{
+		Name: name, Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/" + name + ".git"),
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+	}
+}
+
+// requireRefusal requires err to be the API's refusal with the status and answers the fields it
+// names.
+func requireRefusal(t *testing.T, err error, status int) map[string]string {
+	t.Helper()
+	var refusal *client.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, status, refusal.Status, refusal.Error())
+	return refusal.Fields
+}
+
+func TestProjects(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, memberKey := application.IssueKey(t, "member", model.RoleMember)
+	member := application.Client(t, memberKey)
+	ctx := t.Context()
+
+	created, err := admin.CreateProject(ctx, projectRequest("builder"), nil)
+	require.NoError(t, err)
+	require.Equal(t, "builder", created.Name)
+	require.Len(t, created.Recipes, 1)
+
+	_, err = member.CreateProject(ctx, projectRequest("other"), nil)
+	requireRefusal(t, err, http.StatusForbidden)
+	_, err = admin.CreateProject(ctx, projectRequest("builder"), nil)
+	requireRefusal(t, err, http.StatusConflict)
+	invalid := projectRequest("a..b/c")
+	invalid.Recipes[0].Kind = "slow"
+	refusal := requireRefusal(t, func() error { _, err := admin.CreateProject(ctx, invalid, nil); return err }(), http.StatusBadRequest)
+	require.Contains(t, refusal, "recipes[0].kind")
+
+	read, err := member.GetProjectsItem(ctx, apiclient.ProjectsItemParameters{Name: "builder"})
+	require.NoError(t, err)
+	require.Equal(t, created.ID, read.ID)
+	page, err := member.GetProjects(ctx, apiclient.ProjectsListQuery{})
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+}
+
+func TestUpdateProject(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx := t.Context()
+	created, err := admin.CreateProject(ctx, projectRequest("builder"), nil)
+	require.NoError(t, err)
+
+	same, err := admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: new(created.Image)}, nil)
+	require.NoError(t, err)
+	require.Equal(t, created.UpdatedAt, same.UpdatedAt, "a change that changes nothing writes nothing (INT-003)")
+
+	full := api.Recipe{Name: "full", Command: []string{"just", "check-all"}, TimeoutSeconds: 3600, Kind: api.RecipeKindFull}
+	updated, err := admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{
+		ClearOriginURL: true, Recipes: []api.Recipe{full},
+	}, nil)
+	require.NoError(t, err)
+	require.Nil(t, updated.OriginURL)
+	require.Equal(t, []api.Recipe{full}, updated.Recipes)
+
+	_, err = admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "missing"}, api.UpdateProjectRequest{Image: new("x")}, nil)
+	requireRefusal(t, err, http.StatusNotFound)
+}
+
+func TestRequestAndCancelRuns(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, requesterKey := application.IssueKey(t, "requester", model.RoleMember)
+	_, otherKey := application.IssueKey(t, "other", model.RoleMember)
+	requester, other := application.Client(t, requesterKey), application.Client(t, otherKey)
+	ctx := t.Context()
+	_, err := admin.CreateProject(ctx, projectRequest("builder"), nil)
+	require.NoError(t, err)
+
+	waiting, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateWaiting, waiting.Run.State)
+	require.Equal(t, "refs/runs/"+waiting.ID.String(), waiting.RefName)
+	require.NotNil(t, waiting.PushToken)
+	require.Regexp(t, `^bldpush_[A-Za-z0-9_-]{43}$`, *waiting.PushToken)
+
+	queued, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: new(commitHash)}, nil)
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateQueued, queued.Run.State)
+	require.Equal(t, commitHash, *queued.Run.Commit)
+	require.Nil(t, queued.PushToken, "nothing is pushed for a commit on the origin")
+	require.NotNil(t, queued.Run.QueuedAt)
+
+	refusal := requireRefusal(t, func() error {
+		_, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "full"}, nil)
+		return err
+	}(), http.StatusBadRequest)
+	require.Contains(t, refusal, "recipe")
+
+	_, err = other.CancelRun(ctx, apiclient.CancelRunParameters{ID: waiting.ID}, nil)
+	requireRefusal(t, err, http.StatusForbidden)
+	cancelled, err := requester.CancelRun(ctx, apiclient.CancelRunParameters{ID: waiting.ID}, nil)
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateCancelled, cancelled.State)
+	require.NotNil(t, cancelled.CancelledAt)
+	_, err = requester.CancelRun(ctx, apiclient.CancelRunParameters{ID: waiting.ID}, nil)
+	requireRefusal(t, err, http.StatusConflict)
+	adminCancelled, err := admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: queued.ID}, nil)
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateCancelled, adminCancelled.State)
+
+	page, err := other.GetRuns(ctx, apiclient.RunsListQuery{})
+	require.NoError(t, err)
+	require.Equal(t, 2, page.Total)
+	require.Equal(t, queued.ID, page.Items[0].ID, "newest first")
+}
+
+func TestRunsAreLive(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := admin.CreateProject(ctx, projectRequest("builder"), nil)
+	require.NoError(t, err)
+	requested, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+
+	pushes, err := admin.SubscribeRunsItem(ctx, apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	snapshot := <-pushes
+	require.NoError(t, snapshot.Err)
+	require.Equal(t, api.RunStateWaiting, snapshot.Data.State)
+
+	_, err = application.Runs.Queue(ctx, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash})
+	require.NoError(t, err)
+	queued := <-pushes
+	require.NoError(t, queued.Err)
+	require.Equal(t, api.RunStateQueued, queued.Data.State)
+	require.Equal(t, livewire.PushReplace, queued.Kind)
+}
+
+func TestKeys(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx := t.Context()
+
+	issued, err := admin.CreateKey(ctx, api.CreateKeyRequest{Name: "ci", Role: api.RoleMember}, nil)
+	require.NoError(t, err)
+	require.Regexp(t, `^bld_`, issued.Key)
+	member := application.Client(t, issued.Key)
+	_, err = member.GetRuns(ctx, apiclient.RunsListQuery{})
+	require.NoError(t, err)
+	_, err = member.GetKeys(ctx)
+	requireRefusal(t, err, http.StatusForbidden)
+
+	keys, err := admin.GetKeys(ctx)
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 2)
+	bootstrap := keys.Items[1]
+	require.Equal(t, "bootstrap", bootstrap.Name)
+
+	revoked, err := admin.RevokeKey(ctx, apiclient.RevokeKeyParameters{ID: issued.ID}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, revoked.RevokedAt)
+	_, err = member.GetRuns(ctx, apiclient.RunsListQuery{})
+	requireRefusal(t, err, http.StatusUnauthorized)
+
+	_, err = admin.RevokeKey(ctx, apiclient.RevokeKeyParameters{ID: bootstrap.ID}, nil)
+	requireRefusal(t, err, http.StatusConflict)
+	_, err = admin.CreateKey(ctx, api.CreateKeyRequest{Name: "", Role: "owner"}, nil)
+	requireRefusal(t, err, http.StatusBadRequest)
+}

@@ -1,0 +1,480 @@
+// Command server is builder's orchestrator (docs/design.md, "Parts"): in M1 the API of projects,
+// runs and API keys, served as REST and as a live WebSocket (design B40), on PostgreSQL.
+//
+//	DATABASE_URL=postgres://... BOOTSTRAP_ADMIN_KEY=$(openssl rand -base64 32) go run ./cmd/server
+//	curl -H "Authorization: Bearer $BOOTSTRAP_ADMIN_KEY" localhost:8080/api/v1/projects
+//	curl localhost:9090/metrics
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	authginadapter "github.com/govengers/auth/ginadapter"
+	"github.com/govengers/config/v2"
+	"github.com/govengers/jobs"
+	jobspostgres "github.com/govengers/jobs/postgresadapter"
+	jobsprometheus "github.com/govengers/jobs/prometheusadapter"
+	"github.com/govengers/jobs/wideeventadapter"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/postgresadapter"
+	"github.com/govengers/livewire/prometheusadapter"
+	"github.com/govengers/telemetry"
+	"github.com/govengers/telemetry/health"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/server"
+	"github.com/govengers/builder/internal/service"
+)
+
+// version is set at build time with -ldflags "-X main.version=<version>" (DEP-005).
+var version = "dev"
+
+// The bounds of the shutdown, within a 30 s termination grace period (LAY-003).
+const (
+	shutdownBudget    = 20 * time.Second
+	maintenanceWorker = 1
+	// maintenancePoll is how often the idle maintenance queue looks for due jobs: govengers/jobs
+	// polls an idle queue (docs/dependencies.md), so the one queue that polls polls rarely.
+	maintenancePoll = time.Minute
+)
+
+// configuration is every value the server reads from the environment (CFG-001); deployment.md
+// lists them.
+type configuration struct {
+	databaseURL           string
+	maximumConnections    int
+	listenAddress         string
+	metricsAddress        string
+	bootstrapAdminKey     string
+	allowedOrigins        []string
+	developmentLogs       bool
+	readinessDelaySeconds int
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// run bootstraps every layer in order (LAY-002) and serves until SIGTERM.
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	values, err := loadConfiguration()
+	if err != nil {
+		return err
+	}
+	config.Print()
+	gin.SetMode(gin.ReleaseMode) // gin's route listing is not the service's log
+	emitter, err := newEmitter(values.developmentLogs)
+	if err != nil {
+		return err
+	}
+	metrics := telemetry.NewRegistry() // the service's own registry with the runtime collectors (MET-002)
+	pool, err := openDatabase(ctx, values, metrics)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	application, err := newApplication(&applicationOptions{
+		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version,
+	})
+	if err != nil {
+		return err
+	}
+	if err := bootstrapAdmin(ctx, emitter, application.keys, values.bootstrapAdminKey); err != nil {
+		return err
+	}
+	return serve(ctx, application, values)
+}
+
+func loadConfiguration() (*configuration, error) {
+	values := &configuration{}
+	err := config.LoadConfig([]config.Value{
+		config.String("DATABASE_URL").NotEmpty().Sensitive().Into(&values.databaseURL),
+		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
+		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
+		config.String("METRICS_ADDRESS").Default(":9090").Into(&values.metricsAddress), // the internal listener (MET-001)
+		config.String("BOOTSTRAP_ADMIN_KEY").Default("").Sensitive().Into(&values.bootstrapAdminKey),
+		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
+		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
+		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if values.maximumConnections < 1 || values.readinessDelaySeconds < 0 {
+		return nil, errors.New("DATABASE_MAXIMUM_CONNECTIONS must be at least 1 and READINESS_DELAY_SECONDS not negative")
+	}
+	return values, nil
+}
+
+// newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
+func newEmitter(development bool) (wideevent.Emitter, error) {
+	if development {
+		return wideevent.NewDevEmitter(&wideevent.DevEmitterOptions{Writer: os.Stderr})
+	}
+	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr}), nil
+}
+
+// openDatabase opens the pool, migrates it before anything serves (DAT-005) and exports its
+// gauges.
+func openDatabase(ctx context.Context, values *configuration, metrics prometheus.Registerer) (*pgxpool.Pool, error) {
+	pool, err := database.NewPool(ctx, values.databaseURL, int32(values.maximumConnections)) //nolint:gosec // G115: a pool size fits 32 bits
+	if err != nil {
+		return nil, err
+	}
+	if err := database.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	if err := database.RegisterPoolMetrics(metrics, server.Namespace, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
+// bootstrapAdmin stores the configured first admin key, a startup task with its own wide event
+// (LOG-001); the key itself is never recorded (LOG-009).
+func bootstrapAdmin(ctx context.Context, emitter wideevent.Emitter, keys *service.KeyService, key string) error {
+	we := wideevent.Begin(emitter, "startup.bootstrap_admin")
+	defer we.Emit()
+	err := keys.EnsureBootstrapAdmin(wideevent.NewContext(ctx, we), key)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	we.Success()
+	return nil
+}
+
+// applicationOptions is what the application is built from.
+type applicationOptions struct {
+	Pool           *pgxpool.Pool
+	Emitter        wideevent.Emitter
+	Metrics        *prometheus.Registry
+	AllowedOrigins []string
+	Version        string
+}
+
+// application is the wired service: what serve runs and the tests drive.
+type application struct {
+	registry *livewire.Registry
+	engine   *livewire.Engine
+	worker   *jobs.Worker
+	router   http.Handler
+	emitter  wideevent.Emitter
+	health   *health.Health
+	metrics  *prometheus.Registry
+	keys     *service.KeyService
+	runs     *service.RunService
+}
+
+// stores are livewire's Postgres adapters.
+type stores struct {
+	transactor  *postgresadapter.Transactor
+	filters     *postgresadapter.FilterStore
+	idempotency *postgresadapter.IdempotencyStore
+	audit       *postgresadapter.AuditStore
+	listener    *postgresadapter.Listener
+}
+
+// services are the business layer (ARC-001).
+type services struct {
+	projects *service.ProjectService
+	runs     *service.RunService
+	keys     *service.KeyService
+}
+
+// newApplication wires stores, repositories, services, the registry and the engine, the job
+// worker and the router, in this order (LAY-002).
+func newApplication(options *applicationOptions) (*application, error) {
+	livewireStores, err := newStores(options.Pool)
+	if err != nil {
+		return nil, err
+	}
+	businessServices, err := newServices(options.Pool, livewireStores.audit)
+	if err != nil {
+		return nil, err
+	}
+	identities, err := authentication.New(&authentication.Options{KeyService: businessServices.keys, Observer: authginadapter.Observe})
+	if err != nil {
+		return nil, err
+	}
+	engine, err := newEngine(options, livewireStores, identities, businessServices)
+	if err != nil {
+		return nil, err
+	}
+	worker, err := newWorker(options, livewireStores)
+	if err != nil {
+		return nil, err
+	}
+	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": options.Pool.Ping}, OnCheckFailure: recordUnready(options.Emitter)})
+	if err != nil {
+		return nil, err
+	}
+	router, err := server.NewRouter(&server.Options{
+		Engine: engine, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics, Health: probes, Version: options.Version,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &application{
+		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: probes,
+		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs,
+	}, nil
+}
+
+func newStores(pool *pgxpool.Pool) (*stores, error) {
+	var created stores
+	var failures [5]error
+	created.transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	created.filters, failures[1] = postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
+	created.idempotency, failures[2] = postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
+	created.audit, failures[3] = postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: pool})
+	created.listener, failures[4] = postgresadapter.NewListener(&postgresadapter.ListenerOptions{
+		// the change feed's dedicated connection, configured like the pool's (design B1: LISTEN/NOTIFY)
+		Connect: func(ctx context.Context) (*pgx.Conn, error) {
+			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+		},
+	})
+	return &created, errors.Join(failures[:]...)
+}
+
+func newServices(pool *pgxpool.Pool, auditor repository.Auditor) (*services, error) {
+	var failures [3]error
+	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
+	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
+	runRepository, runFailure := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: auditor})
+	if err := errors.Join(keyFailure, projectFailure, runFailure); err != nil {
+		return nil, err
+	}
+	var created services
+	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
+	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, ProjectRepository: projectRepository})
+	return &created, errors.Join(failures[:]...)
+}
+
+// newEngine builds the registry with its Observer and StartUnit (Prometheus and wide events)
+// and the engine on livewire's Postgres stores.
+func newEngine(options *applicationOptions, livewireStores *stores, identities *authentication.Authentication, businessServices *services) (*livewire.Engine, error) {
+	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: options.Metrics, Namespace: server.Namespace})
+	if err != nil {
+		return nil, err
+	}
+	registry, err := controller.NewRegistry(&controller.RegistryOptions{
+		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys,
+		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return livewire.NewEngine(&livewire.EngineOptions{
+		Registry: registry, ChangeFeed: livewireStores.listener, IdentitySource: identities, Transactor: livewireStores.transactor,
+		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
+		AllowedOrigins: options.AllowedOrigins, SameHostOnly: len(options.AllowedOrigins) == 0,
+	})
+}
+
+// newWorker builds the job worker of the maintenance schedules, with one wide event per attempt
+// and the queue metrics (JOB-010).
+func newWorker(options *applicationOptions, livewireStores *stores) (*jobs.Worker, error) {
+	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool})
+	if err != nil {
+		return nil, err
+	}
+	wideEvents, err := wideeventadapter.NewMiddleware(&wideeventadapter.Options{Emitter: options.Emitter})
+	if err != nil {
+		return nil, err
+	}
+	queues := []string{controller.QueueMaintenance}
+	jobMetrics, err := jobsprometheus.New(&jobsprometheus.Options{Registerer: options.Metrics, Namespace: server.Namespace, DepthSource: jobStore, Queues: queues})
+	if err != nil {
+		return nil, err
+	}
+	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
+		Store:        jobStore,
+		DrainTimeout: shutdownBudget,
+		Queues:       map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll}},
+		Middleware:   []jobs.Middleware{wideEvents},
+		Observer:     jobMetrics,
+		Schedules:    controller.Schedules(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
+		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return worker, jobController.Register(worker)
+}
+
+// recordUnready records a failed readiness check on a wide event of its own, never blocking.
+func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
+	return func(name string, err error) {
+		we := wideevent.Begin(emitter, "health.check")
+		we.String("health.check", name).Failure(err)
+		we.Emit()
+	}
+}
+
+// serve runs the engine, the job worker, the API and the metrics listener until ctx ends, then
+// drains (LAY-003): the API within shutdownBudget, the worker within its DrainTimeout, side by
+// side, so both fit a 30 s termination grace period.
+func serve(ctx context.Context, application *application, values *configuration) error {
+	apiServer := newServer(values.listenAddress, application.router)
+	metricsServer, err := telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: application.metrics, Address: values.metricsAddress})
+	if err != nil {
+		return err
+	}
+	apiListener, metricsListener, err := bind(ctx, application.emitter, apiServer, metricsServer)
+	if err != nil {
+		return err
+	}
+	group, groupContext := errgroup.WithContext(ctx)
+	group.Go(recovering(func() error { return application.engine.Run(groupContext) }))
+	group.Go(recovering(func() error { return application.worker.Run(groupContext) }))
+	group.Go(recovering(func() error {
+		if err := listen(groupContext, apiServer, apiListener); err != nil {
+			return err
+		}
+		api := drainer{health: application.health, readinessDelay: time.Duration(values.readinessDelaySeconds) * time.Second, budget: shutdownBudget, wait: wait}
+		return api.drain(context.WithoutCancel(groupContext), apiServer, application.engine)
+	}))
+	group.Go(recovering(func() error {
+		if err := listen(groupContext, metricsServer, metricsListener); err != nil {
+			return err
+		}
+		metrics := drainer{budget: shutdownBudget, wait: wait}
+		return metrics.drain(context.WithoutCancel(groupContext), metricsServer, nil)
+	}))
+	return group.Wait()
+}
+
+// httpServer is what drain stops: an *http.Server.
+type httpServer interface {
+	Shutdown(ctx context.Context) error
+	Close() error
+}
+
+// socketCloser is what drain ends the sockets with: the engine.
+type socketCloser interface {
+	Close(ctx context.Context) error
+}
+
+// drainer stops serving in order (LAY-003).
+type drainer struct {
+	health         *health.Health                                 // the readiness it withdraws; nil for none
+	readinessDelay time.Duration                                  // how long the load balancer gets to notice
+	budget         time.Duration                                  // the drain's one budget
+	wait           func(ctx context.Context, delay time.Duration) // waits for delay or ctx
+}
+
+// wait waits for delay unless ctx ends first; a deadline, not a poll (design B1).
+func wait(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// drain withdraws readiness and waits the readiness delay; then, within one budget, the server
+// stops accepting and waits for its requests, closes the connections still open when the budget
+// is spent, and the sockets end with 1001. A nil sockets skips its step.
+func (d drainer) drain(ctx context.Context, server httpServer, sockets socketCloser) error {
+	if d.health != nil {
+		d.health.SetDraining()
+		d.wait(ctx, d.readinessDelay)
+	}
+	bounded, cancel := context.WithTimeout(ctx, d.budget)
+	defer cancel()
+	err := server.Shutdown(bounded)
+	if err != nil {
+		err = errors.Join(err, server.Close())
+	}
+	if sockets != nil {
+		err = errors.Join(err, sockets.Close(bounded))
+	}
+	return err
+}
+
+// newServer bounds what one client can hold (LAY-006); the socket is hijacked and keeps no
+// deadline of the server's.
+func newServer(address string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: address, Handler: handler, MaxHeaderBytes: 64 << 10,
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second,
+	}
+}
+
+// bind opens the listeners of the API and the metrics before anything serves, and records the
+// addresses they got on a wide event of its own (LOG-001): an address with port 0 gets a free
+// port, which the end-to-end suite reads from this event instead of polling for the server.
+func bind(ctx context.Context, emitter wideevent.Emitter, apiServer, metricsServer *http.Server) (net.Listener, net.Listener, error) {
+	we := wideevent.Begin(emitter, "startup.listen")
+	defer we.Emit()
+	var configuration net.ListenConfig
+	apiListener, err := configuration.Listen(ctx, "tcp", apiServer.Addr)
+	if err != nil {
+		we.Failure(err)
+		return nil, nil, fmt.Errorf("listen on %s: %w", apiServer.Addr, err)
+	}
+	metricsListener, err := configuration.Listen(ctx, "tcp", metricsServer.Addr)
+	if err != nil {
+		we.Failure(err)
+		return nil, nil, errors.Join(fmt.Errorf("listen on %s: %w", metricsServer.Addr, err), apiListener.Close())
+	}
+	we.String("listen.api", apiListener.Addr().String()).String("listen.metrics", metricsListener.Addr().String()).Success()
+	return apiListener, metricsListener, nil
+}
+
+// listen serves on listener until ctx ends, or answers why the server failed.
+func listen(ctx context.Context, server *http.Server, listener net.Listener) error {
+	failed := make(chan error, 1)
+	go func() { failed <- recovering(func() error { return server.Serve(listener) })() }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// recovering turns a panic in work into an error for its errgroup (CON-001).
+func recovering(work func() error) func() error {
+	return func() (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = fmt.Errorf("panic: %v\n%s", recovered, debug.Stack())
+			}
+		}()
+		return work()
+	}
+}

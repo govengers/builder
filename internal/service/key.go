@@ -1,0 +1,101 @@
+// Package service holds builder's business logic (ARC-001), transport-agnostic: the livewire
+// registry, the authentication and the executor of a later package call these methods.
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/secret"
+)
+
+// minimumBootstrapKeyLength is the shortest key the configuration may give as the first admin
+// key: about 190 bits in the base64 a generator prints.
+const minimumBootstrapKeyLength = 32
+
+// ErrNoAdminKey is a start without an active admin key and without one in the configuration:
+// nobody could manage builder.
+var ErrNoAdminKey = errors.New("no active admin key: set BOOTSTRAP_ADMIN_KEY for the first start")
+
+// KeyService issues, resolves and revokes API keys.
+type KeyService struct {
+	keys *repository.KeyRepository
+}
+
+// KeyServiceOptions are the dependencies of a KeyService.
+type KeyServiceOptions struct {
+	KeyRepository *repository.KeyRepository // required
+}
+
+// NewKeyService fails without the KeyRepository.
+func NewKeyService(options *KeyServiceOptions) (*KeyService, error) {
+	if options == nil || options.KeyRepository == nil {
+		return nil, errors.New("key service: KeyRepository is required")
+	}
+	return &KeyService{keys: options.KeyRepository}, nil
+}
+
+// EnsureBootstrapAdmin stores the configured key as the first admin key while no active admin
+// key exists (AUTH-008); an empty key is none. It fails with ErrNoAdminKey when no active admin
+// key exists afterwards.
+func (s *KeyService) EnsureBootstrapAdmin(ctx context.Context, key string) error {
+	if key != "" {
+		if len(key) < minimumBootstrapKeyLength || strings.TrimSpace(key) != key {
+			return fmt.Errorf("BOOTSTRAP_ADMIN_KEY: at least %d bytes without surrounding spaces: %w", minimumBootstrapKeyLength, model.ErrInvalid)
+		}
+		stored, err := s.keys.EnsureBootstrapAdmin(ctx, secret.Hash(key))
+		if err != nil {
+			return err
+		}
+		wideevent.FromContext(ctx).Bool("key.bootstrap_stored", stored)
+	}
+	admins, err := s.keys.CountActiveAdmins(ctx)
+	if err != nil {
+		return err
+	}
+	if admins == 0 {
+		return ErrNoAdminKey
+	}
+	return nil
+}
+
+// Authenticate answers the active key a presented key is, or model.ErrNotFound.
+func (s *KeyService) Authenticate(ctx context.Context, presented string) (*model.APIKey, error) {
+	return s.keys.ActiveByHash(ctx, secret.Hash(presented))
+}
+
+// Create issues a key; its secret is in the answer only.
+func (s *KeyService) Create(ctx context.Context, key model.NewAPIKey) (*model.IssuedAPIKey, error) {
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	issued, err := secret.Generate(secret.PrefixAPIKey)
+	if err != nil {
+		return nil, err
+	}
+	created, err := s.keys.Create(ctx, key, issued.Hash)
+	if err != nil {
+		return nil, err
+	}
+	wideevent.FromContext(ctx).UUID("key.id", created.ID).String("key.role", string(created.Role))
+	return &model.IssuedAPIKey{APIKey: *created, Secret: issued.Text}, nil
+}
+
+// Revoke revokes a key; the last active admin key stays (model.CheckRevocation). Revoking a
+// revoked key answers it as it is.
+func (s *KeyService) Revoke(ctx context.Context, id uuid.UUID) (*model.APIKey, error) {
+	wideevent.FromContext(ctx).UUID("key.id", id)
+	return s.keys.Revoke(ctx, id, model.CheckRevocation)
+}
+
+// List answers the newest keys, revoked ones included.
+func (s *KeyService) List(ctx context.Context) ([]model.APIKey, error) {
+	return s.keys.List(ctx)
+}

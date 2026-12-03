@@ -1,0 +1,137 @@
+// Package server builds builder's HTTP side: the gin router with its recovery, the wide-event
+// middleware and the request metrics, the health routes, the API behind the API key with
+// livewire's REST routes and socket, and the livewire Observer and StartUnit that turn the
+// engine's outcomes into metrics and one wide event per socket or background unit of work
+// (LOG-001, LOG-004).
+package server
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	authginadapter "github.com/govengers/auth/ginadapter"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/ginadapter"
+	telemetryginadapter "github.com/govengers/telemetry/ginadapter"
+	"github.com/govengers/telemetry/health"
+	wideevent "github.com/govengers/wide-event-logger"
+	wideeventginadapter "github.com/govengers/wide-event-logger/ginadapter"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/database"
+)
+
+// SocketPath is the route of the live socket.
+const SocketPath = controller.BasePath + "/socket"
+
+// VersionPath answers the running version, unauthenticated (OBS-002).
+const VersionPath = controller.BasePath + "/version"
+
+// Namespace prefixes every metric of builder.
+const Namespace = "builder"
+
+// probes are the health routes: no wide event and no request metrics (LAY-004).
+var probes = []string{health.LivenessRoute, health.ReadinessRoute}
+
+// Options configures the router; every field is required.
+type Options struct {
+	Engine         *livewire.Engine
+	Authentication *authentication.Authentication
+	Emitter        wideevent.Emitter
+	Metrics        prometheus.Registerer
+	Health         *health.Health
+	Version        string
+}
+
+// version is the body of VersionPath.
+type version struct {
+	Version string `json:"version"`
+}
+
+// NewRouter builds the router of the API; it fails without one of its options or when the
+// request metrics are registered already.
+func NewRouter(options *Options) (*gin.Engine, error) {
+	if options == nil || options.Engine == nil || options.Authentication == nil || options.Emitter == nil || options.Metrics == nil || options.Health == nil {
+		return nil, errors.New("server: Options needs the Engine, the Authentication, the Emitter, the Metrics and the Health")
+	}
+	wideEvents, err := wideeventginadapter.NewMiddleware(&wideeventginadapter.Options{
+		Emitter:   options.Emitter,
+		SkipPaths: probes,
+		PreEnricher: func(we *wideevent.Event, _ *gin.Context) {
+			we.String("service.version", options.Version) // OBS-002
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The socket route is left out: its request lives as long as the socket, which livewire's
+	// prometheusadapter measures. A request that panics counts as 500.
+	requestMetrics, err := telemetryginadapter.NewMetricsMiddleware(&telemetryginadapter.MetricsOptions{
+		Registerer: options.Metrics, Namespace: Namespace, SkipRoutes: append([]string{SocketPath}, probes...),
+	})
+	if err != nil {
+		return nil, err
+	}
+	router := gin.New()
+	router.Use(recovery(), wideEvents, countQueries, requestMetrics)
+	router.NoRoute(func(ginContext *gin.Context) { writeError(ginContext, livewire.NotFound()) })
+	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
+	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
+	api := router.Group("", authginadapter.Middleware(options.Authentication.Middleware))
+	if err := ginadapter.RegisterRoutes(api, &ginadapter.Options{Engine: options.Engine}); err != nil {
+		return nil, err
+	}
+	socket := ginadapter.SocketHandler(options.Engine)
+	// Outside the authentication: the engine's IdentitySource names the socket, and a gone key
+	// gets 4401 instead of a refused handshake. The socket's units of work get events of their
+	// own (NewUnitStarter), so nothing writes to the upgrade's event after it was emitted (LOG-008).
+	router.GET(SocketPath, func(ginContext *gin.Context) {
+		ginContext.Request = ginContext.Request.WithContext(wideevent.NewContext(ginContext.Request.Context(), nil))
+		socket(ginContext)
+	})
+	return router, nil
+}
+
+// recovery answers a panic with the one error body and prints nothing, so no header or API key
+// reaches a log (LOG-009); the wide-event middleware inside it recorded the panic.
+func recovery() gin.HandlerFunc {
+	return func(ginContext *gin.Context) {
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			if err, isError := recovered.(error); isError && errors.Is(err, http.ErrAbortHandler) {
+				panic(recovered)
+			}
+			if !ginContext.Writer.Written() {
+				writeError(ginContext, fmt.Errorf("panic: %v", recovered))
+			}
+			ginContext.Abort()
+		}()
+		ginContext.Next()
+	}
+}
+
+// writeError answers the one error body (API-001).
+func writeError(ginContext *gin.Context, err error) {
+	status, body := livewire.ResponseFor(err)
+	ginContext.AbortWithStatusJSON(status, body)
+}
+
+// countQueries records the queries of a request on its wide event (db.*, LOG-004).
+func countQueries(ginContext *gin.Context) {
+	we := wideevent.FromContext(ginContext.Request.Context())
+	if we == nil {
+		ginContext.Next()
+		return
+	}
+	ctx, queries := database.CountQueries(ginContext.Request.Context())
+	ginContext.Request = ginContext.Request.WithContext(ctx)
+	ginContext.Next()
+	queries.Record(we)
+}
