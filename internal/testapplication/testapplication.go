@@ -73,9 +73,12 @@ func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories
 	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Audit: audit}, pool
 }
 
+// Option changes the router of a test application.
+type Option func(options *server.Options)
+
 // New wires and serves builder on a test's own database with the bootstrap admin key stored;
 // the server, the engine and the sockets stop after the test.
-func New(t *testing.T, database *postgrestest.Server) *Application {
+func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Application {
 	t.Helper()
 	repositories, pool := NewRepositories(t, database)
 	application := &Application{Pool: pool, Events: &Events{}, Audit: repositories.Audit}
@@ -93,9 +96,13 @@ func New(t *testing.T, database *postgrestest.Server) *Application {
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
 	require.NoError(t, err)
-	router, err := server.NewRouter(&server.Options{
+	routerOptions := &server.Options{
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
-	})
+	}
+	for _, change := range changes {
+		change(routerOptions)
+	}
+	router, err := server.NewRouter(routerOptions)
 	require.NoError(t, err)
 	application.Handler = router
 	application.Server = httptest.NewServer(router)
