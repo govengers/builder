@@ -143,8 +143,9 @@ orchestrator does not restart it. Running sandboxes, open WebSockets and log str
 the database. When the database answers again the leader takes its lock on a fresh connection (waiting up to
 about 20 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends
 its own sessions of before the pause, reconciles and serves. A row with a raised epoch means another process led
-meanwhile: the server exits (fail-stop). A write whose outcome the server cannot know (sent, then a timeout or a
-lost connection) pauses the server as well, so the drain settles it. On SIGTERM the server keeps its leadership
+meanwhile: the server exits (fail-stop). A commit whose outcome the server cannot know (sent, then a timeout, a
+cancel or a lost connection) pauses the server as well, so the drain settles it; such a pause keeps the lock
+session, so `cmd/migrate` stays refused while the server is paused. On SIGTERM the server keeps its leadership
 while it drains, and releases the lock last. The compose health check (`server probe`) reports a paused server
 unhealthy; compose does not restart it for that.
 

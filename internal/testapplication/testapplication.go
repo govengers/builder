@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -60,6 +61,15 @@ type Application struct {
 	Execution *Execution
 	// Leader leads the database of an application of NewLeading; nil for the others.
 	Leader *leadership.Leader
+
+	stop func() // stops what run started, once
+}
+
+// Stop stops the application as the end of the test does, once: the server, the engine, the
+// dispatcher and the leadership, then a leading application's pool and its lock (a server that
+// ended, for a test that starts another on its database and data directory).
+func (a *Application) Stop() {
+	a.stop()
 }
 
 // Repositories are the repositories of a test that tests them on their own.
@@ -213,7 +223,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	} else {
 		dispatched <- nil
 	}
-	t.Cleanup(func() {
+	application.stop = sync.OnceFunc(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
 		require.NoError(t, application.Execution.LogStream.Close(context.Background()))
 		application.Server.Close()
@@ -222,6 +232,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 		require.NoError(t, <-dispatched)
 		require.NoError(t, <-led)
 	})
+	t.Cleanup(application.stop)
 }
 
 // feed is the change feed as the application's server follows it: while its leader leads.
@@ -262,32 +273,46 @@ type LeadingOptions struct {
 	Execution ExecutionOptions
 	// Registry, when set, takes the leadership's metrics.
 	Registry *prometheus.Registry
+	// Installation is the installation the server leads, one of its own when zero; a restart
+	// keeps it.
+	Installation uuid.UUID
 }
 
 // NewLeading is NewWithExecution on a database led as the server leads it (B81): a leader of a
 // new installation acquires it (migrating it), and its pool admits sessions only while it leads.
 func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	t.Helper()
+	installation := options.Installation
+	if installation == uuid.Nil {
+		installation = uuid.New()
+	}
 	leader, err := leadership.New(&leadership.Options{
-		DatabaseURL: options.URL, Installation: uuid.New(), Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(),
+		DatabaseURL: options.URL, Installation: installation, Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(),
 		Emitter: options.Events, Metrics: options.metrics(t), Wait: options.Wait,
 	})
 	require.NoError(t, err)
 	require.NoError(t, leader.Acquire(t.Context()))
 	t.Cleanup(leader.Close) // after the pool's close and the application's stop, which run first
-	configuration, err := database.PoolConfig(options.URL, 8, leader.Lost)
+	configuration, err := database.PoolConfig(options.URL, 8, leader)
 	require.NoError(t, err)
 	if options.BeforeStatement != nil {
 		configuration.ConnConfig.Tracer = observingTracer{QueryTracer: configuration.ConnConfig.Tracer, before: options.BeforeStatement}
 	}
-	if options.WrapDial != nil {
+	leader.ConfigurePool(configuration)
+	if options.WrapDial != nil { // outermost: the test's connection is the one pgx holds
 		configuration.ConnConfig.DialFunc = options.WrapDial(configuration.ConnConfig.DialFunc)
 	}
-	leader.ConfigurePool(configuration)
 	pool, err := database.Open(t.Context(), configuration)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	application := build(t, foundation{pool: pool, leader: leader, events: options.Events}, options.Execution)
+	stopRun := application.stop
+	application.stop = sync.OnceFunc(func() {
+		stopRun()
+		pool.Close()
+		leader.Close()
+	})
+	t.Cleanup(application.stop)
 	require.NoError(t, leader.Await(t.Context()), "the leadership is established")
 	return application
 }

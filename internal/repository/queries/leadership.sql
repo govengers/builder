@@ -28,7 +28,7 @@ RETURNING epoch;
 -- name: TerminateInstallationSessions :many
 -- The drain (B81): ends every session of the installation but the one that runs it, the leader's
 -- lock session, each call waiting up to the timeout for the backend's end; terminated is false for
--- a backend that did not end in time.
+-- a backend that did not end in time or had ended already.
 SELECT pid, pg_terminate_backend(pid, @timeout_milliseconds::bigint) AS terminated
 FROM pg_catalog.pg_stat_activity
 WHERE application_name LIKE @session_prefix::text || '%' AND pid <> pg_backend_pid()

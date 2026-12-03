@@ -417,7 +417,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, outcome mod
 		if err := awaitLeader(ctx, d.leader); err != nil {
 			return err
 		}
-		fenced, release, _ := fence(wideevent.NewContext(ctx, we), d.leader)
+		fenced, release := fence(wideevent.NewContext(ctx, we), d.leader)
 		defer release()
 		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 		defer cancel()
@@ -896,7 +896,7 @@ func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
 		d.conclude(current, answered)
 		d.startLookups(ctx)
 	}()
-	fenced, release, _ := fence(ctx, d.leader) // a pause ends the lookup and its answer's write (B81)
+	fenced, release := fence(ctx, d.leader) // a pause ends the lookup and its answer's write (B81)
 	defer release()
 	bounded, cancel := context.WithTimeout(fenced, d.lookupDeadline)
 	defer cancel()
@@ -1036,7 +1036,7 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 	defer we.Emit()
 	we.UUID("run.id", run.ID)
 	// Bounded, and ended by the server's stop: it may wait on a project's repository.
-	fenced, release, _ := fence(wideevent.NewContext(server, we), d.leader) // a pause ends it; the resume arms the deadline again
+	fenced, release := fence(wideevent.NewContext(server, we), d.leader) // a pause ends it; the resume arms the deadline again
 	defer release()
 	ctx, cancel := context.WithTimeout(fenced, d.intake.RecoveryTimeout())
 	taken, err := d.intake.Reconcile(ctx, run)
@@ -1071,7 +1071,7 @@ func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, summary s
 		if err := awaitLeader(ctx, d.leader); err != nil { // a paused server writes nothing (B81)
 			return err
 		}
-		fenced, release, _ := fence(ctx, d.leader)
+		fenced, release := fence(ctx, d.leader)
 		defer release()
 		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 		defer cancel()

@@ -15,6 +15,7 @@ import (
 	mathrand "math/rand/v2"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -114,8 +115,10 @@ type Leader struct {
 	epoch      int64
 	generation uint64        // raised at every withdrawal: sessions and fences of an older one are the pre-pause ones
 	admitted   bool          // sessions may open and fences hold: from the drain to the next loss
+	live       atomic.Uint64 // the generation while admitted, else 0: what the pool's sockets check before they send
 	changed    chan struct{} // closed and replaced at every change of state
-	owner      *ownership    // the lock session and its watch, while the process holds the lock
+	owner      *ownership    // the lock session and its watch, while the process holds the lock and leads or establishes
+	kept       *lockSession  // the lock session a pause it did not cause kept, unwatched, for the resume to drain on
 	lost       chan string   // the cause of a loss the next watch takes; one at a time
 	sessions   map[*pgx.Conn]uint64
 	fences     map[*fence]struct{}
@@ -264,8 +267,11 @@ func (l *Leader) drain(ctx context.Context, session *lockSession) error {
 		if err != nil {
 			return err
 		}
-		if found.Unended > 0 || found.Survived > 0 {
-			return fmt.Errorf("%d sessions did not end within %s and %d remain: %w", found.Unended, terminateTimeout, found.Survived, ErrUndrained)
+		// Only a session that is left fails the drain: pg_terminate_backend answers false for a
+		// backend that ended on its own between the listing and the call (a pool's session closed
+		// by the pause) as well as for one that outlived the timeout, and only the latter remains.
+		if found.Survived > 0 {
+			return fmt.Errorf("%d sessions remain (%d did not end within %s): %w", found.Survived, found.Unended, terminateTimeout, ErrUndrained)
 		}
 		return nil
 	})
@@ -277,6 +283,7 @@ type ownership struct {
 	session *lockSession
 	stop    context.CancelFunc
 	done    chan struct{}
+	broken  bool // the session ended under the watch; read once done is closed
 }
 
 // own watches the drained lock session (an event, never a poll: it waits for a notification and
@@ -290,28 +297,50 @@ func (l *Leader) own(session *lockSession) {
 	l.owner = held
 	l.generation++
 	l.admitted = true
+	l.live.Store(l.generation)
 	l.mutex.Unlock()
 	go func() {
 		defer close(held.done)
 		err := recovering(func() error { return session.wait(watching) })
 		if watching.Err() == nil {
+			held.broken = true
 			l.lose(causeLockSession, err)
 		}
 	}()
 }
 
-// disown ends the watch and closes the lock session: the database releases the lock with it.
-func (l *Leader) disown() {
+// unwatch ends the watch of the lock session and answers the session if it was not lost (the
+// watch ended on purpose), else closes it and answers nil.
+func (l *Leader) unwatch() *lockSession {
 	l.mutex.Lock()
 	held := l.owner
 	l.owner = nil
 	l.mutex.Unlock()
 	if held == nil {
-		return
+		return nil
 	}
 	held.stop()
 	<-held.done
-	_ = held.session.close() // lost already or released on purpose; the database ends it either way
+	if held.broken {
+		_ = held.session.close() // lost already; the database ended it
+		return nil
+	}
+	return held.session
+}
+
+// disown ends the watch and closes the lock session, the one a pause kept included: the database
+// releases the lock with it.
+func (l *Leader) disown() {
+	if session := l.unwatch(); session != nil {
+		_ = session.close()
+	}
+	l.mutex.Lock()
+	kept := l.kept
+	l.kept = nil
+	l.mutex.Unlock()
+	if kept != nil {
+		_ = kept.close()
+	}
 }
 
 // The causes of a pause, the closed label set of the pause counter.
@@ -352,6 +381,7 @@ func (l *Leader) lose(cause string, err error) {
 func (l *Leader) withdrawLocked() {
 	l.generation++
 	l.admitted = false
+	l.live.Store(0)
 	for held := range l.fences {
 		held.cancel(ErrNotLeading)
 	}
@@ -362,8 +392,8 @@ func (l *Leader) withdrawLocked() {
 // ctx ends (nil; Close then releases it) or a resume finds the epoch raised (ErrDeposed) or the
 // row of another installation. A lost lock session, a statement whose current session broke
 // (Lost) or a write whose outcome is unknown (Unsettled) pauses the server: hooks.Pause runs and
-// the resume is tried with backoff, each attempt on a fresh lock session that checks the epoch,
-// drains, is watched and establishes. Acquire must have succeeded.
+// the resume is tried with backoff, each attempt on the lock session the pause kept or else a
+// fresh one: it checks the epoch, drains, is watched and establishes. Acquire must have succeeded.
 func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 	err := l.establish(ctx, hooks, 0)
 	for {
@@ -427,7 +457,10 @@ func (l *Leader) lead(generation uint64) error {
 	return nil
 }
 
-// pause withdraws the admission, discards the lock session and pauses the hooks.
+// pause withdraws the admission, pauses the hooks and ends the watch of the lock session. A lock
+// session that is still there is kept, with the lock (B81): the pause was caused by a statement,
+// a write of unknown outcome or a failed establishment, and the resume drains on it, so no
+// migration (cmd/migrate) and no other process takes the lock meanwhile. A lost one is closed.
 func (l *Leader) pause(cause string, hooks Hooks) {
 	l.metrics.pauses.WithLabelValues(cause).Inc()
 	l.mutex.Lock()
@@ -443,7 +476,11 @@ func (l *Leader) pause(cause string, hooks Hooks) {
 	if hooks.Pause != nil {
 		hooks.Pause()
 	}
-	l.disown()
+	if session := l.unwatch(); session != nil {
+		l.mutex.Lock()
+		l.kept = session
+		l.mutex.Unlock()
+	}
 }
 
 // resumeWithBackoff tries to resume until it succeeds, ctx ends or the leadership is gone.
@@ -466,14 +503,24 @@ func (l *Leader) resumeWithBackoff(ctx context.Context, hooks Hooks) error {
 }
 
 // resume is one attempt to hold the lock again after a pause (a unit of work with its own wide
-// event): a fresh lock session, the epoch checked, the drain, the watch and the admission.
+// event): the lock session the pause kept, else a fresh one that takes the lock; the epoch checked,
+// the drain, the watch and the admission. A kept session that fails the attempt is closed, so the
+// next attempt takes the lock afresh.
 func (l *Leader) resume(ctx context.Context, attempt int) error {
 	we := wideevent.Begin(l.options.Emitter, "leadership.resume")
 	defer we.Emit()
 	we.Int("leadership.attempt", attempt).Int64("leadership.epoch", l.Epoch())
 	attemptContext, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), resumeAttemptTimeout)
 	defer cancel()
-	session, err := l.lock(attemptContext)
+	l.mutex.Lock()
+	session := l.kept
+	l.kept = nil
+	l.mutex.Unlock()
+	we.Bool("leadership.lock_kept", session != nil)
+	var err error
+	if session == nil {
+		session, err = l.lock(attemptContext)
+	}
 	if err == nil {
 		err = l.checkEpoch(attemptContext, session)
 		if err == nil {

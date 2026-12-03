@@ -69,12 +69,7 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 		return work(ctx, sqlc.New(transaction))
 	}
 	started := time.Now()
-	connection, err := t.pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("%w: %w", errNotSent, err)
-	}
-	defer connection.Release()
-	return pgx.BeginFunc(ctx, connection, func(transaction pgx.Tx) error {
+	return pgx.BeginFunc(ctx, t.pool, func(transaction pgx.Tx) error {
 		transactionContext := livewire.WithTransaction(ctx, transaction)
 		if err := work(transactionContext, sqlc.New(transaction)); err != nil {
 			return err
@@ -109,19 +104,6 @@ func newTransactions(pool *pgxpool.Pool, auditor Auditor) (transactions, error) 
 		return transactions{}, errors.New("repository: the Pool and the Auditor are required")
 	}
 	return transactions{pool: pool, auditor: auditor}, nil
-}
-
-// errNotSent marks a write that never reached the database: no connection was had for it.
-var errNotSent = errors.New("no connection to the database")
-
-// Settled says whether the outcome of a failed write is known (B81): the database answered with
-// an error of its own (the transaction rolled back), or nothing was sent (no connection was had,
-// or pgx sent no byte of it). Any other failure, a timeout or a connection lost after the write was
-// sent, is indeterminate: the write may still commit.
-func Settled(err error) bool {
-	var postgresError *pgconn.PgError
-	return errors.Is(err, errNotSent) || errors.As(err, &postgresError) || pgconn.SafeToRetry(err) ||
-		errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrInvalid) || errors.Is(err, model.ErrNotFound)
 }
 
 // The SQLSTATEs the repositories map.

@@ -110,7 +110,7 @@ type TerminateInstallationSessionsRow struct {
 
 // The drain (B81): ends every session of the installation but the one that runs it, the leader's
 // lock session, each call waiting up to the timeout for the backend's end; terminated is false for
-// a backend that did not end in time.
+// a backend that did not end in time or had ended already.
 func (q *Queries) TerminateInstallationSessions(ctx context.Context, arg TerminateInstallationSessionsParams) ([]TerminateInstallationSessionsRow, error) {
 	rows, err := q.db.Query(ctx, terminateInstallationSessions, arg.TimeoutMilliseconds, arg.SessionPrefix)
 	if err != nil {

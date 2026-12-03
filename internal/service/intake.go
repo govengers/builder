@@ -107,7 +107,8 @@ type IntakeServiceOptions struct {
 	// RecoveryTimeout bounds the taking of a push after its client went, its accept's retries
 	// included; 30 s when zero.
 	RecoveryTimeout time.Duration
-	// Leadership, when set, makes the taking wait for the leader before it writes (B81).
+	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
+	// leader before it writes (B81).
 	Leadership Leadership
 }
 
@@ -262,7 +263,7 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	}
 	recovering, stopRecovering := s.recovery(ctx)
 	defer stopRecovering()
-	queued, err := s.take(recovering, push)
+	queued, err := s.take(recovering, push, true)
 	switch {
 	case errors.Is(err, model.ErrNotFound) && receiveError != nil:
 		s.pushes.WithLabelValues("failed").Inc()
@@ -396,14 +397,17 @@ func (c *countingReader) Read(data []byte) (int, error) {
 
 // Reconcile queues a waiting run whose push arrived before the server could queue it (B66),
 // and says whether it did. It never waits for a push of the run that is being taken: then it
-// answers ErrPushInFlight and that push decides.
+// answers ErrPushInFlight and that push decides. It never waits for the leader either: its
+// callers, the establishment's reconciliation and a deadline, run on a context the leadership
+// admitted and fenced, and the establishment runs before the server leads (B81); a pause ends
+// it, and the resume's reconciliation takes the push.
 func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, error) {
 	unlock, err := s.admit(ctx, run.ID, false)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
-	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
+	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID}, false)
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
 	}
@@ -416,14 +420,22 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 // after its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its
 // ref is dropped and model.ErrConflict answered. A run that no longer waits (cancelled
 // while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
-func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
+// A client's push (awaitLeading) waits for the leader before it writes: a paused server writes
+// nothing (B81), so the push's run is decided once it leads again, within the push's recovery
+// window; past it the ref stays and the resume's reconciliation takes it. The reconciliation's
+// taking waits for nothing: its fence ends it.
+func (s *IntakeService) take(ctx context.Context, push Push, awaitLeading bool) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
 		return nil, err
 	}
-	// A paused server writes nothing (B81): the push's run is decided once it leads again, within
-	// the push's recovery window; past it the ref stays and the resume's reconciliation takes it.
-	if err := awaitLeader(ctx, s.leader); err != nil {
+	leading := func() error {
+		if !awaitLeading {
+			return nil
+		}
+		return awaitLeader(ctx, s.leader)
+	}
+	if err := leading(); err != nil {
 		return nil, err
 	}
 	if s.overdue(push) {
@@ -439,7 +451,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err != nil {
 		return nil, errors.Join(ErrNotAccepted, err)
 	}
-	if err := awaitLeader(ctx, s.leader); err != nil { // the accept may have run into a pause
+	if err := leading(); err != nil { // the accept may have run into a pause
 		return nil, err
 	}
 	// The accept may have run past the push's duration: its budget is checked again right
@@ -447,7 +459,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	writes, release, _ := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
+	writes, release := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
 	defer release()
 	queued, err := s.runs.Queue(writes, push.Run, snapshot)
 	if errors.Is(err, model.ErrConflict) {
@@ -468,7 +480,7 @@ func (s *IntakeService) overdue(push Push) bool {
 
 // refuse cancels the run of an overdue push as its deadline says and drops the push (B66).
 func (s *IntakeService) refuse(ctx context.Context, push Push) error {
-	writes, release, _ := fence(ctx, s.leader) // a pause ends the write (B81)
+	writes, release := fence(ctx, s.leader) // a pause ends the write (B81)
 	defer release()
 	_, abortError := s.runs.AbortWaiting(writes, push.Run, model.SummaryNoPush)
 	if abortError != nil && !errors.Is(abortError, model.ErrConflict) {

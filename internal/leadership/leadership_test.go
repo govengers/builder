@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -358,7 +359,7 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 // newPool is the leader's pool on its database, as the server opens it.
 func newPool(t *testing.T, leader *candidate) *pgxpool.Pool {
 	t.Helper()
-	configuration, err := database.PoolConfig(leader.url, 4, leader.Lost)
+	configuration, err := database.PoolConfig(leader.url, 4, leader)
 	require.NoError(t, err)
 	leader.ConfigurePool(configuration)
 	pool, err := database.Open(t.Context(), configuration)
@@ -447,31 +448,89 @@ func TestALockSessionLostWhileTheServerEstablishesLeadsNothing(t *testing.T) {
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
 
-func TestAFenceEndsAtTheLossAndAnUnsettledWritePauses(t *testing.T) {
+// holdCommits makes every commit that inserted into the test's table marks wait in the database
+// for the advisory lock 4242, which the returned connection holds: a deferred trigger takes it at
+// the commit, after the client sent it.
+func holdCommits(t *testing.T, url string) *pgx.Conn {
+	t.Helper()
+	test := administration(t, url)
+	_, err := test.Exec(t.Context(), `
+		CREATE TABLE marks (id int);
+		CREATE FUNCTION hold_the_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$;
+		CREATE CONSTRAINT TRIGGER hold_the_commit AFTER INSERT ON marks DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW EXECUTE FUNCTION hold_the_commit();
+		SELECT pg_advisory_lock(4242);`)
+	require.NoError(t, err)
+	return test
+}
+
+func marks(t *testing.T, connection *pgx.Conn) int {
+	t.Helper()
+	var count int
+	require.NoError(t, connection.QueryRow(t.Context(), "SELECT count(*) FROM marks").Scan(&count))
+	return count
+}
+
+func TestACommitOfUnknownOutcomePausesKeepsTheLockAndIsSettledByTheDrain(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
+	test := holdCommits(t, url)
 	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
-	fenced, release, generation := leader.Fence(t.Context())
+	pool := newPool(t, leader.candidate)
+	locking := lockSession(t, test, leader.candidate)
+	fenced, release := leader.FenceContext(t.Context())
 	defer release()
-	stale, releaseStale, staleGeneration := leader.Fence(t.Context())
-	releaseStale()
-	_ = stale
 
-	leader.Unsettled(generation, leadership.ErrNotLeading) // nothing was sent: no pause
-	leader.Unsettled(generation, context.DeadlineExceeded) // sent, outcome unknown: pause
+	transaction, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = transaction.Exec(t.Context(), "INSERT INTO marks VALUES (1)")
+	require.NoError(t, err)
+	committing, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.Error(t, transaction.Commit(committing), "the commit was sent and timed out: it may still land")
+	require.Equal(t, leadership.StatePaused, state(leader.candidate), "paused before the commit's error reached its caller (B81)")
 	<-leader.paused
-	<-fenced.Done()
-	require.ErrorIs(t, context.Cause(fenced), leadership.ErrNotLeading, "the pause ends the work of the generation")
 	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
-	notLeading, _, _ := leader.Fence(t.Context())
-	require.Error(t, notLeading.Err(), "no work begins while paused")
+	require.ErrorIs(t, context.Cause(fenced), leadership.ErrNotLeading, "the pause ends the work of the generation")
+	require.Equal(t, locking, lockSession(t, test, leader.candidate), "a pause the lock session did not cause keeps it, and the lock")
+	err = leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), func(context.Context, *sql.DB) error { return nil })
+	require.ErrorIs(t, err, leadership.ErrLeaderRunning, "no migration while the paused server holds the lock")
 
 	leader.resumes <- struct{}{}
 	<-leader.resumed
 	awaitState(t, leader.candidate, leadership.StateLeading)
-	leader.Unsettled(staleGeneration, context.DeadlineExceeded) // of before the pause: the drain settled it
-	require.Equal(t, leadership.StateLeading, state(leader.candidate))
-	require.Empty(t, leader.paused)
+	require.Equal(t, locking, lockSession(t, test, leader.candidate), "the resume drained on the kept lock session")
+	require.Zero(t, marks(t, test), "the drain ended the commit's session before the server led again: it never landed")
+	resumed := leader.events.AwaitFields(t, map[string]string{"name": "leadership.resume", "outcome": "success"})
+	require.Equal(t, true, resumed["leadership"].(map[string]any)["lock_kept"])
+}
+
+func TestATransactionBorrowedBeforeAWithdrawalCannotCommitAfterIt(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := administration(t, url)
+	_, err := test.Exec(t.Context(), "CREATE TABLE marks (id int)")
+	require.NoError(t, err)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	pool := newPool(t, leader.candidate)
+	// As livewire runs a REST mutation: on a context no withdrawal ends.
+	detached := context.WithoutCancel(t.Context())
+	transaction, err := pool.Begin(detached)
+	require.NoError(t, err)
+	_, err = transaction.Exec(detached, "INSERT INTO marks VALUES (1)")
+	require.NoError(t, err)
+
+	terminate(t, test, lockSession(t, test, leader.candidate))
+	<-leader.paused
+	require.ErrorIs(t, transaction.Commit(detached), leadership.ErrNotLeading, "the session sends nothing after the withdrawal (B81)")
+	require.Zero(t, marks(t, test), "the write never committed")
+
+	leader.resumes <- struct{}{}
+	<-leader.resumed
+	awaitState(t, leader.candidate, leadership.StateLeading)
+	require.Zero(t, marks(t, test))
+	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "lock_session"), "a refused commit is no loss of its own")
 }
 
 func TestTheLockIsReleasedOnlyByCloseAfterTheServerStopped(t *testing.T) {

@@ -301,13 +301,19 @@ type ExecutionOptions struct {
 	BeforeOpen func(name string)
 	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
 	RecordAttemptTimeout time.Duration
+	// DataDirectory is the data directory of a test that starts a second server on the first
+	// one's (a restart); empty for one of the test's own.
+	DataDirectory string
 }
 
 // newRemote is the execution of a test application with its data directory and its git remote,
 // which the run service pins with before the rest exists.
 func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	t.Helper()
-	data := t.TempDir()
+	data := options.DataDirectory
+	if data == "" {
+		data = t.TempDir()
+	}
 	remote, err := git.New(&git.Options{
 		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes,
 		MaximumWorkspaceFiles: 10000, MaximumBaseRefs: options.MaximumBaseRefs,

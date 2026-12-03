@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 
 	"github.com/govengers/livewire"
 	"github.com/jackc/pgx/v5"
@@ -19,17 +20,25 @@ var ErrNotLeading = errors.New("the server does not lead its installation now: i
 // application_name of the installation and the process; opened only while admitted, refused
 // before the dial, so a pause creates no backend the drain would find (a pause discards the pool on
 // the client's side: no new session, and no session taken from the pool, so no new statement starts
-// on it); and watched: a statement whose current session broke under it pauses the server like
-// the loss of the lock session. Every connection made from a copy of the configuration's
-// ConnConfig, the change feeds' among them, carries the name and the admission.
+// on it); fenced on their socket: a session sends nothing once the admission it opened in was
+// withdrawn, so a transaction borrowed before a withdrawal cannot commit after it, whatever
+// context it runs on (livewire detaches its writes from the request's); and watched: a statement
+// whose current session broke under it pauses the server like the loss of the lock session.
+// Every connection made from a copy of the configuration's ConnConfig, the change feeds' among
+// them, carries the name, the admission and the fence.
 func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
 	configuration.ConnConfig.RuntimeParams["application_name"] = l.name
 	dial := configuration.ConnConfig.DialFunc
 	configuration.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if !l.isAdmitted() {
+		generation := l.live.Load()
+		if generation == 0 {
 			return nil, ErrNotLeading
 		}
-		return dial(ctx, network, address)
+		connection, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &fencedConnection{Conn: connection, live: &l.live, generation: generation}, nil
 	}
 	configuration.AfterConnect = l.register
 	configuration.BeforeClose = l.forget
@@ -39,6 +48,22 @@ func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
 		}
 		return true, nil
 	}
+}
+
+// fencedConnection is a session's socket that sends only while the admission it was dialled in
+// lasts (B81). A write refused sends no byte, so pgx knows the statement was never sent: a commit
+// refused this way rolled back, its outcome is known.
+type fencedConnection struct {
+	net.Conn
+	live       *atomic.Uint64
+	generation uint64
+}
+
+func (c *fencedConnection) Write(data []byte) (int, error) {
+	if c.live.Load() != c.generation {
+		return 0, ErrNotLeading
+	}
+	return c.Conn.Write(data)
 }
 
 func (l *Leader) isAdmitted() bool {
@@ -77,18 +102,15 @@ func (l *Leader) Lost(connection *pgx.Conn) {
 	}
 }
 
-// Unsettled is a writer's report of a write whose outcome it does not know: it was sent, and it
-// failed by a timeout or a lost connection, so it may still commit. Its generation is the one its
-// Fence named. While that generation lasts the server pauses, and the drain of the resume ends
-// the write's session: once Await returns, the record holds the write's outcome, and only then may
-// the writer read it back. A refusal of the admission (ErrNotLeading), or a fence that a pause
-// ended, sent nothing new.
-func (l *Leader) Unsettled(generation uint64, err error) {
-	if err == nil || errors.Is(err, ErrNotLeading) {
-		return
-	}
+// Unsettled is the pool's report of a commit whose outcome is unknown (database.PoolConfig): it
+// was sent, then it failed by a timeout, a cancel or a lost connection, so it may still commit.
+// A session of the current generation pauses the server, and the drain of the resume ends the
+// session: once Await returns, the record holds the commit's outcome, and only then may anything
+// read it back. A session of an older generation was ended by the drain or the loss already.
+func (l *Leader) Unsettled(connection *pgx.Conn, err error) {
 	l.mutex.Lock()
-	current := l.admitted && l.generation == generation
+	generation, known := l.sessions[connection]
+	current := known && l.admitted && generation == l.generation
 	l.mutex.Unlock()
 	if current {
 		l.lose(causeUnsettled, err)
@@ -103,7 +125,7 @@ type fence struct {
 // Fence bounds one unit of database work by the leadership (B81): the returned context ends with
 // ErrNotLeading at the next loss, so a statement of it in flight is cancelled (pgx sends the
 // cancel request; what that misses, the drain ends) and none of it starts after the loss. It is
-// ended at once when no session is admitted. generation names the work for Unsettled. Call
+// ended at once when no session is admitted. generation names the admission it began in. Call
 // release when the work is done.
 func (l *Leader) Fence(ctx context.Context) (fenced context.Context, release context.CancelFunc, generation uint64) {
 	fencedContext, cancel := context.WithCancelCause(ctx)
@@ -125,8 +147,8 @@ func (l *Leader) Fence(ctx context.Context) (fenced context.Context, release con
 	}, generation
 }
 
-// FenceContext is Fence without the generation, for work that reports nothing to Unsettled: the
-// router's requests, the socket's units, the jobs.
+// FenceContext is Fence without the generation: the router's requests, the socket's units, the
+// jobs, the services' writes.
 func (l *Leader) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	fenced, release, _ := l.Fence(ctx)
 	return fenced, release

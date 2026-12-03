@@ -45,16 +45,26 @@ func NewPool(ctx context.Context, url string, maximumConnections int32) (*pgxpoo
 	return Open(ctx, configuration)
 }
 
+// Watcher hears of what the pool's statements leave unknown (B81): Lost of a statement whose
+// connection broke under it while its context still ran (the database or the network went),
+// Unsettled of a commit that was sent and failed without the database's answer (a timeout, a
+// cancel, a lost connection), so it may still have committed. Both run before the failed
+// statement returns to its caller.
+type Watcher interface {
+	Lost(connection *pgx.Conn)
+	Unsettled(connection *pgx.Conn, err error)
+}
+
 // PoolConfig is the configuration of a pool of maximumConnections whose queries count on the wide
-// event of their context (CountQueries). broken, when not nil, hears of every statement whose
-// connection broke under it while its context still ran: the database or the network went.
-func PoolConfig(url string, maximumConnections int32, broken func(connection *pgx.Conn)) (*pgxpool.Config, error) {
+// event of their context (CountQueries). watcher, when not nil, hears of every statement the
+// Watcher names.
+func PoolConfig(url string, maximumConnections int32, watcher Watcher) (*pgxpool.Config, error) {
 	configuration, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse the database URL: %w", err)
 	}
 	configuration.MaxConns = maximumConnections
-	configuration.ConnConfig.Tracer = queryTracer{broken: broken}
+	configuration.ConnConfig.Tracer = queryTracer{watcher: watcher}
 	return configuration, nil
 }
 

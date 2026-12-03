@@ -218,7 +218,7 @@ func newEmitter(development bool) (wideevent.Emitter, error) {
 // admitted only while the server leads), after the leader migrated and drained, and exports its
 // gauges.
 func openDatabase(ctx context.Context, values *configuration, metrics prometheus.Registerer, leader *leadership.Leader) (*pgxpool.Pool, error) {
-	configuration, err := database.PoolConfig(values.databaseURL, int32(values.maximumConnections), leader.Lost) //nolint:gosec // G115: a pool size fits 32 bits
+	configuration, err := database.PoolConfig(values.databaseURL, int32(values.maximumConnections), leader) //nolint:gosec // G115: a pool size fits 32 bits
 	if err != nil {
 		return nil, err
 	}
