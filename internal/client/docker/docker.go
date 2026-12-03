@@ -65,6 +65,9 @@ type Options struct {
 // Sandboxes create, run and remove the sandboxes of jobs.
 type Sandboxes struct {
 	options Options
+	// watches are the event streams of the created sandboxes, opened before each create (B63).
+	mutex   sync.Mutex
+	watches map[uuid.UUID]*eventWatch
 }
 
 // New checks the options.
@@ -76,7 +79,7 @@ func New(options *Options) (*Sandboxes, error) {
 	if resolved.AfterFunc == nil {
 		resolved.AfterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
 	}
-	return &Sandboxes{options: resolved}, nil
+	return &Sandboxes{options: resolved, watches: map[uuid.UUID]*eventWatch{}}, nil
 }
 
 // Create makes the sandbox of a job: the image, pulled when missing, a network of the run's own
@@ -92,7 +95,19 @@ func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (m
 	if _, err := s.docker(ctx, nil, append([]string{"network", "create"}, append(s.labels(job.Run), network)...)...); err != nil {
 		return model.Sandbox{}, fmt.Errorf("create the network of run %s: %w", job.Run, err)
 	}
+	// The container's event stream is open before the container exists; its create event proves
+	// that the stream covers the container's whole life, so no oom or die can be missed (B63).
+	events := s.watchEvents(ctx, name(job.Run))
 	output, err := s.docker(ctx, nil, s.createArguments(job, network, digest)...)
+	if err == nil && !events.waitCreated(eventsBound) {
+		events.close()
+		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: the runtime's events never showed its creation", job.Run, model.ErrSandboxNotStarted)
+	}
+	if err != nil {
+		events.close()
+	} else {
+		s.keep(job.Run, events)
+	}
 	switch {
 	case err != nil && errors.Is(s.inspect(ctx, "image", digest, &struct{}{}), errNoSuchObject):
 		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrImageMissing, err)
@@ -174,7 +189,10 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	if ctx.Err() != nil {
 		return model.Termination{Kind: model.TerminationCancelled}, nil
 	}
-	events := s.watchEvents(ctx, sandbox.Container)
+	events := s.taken(sandbox.Job.Run)
+	if events == nil {
+		return model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"}, nil
+	}
 	defer events.close()
 	attachment, endAttachment := context.WithCancel(context.WithoutCancel(ctx))
 	defer endAttachment()
@@ -315,8 +333,9 @@ func classify(state containerState, timedOut bool, startError error) model.Termi
 var errNoSuchObject = errors.New("no such object")
 
 // inspect reads `docker <kind> inspect` as JSON: the runtime answers an empty list, with a
-// non-zero exit status, for an object it does not know, and nothing parseable when it failed
-// itself, so a missing object is told from a failure by the answer's structure, not its words.
+// non-zero exit status, for an object it does not know; an empty list from a daemon that does not
+// answer is a failure, not an absence. A missing object is told from a failure by the answer's
+// structure and the daemon's reply, not by the words of an error.
 func (s *Sandboxes) inspect(ctx context.Context, kind, object string, into any) error {
 	output, err := s.docker(ctx, nil, kind, "inspect", "--", object)
 	var objects []json.RawMessage
@@ -327,12 +346,23 @@ func (s *Sandboxes) inspect(ctx context.Context, kind, object string, into any) 
 		return fmt.Errorf("inspect %s %s: decode: %w", kind, object, decodeError)
 	}
 	if len(objects) == 0 {
+		// The runtime's CLI prints an empty list also when it could not reach the daemon: the
+		// object is absent only if the daemon answers.
+		if err != nil && !s.daemonAnswers(ctx) {
+			return fmt.Errorf("inspect %s %s: %w", kind, object, err)
+		}
 		return fmt.Errorf("inspect %s %s: %w", kind, object, errNoSuchObject)
 	}
 	if err := json.Unmarshal(objects[0], into); err != nil {
 		return fmt.Errorf("inspect %s %s: decode: %w", kind, object, err)
 	}
 	return nil
+}
+
+// daemonAnswers says whether the runtime's daemon answers: its version is the daemon's own reply.
+func (s *Sandboxes) daemonAnswers(ctx context.Context) bool {
+	output, err := s.docker(ctx, nil, "version", "--format", "{{.Server.Version}}")
+	return err == nil && strings.TrimSpace(string(output)) != ""
 }
 
 func (s *Sandboxes) state(ctx context.Context, container string) (containerState, error) {
@@ -373,42 +403,60 @@ func recordPanic(ctx context.Context) {
 // eventsMargin covers a clock of the runtime's that runs behind the server's.
 const eventsMargin = time.Minute
 
-// eventsBound bounds the wait for a container's die event after its attachment ended.
+// eventsBound bounds the wait for a container's create event after its create, and for its die
+// event after its attachment ended.
 const eventsBound = 30 * time.Second
 
-// eventWatch is the runtime's event stream of one container, oom and die, opened before the
-// container starts: whatever the kernel kills inside the container, under any process tree,
-// shows as an oom event, and the die event ends the stream.
+// eventWatch is the runtime's event stream of one container, create, oom and die, opened before
+// the container is created: whatever the kernel kills inside the container, under any process
+// tree, shows as an oom event, and the die event ends the stream.
 type eventWatch struct {
-	mutex  sync.Mutex
-	oom    bool
-	died   bool
-	cancel context.CancelFunc
-	ended  chan struct{}
+	mutex   sync.Mutex
+	partial string
+	oom     bool
+	died    bool
+	created chan struct{}
+	cancel  context.CancelFunc
+	ended   chan struct{}
 }
 
+// watchEvents opens the event stream of the container of that name. Its standard output carries
+// the events alone; the runtime's diagnostics go elsewhere and are recorded when it fails.
 func (s *Sandboxes) watchEvents(ctx context.Context, container string) *eventWatch {
 	streaming, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	watch := &eventWatch{cancel: cancel, ended: make(chan struct{})}
+	watch := &eventWatch{cancel: cancel, created: make(chan struct{}), ended: make(chan struct{})}
 	since := strconv.FormatInt(time.Now().Add(-eventsMargin).Unix(), 10)
 	go func() {
 		defer close(watch.ended)
 		defer recordPanic(ctx)
-		_, err := s.docker(streaming, watch, "events", "--since", since, "--filter", "type=container", "--filter", "container="+container,
-			"--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}}")
+		var diagnostics bytes.Buffer
+		_, err := s.options.Runner.Run(streaming, process.Invocation{Program: s.options.Program, Stdout: watch, Stderr: &diagnostics, Arguments: []string{
+			"events", "--since", since, "--filter", "type=container", "--filter", "container=" + container,
+			"--filter", "event=create", "--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}}",
+		}})
 		if err != nil && streaming.Err() == nil {
-			wideevent.FromContext(ctx).Err("sandbox.events_error", err)
+			wideevent.FromContext(ctx).Err("sandbox.events_error", fmt.Errorf("%w: %s", err, strings.TrimSpace(diagnostics.String())))
 		}
 	}()
 	return watch
 }
 
-// Write notes the events as the runtime streams them and ends the stream at the die.
+// Write notes the events as the runtime streams them, whole lines only (a line may come in
+// parts), and ends the stream at the die.
 func (e *eventWatch) Write(data []byte) (int, error) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	for line := range strings.Lines(string(data)) {
+	text := e.partial + string(data)
+	lines := strings.Split(text, "\n")
+	e.partial = lines[len(lines)-1]
+	for _, line := range lines[:len(lines)-1] {
 		switch strings.TrimSpace(line) {
+		case "create":
+			select {
+			case <-e.created:
+			default:
+				close(e.created)
+			}
 		case "oom":
 			e.oom = true
 		case "die":
@@ -417,6 +465,25 @@ func (e *eventWatch) Write(data []byte) (int, error) {
 		}
 	}
 	return len(data), nil
+}
+
+// waitCreated waits within bound for the container's create event; false when it did not come.
+func (e *eventWatch) waitCreated(bound time.Duration) bool {
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-e.created:
+		return true
+	case <-e.ended:
+		select {
+		case <-e.created:
+			return true
+		default:
+			return false
+		}
+	case <-timer.C:
+		return false
+	}
 }
 
 // wait waits for the die event within bound and answers whether an oom was seen and whether the
@@ -439,6 +506,26 @@ func (e *eventWatch) wait(bound time.Duration) (oom, complete bool) {
 func (e *eventWatch) close() {
 	e.cancel()
 	<-e.ended
+}
+
+// keep holds a created sandbox's event stream for its Run.
+func (s *Sandboxes) keep(run uuid.UUID, watch *eventWatch) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if previous, found := s.watches[run]; found {
+		previous.cancel()
+	}
+	s.watches[run] = watch
+}
+
+// taken hands a sandbox's event stream to its Run, once; nil when the sandbox was not created
+// here.
+func (s *Sandboxes) taken(run uuid.UUID) *eventWatch {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	watch := s.watches[run]
+	delete(s.watches, run)
+	return watch
 }
 
 // Leftovers answers the runs that have a container or a network of this server's labels, for
@@ -467,10 +554,13 @@ func (s *Sandboxes) Leftovers(ctx context.Context) ([]uuid.UUID, error) {
 // after a failed create, and for a run the server restarted under (B66). Nothing left is no
 // error.
 func (s *Sandboxes) Remove(ctx context.Context, run uuid.UUID) error {
+	if watch := s.taken(run); watch != nil {
+		watch.close() // a sandbox created and never run
+	}
 	removing, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	filter := "label=" + RunLabel + "=" + run.String()
-	containers, err := s.docker(removing, nil, "ps", "--all", "--quiet", "--filter", filter)
+	filters := []string{"--filter", "label=" + RunLabel + "=" + run.String(), "--filter", "label=" + InstanceLabel + "=" + s.options.Instance}
+	containers, err := s.docker(removing, nil, append([]string{"ps", "--all", "--quiet"}, filters...)...)
 	if err != nil {
 		return fmt.Errorf("list the containers of run %s: %w", run, err)
 	}
@@ -479,7 +569,7 @@ func (s *Sandboxes) Remove(ctx context.Context, run uuid.UUID) error {
 			return fmt.Errorf("remove the containers of run %s: %w", run, err)
 		}
 	}
-	networks, err := s.docker(removing, nil, "network", "ls", "--quiet", "--filter", filter)
+	networks, err := s.docker(removing, nil, append([]string{"network", "ls", "--quiet"}, filters...)...)
 	if err != nil {
 		return fmt.Errorf("list the networks of run %s: %w", run, err)
 	}

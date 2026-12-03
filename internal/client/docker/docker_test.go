@@ -52,7 +52,8 @@ func newFakeRuntime() *fakeRuntime {
 		"network ls":        {stdout: "network-id\n"},
 		"network rm":        {},
 		"pull":              {},
-		"events":            {stdout: "die\n"},
+		"events":            {stdout: "create\ndie\n"},
+		"version":           {stdout: "29.0.0\n"},
 	}}
 }
 
@@ -253,19 +254,19 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 		},
 		{
 			name: "a child killed for memory", state: `{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "oom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
+			events: "create\noom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{
 			name: "a kill for memory of a command that exited 0", state: `{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "oom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory},
+			events: "create\noom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory},
 		},
 		{
 			name: "a kill for memory of a command over its timeout", state: `{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			timedOut: true, events: "oom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
+			timedOut: true, events: "create\noom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{
 			name: "events that end before the die", state: `{"Status":"exited","ExitCode":1,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
+			events: "create\n", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
 		},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
 		{name: "removed underneath", inspect: missing, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
@@ -315,12 +316,12 @@ func runClassification(t *testing.T, testCase classification) {
 	runtime.set("start", start)
 	events := testCase.events
 	if events == "" && testCase.name != "events that end before the die" {
-		events = "die\n"
+		events = "create\ndie\n"
 	}
 	runtime.set("events", answer{stdout: events})
 	sandboxes := newSandboxes(t, runtime, timer)
 	var log bytes.Buffer
-	termination, err := sandboxes.Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, &log)
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), &log)
 	require.NoError(t, err)
 	require.Equal(t, testCase.expected, termination)
 	if testCase.start.run == nil {
@@ -341,7 +342,8 @@ func TestRunEndsCancelledWhenItsContextEnds(t *testing.T) {
 		<-stopped
 	}})
 	runtime.set("rm", answer{run: func(context.Context, process.Invocation) { close(stopped) }})
-	termination, err := newSandboxes(t, runtime, nil).Run(ctx, model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	sandboxes := newSandboxes(t, runtime, nil)
+	termination, err := sandboxes.Run(ctx, created(t, sandboxes), io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, model.TerminationCancelled, termination.Kind)
 	require.Equal(t, [][]string{{"rm", "--force", "--volumes", "--", "container-id"}}, runtime.commandsStartingWith("rm"), "a cancel removes the container, started or not")
@@ -349,7 +351,8 @@ func TestRunEndsCancelledWhenItsContextEnds(t *testing.T) {
 	cancelled, cancelBefore := context.WithCancel(t.Context())
 	cancelBefore()
 	before := newFakeRuntime()
-	termination, err = newSandboxes(t, before, nil).Run(cancelled, model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	beforeSandboxes := newSandboxes(t, before, nil)
+	termination, err = beforeSandboxes.Run(cancelled, created(t, beforeSandboxes), io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, model.TerminationCancelled, termination.Kind)
 	require.Empty(t, before.commandsStartingWith("start"), "a sandbox cancelled before its start never starts")
@@ -359,7 +362,8 @@ func TestRunFailsWhenTheRuntimeCannotBeAsked(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
 	runtime.set("container inspect", answer{exit: 1, stderr: "Cannot connect to the Docker daemon"})
-	_, err := newSandboxes(t, runtime, nil).Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	sandboxes := newSandboxes(t, runtime, nil)
+	_, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
 	require.ErrorContains(t, err, "Cannot connect")
 }
 
@@ -369,7 +373,7 @@ func TestRemoveRemovesTheRunsContainersAndNetworks(t *testing.T) {
 	sandboxes := newSandboxes(t, runtime, nil)
 	run := uuid.New()
 	require.NoError(t, sandboxes.Remove(t.Context(), run))
-	require.Equal(t, [][]string{{"ps", "--all", "--quiet", "--filter", "label=builder.run=" + run.String()}}, runtime.commandsStartingWith("ps"))
+	require.Equal(t, [][]string{{"ps", "--all", "--quiet", "--filter", "label=builder.run=" + run.String(), "--filter", "label=builder.instance=test"}}, runtime.commandsStartingWith("ps"))
 	require.Equal(t, [][]string{{"rm", "--force", "--volumes", "container-id"}}, runtime.commandsStartingWith("rm"))
 	require.Equal(t, [][]string{{"network", "rm", "network-id"}}, runtime.commandsStartingWith("network", "rm"))
 
@@ -411,7 +415,50 @@ func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
 		runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"OOMKilled":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
 	}
 	runtime.set("container inspect", late)
-	termination, err := newSandboxes(t, runtime, nil).Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	sandboxes := newSandboxes(t, runtime, nil)
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}, termination)
+}
+
+// created creates the sandbox of a fresh job, which opens its event stream, as Run needs.
+func created(t *testing.T, sandboxes *docker.Sandboxes) model.Sandbox {
+	t.Helper()
+	sandbox, err := sandboxes.Create(t.Context(), newJob(), io.Discard)
+	require.NoError(t, err)
+	return sandbox
+}
+
+func TestAnEventStreamCutMidLineStillCounts(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("events", answer{run: func(_ context.Context, invocation process.Invocation) {
+		for _, part := range []string{"cre", "ate\noo", "m\ndi", "e\n"} {
+			_, _ = io.WriteString(invocation.Stdout, part)
+		}
+	}})
+	sandboxes := newSandboxes(t, runtime, nil)
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, model.TerminationOutOfMemory, termination.Kind, "an oom split over two writes is an oom")
+}
+
+func TestACreateWhoseEventNeverComesDidNotStart(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("events", answer{stdout: "oom\n"})
+	_, err := newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), io.Discard)
+	require.ErrorIs(t, err, model.ErrSandboxNotStarted, "a stream that never showed the create covers nothing")
+}
+
+func TestAnEmptyAnswerOfADaemonThatDoesNotAnswerIsAFailure(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("image inspect", answer{stdout: "[]", exit: 1, stderr: "Cannot connect to the Docker daemon"})
+	runtime.set("version", answer{exit: 1, stderr: "Cannot connect to the Docker daemon"})
+	_, err := newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), io.Discard)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, model.ErrImageMissing)
+	require.Empty(t, runtime.commandsStartingWith("pull"), "nothing is pulled for an image the daemon never denied")
 }

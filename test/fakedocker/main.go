@@ -89,6 +89,9 @@ func run(arguments []string) (int, error) {
 		return fake.start(arguments[len(arguments)-1])
 	case "stop":
 		return 0, fake.stop(arguments[len(arguments)-1])
+	case "version":
+		fmt.Println("29.0.0-fake")
+		return 0, nil
 	case "events":
 		return 0, fake.events(filter(arguments, "container="))
 	case "ps":
@@ -314,17 +317,26 @@ func labels(arguments []string) (map[string]string, []string) {
 	return found, rest
 }
 
-// events prints the die event of the container once it exited, as the runtime streams it; a fake
-// container is never killed for memory. It ends when the container is gone.
+// events prints the create event of the container once it exists and its die event once it
+// exited, as the runtime streams them; a fake container is never killed for memory. It ends at
+// the die, or when a container that existed is gone.
 func (r *runtime) events(name string) error {
+	created := false
 	for range 30000 { // a test double waits on a file; at most 10 minutes
 		watched, err := r.load("container", name)
-		if err != nil {
-			return nil //nolint:nilerr // a removed container ends the stream without its die, as the runtime's
-		}
-		if watched.State.Status == "exited" {
-			fmt.Println("die")
+		switch {
+		case err != nil && created:
 			return nil
+		case err != nil:
+		case !created:
+			created = true
+			fmt.Println("create")
+			fallthrough
+		default:
+			if watched.State.Status == "exited" {
+				fmt.Println("die")
+				return nil
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
