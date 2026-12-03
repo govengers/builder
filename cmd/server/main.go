@@ -323,7 +323,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}
 	router, err := server.NewRouter(&server.Options{
 		Engine: engine, Public: executing.git.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
-		Health: options.Health, Version: options.Version, Available: options.Leader.Available,
+		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
 	})
 	if err != nil {
 		return nil, err
@@ -377,7 +377,7 @@ func newEngine(options *applicationOptions, livewireStores *stores, identities *
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys,
-		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter),
+		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
 	})
 	if err != nil {
 		return nil, err
@@ -409,7 +409,7 @@ func newWorker(options *applicationOptions, livewireStores *stores) (*jobs.Worke
 		Store:        jobStore,
 		DrainTimeout: workerDrainTimeout,
 		Queues:       map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll}},
-		Middleware:   []jobs.Middleware{wideEvents},
+		Middleware:   []jobs.Middleware{fenced(options.Leader), wideEvents},
 		Observer:     jobMetrics,
 		Schedules:    controller.Schedules(),
 	})
@@ -425,6 +425,19 @@ func newWorker(options *applicationOptions, livewireStores *stores) (*jobs.Worke
 	return worker, jobController.Register(worker)
 }
 
+// fenced is the job worker's middleware that bounds a job's database work by the leadership
+// (B81): a pause ends it, as it ends the worker's run (WhileLeading), whose draining jobs would
+// otherwise go on writing.
+func fenced(leader *leadership.Leader) jobs.Middleware {
+	return func(next jobs.Handler) jobs.Handler {
+		return func(ctx context.Context, claim *jobs.Claim) error {
+			ctx, release := leader.FenceContext(ctx)
+			defer release()
+			return next(ctx, claim)
+		}
+	}
+}
+
 // recordUnready records a failed readiness check on a wide event of its own, never blocking.
 func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 	return func(name string, err error) {
@@ -438,7 +451,8 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 // job worker, the dispatcher and the leadership until ctx ends or the leadership does (fail-stop,
 // B81), then drains (LAY-003): the API within shutdownLimit, readiness delay included, the worker
 // within its DrainTimeout, side by side, so both fit a 30 s termination grace period; the engine
-// stops once the API drained.
+// stops once the API drained. The router serves, and readiness may pass, only once the start's
+// reconciliation completed (B66); the leader's lock is released last.
 func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
 	group, groupContext := errgroup.WithContext(ctx)
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
@@ -468,9 +482,11 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
 		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.worker.Run) }))
 		group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
-		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Resume: application.resume})
+		group.Go(recovering(func() error { return front.publish(groupContext, application) }))
+		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume})
 	}))
 	err := group.Wait()
+	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).
 	front.close()
 	return err
 }

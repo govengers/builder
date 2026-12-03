@@ -36,6 +36,7 @@ lint: sandbox-versions
     go vet ./...
     go vet -tags e2e ./test/e2e/...
     go vet -tags docker ./test/docker/...
+    go vet -tags outage ./internal/service/...
     golangci-lint run ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
@@ -128,6 +129,11 @@ test-budget report:
 
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
+
+# The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
+# long, so not in `test`; run it before a change of internal/leadership or the pause is merged
+test-outage *flags:
+    {{postgrestest}} go test -tags outage -race -count=1 -run SixtySecondOutage {{flags}} ./internal/service/...
 
 # The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel and the restart reconciliation; CI has no
 # Docker for it, run it on a Linux host with one before a change of internal/client/docker is merged

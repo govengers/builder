@@ -45,6 +45,8 @@ type builder struct {
 	exited    <-chan struct{} // closed once the process ended
 	exit      *error          // how it ended, set before exited closes
 	process   *exec.Cmd
+	// metricsURL is the server's /metrics, known with its address.
+	metricsURL string
 }
 
 // serverEvents are the wide events a server wrote, as JSON lines.
@@ -119,7 +121,8 @@ func (e *serverEvents) text() string {
 type startupEvent struct {
 	Name   string `json:"name"`
 	Listen struct {
-		API string `json:"api"`
+		API     string `json:"api"`
+		Metrics string `json:"metrics"`
 	} `json:"listen"`
 }
 
@@ -200,6 +203,7 @@ func (b *builder) readEvents(events io.Reader, until string, reached chan<- stri
 		}
 		if event.Name == "startup.listen" && event.Listen.API != "" {
 			address = event.Listen.API
+			b.metricsURL = "http://" + event.Listen.Metrics + "/metrics"
 		}
 		if event.Name == until && address != "" {
 			reached <- address

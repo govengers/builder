@@ -6,11 +6,13 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/ginadapter"
@@ -54,6 +56,10 @@ type Options struct {
 	Public         func(router gin.IRouter)
 	Authenticated  func(router gin.IRouter)
 	Available      func() error
+	// Fence, when set, bounds a request's database work by the leadership (B81): a pause ends
+	// its context. A socket's upgrade is not fenced: the socket outlives a pause, its units are
+	// fenced one by one (NewUnitStarter).
+	Fence func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // version is the body of VersionPath.
@@ -92,7 +98,7 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
 	if options.Available != nil {
-		router.Use(available(options.Available))
+		router.Use(available(options.Available, options.Fence))
 	}
 	if options.Public != nil {
 		options.Public(router)
@@ -115,12 +121,18 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	return router, nil
 }
 
-// available answers 503 while the server cannot serve, before authentication, which reads the
+// available answers 503 while the server cannot serve, and fences every request but a socket's
+// upgrade, before authentication, which reads the
 // record too; the error is recorded on the request's wide event.
-func available(check func() error) gin.HandlerFunc {
+func available(check func() error, fence func(ctx context.Context) (context.Context, context.CancelFunc)) gin.HandlerFunc {
 	return func(ginContext *gin.Context) {
 		err := check()
 		if err == nil {
+			if fence != nil && !websocket.IsWebSocketUpgrade(ginContext.Request) {
+				fenced, release := fence(ginContext.Request.Context())
+				defer release()
+				ginContext.Request = ginContext.Request.WithContext(fenced)
+			}
 			ginContext.Next()
 			return
 		}

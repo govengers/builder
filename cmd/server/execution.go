@@ -246,7 +246,9 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
-	logService, err := service.NewLogService(&service.LogServiceOptions{RunService: businessServices.runs, Logs: logs, Registerer: options.Metrics, Namespace: server.Namespace})
+	logService, err := service.NewLogService(&service.LogServiceOptions{
+		RunService: businessServices.runs, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +265,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	}
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, AnswerService: answers, Sandboxes: sandboxes,
-		Logs: logs, ChangeFeed: options.Leader.Feed(feed), Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+		Logs: logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

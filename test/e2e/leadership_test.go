@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,19 @@ func (b *builder) status(t *testing.T, path string) int {
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	return response.StatusCode
+}
+
+// metrics is the server's /metrics.
+func (b *builder) metrics(t *testing.T) string {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, b.metricsURL, http.NoBody)
+	require.NoError(t, err)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, response.Body.Close()) }()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	return string(body)
 }
 
 // event answers the first wide event of the server with that name.
@@ -60,6 +74,8 @@ func TestASecondServerOnTheDataDirectoryIsAStandbyUntilTheFirstEnds(t *testing.T
 	require.Equal(t, http.StatusServiceUnavailable, second.status(t, "/api/ready"), "and is not ready (B81)")
 	require.Equal(t, http.StatusServiceUnavailable, second.status(t, "/api/v1/projects"), "and serves no API")
 	require.Equal(t, http.StatusOK, first.status(t, "/api/v1/projects"))
+	require.Contains(t, second.metrics(t), `builder_leadership_state{state="standby"} 1`, "a standby reports itself")
+	require.Contains(t, first.metrics(t), `builder_leadership_state{state="leading"} 1`)
 
 	first.stop(t)
 	led := make(chan struct{})

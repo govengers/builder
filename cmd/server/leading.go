@@ -13,6 +13,7 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/database"
@@ -34,14 +35,24 @@ type front struct {
 	handler         atomic.Pointer[http.Handler]
 	current         atomic.Pointer[application]
 
+	// leadership is the leadership's metrics, registered before the wait for the data
+	// directory's lock, so a standby reports itself.
+	leadership *leadership.Metrics
+
 	mutex    sync.Mutex
 	dataLock *os.File // held until the process ends; closed by close
+	leader   *leadership.Leader
+	pool     *pgxpool.Pool
 }
 
 // newFront builds the probes, which name the server's state until it leads (B81: a standby
 // answers /api/health with 200 and /api/ready with 503), and the two servers.
 func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometheus.Registry) (*front, error) {
-	created := &front{emitter: emitter, metricsRegistry: metrics}
+	leadershipMetrics, err := leadership.NewMetrics(metrics, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics}
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
 		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
 		"database":   created.check(func(running *application) health.Check { return running.ping }),
@@ -90,9 +101,9 @@ func standbyHandler(probes *health.Health) http.Handler {
 	return mux
 }
 
-// lead takes the data directory's lock and the leadership of the database (B81) and wires the
-// application on it, then hands the API's listener to its router. It answers nil without an
-// application when ctx ended first.
+// lead takes the data directory's lock and the leadership of the database (B81), wires the
+// application on it and stores the first admin key. It answers nil without an application when
+// ctx ended first. Nothing serves yet: publish does, once the leadership is established.
 func lead(ctx context.Context, front *front, values *configuration) (*application, error) {
 	dataLock, err := lockDataDirectory(ctx, values.execution.dataDirectory, front.emitter)
 	if err != nil {
@@ -107,7 +118,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	}
 	leader, err := leadership.New(&leadership.Options{
 		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
-		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Registerer: front.metricsRegistry, Namespace: server.Namespace,
+		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
 	})
 	if err != nil {
 		return nil, err
@@ -115,28 +126,46 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	if err := leader.Acquire(ctx); err != nil {
 		return nil, stopped(ctx, err)
 	}
+	front.mutex.Lock()
+	front.leader = leader
+	front.mutex.Unlock()
 	pool, err := openDatabase(ctx, values, front.metricsRegistry, leader)
 	if err != nil {
 		return nil, err
 	}
+	front.mutex.Lock()
+	front.pool = pool
+	front.mutex.Unlock()
 	running, err := newApplication(&applicationOptions{
 		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
 		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
 	})
 	if err != nil {
-		pool.Close()
 		return nil, err
 	}
-	front.current.Store(running)
-	if err := bootstrapAdmin(ctx, front.emitter, running.keys, values.bootstrapAdminKey); err != nil {
-		return nil, err
+	// A startup task, fenced like every write: a database lost meanwhile fails the start.
+	fenced, release := leader.FenceContext(ctx)
+	defer release()
+	if err := bootstrapAdmin(fenced, front.emitter, running.keys, values.bootstrapAdminKey); err != nil {
+		return nil, stopped(ctx, err)
 	}
-	router := running.router
-	front.handler.Store(&router)
-	we := wideevent.Begin(front.emitter, "startup.lead")
-	we.Int64("leadership.epoch", leader.Epoch()).String("leadership.session", leader.ApplicationName()).Success()
-	we.Emit()
 	return running, nil
+}
+
+// publish hands the API's listener to the router and readiness to the application once the
+// leadership is established: the start's reconciliation completed (B66, B81). Until then the
+// standby's handler answers, liveness 200 and everything else 503.
+func (f *front) publish(ctx context.Context, running *application) error {
+	if err := running.leader.Await(ctx); err != nil {
+		return nil //nolint:nilerr // the server stopped before it led
+	}
+	f.current.Store(running)
+	router := running.router
+	f.handler.Store(&router)
+	we := wideevent.Begin(f.emitter, "startup.lead")
+	we.Int64("leadership.epoch", running.leader.Epoch()).String("leadership.session", running.leader.ApplicationName()).Success()
+	we.Emit()
+	return nil
 }
 
 // stopped is nil when err came from the server's stop, else err.
@@ -156,13 +185,18 @@ func (f *front) Close(ctx context.Context) error {
 	return socketClosers{running.engine, running.logStreams}.Close(ctx)
 }
 
-// close releases the pool and the data directory's lock once everything stopped.
+// close releases, once everything stopped, the pool, then the leadership (the database releases
+// the lock with its session, so no write of this process follows it, B81), then the data
+// directory's lock.
 func (f *front) close() {
-	if running := f.current.Load(); running != nil {
-		running.pool.Close()
-	}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	if f.pool != nil {
+		f.pool.Close()
+	}
+	if f.leader != nil {
+		f.leader.Close()
+	}
 	if f.dataLock != nil {
 		_ = f.dataLock.Close() // the process ends; closing releases the lock
 	}
@@ -190,9 +224,4 @@ func (a *application) ping(ctx context.Context) error {
 func (a *application) pause() {
 	a.pool.Reset()
 	a.dispatcher.Pause()
-}
-
-// resume reconciles from the record once the drain ended the sessions of before the pause.
-func (a *application) resume(ctx context.Context) error {
-	return a.dispatcher.Resume(ctx)
 }

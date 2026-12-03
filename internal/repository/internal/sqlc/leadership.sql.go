@@ -130,3 +130,15 @@ func (q *Queries) TerminateInstallationSessions(ctx context.Context, arg Termina
 	}
 	return items, nil
 }
+
+const tryLockLeadership = `-- name: TryLockLeadership :one
+SELECT pg_try_advisory_lock($1::bigint)::boolean AS taken
+`
+
+// The leader's lock unless another session holds it: cmd/migrate refuses to run beside a leader.
+func (q *Queries) TryLockLeadership(ctx context.Context, lockKey int64) (bool, error) {
+	row := q.db.QueryRow(ctx, tryLockLeadership, lockKey)
+	var taken bool
+	err := row.Scan(&taken)
+	return taken, err
+}

@@ -398,17 +398,19 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err := awaitLeader(ctx, s.leader); err != nil {
 		return nil, err
 	}
+	writes, release, _ := fence(ctx, s.leader) // a pause ends the writes below; the queue is idempotent (B66)
+	defer release()
 	if !push.Began.IsZero() && (push.Began.After(push.Deadline) || s.clock().After(push.Began.Add(PushDuration))) {
 		// Admitted only if it began before its run's deadline and within its own duration: else
 		// the run is cancelled as its deadline says, the push dropped (B66).
-		_, abortError := s.runs.AbortWaiting(ctx, push.Run, model.SummaryNoPush)
+		_, abortError := s.runs.AbortWaiting(writes, push.Run, model.SummaryNoPush)
 		if abortError != nil && !errors.Is(abortError, model.ErrConflict) {
 			return nil, errors.Join(abortError, s.remote.Discard(ctx, push.Project, push.Run))
 		}
 		return nil, errors.Join(fmt.Errorf("the push of run %s completed after its deadline: %w", push.Run, model.ErrConflict),
 			s.remote.Discard(ctx, push.Project, push.Run))
 	}
-	queued, err := s.runs.Queue(ctx, push.Run, snapshot)
+	queued, err := s.runs.Queue(writes, push.Run, snapshot)
 	if errors.Is(err, model.ErrConflict) {
 		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
 	}

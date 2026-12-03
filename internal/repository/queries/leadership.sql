@@ -8,6 +8,10 @@ SELECT (to_regclass('leadership') IS NOT NULL)::boolean AS present;
 -- ends; it waits for the session that holds it.
 SELECT pg_advisory_lock(@lock_key::bigint);
 
+-- name: TryLockLeadership :one
+-- The leader's lock unless another session holds it: cmd/migrate refuses to run beside a leader.
+SELECT pg_try_advisory_lock(@lock_key::bigint)::boolean AS taken;
+
 -- name: GetLeadership :one
 SELECT installation_id, epoch FROM leadership WHERE singleton;
 

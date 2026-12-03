@@ -20,14 +20,17 @@ import (
 type LogService struct {
 	runs    *RunService
 	logs    *runlog.Logs
+	leader  Leadership
 	readers prometheus.Gauge
 	dropped prometheus.Counter
 }
 
-// LogServiceOptions are the dependencies of a LogService; all are required.
+// LogServiceOptions are the dependencies of a LogService; all are required but Leadership, nil for
+// a server that always leads.
 type LogServiceOptions struct {
 	RunService *RunService
 	Logs       *runlog.Logs
+	Leadership Leadership
 	Registerer prometheus.Registerer
 	Namespace  string
 }
@@ -38,7 +41,7 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 		return nil, errors.New("log service: RunService, Logs and Registerer are required")
 	}
 	service := &LogService{
-		runs: options.RunService, logs: options.Logs,
+		runs: options.RunService, logs: options.Logs, leader: options.Leadership,
 		readers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: options.Namespace, Subsystem: "log", Name: "readers", Help: "Readers following a run's log now.",
 		}),
@@ -100,7 +103,7 @@ func (r *LogReader) Wait(ctx context.Context, offset int64) (int64, bool, error)
 	if err != nil || !complete || size > 0 {
 		return size, complete, err
 	}
-	current, err := r.service.runs.ByID(ctx, r.run)
+	current, err := r.service.read(ctx, r.run)
 	if err != nil {
 		return 0, false, err
 	}
@@ -124,7 +127,25 @@ func (r *LogReader) ReadAt(data []byte, offset int64) (int, error) {
 
 // Ended answers the run of a complete log, for its end frame.
 func (r *LogReader) Ended(ctx context.Context) (*model.Run, error) {
-	return r.service.runs.ByID(ctx, r.run)
+	return r.service.read(ctx, r.run)
+}
+
+// read reads the run of a complete log for its reader, whose socket stays meanwhile: a paused
+// server has the run's end only once it leads again (B72, B81), so the read awaits the leader and
+// is tried again with backoff until it succeeds, the run is unknown or the reader goes (ctx).
+func (s *LogService) read(ctx context.Context, run uuid.UUID) (*model.Run, error) {
+	var current *model.Run
+	_, err := retry(ctx, func() error {
+		if err := awaitLeader(ctx, s.leader); err != nil {
+			return err
+		}
+		attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		current, err = s.runs.ByID(attempt, run)
+		return err
+	}, finalError)
+	return current, err
 }
 
 // Dropped records that the reader fell behind and was dropped.

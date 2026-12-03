@@ -20,13 +20,13 @@ import (
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/repository"
 )
 
 // LockKey is the leader's advisory lock, one fixed key per database: "builder" in ASCII.
-const LockKey int64 = 0x6275696c646572
+// cmd/migrate takes it too, so a migration never runs beside a leader's (DAT-005).
+const LockKey = repository.LeaderLockKey
 
 // terminateTimeout bounds the wait of one pg_terminate_backend call for its backend's end (B81).
 const terminateTimeout = 5 * time.Second
@@ -73,17 +73,19 @@ var (
 	ErrUndrained = errors.New("a session of the installation did not end")
 )
 
-// Hooks are what the server pauses and resumes with the leadership: Pause runs once the pause
-// began (no new session is admitted any more) and must not block; Resume runs after the drain,
-// with new sessions admitted, and reconciles from the record before the server leads again. A
-// Resume that fails keeps the server paused and is tried again.
+// Hooks are what the server pauses and establishes with the leadership. Pause runs once the
+// pause began (no session is admitted, every fenced context ended) and must not block. Establish
+// runs after the drain, with sessions admitted, on a context fenced by the leadership and ended
+// by the loss of the lock session: the first time it is the start's reconciliation (B66), after a
+// pause the resume's (B81). The server leads once it succeeded; a failure pauses it, and the
+// attempt is made again.
 type Hooks struct {
-	Pause  func()
-	Resume func(ctx context.Context) error
+	Pause     func()
+	Establish func(ctx context.Context) error
 }
 
 // Options configure a Leader. DatabaseURL, a non-nil Installation, Migrate, Repository, Emitter
-// and Registerer are required. Process is the process id of the sessions' names, 16 hex digits,
+// and Metrics are required. Process is the process id of the sessions' names, 16 hex digits,
 // drawn at random when empty. Wait waits before the attempt-th attempt to resume; nil waits an
 // exponential backoff with jitter, from one second up to 15 s.
 type Options struct {
@@ -93,39 +95,37 @@ type Options struct {
 	Migrate      func(ctx context.Context, database *sql.DB) error
 	Repository   *repository.LeadershipRepository
 	Emitter      wideevent.Emitter
-	Registerer   prometheus.Registerer
-	Namespace    string
+	Metrics      *Metrics
 	Wait         func(ctx context.Context, attempt int) error
 }
 
-// Leader is a server's side of the leadership of its installation: Acquire makes it the
-// leader, Run keeps it, PoolConfig names and admits the sessions of its pool, Await and
-// WhileLeading let the rest of the server follow its state.
+// Leader is a server's side of the leadership of its installation: Acquire takes it, Run
+// establishes and keeps it, Close releases it; ConfigurePool names and admits the sessions of its
+// pool, Fence bounds a unit of database work by it, Await and WhileLeading follow its state.
 type Leader struct {
 	options       Options
 	name          string // the application_name of every session of this process
 	prefix        string // the application_name prefix of every session of the installation
 	configuration *pgx.ConnConfig
-	metrics       metrics
+	metrics       *Metrics
 
 	mutex      sync.Mutex
 	state      State
 	epoch      int64
-	generation uint64        // raised at every pause: sessions of an older one are the pre-pause ones
+	generation uint64        // raised at every withdrawal: sessions and fences of an older one are the pre-pause ones
+	admitted   bool          // sessions may open and fences hold: from the drain to the next loss
 	changed    chan struct{} // closed and replaced at every change of state
-	session    *lockSession
-	lost       chan struct{}        // a statement found a current session gone; Run pauses
-	sessions   map[*pgx.Conn]uint64 // the pool's sessions and the generation each was admitted in
-	admitted   bool                 // new sessions may open: leading, or resuming after the drain
-	// whileLeading end the contexts of WhileLeading's work when the server stops leading.
-	whileLeading []context.CancelFunc
+	owner      *ownership    // the lock session and its watch, while the process holds the lock
+	lost       chan string   // the cause of a loss the next watch takes; one at a time
+	sessions   map[*pgx.Conn]uint64
+	fences     map[*fence]struct{}
 }
 
 // New checks the options and draws the process id; it connects nothing.
 func New(options *Options) (*Leader, error) {
 	if options == nil || options.DatabaseURL == "" || options.Installation == uuid.Nil || options.Migrate == nil ||
-		options.Repository == nil || options.Emitter == nil || options.Registerer == nil {
-		return nil, errors.New("leadership: DatabaseURL, Installation, Migrate, Repository, Emitter and Registerer are required")
+		options.Repository == nil || options.Emitter == nil || options.Metrics == nil {
+		return nil, errors.New("leadership: DatabaseURL, Installation, Migrate, Repository, Emitter and Metrics are required")
 	}
 	resolved := *options
 	if resolved.Process == "" {
@@ -145,14 +145,11 @@ func New(options *Options) (*Leader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("leadership: %w", err)
 	}
-	leader := &Leader{
-		options: resolved, name: name, prefix: prefix, configuration: configuration,
-		state: StateStandby, changed: make(chan struct{}), lost: make(chan struct{}, 1), sessions: map[*pgx.Conn]uint64{},
-	}
-	if leader.metrics, err = newMetrics(resolved.Registerer, resolved.Namespace, leader); err != nil {
-		return nil, err
-	}
-	return leader, nil
+	return &Leader{
+		options: resolved, name: name, prefix: prefix, configuration: configuration, metrics: resolved.Metrics,
+		state: StateStandby, changed: make(chan struct{}), lost: make(chan string, 1),
+		sessions: map[*pgx.Conn]uint64{}, fences: map[*fence]struct{}{},
+	}, nil
 }
 
 // SessionPrefix is the application_name prefix of every session of an installation.
@@ -170,45 +167,37 @@ func (l *Leader) Epoch() int64 {
 	return l.epoch
 }
 
-// Acquire makes this process the leader, or fails the start (a unit of work with its own wide
-// event): it takes the lock on its own connection, waiting for a former leader's session to end
-// until ctx ends; refuses a database of another installation before it changes anything;
-// migrates on the lock session; writes the row if there is none and raises the epoch; and drains
-// every other session of the installation. Only then are the pool's sessions admitted.
+// Acquire takes the leadership, or fails the start (a unit of work with its own wide event): it
+// takes the lock on its own connection, waiting for a former leader's session to end until ctx
+// ends; refuses a database of another installation before it changes anything; migrates on the
+// lock session; writes the row if there is none and raises the epoch; drains every other session
+// of the installation; watches the lock session from then on; and only then admits the pool's
+// sessions. The server leads once Run established it.
 func (l *Leader) Acquire(ctx context.Context) error {
 	we := wideevent.Begin(l.options.Emitter, "leadership.acquire")
 	defer we.Emit()
 	we.String("leadership.session", l.name)
 	ctx = wideevent.NewContext(ctx, we)
-	session, err := l.acquire(ctx)
+	session, err := l.lock(ctx)
 	if err != nil {
 		we.Failure(err)
 		return err
-	}
-	l.mutex.Lock()
-	l.session = session
-	l.mutex.Unlock()
-	l.become(StateLeading)
-	we.Int("leadership.epoch", int(l.Epoch())).Success()
-	return nil
-}
-
-func (l *Leader) acquire(ctx context.Context) (*lockSession, error) {
-	session, err := l.lock(ctx)
-	if err != nil {
-		return nil, err
 	}
 	epoch, err := l.claim(ctx, session)
 	if err == nil {
 		err = l.drain(ctx, session)
 	}
 	if err != nil {
-		return nil, errors.Join(err, session.close())
+		we.Failure(err)
+		return errors.Join(err, session.close())
 	}
 	l.mutex.Lock()
 	l.epoch = epoch
 	l.mutex.Unlock()
-	return session, nil
+	l.metrics.epoch.Set(float64(epoch))
+	l.own(session)
+	we.Int64("leadership.epoch", epoch).Success()
+	return nil
 }
 
 // lock opens the lock session and takes the lock on it, then refuses a database whose row names
@@ -282,90 +271,179 @@ func (l *Leader) drain(ctx context.Context, session *lockSession) error {
 	})
 }
 
-// Run keeps the leadership until ctx ends (nil) or a resume finds the epoch raised (ErrDeposed),
-// or the row of another installation. A lost lock session, or a statement of a current session
-// that found its connection gone (Lost), pauses the server: hooks.Pause runs and the resume is
-// tried with backoff; each attempt takes the lock on a fresh connection, checks the epoch,
-// drains and runs hooks.Resume. Acquire must have succeeded.
-func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
-	defer l.closeSession()
-	for {
-		cause := l.watch(ctx)
-		if ctx.Err() != nil {
-			return nil
+// ownership is the lock session while the process holds the lock, with the watch that reports
+// its loss.
+type ownership struct {
+	session *lockSession
+	stop    context.CancelFunc
+	done    chan struct{}
+}
+
+// own watches the drained lock session (an event, never a poll: it waits for a notification and
+// ends with the session) and admits the pool's sessions on a new generation. From here to the
+// release the loss of the session withdraws the admission at once, wherever the server stands:
+// establishing, leading or shutting down.
+func (l *Leader) own(session *lockSession) {
+	watching, stop := context.WithCancel(context.Background())
+	held := &ownership{session: session, stop: stop, done: make(chan struct{})}
+	l.mutex.Lock()
+	l.owner = held
+	l.generation++
+	l.admitted = true
+	l.mutex.Unlock()
+	go func() {
+		defer close(held.done)
+		err := recovering(func() error { return session.wait(watching) })
+		if watching.Err() == nil {
+			l.lose(causeLockSession, err)
 		}
-		l.pause(cause, hooks)
-		if err := l.resumeWithBackoff(ctx, hooks); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
+	}()
+}
+
+// disown ends the watch and closes the lock session: the database releases the lock with it.
+func (l *Leader) disown() {
+	l.mutex.Lock()
+	held := l.owner
+	l.owner = nil
+	l.mutex.Unlock()
+	if held == nil {
+		return
 	}
+	held.stop()
+	<-held.done
+	_ = held.session.close() // lost already or released on purpose; the database ends it either way
 }
 
 // The causes of a pause, the closed label set of the pause counter.
 const (
 	causeLockSession = "lock_session"
 	causeStatement   = "statement"
+	causeUnsettled   = "unsettled"
+	causeEstablish   = "establish"
 )
 
-// watch waits until the lock session breaks or a current session was lost, and answers the cause.
-func (l *Leader) watch(ctx context.Context) string {
+var causes = []string{causeLockSession, causeStatement, causeUnsettled, causeEstablish}
+
+// lose withdraws the admission at once, ending every fenced context, and tells Run, once per
+// generation: a loss of a session or a statement of an older generation changed nothing new.
+func (l *Leader) lose(cause string, err error) {
 	l.mutex.Lock()
-	session := l.session
+	if !l.admitted {
+		l.mutex.Unlock()
+		return
+	}
+	l.withdrawLocked()
+	if l.state == StateLeading {
+		l.becomeLocked(StatePaused) // writers await the resume from now on; Run pauses the rest
+	}
 	l.mutex.Unlock()
-	watching, stop := context.WithCancel(ctx)
-	defer stop()
-	ended := make(chan waited, 1)
-	go func() { ended <- waited{err: recovering(func() error { return session.wait(watching) })} }()
+	we := wideevent.Begin(l.options.Emitter, "leadership.lost")
+	we.String("leadership.cause", cause).Int64("leadership.epoch", l.Epoch()).Bool("degraded", true)
+	we.Err("leadership.error", err).Success()
+	we.Emit()
 	select {
-	case result := <-ended:
-		l.recordLoss(causeLockSession, result.err)
-		return causeLockSession
-	case <-l.lost:
-		stop()
-		<-ended // the wait ends with its cancel
-		l.recordLoss(causeStatement, nil)
-		return causeStatement
-	case <-ctx.Done():
-		<-ended // the wait ends with the server
-		return ""
+	case l.lost <- cause:
+	default: // a loss is due already
 	}
 }
 
-// waited is how the lock session's wait ended.
-type waited struct{ err error }
+// withdrawLocked admits no new session, makes every open one a pre-pause session and ends every
+// fenced context; the caller holds the mutex.
+func (l *Leader) withdrawLocked() {
+	l.generation++
+	l.admitted = false
+	for held := range l.fences {
+		held.cancel(ErrNotLeading)
+	}
+	clear(l.fences)
+}
 
-func (l *Leader) recordLoss(cause string, err error) {
-	we := wideevent.Begin(l.options.Emitter, "leadership.lost")
+// Run establishes the leadership Acquire took, keeps it and resumes it after every pause, until
+// ctx ends (nil; Close then releases it) or a resume finds the epoch raised (ErrDeposed) or the
+// row of another installation. A lost lock session, a statement whose current session broke
+// (Lost) or a write whose outcome is unknown (Unsettled) pauses the server: hooks.Pause runs and
+// the resume is tried with backoff, each attempt on a fresh lock session that checks the epoch,
+// drains, is watched and establishes. Acquire must have succeeded.
+func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
+	err := l.establish(ctx, hooks, 0)
+	for {
+		if err == nil {
+			select {
+			case cause := <-l.lost:
+				l.pause(cause, hooks)
+			case <-ctx.Done():
+				return nil
+			}
+		} else {
+			if ctx.Err() != nil {
+				return nil
+			}
+			l.pause(causeEstablish, hooks)
+		}
+		err = l.resumeWithBackoff(ctx, hooks)
+		switch {
+		case ctx.Err() != nil:
+			return nil
+		case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
+			return err
+		}
+	}
+}
+
+// establish runs hooks.Establish on a fenced context bounded by resumeAttemptTimeout; the server
+// leads once it succeeded and the lock session was not lost meanwhile (a unit of work with its own
+// wide event).
+func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error {
+	we := wideevent.Begin(l.options.Emitter, "leadership.establish")
 	defer we.Emit()
-	we.String("leadership.cause", cause).Int("leadership.epoch", int(l.Epoch())).Bool("degraded", true)
+	we.Int("leadership.attempt", attempt).Int64("leadership.epoch", l.Epoch())
+	fenced, release, generation := l.Fence(wideevent.NewContext(ctx, we))
+	defer release()
+	bounded, cancel := context.WithTimeout(fenced, resumeAttemptTimeout)
+	defer cancel()
+	var err error
+	if hooks.Establish != nil {
+		err = hooks.Establish(bounded)
+	}
+	if err == nil {
+		err = l.lead(generation)
+	}
 	if err != nil {
-		we.Err("leadership.error", err)
+		we.Err("leadership.error", err).Bool("degraded", true).Success() // the server pauses and tries again
+		return err
 	}
 	we.Success()
+	return nil
 }
 
-// pause stops admitting sessions, discards the lock session and pauses the hooks.
+// lead makes the server leading if the generation it established in is still the current one.
+func (l *Leader) lead(generation uint64) error {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if !l.admitted || l.generation != generation {
+		return fmt.Errorf("the lock session was lost while the server established: %w", ErrNotLeading)
+	}
+	l.becomeLocked(StateLeading)
+	return nil
+}
+
+// pause withdraws the admission, discards the lock session and pauses the hooks.
 func (l *Leader) pause(cause string, hooks Hooks) {
 	l.metrics.pauses.WithLabelValues(cause).Inc()
-	l.withdraw()
-	l.become(StatePaused)
+	l.mutex.Lock()
+	if l.admitted {
+		l.withdrawLocked()
+	}
+	l.becomeLocked(StatePaused)
+	l.mutex.Unlock()
+	select {
+	case <-l.lost: // the loss that brought the pause, or one of the same generation
+	default:
+	}
 	if hooks.Pause != nil {
 		hooks.Pause()
 	}
-	l.closeSession()
-}
-
-func (l *Leader) closeSession() {
-	l.mutex.Lock()
-	session := l.session
-	l.session = nil
-	l.mutex.Unlock()
-	if session != nil {
-		_ = session.close() // the session is lost already or the server stops; the database ends it either way
-	}
+	l.disown()
 }
 
 // resumeWithBackoff tries to resume until it succeeds, ctx ends or the leadership is gone.
@@ -374,18 +452,25 @@ func (l *Leader) resumeWithBackoff(ctx context.Context, hooks Hooks) error {
 		if err := l.options.Wait(ctx, attempt); err != nil {
 			return err
 		}
-		err := l.resume(ctx, hooks, attempt)
-		if err == nil || errors.Is(err, ErrDeposed) || errors.Is(err, ErrForeignInstallation) {
+		err := l.resume(ctx, attempt)
+		if err == nil {
+			err = l.establish(ctx, hooks, attempt)
+			if err != nil {
+				l.pause(causeEstablish, hooks)
+			}
+		}
+		if err == nil || errors.Is(err, ErrDeposed) || errors.Is(err, ErrForeignInstallation) || ctx.Err() != nil {
 			return err
 		}
 	}
 }
 
-// resume is one attempt to lead again after a pause (a unit of work with its own wide event).
-func (l *Leader) resume(ctx context.Context, hooks Hooks, attempt int) error {
+// resume is one attempt to hold the lock again after a pause (a unit of work with its own wide
+// event): a fresh lock session, the epoch checked, the drain, the watch and the admission.
+func (l *Leader) resume(ctx context.Context, attempt int) error {
 	we := wideevent.Begin(l.options.Emitter, "leadership.resume")
 	defer we.Emit()
-	we.Int("leadership.attempt", attempt).Int("leadership.epoch", int(l.Epoch()))
+	we.Int("leadership.attempt", attempt).Int64("leadership.epoch", l.Epoch())
 	attemptContext, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), resumeAttemptTimeout)
 	defer cancel()
 	session, err := l.lock(attemptContext)
@@ -398,28 +483,15 @@ func (l *Leader) resume(ctx context.Context, hooks Hooks, attempt int) error {
 			err = errors.Join(err, session.close())
 		}
 	}
-	if err == nil {
-		l.mutex.Lock()
-		l.session = session
-		l.mutex.Unlock()
-		l.admit()
-		if hooks.Resume != nil {
-			err = hooks.Resume(attemptContext)
-		}
-		if err != nil {
-			l.withdraw()
-			l.closeSession()
-		}
-	}
-	if err != nil {
-		if errors.Is(err, ErrDeposed) || errors.Is(err, ErrForeignInstallation) {
-			we.Failure(err)
-			return err
-		}
+	switch {
+	case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
+		we.Failure(err)
+		return err
+	case err != nil:
 		we.Err("leadership.error", err).Bool("degraded", true).Success() // still paused; the next attempt follows
 		return err
 	}
-	l.become(StateLeading)
+	l.own(session)
 	we.Success()
 	return nil
 }
@@ -441,38 +513,25 @@ func (l *Leader) checkEpoch(ctx context.Context, session *lockSession) error {
 	})
 }
 
-// withdraw admits no new session and makes every open one a pre-pause session, whose losses
-// pause nothing any more: the drain of the resume ends them.
-func (l *Leader) withdraw() {
+// Close releases the leadership once the server stopped: it withdraws the admission and closes
+// the lock session, which releases the lock. Call it after every writer drained (LAY-003), so no
+// write of this process can follow the release.
+func (l *Leader) Close() {
 	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	l.generation++
-	l.admitted = false
+	if l.admitted {
+		l.withdrawLocked()
+	}
+	l.becomeLocked(StateStandby)
+	l.mutex.Unlock()
+	l.disown()
 }
 
-// admit lets the pool's sessions in again, while the state is still paused: the hooks' Resume
-// reconciles on them before the server leads.
-func (l *Leader) admit() {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	l.admitted = true
-}
-
-// become changes the state and wakes whoever awaits a change.
-func (l *Leader) become(state State) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
+// becomeLocked changes the state and wakes whoever awaits a change; the caller holds the mutex.
+func (l *Leader) becomeLocked(state State) {
 	if l.state == state {
 		return
 	}
 	l.state = state
-	l.admitted = state == StateLeading
-	if state != StateLeading {
-		for _, stop := range l.whileLeading {
-			stop()
-		}
-		l.whileLeading = nil
-	}
 	l.metrics.setState(state)
 	close(l.changed)
 	l.changed = make(chan struct{})

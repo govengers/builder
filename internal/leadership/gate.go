@@ -65,20 +65,71 @@ func (l *Leader) forget(connection *pgx.Conn) {
 }
 
 // Lost is the pool's report of a statement whose session broke under it (database.PoolConfig):
-// a session opened since the last pause pauses the server; one of before it was ended by the
-// drain or by the database's loss that paused it already.
+// a session of the current generation pauses the server; one of before the last loss was ended by
+// the drain or by the loss itself.
 func (l *Leader) Lost(connection *pgx.Conn) {
 	l.mutex.Lock()
 	generation, known := l.sessions[connection]
-	current := known && generation == l.generation && l.state == StateLeading
+	current := known && generation == l.generation
 	l.mutex.Unlock()
-	if !current {
+	if current {
+		l.lose(causeStatement, nil)
+	}
+}
+
+// Unsettled is a writer's report of a write whose outcome it does not know: it was sent, and it
+// failed by a timeout or a lost connection, so it may still commit. Its generation is the one its
+// Fence named. While that generation lasts the server pauses, and the drain of the resume ends
+// the write's session: once Await returns, the record holds the write's outcome, and only then may
+// the writer read it back. A refusal of the admission (ErrNotLeading), or a fence that a pause
+// ended, sent nothing new.
+func (l *Leader) Unsettled(generation uint64, err error) {
+	if err == nil || errors.Is(err, ErrNotLeading) {
 		return
 	}
-	select {
-	case l.lost <- struct{}{}:
-	default: // a pause is due already
+	l.mutex.Lock()
+	current := l.admitted && l.generation == generation
+	l.mutex.Unlock()
+	if current {
+		l.lose(causeUnsettled, err)
 	}
+}
+
+// fence is a context that ends with the generation it began in.
+type fence struct {
+	cancel context.CancelCauseFunc
+}
+
+// Fence bounds one unit of database work by the leadership (B81): the returned context ends with
+// ErrNotLeading at the next loss, so a statement of it in flight is cancelled (pgx sends the
+// cancel request; what that misses, the drain ends) and none of it starts after the loss. It is
+// ended at once when no session is admitted. generation names the work for Unsettled. Call
+// release when the work is done.
+func (l *Leader) Fence(ctx context.Context) (fenced context.Context, release context.CancelFunc, generation uint64) {
+	fencedContext, cancel := context.WithCancelCause(ctx)
+	held := &fence{cancel: cancel}
+	l.mutex.Lock()
+	generation = l.generation
+	if !l.admitted {
+		l.mutex.Unlock()
+		cancel(ErrNotLeading)
+		return fencedContext, func() {}, generation
+	}
+	l.fences[held] = struct{}{}
+	l.mutex.Unlock()
+	return fencedContext, func() {
+		l.mutex.Lock()
+		delete(l.fences, held)
+		l.mutex.Unlock()
+		cancel(nil)
+	}, generation
+}
+
+// FenceContext is Fence without the generation, for work that reports nothing to Unsettled: the
+// router's requests, the socket's units, the jobs.
+func (l *Leader) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	fenced, release, _ := l.Fence(ctx)
+	return fenced, release
 }
 
 // State answers the current state and a channel closed at its next change.
@@ -128,13 +179,13 @@ func (l *Leader) WhileLeading(ctx context.Context, work func(ctx context.Context
 		if err := l.Await(ctx); err != nil {
 			return nil //nolint:nilerr // ctx ended: the server stops
 		}
-		leading, stop, isLeading := l.leadingContext(ctx)
+		leading, release, isLeading := l.leadingContext(ctx)
 		if !isLeading {
 			continue // paused again between the wait and here
 		}
 		err := work(leading)
 		paused := leading.Err() != nil
-		stop()
+		release()
 		switch {
 		case ctx.Err() != nil:
 			return nil //nolint:nilerr // ctx ended: the server stops, whatever work answered
@@ -144,17 +195,18 @@ func (l *Leader) WhileLeading(ctx context.Context, work func(ctx context.Context
 	}
 }
 
-// leadingContext is a child of ctx that ends when the server stops leading; isLeading is false,
-// and nothing is made, when it does not lead now.
+// leadingContext is a fenced child of ctx; isLeading is false, and nothing is made, when the
+// server does not lead now.
 func (l *Leader) leadingContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	if l.state != StateLeading {
+	if state, _ := l.State(); state != StateLeading {
 		return nil, nil, false
 	}
-	leading, stop := context.WithCancel(ctx)
-	l.whileLeading = append(l.whileLeading, stop)
-	return leading, stop, true
+	fenced, release := l.FenceContext(ctx)
+	if fenced.Err() != nil {
+		release()
+		return nil, nil, false
+	}
+	return fenced, release, true
 }
 
 // Feed is a change feed that listens only while the server leads (B1, B81): a pause ends its

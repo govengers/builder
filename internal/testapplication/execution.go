@@ -322,7 +322,9 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	})
 	require.NoError(t, err)
 	execution.newExecutors(t, application, repositories, options)
-	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
+	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
+		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace,
+	})
 	require.NoError(t, err)
 	pool := application.Pool
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -342,7 +344,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
-		LookupDeadline: options.LookupDeadline,
+		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})

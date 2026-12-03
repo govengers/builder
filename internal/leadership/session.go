@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/govengers/builder/internal/repository"
 )
 
 // The lock session's settings (B81): the database ends a lost leader's session within about 20 s
@@ -119,3 +121,36 @@ func (c *onceConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	return c.Connector.Connect(ctx)
 }
+
+// ErrLeaderRunning is a migration refused because a server leads the database: it migrates at its
+// start, on its lock session.
+var ErrLeaderRunning = errors.New("a builder server leads this database and migrates it at its start; stop it to migrate alone")
+
+// MigrateAlone runs migrate on a session that holds the leader's lock (DAT-005: one serialisation
+// for the server's migrations and cmd/migrate's), or refuses at once with ErrLeaderRunning while a
+// server holds it. The session is named apart from every installation, so no drain ends it.
+func MigrateAlone(ctx context.Context, databaseURL string, leadership *repository.LeadershipRepository, migrate func(ctx context.Context, database *sql.DB) error) error {
+	configuration, err := lockConfiguration(databaseURL, migrateApplicationName)
+	if err != nil {
+		return err
+	}
+	session, err := openLockSession(ctx, configuration)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = session.close() }() // releases the lock with the session
+	err = session.run(ctx, func(connection *pgx.Conn) error {
+		taken, err := leadership.TryLock(ctx, connection)
+		if err == nil && !taken {
+			err = ErrLeaderRunning
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return migrate(ctx, session.database)
+}
+
+// migrateApplicationName names cmd/migrate's session.
+const migrateApplicationName = "builder-migrate"

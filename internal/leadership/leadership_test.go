@@ -2,8 +2,11 @@ package leadership_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -51,11 +54,11 @@ type candidate struct {
 func newCandidate(t *testing.T, url string, installation uuid.UUID, process string) *candidate {
 	t.Helper()
 	created := &candidate{url: url, resumes: make(resumes), registry: prometheus.NewRegistry(), events: &testapplication.Events{}}
-	var err error
+	metrics, err := leadership.NewMetrics(created.registry, "builder")
+	require.NoError(t, err)
 	created.Leader, err = leadership.New(&leadership.Options{
 		DatabaseURL: url, Installation: installation, Process: process, Migrate: database.MigrateSession,
-		Repository: repository.NewLeadershipRepository(), Emitter: created.events, Registerer: created.registry, Namespace: "builder",
-		Wait: created.resumes.wait,
+		Repository: repository.NewLeadershipRepository(), Emitter: created.events, Metrics: metrics, Wait: created.resumes.wait,
 	})
 	require.NoError(t, err)
 	return created
@@ -67,6 +70,7 @@ type running struct {
 	paused  chan struct{}
 	resumed chan struct{}
 	ended   chan error
+	stop    func() // ends Run and releases the leadership, once
 }
 
 func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) error) *running {
@@ -76,7 +80,7 @@ func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) erro
 	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
 	hooks := leadership.Hooks{
 		Pause: func() { started.paused <- struct{}{} },
-		Resume: func(ctx context.Context) error {
+		Establish: func(ctx context.Context) error {
 			started.resumed <- struct{}{}
 			if resume != nil {
 				return resume(ctx)
@@ -85,10 +89,17 @@ func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) erro
 		},
 	}
 	go func() { started.ended <- leader.Run(ctx, hooks) }()
-	t.Cleanup(func() {
-		stop()
-		require.NoError(t, <-started.ended)
-	})
+	var stopping sync.Once
+	started.stop = func() {
+		stopping.Do(func() {
+			stop()
+			require.NoError(t, <-started.ended)
+			leader.Close()
+		})
+	}
+	t.Cleanup(started.stop)
+	<-started.resumed // the start's establishment
+	awaitState(t, leader, leadership.StateLeading)
 	return started
 }
 
@@ -145,9 +156,11 @@ func TestTheSessionsAreNamedByInstallationAndProcess(t *testing.T) {
 	drawn := newCandidate(t, "postgres://example.com/builder", installation, "")
 	require.Len(t, drawn.ApplicationName(), 57)
 	require.NotEqual(t, leader.ApplicationName(), drawn.ApplicationName(), "the process id is drawn at random")
-	_, err := leadership.New(&leadership.Options{
+	metrics, err := leadership.NewMetrics(prometheus.NewRegistry(), "builder")
+	require.NoError(t, err)
+	_, err = leadership.New(&leadership.Options{
 		DatabaseURL: "postgres://example.com/builder", Installation: installation, Process: "short", Migrate: database.MigrateSession,
-		Repository: repository.NewLeadershipRepository(), Emitter: leader.events, Registerer: prometheus.NewRegistry(),
+		Repository: repository.NewLeadershipRepository(), Emitter: leader.events, Metrics: metrics,
 	})
 	require.Error(t, err)
 }
@@ -183,33 +196,34 @@ func state(leader *candidate) leadership.State {
 	return current
 }
 
-// stopFirst ends a leader that never ran: its lock session goes with a Run that stops at once.
+// stopFirst releases a leadership that never ran.
 func stopFirst(t *testing.T, leader *candidate) {
 	t.Helper()
-	ctx, stop := context.WithCancel(t.Context())
-	stop()
-	require.NoError(t, leader.Run(ctx, leadership.Hooks{}))
+	leader.Close()
 }
 
 func TestEveryAcquisitionRaisesTheEpochAndTheMetricsTellTheState(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	installation := uuid.New()
-	first := newCandidate(t, url, installation, "")
-	require.Equal(t, 1.0, metric(t, first, "builder_leadership_state", "standby"))
-	require.NoError(t, first.Acquire(t.Context()))
-	require.Equal(t, int64(1), first.Epoch())
-	require.Equal(t, 1.0, metric(t, first, "builder_leadership_state", "leading"))
-	require.Equal(t, 0.0, metric(t, first, "builder_leadership_state", "standby"))
-	stopFirst(t, first)
+	candidate := newCandidate(t, url, installation, "")
+	require.Equal(t, 1.0, metric(t, candidate, "builder_leadership_state", "standby"))
+	require.NoError(t, candidate.Acquire(t.Context()))
+	require.Equal(t, 1.0, metric(t, candidate, "builder_leadership_state", "standby"), "acquired, not established: no traffic yet (B66)")
+	candidate.Close()
+	first := lead(t, newCandidate(t, url, installation, ""), nil)
+	require.Equal(t, int64(2), first.Epoch())
+	require.Equal(t, 1.0, metric(t, first.candidate, "builder_leadership_state", "leading"))
+	require.Equal(t, 0.0, metric(t, first.candidate, "builder_leadership_state", "standby"))
+	first.stop()
 
 	second := newCandidate(t, url, installation, "")
 	require.NoError(t, second.Acquire(t.Context()))
-	require.Equal(t, int64(2), second.Epoch(), "raised at each acquisition (B81)")
+	require.Equal(t, int64(3), second.Epoch(), "raised at each acquisition (B81)")
 	require.NoError(t, testutil.CollectAndCompare(second.registry, strings.NewReader(`
 # HELP builder_leadership_epoch The epoch this server acquired; 0 before it led.
 # TYPE builder_leadership_epoch gauge
-builder_leadership_epoch 2
+builder_leadership_epoch 3
 `), "builder_leadership_epoch"))
 	stopFirst(t, second)
 }
@@ -379,7 +393,6 @@ func TestAResumeWhoseReconciliationFailsStaysPausedAndTriesAgain(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	failures := make(chan error, 1)
-	failures <- errors.New("the reconciliation failed")
 	leader := lead(t, newCandidate(t, url, uuid.New(), ""), func(context.Context) error {
 		select {
 		case err := <-failures:
@@ -388,6 +401,7 @@ func TestAResumeWhoseReconciliationFailsStaysPausedAndTriesAgain(t *testing.T) {
 			return nil
 		}
 	})
+	failures <- errors.New("the reconciliation failed")
 	test := administration(t, url)
 	terminate(t, test, lockSession(t, test, leader.candidate))
 	<-leader.paused
@@ -399,4 +413,146 @@ func TestAResumeWhoseReconciliationFailsStaysPausedAndTriesAgain(t *testing.T) {
 	<-leader.resumed
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.NotZero(t, lockSession(t, test, leader.candidate), "on a lock session of its own")
+}
+
+func TestALockSessionLostWhileTheServerEstablishesLeadsNothing(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := administration(t, url)
+	var attempts atomic.Int32
+	held := make(chan context.Context, 1)
+	release := make(chan struct{})
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), func(ctx context.Context) error {
+		if attempts.Add(1) != 2 { // the first resume; the start established at once
+			return nil
+		}
+		held <- ctx
+		<-release
+		return nil // the reconciliation's own work succeeded, but the lock went meanwhile
+	})
+	terminate(t, test, lockSession(t, test, leader.candidate))
+	<-leader.paused
+	leader.resumes <- struct{}{}
+	<-leader.resumed
+	establishing := <-held
+	terminate(t, test, lockSession(t, test, leader.candidate)) // lost while it establishes
+	<-establishing.Done()
+	require.ErrorIs(t, context.Cause(establishing), leadership.ErrNotLeading, "the loss ends the attempt's work at once (B81)")
+	close(release)
+	<-leader.paused
+	require.NotEqual(t, leadership.StateLeading, state(leader.candidate), "never leading without the lock")
+
+	leader.resumes <- struct{}{}
+	<-leader.resumed
+	awaitState(t, leader.candidate, leadership.StateLeading)
+}
+
+func TestAFenceEndsAtTheLossAndAnUnsettledWritePauses(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	fenced, release, generation := leader.Fence(t.Context())
+	defer release()
+	stale, releaseStale, staleGeneration := leader.Fence(t.Context())
+	releaseStale()
+	_ = stale
+
+	leader.Unsettled(generation, leadership.ErrNotLeading) // nothing was sent: no pause
+	leader.Unsettled(generation, context.DeadlineExceeded) // sent, outcome unknown: pause
+	<-leader.paused
+	<-fenced.Done()
+	require.ErrorIs(t, context.Cause(fenced), leadership.ErrNotLeading, "the pause ends the work of the generation")
+	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
+	notLeading, _, _ := leader.Fence(t.Context())
+	require.Error(t, notLeading.Err(), "no work begins while paused")
+
+	leader.resumes <- struct{}{}
+	<-leader.resumed
+	awaitState(t, leader.candidate, leadership.StateLeading)
+	leader.Unsettled(staleGeneration, context.DeadlineExceeded) // of before the pause: the drain settled it
+	require.Equal(t, leadership.StateLeading, state(leader.candidate))
+	require.Empty(t, leader.paused)
+}
+
+func TestTheLockIsReleasedOnlyByCloseAfterTheServerStopped(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := administration(t, url)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	pid := lockSession(t, test, leader.candidate)
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	require.NoError(t, leader.Run(ctx, leadership.Hooks{}), "a second Run that stops at once")
+	require.Equal(t, pid, lockSession(t, test, leader.candidate), "a Run that ends keeps the lock: the writers drain first (LAY-003)")
+	leader.stop()
+	var held int
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE pid = $1", pid).Scan(&held))
+	require.Zero(t, held, "Close releases it")
+}
+
+func TestMigrateRefusesWhileAServerLeadsAndRunsAlone(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	ran := 0
+	count := func(context.Context, *sql.DB) error { ran++; return nil }
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	err := leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), count)
+	require.ErrorIs(t, err, leadership.ErrLeaderRunning, "one serialisation for both (DAT-005)")
+	require.Zero(t, ran)
+	leader.stop()
+	require.NoError(t, leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), database.MigrateSession))
+	require.NoError(t, leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), count))
+	require.Equal(t, 1, ran)
+}
+
+func TestAStartWhoseReconciliationFailsPausesInsteadOfExiting(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := newCandidate(t, url, uuid.New(), "")
+	require.NoError(t, leader.Acquire(t.Context()))
+	t.Cleanup(leader.Close)
+	attempts := make(chan struct{}, 4)
+	paused := make(chan struct{}, 4)
+	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() {
+		ended <- leader.Run(ctx, leadership.Hooks{
+			Pause: func() { paused <- struct{}{} },
+			Establish: func(context.Context) error {
+				attempts <- struct{}{}
+				if len(attempts) == 1 {
+					return errors.New("the database went during the start's reconciliation")
+				}
+				return nil
+			},
+		})
+	}()
+	<-paused
+	require.Equal(t, leadership.StatePaused, state(leader), "the start pauses like any loss (B81), the server does not exit")
+	leader.resumes <- struct{}{}
+	awaitState(t, leader, leadership.StateLeading)
+	require.Len(t, attempts, 2)
+	stop()
+	require.NoError(t, <-ended)
+}
+
+func TestATransactionBorrowedBeforeAPauseCommitsNothingAfterIt(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	pool := newPool(t, leader.candidate)
+	work, release := leader.FenceContext(t.Context())
+	defer release()
+	transaction, err := pool.Begin(work)
+	require.NoError(t, err)
+	_, err = transaction.Exec(work, `INSERT INTO api_keys (name, role, key_hash) VALUES ('borrowed', 'member', decode(repeat('cd', 32), 'hex'))`)
+	require.NoError(t, err)
+
+	test := administration(t, url)
+	terminate(t, test, lockSession(t, test, leader.candidate))
+	<-leader.paused
+	require.Error(t, transaction.Commit(work), "the pause ended the work: its commit is never sent (B81)")
+	var rows int
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM api_keys WHERE name = 'borrowed'").Scan(&rows))
+	require.Zero(t, rows)
 }

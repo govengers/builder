@@ -5,7 +5,8 @@ with git and the Docker client, running as uid 1000, configured only through the
 for linux/amd64 only, the one host of version 1 (design B50): on an arm64 host `docker compose pull` fails with "no
 matching manifest". It needs PostgreSQL 18
 and migrates the schema itself at start, on its leadership's lock session (below); `cmd/migrate` does the same
-without serving, under goose's lock.
+without serving, holding the same lock: it refuses with "a builder server leads this database" while a server
+runs, and a server that starts meanwhile waits for it.
 `server probe` asks the running server's `/api/ready` from inside its container and exits 0 when it is ready: the
 health check of the compose deployment.
 
@@ -108,7 +109,9 @@ a second one on the same directory waits for it as a standby, says so on the wid
 answers `/api/health` with 200 and `/api/ready` and every other route with 503 until the first one ended. Then it
 takes the session advisory lock on a connection of its own, refuses a database whose `leadership` row names
 another installation ("the database belongs to installation <id>": the start fails), migrates, raises the
-epoch, ends every session of its installation but its lock session, opens its pool, reconciles and serves.
+epoch, ends every session of its installation but its lock session, opens its pool and reconciles. Only once that
+reconciliation completed do readiness and the API serve; a database lost during it pauses the start like any
+loss (below) instead of ending the process.
 
 A lost database pauses the leader instead of stopping it: no run is dispatched, nothing is written, the API
 answers 503 with `Retry-After: 5`, readiness fails (check `leadership`) and liveness stays 200, so an
@@ -116,13 +119,18 @@ orchestrator does not restart it. Running sandboxes, open WebSockets and log str
 the database. When the database answers again the leader takes its lock on a fresh connection (waiting up to
 about 20 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends
 its own sessions of before the pause, reconciles and serves. A row with a raised epoch means another process led
-meanwhile: the server exits (fail-stop). The compose health check (`server probe`) reports a paused server
+meanwhile: the server exits (fail-stop). A write whose outcome the server cannot know (sent, then a timeout or a
+lost connection) pauses the server as well, so the drain settles it. On SIGTERM the server keeps its leadership
+while it drains, and releases the lock last. The compose health check (`server probe`) reports a paused server
 unhealthy; compose does not restart it for that.
 
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
-`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`) and
+`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`) and
 `builder_leadership_drained_sessions_total`. A server paused for minutes, or one that stays a standby, wants an
 operator.
+
+The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of
+`just check` and runs in no CI job yet.
 
 ### Restoring the database from a backup
 

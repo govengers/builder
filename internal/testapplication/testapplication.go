@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/authentication"
@@ -136,7 +137,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 		Public: application.Execution.Git.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	if leader != nil {
-		routerOptions.Available = leader.Available
+		routerOptions.Available, routerOptions.Fence = leader.Available, leader.FenceContext
 	}
 	for _, change := range changes {
 		change(routerOptions)
@@ -156,7 +157,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys,
-		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events),
+		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
 	require.NoError(t, err)
 	transactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
@@ -186,11 +187,11 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	led := make(chan error, 1)
 	if application.Leader != nil {
 		hooks := leadership.Hooks{Pause: application.Pool.Reset}
-		if dispatching { // an idle dispatcher has no goroutine to resume on
+		if dispatching { // an idle dispatcher has no goroutine to establish on
 			hooks = leadership.Hooks{Pause: func() {
 				application.Pool.Reset()
 				application.Execution.Dispatcher.Pause()
-			}, Resume: application.Execution.Dispatcher.Resume}
+			}, Establish: application.Execution.Dispatcher.Resume}
 		}
 		go func() { led <- application.Leader.Run(ctx, hooks) }()
 	} else {
@@ -220,6 +221,14 @@ func (a *Application) feed(feed livewire.ChangeFeed) livewire.ChangeFeed {
 	return a.Leader.Feed(feed)
 }
 
+// fenceContext is the leader's FenceContext, or none.
+func (a *Application) fenceContext() func(ctx context.Context) (context.Context, context.CancelFunc) {
+	if a.Leader == nil {
+		return nil
+	}
+	return a.Leader.FenceContext
+}
+
 // leadership is the executor's Leadership: the leader, or none.
 func (a *Application) leadership() service.Leadership {
 	if a.Leader == nil {
@@ -240,6 +249,8 @@ type LeadingOptions struct {
 	// WrapDial, when set, wraps the pool's dialer: a test's controlled connections.
 	WrapDial  func(dial pgconn.DialFunc) pgconn.DialFunc
 	Execution ExecutionOptions
+	// Registry, when set, takes the leadership's metrics.
+	Registry *prometheus.Registry
 }
 
 // NewLeading is NewWithExecution on a database led as the server leads it (B81): a leader of a
@@ -248,10 +259,11 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	t.Helper()
 	leader, err := leadership.New(&leadership.Options{
 		DatabaseURL: options.URL, Installation: uuid.New(), Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(),
-		Emitter: options.Events, Registerer: telemetry.NewRegistry(), Namespace: server.Namespace, Wait: options.Wait,
+		Emitter: options.Events, Metrics: options.metrics(t), Wait: options.Wait,
 	})
 	require.NoError(t, err)
 	require.NoError(t, leader.Acquire(t.Context()))
+	t.Cleanup(leader.Close) // after the pool's close and the application's stop, which run first
 	configuration, err := database.PoolConfig(options.URL, 8, leader.Lost)
 	require.NoError(t, err)
 	if options.BeforeStatement != nil {
@@ -264,7 +276,22 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	pool, err := database.Open(t.Context(), configuration)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return build(t, foundation{pool: pool, leader: leader, events: options.Events}, options.Execution)
+	application := build(t, foundation{pool: pool, leader: leader, events: options.Events}, options.Execution)
+	require.NoError(t, leader.Await(t.Context()), "the leadership is established")
+	return application
+}
+
+// metrics are the leadership's metrics of a leading application: the options' registry, or one
+// of the application's own.
+func (o LeadingOptions) metrics(t *testing.T) *leadership.Metrics {
+	t.Helper()
+	registry := o.Registry
+	if registry == nil {
+		registry = prometheus.NewRegistry()
+	}
+	created, err := leadership.NewMetrics(registry, server.Namespace)
+	require.NoError(t, err)
+	return created
 }
 
 // observingTracer tells a test of every statement before it is sent.

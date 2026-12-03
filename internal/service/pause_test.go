@@ -3,8 +3,10 @@ package service_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/leadership"
@@ -82,33 +85,80 @@ func (c *heldCommand) script(ctx context.Context, job model.Job, log io.Writer) 
 
 func TestARunningRunSurvivesARestartOfTheDatabase(t *testing.T) {
 	t.Parallel()
+	restartUnderARun(t, 0)
+}
+
+// restartUnderARun restarts the database under a running run, which decides its verdict while
+// the database is away, a waiting run whose deadline falls into the absence, and a reader of the
+// running run's log; the database stays away for absence once the leader paused. The run keeps
+// its execution and gets its verdict after the resume, the log's reader keeps waiting for its end
+// and gets it, the deadline cancels its run only after the resume (B66, B72, B81).
+func restartUnderARun(t *testing.T, absence time.Duration) {
+	t.Helper()
 	database := testdatabase.NewRestartable(t)
 	resumes := make(gate)
-	application := testapplication.NewLeading(t, testapplication.LeadingOptions{URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait})
+	deadlines := make(chan func(), 4)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait,
+		Execution: testapplication.ExecutionOptions{AfterFunc: func(_ time.Duration, work func()) func() bool {
+			deadlines <- work
+			return func() bool { return true }
+		}},
+	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 	require.Equal(t, run, <-command.started)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	expire := <-deadlines // the waiting run's deadline
+	reader, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close()) }()
 
 	// The database restarts under the running run: every session ends, the leader pauses.
 	database.Stop(t)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	expire()               // the deadline falls into the absence: it writes nothing (B81)
+	close(command.release) // the command ends and its log becomes whole while the database is away
+	whole := int64(len("before the database went\nafter the database went\n"))
+	var size int64
+	for size < whole { // each wait ends with more bytes of the log, an event of the log
+		size, _, err = reader.Wait(t.Context(), size)
+		require.NoError(t, err)
+	}
+	time.Sleep(absence) //nolint:forbidigo // the outage itself, not a synchronisation: nothing of the pause may count time
 	database.Start(t)
+	observer := connect(t, database.URL())
+	var state string
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", run).Scan(&state))
+	require.Equal(t, string(model.RunStateRunning), state, "no verdict was written while paused")
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", requested.ID).Scan(&state))
+	require.Equal(t, string(model.RunStateWaiting), state, "no deadline fired while paused")
+
 	close(resumes) // every attempt to resume may go now
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
-	// The leader reconciled while the command still ran; it ends now, with its verdict.
-	close(command.release)
-
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.RunStateFinished, finished.State, "the run kept its execution across the restart")
-	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "with the verdict it decided while the database was away")
 	require.Equal(t, int32(1), command.executed.Load(), "executed once")
 	require.Len(t, application.Execution.Sandboxes.Jobs(), 1)
+	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"), "the record holds it now")
+	for complete := false; !complete; { // the log ends with the verdict in the record
+		_, complete, err = reader.Wait(t.Context(), size)
+		require.NoError(t, err)
+	}
+	ended, err := reader.Ended(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, ended.Verdict, "the reader's end frame")
 	log := readLog(t, application, run)
 	require.Contains(t, log, "before the database went\nafter the database went\n", "with its whole log")
-	reconciled := application.Events.Await(t, "name", "leadership.reconcile")
+	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["executing"], "the reconciliation left the executing run alone")
+
+	(<-deadlines)() // the resume armed the deadline again; it is due
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 }
 
 func TestAnAssignmentInFlightAcrossAPauseHasEndedBeforeTheResumedLeaderReconciles(t *testing.T) {
@@ -197,22 +247,28 @@ func terminateLockSession(t *testing.T, connection *pgx.Conn, leader *leadership
 	require.True(t, ended)
 }
 
-func TestAnAssignmentWhoseCommitWasLostIsReadBackNotRunTwice(t *testing.T) {
+func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice(t *testing.T) {
 	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	_, err := observer.Exec(t.Context(), "LISTEN livewire") // the runs' changes, as livewire's triggers send them
+	require.NoError(t, err)
 	var mutex sync.Mutex
 	armed := false
+	held := make(chan *withholding, 1)
 	resumes := make(gate)
 	close(resumes)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: postgres.Database(t), Events: &testapplication.Events{}, Wait: resumes.wait,
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, WrapDial: withholdingConnections,
 		BeforeStatement: func(connection *pgx.Conn, statement string) {
 			mutex.Lock()
 			defer mutex.Unlock()
 			if statement == "commit" && armed {
-				// The move to running commits in the database, and its answer is lost: the socket
-				// reads nothing more, as when the database's host goes after the commit.
+				// The assignment's commit goes out; its answer is held back from the client.
 				armed = false
-				require.NoError(t, connection.PgConn().Conn().SetReadDeadline(time.Now()))
+				socket := connection.PgConn().Conn().(*withholding) //nolint:forcetypeassert // the test's dialer made every connection
+				socket.hold()
+				held <- socket
 			}
 		},
 	})
@@ -226,23 +282,74 @@ func TestAnAssignmentWhoseCommitWasLostIsReadBackNotRunTwice(t *testing.T) {
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 
-	require.Equal(t, run, <-command.started, "the assignment that committed is read back once the leader leads again")
+	socket := <-held
+	awaitRunState(t, observer, run, model.RunStateRunning) // the commit landed, seen from outside
+	socket.fail()                                          // and only now the client loses its answer
+
+	require.Equal(t, run, <-command.started, "the assignment that committed is read back once the server leads again")
 	close(command.release)
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
 	require.Equal(t, int32(1), command.executed.Load(), "executed once")
 	require.Len(t, application.Execution.Sandboxes.Jobs(), 1)
-	application.Events.Await(t, "name", "leadership.lost") // the lost answer paused the server (B81: any write)
+	application.Events.AwaitFields(t, map[string]string{"name": "leadership.resume", "outcome": "success"}) // the loss paused, the drain settled
+	execute := application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
+	require.Equal(t, 2, execute["run"].(map[string]any)["start_attempts"])
 }
 
-func TestAStartWhoseCommitLandsAfterItsRetryReadItBackIsItsOwn(t *testing.T) {
+// awaitRunState waits on the observer's LISTEN for the run's changes until the record shows it in
+// state: an event of the database, not a poll.
+func awaitRunState(t *testing.T, observer *pgx.Conn, run uuid.UUID, state model.RunState) {
+	t.Helper()
+	for {
+		var current string
+		require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", run).Scan(&current))
+		if current == string(state) {
+			return
+		}
+		_, err := observer.WaitForNotification(t.Context())
+		require.NoError(t, err)
+	}
+}
+
+// withholdingConnections dials connections a test can make withhold the database's answers.
+func withholdingConnections(dial pgconn.DialFunc) pgconn.DialFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		connection, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &withholding{Conn: connection, failed: make(chan struct{})}, nil
+	}
+}
+
+// withholding is a connection whose reads, once held, wait until the test fails them.
+type withholding struct {
+	net.Conn
+	held   atomic.Bool
+	failed chan struct{}
+}
+
+func (c *withholding) hold() { c.held.Store(true) }
+
+func (c *withholding) fail() { close(c.failed) }
+
+func (c *withholding) Read(buffer []byte) (int, error) {
+	if c.held.Load() {
+		<-c.failed
+		return 0, io.ErrUnexpectedEOF
+	}
+	return c.Conn.Read(buffer)
+}
+
+func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	test := connect(t, url)
 	// The commit of the move to running waits in the database for the test's advisory lock: a
 	// deferred trigger takes it at the commit, after the client sent it. The client's attempt runs
-	// into its bound, which is no pause (B81), and its cancel request is lost, as on a network that
-	// dropped it: the session stays and its commit lands later.
+	// into its bound and its cancel request is lost, as on a network that dropped it, so the commit
+	// may still land: its outcome is unknown, which is a loss (B81).
 	_, err := test.Exec(t.Context(), `
 		CREATE FUNCTION hold_the_start() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$;
@@ -263,8 +370,8 @@ func TestAStartWhoseCommitLandsAfterItsRetryReadItBackIsItsOwn(t *testing.T) {
 			defer mutex.Unlock()
 			moves++
 			if moves == 2 {
-				// The retry read the run as queued and sends its guarded move: now the first
-				// attempt's commit lands, and the retry's statement finds the run running.
+				// The retry moves the run again, after the drain: whatever the first attempt's
+				// session would have done is settled, so the lock may go now.
 				_, err := test.Exec(context.WithoutCancel(t.Context()), "SELECT pg_advisory_unlock(4242)")
 				require.NoError(t, err)
 			}
@@ -276,14 +383,17 @@ func TestAStartWhoseCommitLandsAfterItsRetryReadItBackIsItsOwn(t *testing.T) {
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 
-	require.Equal(t, run, <-command.started, "the retry finds its own earlier start and goes on (B62)")
+	require.Equal(t, run, <-command.started)
 	close(command.release)
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "not left running without an executor")
 	require.Equal(t, int32(1), command.executed.Load())
+	lost := application.Events.AwaitFields(t, map[string]string{"name": "leadership.lost", "leadership.cause": "unsettled"})
+	require.Contains(t, fmt.Sprint(lost["leadership"]), "deadline exceeded", "a timed-out commit is a loss: the server pauses")
+	resumed := application.Events.AwaitFields(t, map[string]string{"name": "leadership.resume", "outcome": "success"})
+	require.GreaterOrEqual(t, resumed["leadership"].(map[string]any)["drain_ended"], 1, "the drain ended the unsettled commit's session")
 	execute := application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
-	require.Equal(t, 2, execute["run"].(map[string]any)["start_attempts"])
-	require.Empty(t, application.Events.Matching("name", "leadership.lost"), "a late answer is no pause")
+	require.Equal(t, 2, execute["run"].(map[string]any)["start_attempts"], "the move read back after the drain, then made again")
 }
 
 // dropCancelRequests loses every cancel request on its way to the database.
@@ -378,4 +488,55 @@ func TestAPausedDispatcherLooksNothingUpUntilItResumes(t *testing.T) {
 	require.Equal(t, model.RunStateFinished, answered.State)
 	require.NotNil(t, answered.AnsweredFrom, "the resume starts the lookup that waited")
 	require.Zero(t, jobsOf(application, run))
+}
+
+func TestTheEndOfALogWhoseVerdictCommittedBeforeAPauseWaitsForTheResume(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{URL: url, Events: &testapplication.Events{}, Wait: resumes.wait})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict) // the verdict committed
+	reader, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close()) }()
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	bounded, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err = reader.Ended(bounded)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the end frame waits for the resume; its socket stays (B72, B81)")
+
+	ended := make(chan *model.Run, 1)
+	go func() {
+		current, err := reader.Ended(context.WithoutCancel(t.Context()))
+		assert.NoError(t, err)
+		ended <- current
+	}()
+	resumes <- struct{}{}
+	require.Equal(t, model.VerdictGreen, (<-ended).Verdict, "and gets the verdict once the server leads again")
+}
+
+func TestAResumeWhoseAttemptEndedLeavesTheDispatcherPaused(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	dispatcher := application.Execution.Dispatcher
+	dispatcher.Pause()
+	given, giveUp := context.WithCancel(t.Context())
+	giveUp() // the leadership's attempt ended: its bound, or the lock session went
+	require.ErrorIs(t, dispatcher.Resume(given), context.Canceled, "Resume answers once the attempt's work stopped")
+
+	run := requestRef(t, application, commit)
+	queued, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	dispatcher.OfferQueued(t.Context(), *queued)
+	_, started := dispatcher.LookupOf(run)
+	require.False(t, started, "a given-up attempt dispatches nothing (B81)")
+
+	require.NoError(t, dispatcher.Resume(t.Context()))
+	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict)
 }

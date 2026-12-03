@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
 )
 
@@ -36,11 +37,15 @@ type Sandboxes interface {
 	RemoveLeftover(ctx context.Context, leftover model.Leftover) error
 }
 
-// Leadership is the server's leadership of its installation (design B81): Await waits until the
-// server leads. A paused server writes nothing, so the executor's writes wait for it, while the
-// sandboxes run on.
+// Leadership is the server's leadership of its installation (design B81). A paused server writes
+// nothing: writers Await the resume, while the sandboxes run on. Fence bounds a unit of database
+// work by the leadership's generation: a pause ends it. Unsettled reports a write of that
+// generation whose outcome is unknown: the server pauses and its drain settles the write, so a
+// writer reads it back only after the next Await.
 type Leadership interface {
 	Await(ctx context.Context) error
+	Fence(ctx context.Context) (context.Context, context.CancelFunc, uint64)
+	Unsettled(generation uint64, err error)
 }
 
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
@@ -295,51 +300,67 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	return s.sandboxes.Run(ctx, sandbox, log)
 }
 
-// start moves the run to running (the assignment of M1, B62). Each attempt is bounded, so an
-// attempt can fail without its client learning whether its commit landed: the database went (the
-// server pauses, and the drain of its resume ends the session, B81), or it answered too late, and
-// that commit may land after the next attempt began. So a later attempt that finds the run no
-// longer queued (model.ErrConflict) reads it back: running as this start says (image digest, tree,
-// workspace commit, execution policy) is this execution's own earlier attempt, since only the
-// execution holding the run's slot in the one leading process moves a queued run of it to running.
-// Anything else (a cancel won) stays the conflict. The run keeps its slot meanwhile, and its
-// sandbox, created but not started, waits: it is neither lost nor run twice.
+// start moves the run to running (the assignment of M1, B62), as guarded says.
 func (s *ExecutionService) start(ctx context.Context, id uuid.UUID, start model.Start) error {
-	failed := false
-	attempts, err := retry(ctx, func() error {
-		if err := s.await(ctx); err != nil {
-			return err
-		}
-		attempt, cancel := context.WithTimeout(ctx, s.attemptTimeout)
-		defer cancel()
+	attempts, err := s.guarded(ctx, id, func(attempt context.Context) error {
 		_, err := s.runs.Start(attempt, id, start)
-		if failed && errors.Is(err, model.ErrConflict) {
-			current, readError := s.runs.ByID(attempt, id)
-			if readError != nil {
-				return readError
-			}
-			if startedAs(*current, start) {
-				return nil
-			}
-		}
-		failed = failed || err != nil
 		return err
-	}, finalError)
+	}, func(current model.Run) bool { return startedAs(current, start) })
 	if attempts > 1 {
 		wideevent.FromContext(ctx).Int("run.start_attempts", attempts)
 	}
 	return err
 }
 
+// guarded writes one guarded move of the run (B62) until it succeeds, fails for good or ctx
+// ends, and answers the attempts it took. Each attempt waits until the server leads, runs fenced
+// by the leadership (a pause ends it) and bounded by attemptTimeout. An attempt whose outcome is
+// unknown (sent, then a timeout or a lost connection: it may still commit) is reported Unsettled:
+// the server pauses and the drain of its resume ends the write's session (B81), so when the next
+// attempt finds the run moved on (model.ErrConflict), the record holds every earlier attempt's
+// outcome and is read back: a run as isOwn says is this execution's own earlier write, since only
+// the execution holding the run's slot in the one leading process moves it. Anything else (a
+// cancel won) stays the conflict. Without a Leadership, nothing pauses and nothing is fenced.
+func (s *ExecutionService) guarded(ctx context.Context, id uuid.UUID, move func(attempt context.Context) error, isOwn func(model.Run) bool) (int, error) {
+	failed := false
+	return retry(ctx, func() error {
+		if err := awaitLeader(ctx, s.leader); err != nil {
+			return err
+		}
+		fencedContext, release, generation := fence(ctx, s.leader)
+		defer release()
+		attempt, cancel := context.WithTimeout(fencedContext, s.attemptTimeout)
+		defer cancel()
+		err := move(attempt)
+		if failed && errors.Is(err, model.ErrConflict) {
+			current, readError := s.runs.ByID(attempt, id)
+			if readError != nil {
+				return readError
+			}
+			if isOwn(*current) {
+				return nil
+			}
+		}
+		if err != nil && !repository.Settled(err) && s.leader != nil {
+			s.leader.Unsettled(generation, err)
+		}
+		failed = failed || err != nil
+		return err
+	}, finalError)
+}
+
+// fence is the leadership's Fence, or ctx itself without one.
+func fence(ctx context.Context, leader Leadership) (context.Context, context.CancelFunc, uint64) {
+	if leader == nil {
+		return ctx, func() {}, 0
+	}
+	return leader.Fence(ctx)
+}
+
 // startedAs says whether run is running as start moved it.
 func startedAs(run model.Run, start model.Start) bool {
 	return run.State == model.RunStateRunning && run.ImageDigest == start.ImageDigest && run.Tree == start.Tree &&
 		run.WorkspaceCommit == start.WorkspaceCommit && run.ExecutionPolicy == start.ExecutionPolicy
-}
-
-// await waits until the server leads.
-func (s *ExecutionService) await(ctx context.Context) error {
-	return awaitLeader(ctx, s.leader)
 }
 
 // awaitLeader waits until the server leads; without a Leadership it always does.
@@ -413,30 +434,12 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	if err := saveOutcome(s.logs.Directory(run.ID), outcome); err != nil {
 		we.Err("run.outcome_error", err).Bool("degraded", true)
 	}
-	failed := false
-	attempts, err := retry(server, func() error {
-		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
-		// the server could not write over to its next start.
-		// A paused server writes nothing: the verdict waits for the resume, not for a backoff.
-		if err := s.await(server); err != nil {
-			return err
-		}
-		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), s.attemptTimeout)
-		defer cancel()
+	// The verdict is kept beside the log, so a server that stops before the write succeeds
+	// finishes the run from it at its next start; a paused one waits for its resume (B81).
+	attempts, err := s.guarded(wideevent.NewContext(server, we), run.ID, func(attempt context.Context) error {
 		_, err := s.runs.Finish(attempt, run.ID, outcome)
-		if failed && errors.Is(err, model.ErrConflict) {
-			// an earlier attempt whose answer was lost may have committed: as start reads back
-			current, readError := s.runs.ByID(attempt, run.ID)
-			if readError != nil {
-				return readError
-			}
-			if finishedAs(*current, outcome) {
-				return nil
-			}
-		}
-		failed = failed || err != nil
 		return err
-	}, finalError)
+	}, func(current model.Run) bool { return finishedAs(current, outcome) })
 	if attempts > 1 {
 		we.Int("run.finish_attempts", attempts)
 	}

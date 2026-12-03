@@ -22,6 +22,10 @@ func NewLeadershipRepository() *LeadershipRepository {
 	return &LeadershipRepository{}
 }
 
+// LeaderLockKey is the leader's session advisory lock, one fixed key per database: "builder" in
+// ASCII (B81). cmd/migrate takes it too.
+const LeaderLockKey int64 = 0x6275696c646572
+
 // ErrNoLeadership is a database whose leadership row does not exist yet: nobody led it.
 var ErrNoLeadership = errors.New("no installation leads the database yet")
 
@@ -32,6 +36,16 @@ func (r *LeadershipRepository) Lock(ctx context.Context, connection *pgx.Conn, k
 		return fmt.Errorf("take the leader's lock: %w", mapError(err))
 	}
 	return nil
+}
+
+// TryLock takes the leader's lock on connection unless another session holds it, and answers
+// whether it took it.
+func (r *LeadershipRepository) TryLock(ctx context.Context, connection *pgx.Conn) (bool, error) {
+	taken, err := sqlc.New(connection).TryLockLeadership(ctx, LeaderLockKey)
+	if err != nil {
+		return false, fmt.Errorf("try the leader's lock: %w", mapError(err))
+	}
+	return taken, nil
 }
 
 // Owner answers the installation and the epoch of the row, or ErrNoLeadership when the table or
