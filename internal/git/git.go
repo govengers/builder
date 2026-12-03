@@ -68,3 +68,18 @@ func Without(environment []string, drop func(name string) bool) []string {
 	}
 	return kept
 }
+
+// WithoutRepositoryOverrides answers environment without the variables that point git at
+// another repository, work tree, index or object database than its working directory names.
+// A git hook, for example, runs with them set.
+func WithoutRepositoryOverrides(environment []string) []string {
+	return Without(environment, func(name string) bool {
+		switch name {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
+			return true
+		default:
+			return false
+		}
+	})
+}

@@ -85,7 +85,7 @@ func locate(ctx context.Context, directory string) (repository, error) {
 	output, err := git.Run(ctx, git.Invocation{
 		Directory:   directory,
 		Arguments:   []string{"rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"},
-		Environment: callerEnvironment(),
+		Environment: git.WithoutRepositoryOverrides(os.Environ()),
 	})
 	if err != nil {
 		return repository{}, fmt.Errorf("snapshot: %s is not inside the working tree of a git repository: %w", directory, err)
@@ -98,7 +98,7 @@ func locate(ctx context.Context, directory string) (repository, error) {
 	head, err := git.Run(ctx, git.Invocation{
 		Directory:   located.root,
 		Arguments:   []string{"rev-parse", "--verify", "--quiet", "HEAD^{commit}"},
-		Environment: callerEnvironment(),
+		Environment: git.WithoutRepositoryOverrides(os.Environ()),
 	})
 	var exitError *git.ExitError
 	switch {
@@ -204,7 +204,7 @@ func (i privateIndex) commitTree(ctx context.Context, tree string) (string, erro
 }
 
 func (i privateIndex) git(ctx context.Context, arguments ...string) ([]byte, error) {
-	environment := append(callerEnvironment(),
+	environment := append(git.WithoutRepositoryOverrides(os.Environ()),
 		"GIT_INDEX_FILE="+i.path,
 		"GIT_AUTHOR_NAME="+snapshotIdentity,
 		"GIT_AUTHOR_EMAIL="+snapshotEmail,
@@ -214,21 +214,6 @@ func (i privateIndex) git(ctx context.Context, arguments ...string) ([]byte, err
 		"GIT_COMMITTER_DATE="+snapshotDate,
 	)
 	return git.Run(ctx, git.Invocation{Directory: i.repository.root, Arguments: arguments, Environment: environment})
-}
-
-// callerEnvironment is the process environment without the variables that would point git at
-// another repository, work tree or index than the directory names (they are set inside a git
-// hook, for example).
-func callerEnvironment() []string {
-	return git.Without(os.Environ(), func(name string) bool {
-		switch name {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
-			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
-			return true
-		default:
-			return false
-		}
-	})
 }
 
 // copyFile copies source to destination. A missing source (a repository whose index was never
