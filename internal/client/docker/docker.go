@@ -257,9 +257,10 @@ type ending struct {
 	cancelled  bool
 }
 
-// verdict reads how the attached command ended (B63): the runtime's state once the attachment
-// ended, the exit awaited when the state does not show it yet, a kill for memory, and timed out
-// by the runtime's own exit time against the deadline.
+// verdict gathers the evidence of how the attached command ended (B63) and hands it to decide:
+// the runtime's state once the attachment ended, the exit awaited when the state does not show
+// it yet (awaitExit), the state read once more when the bound passed, what the stream showed, and
+// whether the deadline stopped the container. It decides nothing itself.
 func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending) (model.Termination, error) {
 	// One bound from the attachment's end for everything that follows, every runtime call in it
 	// included: a runtime that stops answering ends the run errored, never holds it.
@@ -267,48 +268,87 @@ func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending
 	defer cancel()
 	var err error
 	end.state, err = s.state(bounded, end.container)
-	if err == nil && classify(end.state, end.timedOut, end.startError).Kind != model.TerminationNotStarted && end.state.Status != exitedStatus {
+	if err == nil && !end.state.notStarted() && end.state.Status != exitedStatus {
 		err = s.awaitExit(bounded, events, end)
 	}
 	if err != nil && ctx.Err() != nil && !end.cancelled {
 		end.cancelled = true // the run's cancel or the server's stop came during a runtime call
 		s.removeCancelled(ctx, end.container)
 	}
-	if !end.cancelled && ctx.Err() == nil && bounded.Err() != nil && end.state.Status != exitedStatus {
+	if !end.cancelled && ctx.Err() == nil && bounded.Err() != nil && (err != nil || end.state.Status != exitedStatus) {
 		// The bound passed: the state is read once more, under a budget of its own, so an exit
-		// that came without its die still decides; only a state that still shows no exit, or
-		// cannot be read, is errored.
+		// that came without its die still decides.
 		err = s.readAtTheBound(ctx, end)
 	}
+	return decide(evidence{
+		cancelled: end.cancelled, state: end.state, stateRead: err == nil, removed: errors.Is(err, errNoSuchObject),
+		unanswered: errors.Is(err, errStoppedAnswering), sawOOM: events.sawOOM(), stopped: end.timedOut,
+		deadline: end.deadline, startError: end.startError, failure: err,
+	})
+}
+
+// evidence is what the verdict of a run's sandbox is decided from (B63).
+type evidence struct {
+	cancelled  bool           // the run's cancel or the server's stop
+	state      containerState // the deciding state, when stateRead
+	stateRead  bool
+	removed    bool // the container was gone when its state was read
+	unanswered bool // the runtime did not answer within the bound and the read at its end
+	sawOOM     bool // the stream showed an oom event of the container
+	stopped    bool // the recipe's deadline stopped the container (the attachment's timer or the exit wait)
+	deadline   time.Time
+	startError error
+	failure    error // the last read's error, when it failed
+}
+
+// decide is the one precedence of a run's verdict (B63): cancelled; a kill for memory
+// (State.OOMKilled of the deciding state or an oom event the stream showed), errored; a container
+// that did not start; timed out (by the runtime's FinishedAt against the deadline when the state
+// is exited, by the deadline's stop otherwise); the exit; then lost (removed, unanswered, still
+// running, any other state). A read that failed otherwise is the runtime's failure, after every
+// kind its evidence allows.
+func decide(found evidence) (model.Termination, error) {
 	switch {
-	case end.cancelled:
+	case found.cancelled:
 		return model.Termination{Kind: model.TerminationCancelled}, nil
-	case end.timedOut && (errors.Is(err, errStoppedAnswering) || err == nil && end.state.Status != exitedStatus):
-		// The deadline passed and the container was stopped for it; the bound cut the stop or the
-		// read after it: the run timed out all the same (B63).
-		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: end.state.ExitCode}, nil
-	case errors.Is(err, errStoppedAnswering):
-		return model.Termination{Kind: model.TerminationLost, Detail: errStoppedAnswering.Error()}, nil
-	case errors.Is(err, errNoSuchObject):
+	case found.sawOOM || found.stateRead && found.state.OOMKilled:
+		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: found.state.ExitCode}, nil
+	case found.stateRead && found.state.Error != "":
+		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: found.state.ExitCode, Detail: found.state.Error}, nil
+	case found.stateRead && found.state.notStarted():
+		detail := "the container never ran"
+		if found.startError != nil {
+			detail = found.startError.Error()
+		}
+		return model.Termination{Kind: model.TerminationNotStarted, Detail: detail}, nil
+	case found.timedOut():
+		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: found.state.ExitCode}, nil
+	case found.stateRead && found.state.Status == exitedStatus:
+		return model.Termination{Kind: model.TerminationExited, ExitCode: found.state.ExitCode}, nil
+	case found.removed:
 		return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
-	case err != nil:
-		return model.Termination{}, errors.Join(err, end.startError)
+	case found.unanswered:
+		return model.Termination{Kind: model.TerminationLost, Detail: errStoppedAnswering.Error()}, nil
+	case !found.stateRead:
+		return model.Termination{}, errors.Join(found.failure, found.startError)
+	case found.state.Running:
+		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}, nil
+	default:
+		// removing, dead, paused, ...: no exit the recipe's verdict can come from (B14)
+		return model.Termination{Kind: model.TerminationLost, Detail: "the container is " + found.state.Status + ", not exited"}, nil
 	}
-	if finished, read := end.state.finishedAt(); read && end.state.Status == exitedStatus {
-		// Evidence, not which timer fired first: the runtime's exit against the deadline's instant
-		// (the runtime and the server share the host's clock, B63).
-		end.timedOut = finished.After(end.deadline)
+}
+
+// timedOut is timed out by evidence, not by which timer fired first: an exited state with its
+// FinishedAt is timed out when that is after the deadline (the runtime and the server share the
+// host's clock, B63); otherwise the deadline's stop decides.
+func (found evidence) timedOut() bool {
+	if found.stateRead && found.state.Status == exitedStatus {
+		if finished, read := found.state.finishedAt(); read {
+			return finished.After(found.deadline)
+		}
 	}
-	termination := classify(end.state, end.timedOut, end.startError)
-	if termination.Kind == model.TerminationNotStarted {
-		return termination, nil
-	}
-	// The exited state is final (B63): the engine records a kill for memory before the exit,
-	// as State.OOMKilled and as an oom event the stream may already hold. Nothing waits for die.
-	if end.state.OOMKilled || events.sawOOM() {
-		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: end.state.ExitCode}, nil
-	}
-	return termination, nil
+	return found.stopped
 }
 
 // exitedStatus is the state of a container whose process ended.
@@ -479,28 +519,9 @@ func (c containerState) finishedAt() (time.Time, bool) {
 // neverStarted is the StartedAt of a container that never ran.
 const neverStarted = "0001-01-01T00:00:00Z"
 
-// classify reads the container's state (B63): the runtime's error or a container that never
-// ran did not start; a timeout beats an exit status.
-func classify(state containerState, timedOut bool, startError error) model.Termination {
-	switch {
-	case state.Error != "":
-		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: state.ExitCode, Detail: state.Error}
-	case state.StartedAt == neverStarted || state.Status == "created":
-		detail := "the container never ran"
-		if startError != nil {
-			detail = startError.Error()
-		}
-		return model.Termination{Kind: model.TerminationNotStarted, Detail: detail}
-	case state.Running:
-		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}
-	case state.Status != exitedStatus:
-		// removing, dead, paused, ...: no exit the recipe's verdict can come from (B14)
-		return model.Termination{Kind: model.TerminationLost, Detail: "the container is " + state.Status + ", not exited"}
-	case timedOut:
-		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: state.ExitCode}
-	default:
-		return model.Termination{Kind: model.TerminationExited, ExitCode: state.ExitCode}
-	}
+// notStarted says whether the state is one of a container that never ran.
+func (c containerState) notStarted() bool {
+	return c.Error != "" || c.StartedAt == neverStarted || c.Status == "created"
 }
 
 // errNoSuchObject is a container or image the runtime does not know.

@@ -742,3 +742,31 @@ func TestADeadlineWhoseStopTheBoundCutsIsTimedOut(t *testing.T) {
 	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination)
 	require.Len(t, runtime.commandsStartingWith("stop"), 1)
 }
+
+// A kill for memory the stream showed, then the deadline's stop cut by the bound and the
+// container still reported running: out_of_memory (errored), which comes before timed out (B63).
+func TestAKillForMemoryComesBeforeTheDeadlinesStop(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("stop", answer{exit: 1, stderr: "signal: killed", run: func(ctx context.Context, _ process.Invocation) { <-ctx.Done() }})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\noom container-id\n") // a child killed for memory
+		<-ctx.Done()
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 300 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	job := newJob()
+	job.Timeout = 250 * time.Millisecond
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory}, termination)
+}
