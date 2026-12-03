@@ -260,6 +260,7 @@ func (t observingTracer) TraceQueryStart(ctx context.Context, connection *pgx.Co
 	t.before(connection, data.SQL)
 	return t.QueryTracer.TraceQueryStart(ctx, connection, data)
 }
+
 // BaseURL is the API's base URL on the test server.
 func (a *Application) BaseURL() string { return a.Server.URL + controller.BasePath }
 
