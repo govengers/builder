@@ -48,6 +48,6 @@ ENV HOME=/home/builder \
 ARG POSTGRESTEST_VERSION=v0.1.0
 RUN GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
         go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
-    && rm -rf /tmp/bake
+    && rm -rf /tmp/bake "${HOME}"/.embedded-postgres-go/postgrestest/run-*
 
 WORKDIR /workspace
