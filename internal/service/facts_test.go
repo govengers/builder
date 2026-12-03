@@ -470,3 +470,94 @@ func TestTheAttachOfAStagedDayScansNothing(t *testing.T) {
 	require.Zero(t, fixture.count(t, "SELECT count(*) FROM run_facts_staged"), "the mark went")
 	require.Zero(t, fixture.count(t, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'run_facts_default'::regclass AND conname ~ '^run_facts_default_not_'"), "and the default partition's CHECK")
 }
+
+// insertFact writes the run's fact of the day as the writer does: a fact already there is kept.
+func (f *factFixture) insertFact(t *testing.T, day string, run string) {
+	t.Helper()
+	_, err := f.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+		VALUES ($2::uuid, $1::date, $1::date + time '12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1) ON CONFLICT DO NOTHING`, day, run)
+	require.NoError(t, err)
+}
+
+// A fact written again after its day was staged and before the drain took its row lands in the
+// day's table while the original waits in the default partition: readers see it once (B41).
+func TestAFactWrittenAgainWhileItsDayIsStagedIsReadOnce(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	run := "01a23dee-0000-7000-8000-000000000001"
+	fixture.insertFact(t, day, run)
+	_, err := fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_stage_day($1::date)", day)
+	require.NoError(t, err)
+	fixture.insertFact(t, day, run) // the retry, before any drain
+	require.Equal(t, 1, fixture.inDefault(t), "the original waits for the drain")
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_"+strings.ReplaceAll(day, "-", "")), "the copy is in the day's table")
+
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", run), "read once")
+	fixture.maintain(t)
+	require.True(t, fixture.isPartition(t, day))
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", run), "and once after the attach")
+}
+
+// The read-only role docs/deployment.md recommends reads run_facts_all, a staged day included,
+// with SELECT on the view alone: the staged days are read as the view's owner (B41).
+func TestARoleGrantedTheViewAloneReadsTheStagedDays(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	fixture.insertFact(t, day, "01a23dee-0000-7000-8000-000000000002")
+	fixture.stageDay(t, day)
+	fixture.insertFact(t, time.Now().UTC().Format(time.DateOnly), "01a23dee-0000-7000-8000-000000000003")
+	var database string
+	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
+	role := "facts_reader_" + strings.ReplaceAll(database, "-", "_") // roles belong to the cluster, databases to the test
+	_, err := fixture.pool.Exec(t.Context(), fmt.Sprintf("CREATE ROLE %s NOLOGIN", pgx.Identifier{role}.Sanitize()))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		_, _ = fixture.pool.Exec(ctx, fmt.Sprintf("DROP OWNED BY %s", pgx.Identifier{role}.Sanitize()))
+		_, _ = fixture.pool.Exec(ctx, fmt.Sprintf("DROP ROLE %s", pgx.Identifier{role}.Sanitize()))
+	})
+	_, err = fixture.pool.Exec(t.Context(), fmt.Sprintf("GRANT SELECT ON run_facts_all TO %s", pgx.Identifier{role}.Sanitize()))
+	require.NoError(t, err)
+
+	transaction, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = transaction.Exec(t.Context(), fmt.Sprintf("SET LOCAL ROLE %s", pgx.Identifier{role}.Sanitize()))
+	require.NoError(t, err)
+	var read int
+	require.NoError(t, transaction.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_all").Scan(&read))
+	require.Equal(t, 2, read, "the staged day and today's partition")
+	_, err = transaction.Exec(t.Context(), "SELECT count(*) FROM run_facts_staged")
+	require.Error(t, err, "the role has no grant beyond the view")
+}
+
+// A transaction whose snapshot predates an attach still sees the day's mark, while the planner
+// reads the day as a partition of run_facts: the staged rows leave it out, so the day counts once.
+func TestAReadWhoseSnapshotPredatesTheAttachCountsTheDayOnce(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	for index := range 3 {
+		fixture.insertFact(t, day, fmt.Sprintf("01a23dee-0000-7000-8000-00000000001%d", index))
+	}
+	for _, statement := range []string{
+		"SELECT builder_run_facts_stage_day($1::date)", "SELECT builder_run_facts_drain_day($1::date, 100)",
+		"SELECT builder_run_facts_seal_day($1::date, 1000)", "SELECT builder_run_facts_validate_day($1::date)",
+	} {
+		_, err := fixture.pool.Exec(t.Context(), statement, day)
+		require.NoError(t, err, statement)
+	}
+	reader, err := fixture.pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	require.NoError(t, err)
+	defer func() { _ = reader.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = reader.Exec(t.Context(), "SELECT 1") // the snapshot, no lock on the tables
+	require.NoError(t, err)
+
+	_, err = fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_attach_day($1::date)", day)
+	require.NoError(t, err)
+	var read int
+	require.NoError(t, reader.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_all WHERE finished_on = $1::date", day).Scan(&read))
+	require.Equal(t, 3, read, "once, not from the partition and the mark both")
+}

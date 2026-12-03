@@ -81,7 +81,7 @@ never on the dispatcher's way; a fact it could not write (a failed batch, a stop
 by the catch-up, which looks for every finished run within the retention without one, at the start, after every
 reconnect to the database's change feed and daily; a staged day counts as holding its facts until it is attached.
 A run whose fact still fails is skipped and logged (`facts.skipped` on the `facts.catch_up` event); the catch-up goes
-on with the others, fails, and runs again after a backoff of ten seconds up to ten minutes. Read the view `run_facts_all` (`run_facts` and the days staged at that moment) from a read-only role; nothing in builder reads it back.
+on with the others, fails, and runs again after a backoff of ten seconds up to ten minutes. Read the view `run_facts_all` (`run_facts` and the days staged at that moment, each fact once) from a read-only role; `SELECT` on the view is all it needs (the staged days are read as the view's owner). A statement that is planned before a day's attach commits and runs after it can miss that day; the next statement sees it. Nothing in builder reads it back.
 
 ## What the server's container needs
 

@@ -133,18 +133,43 @@ $$;
 CREATE TRIGGER run_facts_default_reroute BEFORE INSERT ON run_facts_default
     FOR EACH ROW EXECUTE FUNCTION builder_run_facts_reroute();
 
--- builder_run_facts_staged_rows are the rows of every staged day's table.
+-- builder_run_facts_staged_rows are the rows of every staged day's table that are not a partition
+-- yet, each fact once:
+--   - A fact written again after its day was staged and before its row left the default
+--     partition (a retry, the catch-up) is in both tables until the drain; the copy in the default
+--     partition is the one run_facts shows, so the day's table leaves it out.
+--   - Whether a day's table is a partition is read from the current catalog (pg_partition_root),
+--     as the planner reads run_facts' partitions, not from this query's snapshot: a transaction
+--     whose snapshot predates an attach still sees the mark, and counting the day here too would
+--     count it twice. The one window left: a statement planned before an attach commits and run
+--     after it (READ COMMITTED takes a new snapshot without the mark) sees the day in neither
+--     place and misses it; the next statement sees it.
+--   - It runs as its owner (SECURITY DEFINER, its search_path pinned below): a read-only role
+--     granted run_facts_all reads it without grants on run_facts_staged and on every day's table.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_staged_rows() RETURNS SETOF run_facts
-    LANGUAGE plpgsql STABLE AS $$
+    LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
 DECLARE
     staged date;
+    partition regclass;
 BEGIN
     FOR staged IN SELECT day FROM run_facts_staged ORDER BY day LOOP
-        IF to_regclass('run_facts_' || to_char(staged, 'YYYYMMDD')) IS NOT NULL THEN
-            RETURN QUERY EXECUTE format('SELECT * FROM %I', 'run_facts_' || to_char(staged, 'YYYYMMDD'));
+        partition := to_regclass('run_facts_' || to_char(staged, 'YYYYMMDD'));
+        IF partition IS NOT NULL AND pg_partition_root(partition) IS NULL THEN
+            RETURN QUERY EXECUTE format('SELECT * FROM %s AS staged WHERE NOT EXISTS ('
+                'SELECT FROM run_facts_default AS caught WHERE caught.finished_on = staged.finished_on AND caught.run_id = staged.run_id)', partition);
         END IF;
     END LOOP;
+END;
+$$;
+-- +goose StatementEnd
+
+-- A SECURITY DEFINER function resolves names in the schema the migration ran in, pg_temp last, so
+-- no caller's search_path or temporary table can stand in for the tables it reads.
+-- +goose StatementBegin
+DO $$
+BEGIN
+    EXECUTE format('ALTER FUNCTION builder_run_facts_staged_rows() SET search_path = %I, pg_temp', current_schema());
 END;
 $$;
 -- +goose StatementEnd
