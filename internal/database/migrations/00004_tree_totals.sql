@@ -7,7 +7,12 @@ SET LOCAL statement_timeout = '60s';
 -- that waits for its push and for every run from before this migration. Adding nullable columns
 -- without a default rewrites nothing.
 ALTER TABLE runs
-    ADD COLUMN tree_files      bigint CHECK (tree_files >= 0),
-    ADD COLUMN tree_bytes      bigint CHECK (tree_bytes >= 0),
-    ADD COLUMN tree_submodules bigint CHECK (tree_submodules >= 0);
+    ADD COLUMN tree_files      bigint,
+    ADD COLUMN tree_bytes      bigint,
+    ADD COLUMN tree_submodules bigint;
 
+-- No count is negative. Added NOT VALID, so the ACCESS EXCLUSIVE lock of this file scans no row
+-- (DAT-006); the next migration validates the rows there are under a lock that blocks no write.
+ALTER TABLE runs ADD CONSTRAINT runs_tree_files_nonnegative CHECK (tree_files >= 0) NOT VALID;
+ALTER TABLE runs ADD CONSTRAINT runs_tree_bytes_nonnegative CHECK (tree_bytes >= 0) NOT VALID;
+ALTER TABLE runs ADD CONSTRAINT runs_tree_submodules_nonnegative CHECK (tree_submodules >= 0) NOT VALID;
