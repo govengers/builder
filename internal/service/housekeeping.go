@@ -67,7 +67,7 @@ type HousekeepingService struct {
 	remote     HousekeepingRemote
 	sandboxes  Sandboxes
 	executions *ExecutionService
-	reconciled <-chan struct{}
+	reconciled func(ctx context.Context) error
 	runs       string
 	caches     string
 	repository string
@@ -79,14 +79,13 @@ type HousekeepingService struct {
 
 // HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now
 // is required: DataDirectory is absolute, Retention and PruneGrace are positive, Reconciled is
-// closed once the dispatcher reconciled (a pass waits for it, B66). Now replaces the clock in
-// tests.
+// the dispatcher's AwaitReconciled (a pass waits for it, B66). Now replaces the clock in tests.
 type HousekeepingServiceOptions struct {
 	Record           HousekeepingRecord
 	Remote           HousekeepingRemote
 	Sandboxes        Sandboxes
 	ExecutionService *ExecutionService
-	Reconciled       <-chan struct{}
+	Reconciled       func(ctx context.Context) error
 	DataDirectory    string
 	Retention        time.Duration
 	PruneGrace       time.Duration
@@ -130,10 +129,8 @@ func (s *HousekeepingService) RequestPass(ctx context.Context) (uuid.UUID, error
 // pass that stopped anywhere (a crash, a stop of the server) is completed by the next one.
 func (s *HousekeepingService) Pass(ctx context.Context) error {
 	we := wideevent.FromContext(ctx)
-	select {
-	case <-s.reconciled:
-	case <-ctx.Done():
-		return fmt.Errorf("housekeeping waited for the reconciliation: %w", ctx.Err())
+	if err := s.reconciled(ctx); err != nil {
+		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
 	}
 	started := s.now()
 	report := newPassReport()

@@ -644,4 +644,5 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run waits on a retry instead of returning")
 	}
+	require.ErrorIs(t, dispatcher.AwaitReconciled(t.Context()), service.ErrNotReconciled, "housekeeping does not wait for a reconciliation that never comes (B75)")
 }

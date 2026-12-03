@@ -227,7 +227,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 		return nil, err
 	}
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
-		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Reconciled: dispatcher.Reconciled(),
+		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Reconciled: dispatcher.AwaitReconciled,
 		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), PruneGrace: options.Housekeeping.pruneGrace(),
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})

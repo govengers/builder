@@ -58,9 +58,10 @@ type Dispatcher struct {
 	// a runtime that could not list them, which holds every slot.
 	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
 	unknownLeftovers bool
-	// reconciled is closed once the reconciliation at the start is done; housekeeping waits for
-	// it (B75).
+	// reconciled is closed once the reconciliation at the start is done, ended once Run
+	// returned; housekeeping waits for the one or the other (B75).
 	reconciled chan struct{}
+	ended      chan struct{}
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -93,7 +94,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
-		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, reconciled: make(chan struct{}),
+		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, reconciled: make(chan struct{}), ended: make(chan struct{}),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -142,6 +143,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	defer func() {
 		cancel()
 		d.stop()
+		close(d.ended)
 	}()
 	if err := d.reconcile(ctx); err != nil {
 		if parent.Err() != nil {
@@ -170,9 +172,27 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	return err
 }
 
-// Reconciled is closed once the reconciliation at the start is done: nothing of a previous
-// server is left that housekeeping could mistake for its own to remove (B66, B75).
-func (d *Dispatcher) Reconciled() <-chan struct{} { return d.reconciled }
+// ErrNotReconciled is a wait for the reconciliation that the dispatcher ended without.
+var ErrNotReconciled = errors.New("the dispatcher stopped before it reconciled")
+
+// AwaitReconciled waits until the reconciliation at the start is done, so nothing of a previous
+// server is left that housekeeping could mistake for its own to remove (B66, B75). It answers
+// ErrNotReconciled when the dispatcher stopped without it, and ctx's error when ctx ends first.
+func (d *Dispatcher) AwaitReconciled(ctx context.Context) error {
+	select {
+	case <-d.reconciled:
+		return nil
+	case <-d.ended:
+		select {
+		case <-d.reconciled:
+			return nil
+		default:
+			return ErrNotReconciled
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // stop disarms every deadline, takes no new work and waits for the work the Dispatcher
 // started.

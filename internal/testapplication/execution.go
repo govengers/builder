@@ -286,7 +286,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	}
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions,
-		Reconciled: execution.Dispatcher.Reconciled(), DataDirectory: execution.DataDirectory, Retention: retention, PruneGrace: grace,
+		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention, PruneGrace: grace,
 		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow,
 	})
 	require.NoError(t, err)
