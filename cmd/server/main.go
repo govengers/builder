@@ -80,8 +80,16 @@ func (c *configuration) readinessDelay() time.Duration {
 	return time.Duration(c.readinessDelaySeconds) * time.Second
 }
 
+// usage is the server's command line: no argument serves, `probe` checks a running server.
+const usage = "usage: server [probe]"
+
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "probe" {
+	probing, err := parseArguments(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if probing {
 		os.Exit(probe(os.Stderr, probeTimeout))
 	}
 	if err := run(); err != nil {
@@ -90,11 +98,24 @@ func main() {
 	}
 }
 
+// parseArguments answers whether the command line asks for `probe`; anything else than no
+// argument or exactly `probe` is a usage error, never a second server.
+func parseArguments(arguments []string) (bool, error) {
+	switch {
+	case len(arguments) == 0:
+		return false, nil
+	case len(arguments) == 1 && arguments[0] == "probe":
+		return true, nil
+	default:
+		return false, errors.New(usage)
+	}
+}
+
 // run bootstraps every layer in order (LAY-002) and serves until SIGTERM.
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	values, err := loadConfiguration()
+	values, err := loadConfiguration(nil)
 	if err != nil {
 		return err
 	}
@@ -122,9 +143,11 @@ func run() error {
 	return serve(ctx, application, values)
 }
 
-func loadConfiguration() (*configuration, error) {
+// loadConfiguration reads and checks the configuration; options nil reads a .env in the
+// working directory as well (config.LoadConfig).
+func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error) {
 	values := &configuration{}
-	err := config.LoadConfig([]config.Value{
+	err := config.LoadConfigWithOptions([]config.Value{
 		config.String("DATABASE_URL").NotEmpty().Sensitive().Into(&values.databaseURL),
 		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
@@ -133,7 +156,7 @@ func loadConfiguration() (*configuration, error) {
 		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
-	})
+	}, options)
 	if err != nil {
 		return nil, err
 	}

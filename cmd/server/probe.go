@@ -17,15 +17,12 @@ const probeTimeout = 3 * time.Second
 // probe is `server probe`: it asks the server in the same container for /api/ready and returns the
 // exit code, 0 when the server answers 200 within timeout and 1 otherwise, with the reason on
 // stderr. The runtime image has no shell and no curl (DEP-003), so a compose healthcheck runs the
-// binary itself (deploy/compose). It reads only LISTEN_ADDRESS from the environment, never a .env
-// file: the probe must judge the server as it runs, not a file beside it.
+// binary itself (deploy/compose). It reads the server's own configuration (CFG-006) from the
+// environment only, never a .env file: the probe judges the server as it runs, not a file beside it.
 func probe(stderr io.Writer, timeout time.Duration) int {
-	var listenAddress string
-	err := config.LoadConfigWithOptions([]config.Value{
-		config.String("LISTEN_ADDRESS").Default(":8080").Into(&listenAddress),
-	}, &config.LoadConfigOptions{DisableDotEnv: true})
+	values, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
 	if err == nil {
-		err = checkReady(listenAddress, timeout)
+		err = checkReady(values.listenAddress, timeout)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "probe:", err)
