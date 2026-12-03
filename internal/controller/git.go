@@ -34,7 +34,7 @@ const (
 
 // pushDuration bounds one push, its upload included: the server's read and write timeouts are
 // for API requests, a pack of 500 MiB takes longer.
-const pushDuration = 30 * time.Minute
+const pushDuration = service.PushDuration
 
 // GitController serves the git remote (B10, B64): discovery and receive-pack for the push of a
 // run, authenticated by the run id and push token of HTTP basic authentication, outside the

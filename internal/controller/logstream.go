@@ -256,6 +256,7 @@ func (c *LogController) begin() bool {
 func (c *LogController) cancelOnClose(cancel context.CancelFunc) func() {
 	done := make(chan struct{})
 	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
 		select {
 		case <-c.closing:
 			cancel()
@@ -276,8 +277,9 @@ func (c *LogController) Close(ctx context.Context) error {
 	c.mutex.Unlock()
 	ended := make(chan struct{})
 	go func() {
+		defer close(ended)
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the wait
 		c.streams.Wait()
-		close(ended)
 	}()
 	select {
 	case <-ended:

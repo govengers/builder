@@ -502,22 +502,56 @@ func TestALeftoverThatCannotBeRemovedHoldsASlot(t *testing.T) {
 	require.Equal(t, model.RunStateQueued, run.State, "the silent feed offered nothing; the slot is free again for the next offer")
 }
 
-// A push that completes after its run's deadline is refused, and the run is cancelled as its
-// deadline says (B66).
-func TestAPushAfterTheDeadlineIsRefused(t *testing.T) {
+// A push that begins after its run's deadline is refused at once; one that began before it may
+// complete after it, within its own duration (B66).
+func TestAPushIsJudgedByWhenItBegan(t *testing.T) {
 	t.Parallel()
-	later := func() time.Time { return time.Now().Add(time.Hour) }
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Now: later})
-	project(t, application)
-	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	late := func() time.Time { return time.Now().Add(time.Hour) }
+	refusing := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Now: late})
+	project(t, refusing)
+	requested, err := refusing.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("a.txt", "a")
-	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
-	require.NoError(t, err, "git took the pack: %s", output)
-	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	commit := caller.Snapshot()
+	output, err := caller.Push(refusing.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.Error(t, err, "a push that begins after the deadline is refused: %s", output)
+	refusing.Events.AwaitFields(t, map[string]string{"run.id": requested.ID.String(), "authn.reason": "the run's waiting deadline passed"})
+
+	// The push begins in time (the clock's readings of its discovery and its POST's
+	// authentication), completes 20 minutes later, after the 10-minute deadline, within its 30
+	// minutes.
+	var readings atomic.Int32
+	slow := func() time.Time {
+		if readings.Add(1) <= 4 {
+			return time.Now()
+		}
+		return time.Now().Add(20 * time.Minute)
+	}
+	taking := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Now: slow})
+	project(t, taking)
+	requested, err = taking.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	require.Equal(t, model.RunStateCancelled, run.State)
-	require.Equal(t, model.SummaryNoPush, run.Summary)
-	application.Events.AwaitFields(t, map[string]string{"git.push": "late", "run.id": requested.ID.String()})
+	output, err = caller.Push(taking.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.NoError(t, err, output)
+	run, err := taking.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, run.State, "a push that began in time is taken")
+}
+
+// A deadline that meets a push in flight is decided when that push ends, an event, not a timer.
+func TestADeadlineThatMeetsAPushIsDecidedWhenThePushEnds(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	release, err := application.Execution.Intake.Admit(t.Context(), requested.ID)
+	require.NoError(t, err)
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "a push is in flight; decided when it ends"})
+	release()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 }

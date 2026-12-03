@@ -560,16 +560,6 @@ func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
 	stop() // disarmed while it was armed
 }
 
-// pushInFlightRetry is how long a deadline that met a push in flight waits before it looks again.
-const pushInFlightRetry = time.Minute
-
-// rearm sets the deadline of a waiting run again, delay from now.
-func (d *Dispatcher) rearm(ctx context.Context, run model.Run, delay time.Duration) {
-	again := run
-	again.CreatedAt = d.now().Add(delay).Add(-d.deadline)
-	d.arm(ctx, again)
-}
-
 func (d *Dispatcher) disarm(run uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -592,10 +582,10 @@ func (d *Dispatcher) expire(ctx context.Context, run model.Run) {
 	ctx = wideevent.NewContext(context.WithoutCancel(ctx), we)
 	taken, err := d.intake.Reconcile(ctx, run)
 	if errors.Is(err, ErrPushInFlight) {
-		// A push of the run is being taken; it decides. The deadline looks again after a while,
-		// should that push fail.
-		we.String("run.expire", "a push is in flight; looked at again later").Success()
-		d.rearm(ctx, run, pushInFlightRetry)
+		// A push of the run is being taken; it decides. Its end, not a timer, brings the deadline
+		// back to the run (B1).
+		we.String("run.expire", "a push is in flight; decided when it ends").Success()
+		d.intake.AfterPush(run.ID, func() { d.goOwned(func() { d.expire(ctx, run) }) })
 		return
 	}
 	if err != nil {

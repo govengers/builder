@@ -33,9 +33,16 @@ type Remote interface {
 type Push struct {
 	Project uuid.UUID
 	Run     uuid.UUID
-	// Deadline is the run's waiting deadline (B66): a push must be taken by then.
+	// Deadline is the run's waiting deadline (B66): a push must begin by then.
 	Deadline time.Time
+	// Began is when the push was authenticated; it may take PushDuration from then.
+	Began time.Time
 }
+
+// PushDuration bounds one push from its authentication to its admission, upload included: a
+// pack of 500 MiB needs time, and a push that began before its run's deadline may finish after
+// it (B66).
+const PushDuration = 30 * time.Minute
 
 // IntakeService takes the pushed snapshot of a run (B10, B64 to B66): it authenticates the push
 // by the run's token, lets git's receive-pack take it under the server's hook, reads the commit
@@ -62,6 +69,7 @@ type IntakeService struct {
 type admission struct {
 	held  chan struct{}
 	users int
+	after []func() // called once nobody holds or waits for the admission any more
 }
 
 // ErrPushInFlight answers Reconcile while a push of the run is being taken: that push decides.
@@ -133,8 +141,13 @@ func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, to
 	case waiting.ProjectID != project.ID:
 		we.String("authn.reason", "the run is of another project")
 		return Push{}, auth.ErrUnauthenticated
+	case s.clock().After(waiting.CreatedAt.Add(s.deadline)):
+		// A push that begins after its run's deadline is refused (B66); the deadline cancels the
+		// run.
+		we.String("authn.reason", "the run's waiting deadline passed")
+		return Push{}, auth.ErrUnauthenticated
 	}
-	return Push{Project: project.ID, Run: run, Deadline: waiting.CreatedAt.Add(s.deadline)}, nil
+	return Push{Project: project.ID, Run: run, Deadline: waiting.CreatedAt.Add(s.deadline), Began: s.clock()}, nil
 }
 
 // Advertise writes the refs a push of the run sees (B68).
@@ -152,8 +165,8 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		return err
 	}
 	defer unlock()
-	// A receive still in flight at the run's deadline ends there (B66).
-	receiving, cancel := context.WithDeadline(ctx, push.Deadline)
+	// A push that began before its run's deadline may take PushDuration (B66).
+	receiving, cancel := context.WithDeadline(ctx, push.Began.Add(PushDuration))
 	defer cancel()
 	counted := &countingReader{reader: input}
 	receiveError := s.remote.Receive(receiving, push.Project, push.Run, counted, output)
@@ -169,7 +182,7 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	}
 	recovering, stopRecovering := s.recovery(ctx)
 	defer stopRecovering()
-	queued, err := s.take(recovering, push, push.Deadline)
+	queued, err := s.take(recovering, push)
 	switch {
 	case errors.Is(err, model.ErrNotFound) && receiveError != nil:
 		s.pushes.WithLabelValues("failed").Inc()
@@ -192,6 +205,20 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	return nil
 }
 
+// AfterPush calls then once no push of the run is held or waiting: at once when none is. It is
+// the event a deadline that met a push in flight waits for, instead of looking again later (B1).
+func (s *IntakeService) AfterPush(run uuid.UUID, then func()) {
+	s.mutex.Lock()
+	current, found := s.admissions[run]
+	if found {
+		current.after = append(current.after, then)
+	}
+	s.mutex.Unlock()
+	if !found {
+		then()
+	}
+}
+
 // recoveryTimeout bounds taking a push after its client went (B66).
 const recoveryTimeout = 30 * time.Second
 
@@ -201,6 +228,7 @@ func (s *IntakeService) recovery(ctx context.Context) (context.Context, func()) 
 	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
 	done := make(chan struct{})
 	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
 		select {
 		case <-s.stopping:
 			cancel()
@@ -238,9 +266,14 @@ func (s *IntakeService) admit(ctx context.Context, run uuid.UUID, wait bool) (fu
 	s.mutex.Unlock()
 	release := func() {
 		s.mutex.Lock()
-		defer s.mutex.Unlock()
+		var after []func()
 		if current.users--; current.users == 0 {
 			delete(s.admissions, run)
+			after = current.after
+		}
+		s.mutex.Unlock()
+		for _, then := range after {
+			then()
 		}
 	}
 	if !wait {
@@ -288,7 +321,7 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		return false, err
 	}
 	defer unlock()
-	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID}, time.Time{})
+	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
 	}
@@ -297,18 +330,18 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 
 // take reads the run's snapshot from the repository, never from the caller (B12), queues the
 // run, then moves the snapshot out of the advertisement and makes P(T) of its tree a base;
-// model.ErrNotFound when no push created the run's ref. A push taken after deadline (when it is
-// not zero) is refused and its run cancelled (B66): its ref is dropped and model.ErrConflict
-// answered. A run that no longer waits (cancelled
+// model.ErrNotFound when no push created the run's ref. A push of a client (Began set) that began
+// after its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its
+// ref is dropped and model.ErrConflict answered. A run that no longer waits (cancelled
 // while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
-func (s *IntakeService) take(ctx context.Context, push Push, deadline time.Time) (*model.Run, error) {
+func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
 		return nil, err
 	}
-	if !deadline.IsZero() && s.clock().After(deadline) {
-		// Admitted only by the deadline: the run is cancelled as its deadline says, the push
-		// dropped (B66).
+	if !push.Began.IsZero() && (push.Began.After(push.Deadline) || s.clock().After(push.Began.Add(PushDuration))) {
+		// Admitted only if it began before its run's deadline and within its own duration: else
+		// the run is cancelled as its deadline says, the push dropped (B66).
 		_, abortError := s.runs.Abort(ctx, push.Run, model.SummaryNoPush)
 		if abortError != nil && !errors.Is(abortError, model.ErrConflict) {
 			return nil, errors.Join(abortError, s.remote.Discard(ctx, push.Project, push.Run))
