@@ -128,7 +128,7 @@ func TestUserConfigurationPath(t *testing.T) {
 
 func TestLogLinesSplitsTheStreamIntoLines(t *testing.T) {
 	var emitted []string
-	lines := &logLines{emit: func(text string) { emitted = append(emitted, text) }}
+	lines := &logLines{emit: func(text string) error { emitted = append(emitted, text); return nil }}
 
 	for _, chunk := range []string{"first", " line\r\nsecond\n", "\nthird ", "without a break"} {
 		_, err := lines.Write([]byte(chunk))
@@ -142,7 +142,7 @@ func TestLogLinesSplitsTheStreamIntoLines(t *testing.T) {
 
 func TestLogLinesCutsAnOverlongLine(t *testing.T) {
 	var emitted []string
-	lines := &logLines{emit: func(text string) { emitted = append(emitted, text) }}
+	lines := &logLines{emit: func(text string) error { emitted = append(emitted, text); return nil }}
 
 	_, err := lines.Write([]byte(strings.Repeat("x", maximumLogLine+10) + "\n"))
 	require.NoError(t, err)
@@ -159,4 +159,15 @@ func TestHumanSummary(t *testing.T) {
 	}
 
 	require.Equal(t, "red  exit 2  run run-1  snapshot 123ms  run 1m1.23s  total 1m2s  timed out after 60 s", humanSummary(outcome))
+}
+
+func TestLogLinesCutsAtACharacterBoundary(t *testing.T) {
+	var emitted []string
+	lines := &logLines{emit: func(text string) error { emitted = append(emitted, text); return nil }}
+	line := strings.Repeat("x", maximumLogLine-1) + "ä" + "tail\n" // ä is two bytes and straddles the limit
+
+	_, err := lines.Write([]byte(line))
+	require.NoError(t, err)
+
+	require.Equal(t, []string{strings.Repeat("x", maximumLogLine-1), "ätail"}, emitted)
 }

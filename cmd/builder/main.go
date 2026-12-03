@@ -30,6 +30,14 @@ func run() int {
 	// goes on unless --cancel-on-interrupt.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// After the first interrupt the default handling returns: a second Ctrl-C ends the process
+	// at once, also during the cleanup of the first.
+	context.AfterFunc(ctx, stop)
+	// A closed pipe on standard output is a write error the CLI reports with exit 4 (B63),
+	// not a SIGPIPE that kills it with another code. Notify rather than Ignore: an ignored signal
+	// would stay ignored in the git processes the CLI starts.
+	brokenPipes := make(chan os.Signal, 1)
+	signal.Notify(brokenPipes, syscall.SIGPIPE)
 
 	application, err := newCLI()
 	if err != nil {
@@ -48,6 +56,10 @@ func newCLI() (*cli.CLI, error) {
 	if err != nil {
 		return nil, fmt.Errorf("home directory: %w", err)
 	}
+	pusher, err := push.New(&push.Options{})
+	if err != nil {
+		return nil, err
+	}
 	return cli.New(&cli.Options{
 		Version:          version,
 		Environment:      environment(),
@@ -62,7 +74,7 @@ func newCLI() (*cli.CLI, error) {
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		TakeSnapshot: snapshot.Take,
-		PushSnapshot: push.Push,
+		PushSnapshot: pusher.Push,
 		APICommands:  apiCommands,
 	})
 }

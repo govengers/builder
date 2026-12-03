@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/urfave/cli/v3"
 
@@ -29,7 +30,8 @@ type LogFollower interface {
 }
 
 // Options are the CLI's collaborators and the process it runs in. main fills them from the real
-// process; Environment is the process environment, read nowhere else (CFG-006).
+// process. Environment is the process environment the CLI's settings come from (CFG-006); the
+// git processes of the snapshot and the push inherit the process environment as git needs it.
 type Options struct {
 	Version          string
 	Environment      map[string]string
@@ -73,8 +75,23 @@ func New(options *Options) (*CLI, error) {
 }
 
 // Run runs the command line arguments (as os.Args, the program's name first) and answers the
-// exit code (B63). An interrupt arrives as the end of ctx.
+// exit code (B63). An interrupt arrives as the end of ctx. Output that could not be written (a
+// full disk, a closed pipe) makes the exit code 4, whatever the verdict: the caller did not get
+// what it asked for.
 func (c *CLI) Run(ctx context.Context, arguments []string) ExitCode {
+	stdout := &recordingWriter{writer: c.options.Stdout}
+	stderr := &recordingWriter{writer: c.options.Stderr}
+	current := &CLI{options: c.options}
+	current.options.Stdout, current.options.Stderr = stdout, stderr
+	code := current.run(ctx, arguments)
+	if failure := errors.Join(stdout.failed(), stderr.failed()); failure != nil {
+		_, _ = fmt.Fprintf(c.options.Stderr, "builder: write the output: %v\n", failure) // the last attempt to say why; it may fail too
+		return ExitFailure
+	}
+	return code
+}
+
+func (c *CLI) run(ctx context.Context, arguments []string) ExitCode {
 	root := c.command()
 	root.Writer, root.ErrWriter = c.options.Stdout, c.options.Stderr
 	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
@@ -87,6 +104,30 @@ func (c *CLI) Run(ctx context.Context, arguments []string) ExitCode {
 		c.reporterFor(root).failed(err)
 	}
 	return exitCodeOfError(err)
+}
+
+// recordingWriter remembers the first error of its writer, so a lost line of output is not
+// lost silently.
+type recordingWriter struct {
+	mutex   sync.Mutex
+	writer  io.Writer
+	failure error
+}
+
+func (r *recordingWriter) Write(data []byte) (int, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	written, err := r.writer.Write(data)
+	if err != nil && r.failure == nil {
+		r.failure = err
+	}
+	return written, err
+}
+
+func (r *recordingWriter) failed() error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.failure
 }
 
 // The flags every verb shares.
@@ -108,6 +149,9 @@ func (c *CLI) command() *cli.Command {
 			&cli.BoolFlag{Name: flagJSON, Usage: "write one JSON object per line instead of text"},
 		},
 		HideHelpCommand: true,
+		Action: func(context.Context, *cli.Command) error {
+			return errors.New("name a verb: run, log, runs, cancel, version or api (builder --help lists them)")
+		},
 		Commands: []*cli.Command{
 			c.runCommand(),
 			c.logCommand(),

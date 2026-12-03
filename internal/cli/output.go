@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -17,7 +18,7 @@ type reporter interface {
 	snapshotTaken(taken snapshot.Snapshot, duration time.Duration)
 	requested(requested RequestedRun)
 	pushed(requested RequestedRun, duration time.Duration)
-	// log is the writer the log of run goes to; closeLog flushes what it holds.
+	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
 	detached(runID string)
@@ -86,11 +87,11 @@ func (h *humanReporter) listed(run Run) {
 	if verdict == "" {
 		verdict = "-"
 	}
-	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-7s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write to standard output has nowhere to go
+	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-7s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
 func (h *humanReporter) version(version string) {
-	_, _ = fmt.Fprintf(h.stdout, "builder %s\n", version) // a failed write to standard output has nowhere to go
+	_, _ = fmt.Fprintf(h.stdout, "builder %s\n", version) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
 func (h *humanReporter) failed(err error) {
@@ -98,7 +99,7 @@ func (h *humanReporter) failed(err error) {
 }
 
 func (h *humanReporter) line(format string, arguments ...any) {
-	_, _ = fmt.Fprintf(h.stderr, format+"\n", arguments...) // a failed write to standard error has nowhere to go
+	_, _ = fmt.Fprintf(h.stderr, format+"\n", arguments...) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
 // humanSummary is the one line after a followed run: verdict, exit code, durations, summary.
@@ -177,7 +178,9 @@ func (j *jsonReporter) pushed(requested RequestedRun, duration time.Duration) {
 }
 
 func (j *jsonReporter) log(runID string) io.WriteCloser {
-	return &logLines{emit: func(text string) { j.emit(map[string]any{"event": "log", "run": runID, "text": text}) }}
+	return &logLines{emit: func(text string) error {
+		return j.encoder.Encode(map[string]any{"event": "log", "run": runID, "text": text})
+	}}
 }
 
 func (j *jsonReporter) ended(outcome runOutcome) {
@@ -214,7 +217,7 @@ func (j *jsonReporter) failed(err error) {
 }
 
 func (j *jsonReporter) emit(event any) {
-	_ = j.encoder.Encode(event) // a failed write to standard output has nowhere to go
+	_ = j.encoder.Encode(event) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
 func nullable(value string) any {
@@ -245,32 +248,52 @@ func durationsInMilliseconds(measured durations) map[string]any {
 const maximumLogLine = 64 << 10
 
 // logLines cuts a byte stream into lines, without their line break, and emits each; Close emits
-// a last line that has no line break.
+// a last line that has no line break. A line over maximumLogLine is cut at a character boundary
+// at most that long. The JSON encoder writes bytes that are not valid UTF-8 as U+FFFD.
 type logLines struct {
-	emit    func(text string)
+	emit    func(text string) error
 	pending []byte
 }
 
 func (l *logLines) Write(data []byte) (int, error) {
 	l.pending = append(l.pending, data...)
 	for {
-		end := bytes.IndexByte(l.pending, '\n')
-		if end < 0 && len(l.pending) < maximumLogLine {
+		end, next, complete := nextLine(l.pending)
+		if !complete {
 			return len(data), nil
 		}
-		next := end + 1
-		if end < 0 || end > maximumLogLine {
-			end, next = maximumLogLine, maximumLogLine
+		if err := l.emit(string(bytes.TrimSuffix(l.pending[:end], []byte("\r")))); err != nil {
+			return 0, err
 		}
-		l.emit(string(bytes.TrimSuffix(l.pending[:end], []byte("\r"))))
 		l.pending = l.pending[next:]
 	}
 }
 
-func (l *logLines) Close() error {
-	if len(l.pending) > 0 {
-		l.emit(string(l.pending))
-		l.pending = nil
+// nextLine answers where the first line of pending ends and where the next one starts, or false
+// while no line is complete.
+func nextLine(pending []byte) (end, next int, complete bool) {
+	lineBreak := bytes.IndexByte(pending, '\n')
+	if lineBreak >= 0 && lineBreak <= maximumLogLine {
+		return lineBreak, lineBreak + 1, true
 	}
-	return nil
+	if len(pending) <= maximumLogLine {
+		return 0, 0, false
+	}
+	cut := maximumLogLine
+	for back := 0; back < utf8.UTFMax && cut > 0 && !utf8.RuneStart(pending[cut]); back++ {
+		cut--
+	}
+	if !utf8.RuneStart(pending[cut]) {
+		cut = maximumLogLine // no character starts nearby: the bytes are not UTF-8 anyway
+	}
+	return cut, cut, true
+}
+
+func (l *logLines) Close() error {
+	if len(l.pending) == 0 {
+		return nil
+	}
+	err := l.emit(string(l.pending))
+	l.pending = nil
+	return err
 }

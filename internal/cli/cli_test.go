@@ -389,6 +389,50 @@ func TestAPIPassesItsArgumentsAndExitCodeThrough(t *testing.T) {
 	require.Empty(t, harness.stderr.String(), "the generated command reports for itself")
 }
 
+func TestRunLetsARequestAnswerThatAnInterruptCaughtInFlight(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.onRequest = func(ctx context.Context) {
+		harness.interrupt() // Ctrl-C while the request is on its way
+		require.NoError(t, ctx.Err(), "the request itself is not cut short")
+	}
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitCancelled, exit)
+	require.Equal(t, []string{runID}, harness.api.cancels, "the run that was answered is cancelled, not left waiting")
+}
+
+func TestNoVerbIsAUsageError(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("--json"))
+	events := decodeEvents(t, harness.stdout.String())
+	require.Len(t, events, 1)
+	require.Contains(t, events[0]["message"], "name a verb")
+}
+
+func TestOutputThatCannotBeWrittenEndsWithExitFour(t *testing.T) {
+	testCases := []struct {
+		name      string
+		arguments []string
+	}{
+		{name: "the log as text", arguments: []string{"run", "check"}},
+		{name: "JSON events", arguments: []string{"run", "check", "--json"}},
+		{name: "a list", arguments: []string{"runs"}},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newHarness(t)
+			harness.failStdout = true
+
+			exit := harness.run(testCase.arguments...)
+
+			require.Equal(t, cli.ExitFailure, exit, "a green run whose output was lost is not green for the caller")
+			require.Contains(t, harness.stderr.String(), "write the output: disk full")
+		})
+	}
+}
+
 func TestNewRefusesMissingCollaborators(t *testing.T) {
 	_, err := cli.New(&cli.Options{})
 	require.ErrorContains(t, err, "are required")
@@ -410,6 +454,7 @@ type harness struct {
 	pushedCommit   string
 	pushError      error
 	interruptPush  bool
+	failStdout     bool
 	interrupt      context.CancelFunc
 	connectionLock sync.Mutex
 }
@@ -468,6 +513,9 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 	h.t.Helper()
 	h.stdout, h.stderr = &bytes.Buffer{}, &bytes.Buffer{}
 	h.options.Stdout, h.options.Stderr = h.stdout, h.stderr
+	if h.failStdout {
+		h.options.Stdout = fullDisk{}
+	}
 	h.follower.reset()
 	application, err := cli.New(&h.options)
 	require.NoError(h.t, err)
@@ -479,6 +527,7 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 }
 
 type fakeAPI struct {
+	onRequest   func(ctx context.Context)
 	mutex       sync.Mutex
 	run         cli.Run
 	requests    []cli.RunRequest
@@ -487,7 +536,10 @@ type fakeAPI struct {
 	cancelError error
 }
 
-func (f *fakeAPI) RequestRun(_ context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
+func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
+	if f.onRequest != nil {
+		f.onRequest(ctx)
+	}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.requests = append(f.requests, request)
@@ -579,3 +631,7 @@ func commitInRepository(t *testing.T, directory string) string {
 	require.NoError(t, err)
 	return strings.TrimSpace(string(output))
 }
+
+type fullDisk struct{}
+
+func (fullDisk) Write([]byte) (int, error) { return 0, errors.New("disk full") }

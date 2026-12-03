@@ -33,6 +33,8 @@ func TestRunAgainstAServerThatSpeaksTheWireFormat(t *testing.T) {
 	writeFile(t, filepath.Join(repository, "uncommitted.txt"), "in the snapshot\n")
 	server := newWireServer(t)
 	var stdout, stderr bytes.Buffer
+	pusher, err := push.New(&push.Options{})
+	require.NoError(t, err)
 	application, err := cli.New(&cli.Options{
 		Version:          "test",
 		Environment:      map[string]string{"BUILDER_URL": server.server.URL, "BUILDER_API_KEY": "key", "BUILDER_PROJECT": "project"},
@@ -47,7 +49,7 @@ func TestRunAgainstAServerThatSpeaksTheWireFormat(t *testing.T) {
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		TakeSnapshot: snapshot.Take,
-		PushSnapshot: push.Push,
+		PushSnapshot: pusher.Push,
 	})
 	require.NoError(t, err)
 

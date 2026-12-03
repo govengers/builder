@@ -27,6 +27,9 @@ const (
 // context of its own because the verb's is usually the one that ended.
 const cleanupTimeout = 10 * time.Second
 
+// requestTimeout bounds the request of a run, which an interrupt does not cut short.
+const requestTimeout = 30 * time.Second
+
 // objectIDPattern is a full git object id, SHA-1 or SHA-256.
 var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
@@ -109,6 +112,9 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 		return r.submitRef(ctx)
 	}
 	taken, requested, err := r.snapshotWhileRequesting(ctx)
+	if err == nil {
+		err = ctx.Err() // an interrupt while the request was on its way
+	}
 	if err != nil {
 		return RequestedRun{}, r.abandon(ctx, requested, err)
 	}
@@ -131,7 +137,7 @@ func (r *runVerb) submitRef(ctx context.Context) (RequestedRun, error) {
 	if err != nil {
 		return RequestedRun{}, err
 	}
-	requested, err := r.api.RequestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Ref: commit})
+	requested, err := r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Ref: commit})
 	if err != nil {
 		return RequestedRun{}, fmt.Errorf("request a run of %s for %s: %w", r.recipe, short(commit), err)
 	}
@@ -143,7 +149,7 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	var (
 		taken     snapshot.Snapshot
 		requested RequestedRun
-		group     errgroup.Group // no shared cancel: a request that went out must answer, so its run can be cancelled
+		group     errgroup.Group // no shared cancel: a failed snapshot must not cut the request short
 	)
 	group.Go(recovering(func() error {
 		snapshotStarted := time.Now()
@@ -154,7 +160,7 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	}))
 	group.Go(recovering(func() error {
 		var err error
-		requested, err = r.api.RequestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe})
+		requested, err = r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe})
 		if err != nil {
 			return fmt.Errorf("request a run of %s: %w", r.recipe, err)
 		}
@@ -162,6 +168,15 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	}))
 	err := group.Wait()
 	return taken, requested, err
+}
+
+// requestRun asks for the run on a context an interrupt does not end: a request that went out
+// must answer, so the CLI knows the run and can cancel or report it, instead of leaving a run
+// nobody knows waiting for a push.
+func (r *runVerb) requestRun(ctx context.Context, request RunRequest) (RequestedRun, error) {
+	detached, stop := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
+	defer stop()
+	return r.api.RequestRun(detached, request)
 }
 
 // abandon cancels a requested run whose snapshot or push failed and answers the failure. An
