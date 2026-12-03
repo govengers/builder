@@ -332,13 +332,19 @@ func TestPushesAndRunsDuringACollectionLoseNothing(t *testing.T) {
 		}
 	})
 	<-first
-	for index := range 6 {
-		pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n"+string(rune('a'+index))+"\n")
+	var commit string
+	for range 12 {
+		_, commit = pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n")
 	}
 	stop()
 	collecting.Wait()
 	require.Nil(t, failure.Load(), "every collection succeeded")
 	require.Greater(t, collections.Load(), int64(1), "the pushes ran while git collected")
+	// The mechanism, deterministically: a push's objects arrive as a pack, never as loose objects,
+	// which a prune's removal of an empty objects/<xx> directory would make fail to land.
+	loose := filepath.Join(application.Execution.Remote.Path(projectID), "objects", commit[:2], commit[2:])
+	require.NoFileExists(t, loose, "receive-pack keeps every push as a pack")
+	require.True(t, objectExists(t, application, projectID, commit))
 }
 
 func TestOneCollectionOfARepositoryRunsAtATimeAcrossProcesses(t *testing.T) {

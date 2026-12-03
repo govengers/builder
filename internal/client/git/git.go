@@ -170,6 +170,12 @@ func (r *Repositories) receiveConfiguration() []string {
 		"receive.advertisePushOptions=false",
 		// gc --auto would run inside the push and delay its answer.
 		"receive.autogc=false",
+		// Every push is kept as a pack, never unpacked into loose objects: a collection's prune
+		// removes an empty objects/<xx> directory, and a push whose quarantined loose objects
+		// move into that directory at that moment fails ("unable to migrate objects to permanent
+		// storage"). objects/pack is never removed, so a push and a collection run side by side
+		// (B75).
+		"receive.unpackLimit=1",
 	}
 }
 
