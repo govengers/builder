@@ -139,7 +139,7 @@ func (l *Leader) WhileLeading(ctx context.Context, work func(ctx context.Context
 		stop()
 		switch {
 		case ctx.Err() != nil:
-			return nil
+			return nil //nolint:nilerr // ctx ended: the server stops, whatever work answered
 		case !paused:
 			return err // work ended on its own
 		}

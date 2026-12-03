@@ -197,7 +197,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 	}
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
-	termination, err := s.sandbox(ctx, run, workspace, log)
+	termination, err := s.sandbox(ctx, server, run, workspace, log)
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
@@ -241,7 +241,7 @@ func (s *ExecutionService) removeSandbox(server context.Context, run uuid.UUID) 
 
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
 // and runs the sandbox. A sandbox an earlier server left for the run is removed first.
-func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
+func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
 	// A server that stopped during an earlier attempt may have left a partial checkout.
 	if err := removeTree(workspace); err != nil {
 		return model.Termination{}, err
@@ -263,7 +263,8 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		return model.Termination{}, err
 	}
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
-	if err := s.start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+	// A cancel of the run does not stop the write (B62 decides between them); the server's stop does.
+	if err := s.start(wideevent.NewContext(server, wideevent.FromContext(ctx)), run.ID, sandbox.ImageDigest); err != nil {
 		if errors.Is(err, model.ErrConflict) {
 			return model.Termination{Kind: model.TerminationCancelled}, nil
 		}

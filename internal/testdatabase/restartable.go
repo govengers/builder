@@ -76,7 +76,8 @@ func binaries(directory string) string {
 // freePort is a TCP port of the loopback interface nobody listens on now.
 func freePort(t *testing.T) uint32 {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var configuration net.ListenConfig
+	listener, err := configuration.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := listener.Addr().(*net.TCPAddr).Port
 	require.NoError(t, listener.Close())

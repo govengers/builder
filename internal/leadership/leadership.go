@@ -317,22 +317,25 @@ func (l *Leader) watch(ctx context.Context) string {
 	l.mutex.Unlock()
 	watching, stop := context.WithCancel(ctx)
 	defer stop()
-	ended := make(chan error, 1)
-	go func() { ended <- recovering(func() error { return session.wait(watching) }) }()
+	ended := make(chan waited, 1)
+	go func() { ended <- waited{err: recovering(func() error { return session.wait(watching) })} }()
 	select {
-	case err := <-ended:
-		l.recordLoss(causeLockSession, err)
+	case result := <-ended:
+		l.recordLoss(causeLockSession, result.err)
 		return causeLockSession
 	case <-l.lost:
 		stop()
-		<-ended
+		<-ended // the wait ends with its cancel
 		l.recordLoss(causeStatement, nil)
 		return causeStatement
 	case <-ctx.Done():
-		<-ended
+		<-ended // the wait ends with the server
 		return ""
 	}
 }
+
+// waited is how the lock session's wait ended.
+type waited struct{ err error }
 
 func (l *Leader) recordLoss(cause string, err error) {
 	we := wideevent.Begin(l.options.Emitter, "leadership.lost")

@@ -51,7 +51,7 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 		return nil, err
 	}
 	created.health = probes
-	standby := http.Handler(standbyHandler(probes))
+	standby := standbyHandler(probes)
 	created.handler.Store(&standby)
 	created.api = newServer(values.listenAddress, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		(*created.handler.Load()).ServeHTTP(writer, request)
@@ -64,13 +64,13 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 }
 
 // check is a readiness check of the application, which fails while the server is a standby.
-func (f *front) check(of func(running *application) health.Check) health.Check {
+func (f *front) check(checkOf func(running *application) health.Check) health.Check {
 	return func(ctx context.Context) error {
 		running := f.current.Load()
 		if running == nil {
 			return errStandby
 		}
-		return of(running)(ctx)
+		return checkOf(running)(ctx)
 	}
 }
 
@@ -142,7 +142,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 // stopped is nil when err came from the server's stop, else err.
 func stopped(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
-		return nil
+		return nil //nolint:nilerr // the server stops: not a failure of its start
 	}
 	return err
 }

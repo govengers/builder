@@ -502,24 +502,7 @@ func (d *Dispatcher) resume(ctx context.Context) error {
 	d.mutex.Lock()
 	d.paused = false
 	d.mutex.Unlock()
-	executing := d.executions.Executing()
-	running, err := d.runs.InStates(ctx, model.RunStateRunning)
-	if err == nil {
-		running = slices.DeleteFunc(running, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
-		failures := d.reconcileRunning(ctx, running)
-		var queued, waiting []model.Run
-		if queued, err = d.runs.InStates(ctx, model.RunStateQueued); err == nil {
-			failures = append(failures, d.reconcileQueued(ctx, slices.DeleteFunc(queued, func(run model.Run) bool { return slices.Contains(executing, run.ID) }))...)
-			if waiting, err = d.runs.InStates(ctx, model.RunStateWaiting); err == nil {
-				failures = append(failures, d.reconcileWaiting(ctx, waiting)...)
-			}
-		}
-		we.Int("reconcile.executing", len(executing)).Int("reconcile.running_finished", len(running))
-		if failed := errors.Join(failures...); failed != nil {
-			we.Err("reconcile.error", failed).Bool("degraded", true)
-		}
-	}
-	if err != nil {
+	if err := d.reconcileAfterPause(ctx); err != nil {
 		d.Pause()
 		we.Failure(err)
 		return err
@@ -527,6 +510,37 @@ func (d *Dispatcher) resume(ctx context.Context) error {
 	d.scheduler.Pause(false)
 	d.onResync()
 	we.Success()
+	return nil
+}
+
+// reconcileAfterPause is reconcile without the sandboxes' removal and without the runs this
+// server executes: they ran on through the pause.
+func (d *Dispatcher) reconcileAfterPause(ctx context.Context) error {
+	we := wideevent.FromContext(ctx)
+	executing := d.executions.Executing()
+	elsewhere := func(runs []model.Run) []model.Run {
+		return slices.DeleteFunc(runs, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
+	}
+	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	if err != nil {
+		return err
+	}
+	running = elsewhere(running)
+	failures := d.reconcileRunning(ctx, running)
+	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
+	if err != nil {
+		return err
+	}
+	failures = append(failures, d.reconcileQueued(ctx, elsewhere(queued))...)
+	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
+	if err != nil {
+		return err
+	}
+	failures = append(failures, d.reconcileWaiting(ctx, waiting)...)
+	we.Int("reconcile.executing", len(executing)).Int("reconcile.running_finished", len(running))
+	if failed := errors.Join(failures...); failed != nil {
+		we.Err("reconcile.error", failed).Bool("degraded", true)
+	}
 	return nil
 }
 

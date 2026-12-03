@@ -160,7 +160,7 @@ func startWith(t *testing.T, options launch) *builder {
 	exited := make(chan struct{})
 	reached := make(chan string, 1)
 	started := &builder{events: &serverEvents{}, data: options.data, exited: exited, exit: new(error), process: command}
-	go readEvents(events, options.until, reached, command, started, exited)
+	go started.readEvents(events, options.until, reached, exited)
 	t.Cleanup(func() { started.stop(t) })
 	select {
 	case api := <-reached:
@@ -188,12 +188,12 @@ func (b *builder) stop(t *testing.T) {
 
 // readEvents reads the server's wide events, keeps them, sends the API's address once the server
 // wrote the event until names (and its listeners were bound), and records the server's end.
-func readEvents(events io.Reader, until string, reached chan<- string, command *exec.Cmd, server *builder, exited chan<- struct{}) {
+func (b *builder) readEvents(events io.Reader, until string, reached chan<- string, exited chan<- struct{}) {
 	lines := bufio.NewScanner(events)
 	lines.Buffer(make([]byte, 0, 1<<16), 1<<20)
 	address := ""
 	for lines.Scan() {
-		server.events.add(lines.Bytes())
+		b.events.add(lines.Bytes())
 		var event startupEvent
 		if json.Unmarshal(lines.Bytes(), &event) != nil {
 			continue
@@ -206,7 +206,7 @@ func readEvents(events io.Reader, until string, reached chan<- string, command *
 			until = "" // once
 		}
 	}
-	*server.exit = command.Wait()
+	*b.exit = b.process.Wait()
 	close(exited)
 }
 

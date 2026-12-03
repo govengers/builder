@@ -159,7 +159,7 @@ func waitForLock(ctx context.Context, file *os.File, emitter wideevent.Emitter) 
 	we.String("data_lock.file", file.Name()).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
 	we.Emit()
 	locked := make(chan error, 1)
-	descriptor := int(file.Fd()) //nolint:gosec // G115: a file descriptor fits an int
+	descriptor := int(file.Fd())
 	go func() {
 		locked <- recovering(func() error { return syscall.Flock(descriptor, syscall.LOCK_EX) })()
 	}()

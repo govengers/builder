@@ -98,14 +98,23 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 // NewWithExecution is New with the execution configured.
 func NewWithExecution(t *testing.T, database *postgrestest.Server, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
-	return build(t, testdatabase.Pool(t, database), nil, &Events{}, options, changes...)
+	return build(t, foundation{pool: testdatabase.Pool(t, database), events: &Events{}}, options, changes...)
 }
 
-// build wires and serves builder on pool; a leader, when not nil, leads it as the server's does.
-func build(t *testing.T, pool *pgxpool.Pool, leader *leadership.Leader, events *Events, options ExecutionOptions, changes ...Option) *Application {
+// foundation is what an application is built on: its pool, the leader that leads its database (nil
+// for none) and the events it records.
+type foundation struct {
+	pool   *pgxpool.Pool
+	leader *leadership.Leader
+	events *Events
+}
+
+// build wires and serves builder on the foundation; a leader leads it as the server's does.
+func build(t *testing.T, base foundation, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
+	pool, leader := base.pool, base.leader
 	repositories := newRepositories(t, pool)
-	application := &Application{Pool: pool, Events: events, Audit: repositories.Audit, Leader: leader}
+	application := &Application{Pool: pool, Events: base.events, Audit: repositories.Audit, Leader: leader}
 	var err error
 	application.Keys, err = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -247,7 +256,7 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	pool, err := database.Open(t.Context(), configuration)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return build(t, pool, leader, options.Events, options.Execution)
+	return build(t, foundation{pool: pool, leader: leader, events: options.Events}, options.Execution)
 }
 
 // observingTracer tells a test of every statement before it is sent.

@@ -87,12 +87,7 @@ func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) erro
 	go func() { started.ended <- leader.Run(ctx, hooks) }()
 	t.Cleanup(func() {
 		stop()
-		select {
-		case err := <-started.ended:
-			require.NoError(t, err)
-		default:
-			<-started.ended
-		}
+		require.NoError(t, <-started.ended)
 	})
 	return started
 }
