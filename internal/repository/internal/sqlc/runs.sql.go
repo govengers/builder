@@ -17,7 +17,7 @@ UPDATE runs SET
     state = 'finished', verdict = 'green', exit_code = 0, summary = $1,
     tree_hash = $2, image_digest = $3, workspace_commit = $4,
     execution_policy = $5, answered_from = $6, saved_seconds = $7,
-    finished_at = now()
+    finished_at = clock_timestamp()
 WHERE runs.id = $8 AND runs.state = 'queued'
   AND $6::uuid = (
     SELECT judged.id FROM runs AS judged
@@ -25,7 +25,7 @@ WHERE runs.id = $8 AND runs.state = 'queued'
       AND judged.workspace_commit = $4 AND judged.execution_policy = $5
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
       AND judged.command = $10::text[] AND judged.kind = $11 AND judged.timeout_seconds = $12
-      AND judged.finished_at >= now() - make_interval(secs => $13::double precision)
+      AND judged.finished_at >= clock_timestamp() - make_interval(secs => $13::double precision)
     ORDER BY judged.finished_at DESC
     LIMIT 1)
   AND EXISTS (SELECT 1 FROM runs AS green WHERE green.id = $6 AND green.verdict = 'green')
@@ -47,9 +47,10 @@ type AnswerRunParams struct {
 	MaximumAgeSeconds float64
 }
 
-// The answer from the record (design B74), one guarded statement (B62): the run is still queued,
-// and its source is still, by the database's clock and in this statement, the newest judged run
-// of the key, green, within the age. A red that finished since, or a source grown too old, writes
+// The answer from the record (design B74), one guarded statement (B62) after LockAnswerKey: the
+// run is still queued, and its source is still, by the database's clock now (clock_timestamp(),
+// not the transaction's start: the lock may have been waited for), the newest judged run of the
+// key, green, within the age. A red that finished since, or a source grown too old, writes
 // nothing, and the run executes.
 func (q *Queries) AnswerRun(ctx context.Context, arg AnswerRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, answerRun,
@@ -305,6 +306,17 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockAnswerKey = `-- name: LockAnswerKey :exec
+SELECT pg_advisory_xact_lock($1::bigint)
+`
+
+// Orders, within one transaction, an answer from the record and the finish of an executed run of
+// the same key (design B74): the answer's re-check then sees a red that finished before it.
+func (q *Queries) LockAnswerKey(ctx context.Context, key int64) error {
+	_, err := q.db.Exec(ctx, lockAnswerKey, key)
+	return err
 }
 
 const moveRun = `-- name: MoveRun :execrows

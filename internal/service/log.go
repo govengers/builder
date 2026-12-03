@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/google/uuid"
@@ -54,11 +55,14 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 	return service, nil
 }
 
-// LogReader follows one run's log; Close it when done.
+// LogReader follows one run's log; Close it when done. The log of a run answered from the record
+// is no file: it is its one line, made from the record (model.Run.AnswerLine, B74), the same
+// bytes every time, so offsets hold as in any log (B72).
 type LogReader struct {
 	*runlog.Follower
 	run     uuid.UUID
 	service *LogService
+	answer  []byte // the answered run's log, once the reader knows the run was answered
 	closing sync.Once
 }
 
@@ -74,19 +78,48 @@ func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, err
 	if err != nil {
 		return nil, errors.Join(err, follower.Close())
 	}
-	if current.AnsweredFrom != nil {
-		// A server that stopped between the answer and its line left the log empty (B74).
-		restored, err := s.logs.Restore(run, []byte(current.AnswerLine()))
-		if err != nil {
-			return nil, errors.Join(err, follower.Close())
-		}
-		wideevent.FromContext(ctx).Bool("log.restored", restored)
-	}
 	if current.State == model.RunStateFinished || current.State == model.RunStateCancelled {
 		s.logs.End(run)
 	}
 	s.readers.Inc()
-	return &LogReader{Follower: follower, run: run, service: s}, nil
+	reader := &LogReader{Follower: follower, run: run, service: s}
+	if current.AnsweredFrom != nil {
+		reader.answer = []byte(current.AnswerLine())
+	}
+	return reader, nil
+}
+
+// Wait blocks until the log holds more than offset bytes, or is complete, and answers its size
+// (runlog.Follower.Wait). A run that ends without a log of its own is read once more: answered
+// from the record, its log is the answer's line.
+func (r *LogReader) Wait(ctx context.Context, offset int64) (int64, bool, error) {
+	if r.answer != nil {
+		return int64(len(r.answer)), true, nil
+	}
+	size, complete, err := r.Follower.Wait(ctx, offset)
+	if err != nil || !complete || size > 0 {
+		return size, complete, err
+	}
+	current, err := r.service.runs.ByID(ctx, r.run)
+	if err != nil {
+		return 0, false, err
+	}
+	if current.AnsweredFrom != nil {
+		r.answer = []byte(current.AnswerLine())
+		return int64(len(r.answer)), true, nil
+	}
+	return size, complete, nil
+}
+
+// ReadAt reads the log's bytes at offset (io.ReaderAt).
+func (r *LogReader) ReadAt(data []byte, offset int64) (int, error) {
+	if r.answer == nil {
+		return r.Follower.ReadAt(data, offset)
+	}
+	if offset >= int64(len(r.answer)) {
+		return 0, io.EOF
+	}
+	return copy(data, r.answer[offset:]), nil
 }
 
 // Ended answers the run of a complete log, for its end frame.

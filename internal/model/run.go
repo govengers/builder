@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
@@ -341,6 +342,23 @@ type AnswerKey struct {
 	Command         []string
 	Kind            RecipeKind
 	Timeout         time.Duration
+}
+
+// LockID is the key's number for the database's advisory lock that orders an answer and the
+// finish of an executed run of the same key (B74): equal keys, equal numbers.
+func (k AnswerKey) LockID() int64 {
+	hash := fnv.New64a()
+	_, _ = fmt.Fprintf(hash, "%s\x00%s\x00%s\x00%s\x00%s\x00%q\x00%s\x00%d", k.Project, k.Tree, k.WorkspaceCommit, k.ImageDigest,
+		k.ExecutionPolicy, k.Command, k.Kind, k.Timeout) // a hash.Hash never fails to write
+	return int64(hash.Sum64()) //nolint:gosec // G115: the lock's number is the hash's bits
+}
+
+// AnswerKey is the key the run was executed under (B74), from what it recorded when it started.
+func (r Run) AnswerKey() AnswerKey {
+	return AnswerKey{
+		Project: r.ProjectID, Tree: r.Tree, WorkspaceCommit: r.WorkspaceCommit, ImageDigest: r.ImageDigest, ExecutionPolicy: r.ExecutionPolicy,
+		Command: r.Recipe.Command, Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout,
+	}
 }
 
 // Answered answers the queued run with the verdict of source, an executed green run of its key

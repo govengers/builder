@@ -125,9 +125,9 @@ func TestTheSameTreeTwiceIsAnsweredFromTheRecord(t *testing.T) {
 	require.Nil(t, answered.StartedAt, "never ran")
 	require.True(t, strings.HasPrefix(answered.Summary, "answered from run "+source.ID.String()+", green "), answered.Summary)
 	require.Equal(t, 0, jobsOf(application, answered.ID), "no sandbox for an answered run")
-	log, err := os.ReadFile(application.Execution.Logs.Path(answered.ID))
-	require.NoError(t, err)
-	require.Equal(t, "[builder] "+answered.Summary+": the same tree, recipe and image were green there (design B74); its log: builder log --source "+answered.ID.String()+"\n", string(log))
+	require.Equal(t, "[builder] "+answered.Summary+": the same tree, recipe and image were green there (design B74); its log: builder log --source "+answered.ID.String()+"\n",
+		readLog(t, application, answered.ID))
+	require.NoFileExists(t, application.Execution.Logs.Path(answered.ID), "its log is made from the record")
 
 	item, err := application.Client(t, testapplication.AdminKey).GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: answered.ID})
 	require.NoError(t, err)
@@ -314,19 +314,18 @@ func TestAnAnswerAndACancelRaceCleanly(t *testing.T) {
 	_, err = application.Runs.Cancel(admin, queued.ID)
 	require.NoError(t, err)
 
-	require.False(t, application.Execution.Answers.Answer(admin, *queued), "the cancel won")
+	require.False(t, application.Execution.Answers.Answer(admin, *queued, claimed), "the cancel won")
 	cancelled, err := application.Runs.ByID(t.Context(), queued.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State)
 	require.Nil(t, cancelled.AnsweredFrom)
-	lost, err := os.ReadFile(application.Execution.Logs.Path(queued.ID))
-	require.NoError(t, err)
-	require.Empty(t, lost, "an answer that lost its move writes no line")
+	require.NoFileExists(t, application.Execution.Logs.Path(queued.ID), "an answer never opens a log")
+	require.InDelta(t, 0, counterValue(t, application, "builder_runs_answered_total"), 0, "an answer that changed nothing counts nowhere")
 
 	again, err := application.Runs.ByID(t.Context(), project.request("check", commit, false))
 	require.NoError(t, err)
-	require.True(t, application.Execution.Answers.Answer(admin, *again))
-	require.False(t, application.Execution.Answers.Answer(admin, *again), "answered once")
+	require.True(t, application.Execution.Answers.Answer(admin, *again, claimed))
+	require.False(t, application.Execution.Answers.Answer(admin, *again, claimed), "answered once")
 	answered, err := application.Runs.ByID(t.Context(), again.ID)
 	require.NoError(t, err)
 	require.Equal(t, &source, answered.AnsweredFrom)
@@ -397,23 +396,47 @@ func TestRunsAreOfferedInTheOrderTheyWereQueued(t *testing.T) {
 	require.Equal(t, first, jobs[0].Run, "the older run took the one slot first, though its lookup ended last")
 }
 
-func TestTheLogOfAnAnswerIsWrittenFromTheRecordWhenAServerStoppedBeforeIt(t *testing.T) {
+func TestAClaimTakenElsewhereLeavesTheRunAsItIs(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	project := newAnswerProject(t, application)
 	commit := project.commit("package main\n")
-	project.executed("check", commit)
-	answered := awaitAnswer(t, application, project.request("check", commit, false))
-	path := application.Execution.Logs.Path(answered.ID)
-	require.NoError(t, os.Truncate(path, 0), "the server stopped between the answer and its line")
-
-	reader, err := application.Execution.LogService.Follow(t.Context(), answered.ID)
+	source := project.request("check", commit, false)
+	application.Execution.Executions.Execute(t.Context(), source)
+	run, err := application.Runs.ByID(t.Context(), project.request("check", commit, false))
 	require.NoError(t, err)
-	require.NoError(t, reader.Close())
 
-	log, err := os.ReadFile(path) //nolint:gosec // G304: the test's own data directory
+	require.False(t, application.Execution.Answers.Answer(asAdmin(t, application), *run, func() bool { return false }),
+		"the deadline gave the run to the executor first")
+
+	unchanged, err := application.Runs.ByID(t.Context(), run.ID)
 	require.NoError(t, err)
-	require.Equal(t, answered.AnswerLine(), string(log))
+	require.Equal(t, model.RunStateQueued, unchanged.State)
+	require.InDelta(t, 0, counterValue(t, application, "builder_runs_answered_total"), 0)
+}
+
+// claimed is a lookup's decision that the answer may move the run.
+func claimed() bool { return true }
+
+// readLog reads a run's whole log as the log stream serves it (B72).
+func readLog(t *testing.T, application *testapplication.Application, run uuid.UUID) string {
+	t.Helper()
+	reader, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close()) }()
+	var read bytes.Buffer
+	for offset := int64(0); ; {
+		size, complete, err := reader.Wait(t.Context(), offset)
+		require.NoError(t, err)
+		chunk := make([]byte, size-offset)
+		count, err := reader.ReadAt(chunk, offset)
+		require.NoError(t, err)
+		read.Write(chunk[:count])
+		offset += int64(count)
+		if complete && offset == size {
+			return read.String()
+		}
+	}
 }
 
 func TestACommitTheRecordCannotCheckOutIsNeverAnswered(t *testing.T) {
@@ -513,7 +536,7 @@ func TestARunAnEarlierAttemptDecidedIsNotLookedUp(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), kept, 0o600))
 
-	require.False(t, application.Execution.Answers.Answer(admin, *run), "the earlier attempt's verdict stands (B66)")
+	require.False(t, application.Execution.Answers.Answer(admin, *run, claimed), "the earlier attempt's verdict stands (B66)")
 	application.Execution.Executions.Execute(t.Context(), run.ID)
 	finished, err := application.Runs.ByID(t.Context(), run.ID)
 	require.NoError(t, err)
@@ -546,6 +569,9 @@ func TestTheAnswersAreCounted(t *testing.T) {
 	}
 	require.Nil(t, awaitAnswer(t, application, project.request("check", commit, true)).AnsweredFrom, "a miss")
 
+	problems, err := testutil.GatherAndLint(application.Execution.Metrics, "builder_runs_answered_total", "builder_runs_saved_seconds_total")
+	require.NoError(t, err)
+	require.Empty(t, problems)
 	series, err := testutil.GatherAndCount(application.Execution.Metrics, "builder_runs_answered_total", "builder_runs_saved_seconds_total")
 	require.NoError(t, err)
 	require.Equal(t, 2, series, "one series each, no labels")
@@ -565,28 +591,4 @@ func counterValue(t *testing.T, application *testapplication.Application, name s
 	}
 	t.Fatalf("no metric %s", name)
 	return 0
-}
-
-// The crash points of an answer (B74): the log is opened, the run moved, the line written. A
-// server that stops after the log opened leaves a queued run with an empty log, which executes
-// later with its own output alone; one that stops after the move leaves an empty log, which the
-// line is written into when it is followed (TestTheLogOfAnAnswerIsWrittenFromTheRecord...).
-func TestARunWhoseAnswerStoppedBeforeTheMoveExecutesWithItsOwnLogAlone(t *testing.T) {
-	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
-	project := newAnswerProject(t, application)
-	commit := project.commit("package main\n")
-	run := project.request("check", commit, false)
-	opened, err := application.Execution.Logs.Create(run) // the answer opened the log, then the server stopped
-	require.NoError(t, err)
-	require.NoError(t, opened.Close())
-
-	application.Execution.Executions.Execute(t.Context(), run)
-
-	executed, err := application.Runs.ByID(t.Context(), run)
-	require.NoError(t, err)
-	require.Nil(t, executed.AnsweredFrom)
-	log, err := os.ReadFile(application.Execution.Logs.Path(run))
-	require.NoError(t, err)
-	require.Equal(t, "ok\n", string(log), "an executed run's log holds no answer line")
 }

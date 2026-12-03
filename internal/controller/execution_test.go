@@ -384,3 +384,44 @@ func TestAShutdownClosesTheLogStreamsWithGoingAway(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode, "a closing server takes no new stream")
 	require.NoError(t, response.Body.Close())
 }
+
+// The log of a run answered from the record is its one line, made from the record: no file, the
+// same bytes for every reader, offsets as in any log (B72, B74).
+func TestTheLogOfAnAnsweredRunIsServedFromTheRecord(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	commit := caller.Snapshot()
+	push := func(requested *api.RequestedRunItem) {
+		output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+		require.NoError(t, err, output)
+	}
+	source := requestRun(t, application, "builder")
+	push(source)
+	awaitVerdict(t, application, source.ID, "green")
+
+	answered := requestRun(t, application, "builder")
+	before := dialLog(t, application, answered.ID, 0) // a follower that waits for the answer
+	push(answered)
+	log, frame := before.readToEnd(t)
+	run, err := application.Runs.ByID(t.Context(), answered.ID)
+	require.NoError(t, err)
+	require.Equal(t, &source.ID, run.AnsweredFrom)
+	line := run.AnswerLine()
+	require.Equal(t, line, log)
+	require.Equal(t, end{Type: "end", State: "finished", Verdict: new("green"), ExitCode: new(0), Offset: int64(len(line))}, frame)
+	require.NoFileExists(t, application.Execution.Logs.Path(answered.ID), "an answered run has no log file: nothing to repair after a crash")
+
+	after, frame := dialLog(t, application, answered.ID, 0).readToEnd(t)
+	require.Equal(t, line, after, "the same bytes after the answer")
+	require.Equal(t, int64(len(line)), frame.Offset)
+	inside, _ := dialLog(t, application, answered.ID, 10).readToEnd(t)
+	require.Equal(t, line[10:], inside)
+	beyond := dialLog(t, application, answered.ID, int64(len(line))+1)
+	_, _, err = beyond.connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.ClosePolicyViolation, closed.Code, "an offset beyond the line, as beyond any log")
+}

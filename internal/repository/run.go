@@ -144,6 +144,12 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		if err != nil {
 			return err
 		}
+		if judgesItsKey(*current, next) {
+			// Ordered against an answer of the same key (B74): one lock call on the finish.
+			if err := queries.LockAnswerKey(ctx, next.AnswerKey().LockID()); err != nil {
+				return err
+			}
+		}
 		if next.State == current.State {
 			moved = current // a repeated move, idempotent where the model allows it (B66)
 			return errNoChange
@@ -166,6 +172,13 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// judgesItsKey says whether the move finishes an executed run with a verdict of the recipe, the
+// verdict an answer from the record of its key reads (B74).
+func judgesItsKey(current, next model.Run) bool {
+	return current.State == model.RunStateRunning && next.State == model.RunStateFinished &&
+		(next.Verdict == model.VerdictGreen || next.Verdict == model.VerdictRed)
 }
 
 // decideMove reads the run and asks move for its next state.
@@ -255,13 +268,18 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 // AnswerRun: next is the answered run (model.Run.Answered), and the statement writes it only while
 // the run is queued and its source still is the newest judged run of key, green, within
 // maximumAge by the database's clock. Otherwise nothing is written and the answer is
-// model.ErrConflict.
+// model.ErrConflict. It takes the key's lock first, which the finish of an executed run of the
+// key takes too (Move): an answer and a red of the same key are ordered.
 func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.AnswerKey, maximumAge time.Duration, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var answered *model.Run
 	change := Change{Operation: "answerRun", Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		_, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
+			return err
+		}
+		// After the lock, a red of the key that finished before is committed and seen.
+		if err := queries.LockAnswerKey(ctx, key.LockID()); err != nil {
 			return err
 		}
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{

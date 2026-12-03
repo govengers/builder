@@ -56,15 +56,16 @@ ORDER BY runs.finished_at DESC
 LIMIT 1;
 
 -- name: AnswerRun :execrows
--- The answer from the record (design B74), one guarded statement (B62): the run is still queued,
--- and its source is still, by the database's clock and in this statement, the newest judged run
--- of the key, green, within the age. A red that finished since, or a source grown too old, writes
+-- The answer from the record (design B74), one guarded statement (B62) after LockAnswerKey: the
+-- run is still queued, and its source is still, by the database's clock now (clock_timestamp(),
+-- not the transaction's start: the lock may have been waited for), the newest judged run of the
+-- key, green, within the age. A red that finished since, or a source grown too old, writes
 -- nothing, and the run executes.
 UPDATE runs SET
     state = 'finished', verdict = 'green', exit_code = 0, summary = @summary,
     tree_hash = @tree_hash, image_digest = @image_digest, workspace_commit = @workspace_commit,
     execution_policy = @execution_policy, answered_from = @answered_from, saved_seconds = @saved_seconds,
-    finished_at = now()
+    finished_at = clock_timestamp()
 WHERE runs.id = @id AND runs.state = 'queued'
   AND @answered_from::uuid = (
     SELECT judged.id FROM runs AS judged
@@ -72,7 +73,13 @@ WHERE runs.id = @id AND runs.state = 'queued'
       AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
       AND judged.command = @command::text[] AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
-      AND judged.finished_at >= now() - make_interval(secs => @maximum_age_seconds::double precision)
+      AND judged.finished_at >= clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision)
     ORDER BY judged.finished_at DESC
     LIMIT 1)
   AND EXISTS (SELECT 1 FROM runs AS green WHERE green.id = @answered_from AND green.verdict = 'green');
+
+
+-- name: LockAnswerKey :exec
+-- Orders, within one transaction, an answer from the record and the finish of an executed run of
+-- the same key (design B74): the answer's re-check then sees a red that finished before it.
+SELECT pg_advisory_xact_lock(@key::bigint);

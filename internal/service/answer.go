@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"time"
@@ -92,13 +91,15 @@ func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
 var errNoAnswer = errors.New("no answer from the record")
 
 // Answer answers the queued run from the record if it can and says whether it did: a unit of work
-// with its own wide event. A failure of the lookup is no answer, never an error of the run.
-func (s *AnswerService) Answer(ctx context.Context, run model.Run) bool {
+// with its own wide event. A failure of the lookup is no answer, never an error of the run. claim
+// is asked once, before the move: false (the run was given to the executor meanwhile) leaves the
+// run as it is.
+func (s *AnswerService) Answer(ctx context.Context, run model.Run, claim func() bool) bool {
 	we := wideevent.Begin(s.emitter, "run.answer")
 	defer we.Emit()
 	we.UUID("run.id", run.ID).String("project.name", run.Project)
 	ctx = wideevent.NewContext(ctx, we)
-	answered, err := s.answer(ctx, run)
+	answered, err := s.answer(ctx, run, claim)
 	switch {
 	case answered != nil:
 		we.Bool("answer.found", true).UUID("answer.source", *answered.AnsweredFrom).Int("answer.saved_seconds", *answered.SavedSeconds).Success()
@@ -114,7 +115,7 @@ func (s *AnswerService) Answer(ctx context.Context, run model.Run) bool {
 	return false
 }
 
-func (s *AnswerService) answer(ctx context.Context, run model.Run) (*model.Run, error) {
+func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() bool) (*model.Run, error) {
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
@@ -143,6 +144,9 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run) (*model.Run, 
 		return nil, fmt.Errorf("%w: the log of run %s is gone", errNoAnswer, source.ID)
 	} else if err != nil {
 		return nil, err
+	}
+	if !claim() {
+		return nil, fmt.Errorf("%w: the lookup's deadline gave the run to the executor", errNoAnswer)
 	}
 	return s.finish(ctx, run, *source, key, now)
 }
@@ -179,24 +183,13 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 	}, nil
 }
 
-// finish records the answer: the log is opened first, so its followers wait for its line, then
-// the guarded move, then the line that says where the verdict comes from, and the end. The line
-// follows the move, so a run that loses the race never shows it; a server that stops between the
-// move and the line leaves the log empty, and LogService writes the line from the record when
-// the log is followed (runlog.Logs.Restore).
+// finish records the answer in one guarded move and ends the run's log followers. The answered
+// run has no log file: its log is its one line, served from the record (LogReader, B74), so no
+// crash leaves a log to repair and no execution ever shares a log with an answer.
 func (s *AnswerService) finish(ctx context.Context, run, source model.Run, key model.AnswerKey, now time.Time) (*model.Run, error) {
-	log, err := s.logs.Create(run.ID)
-	if err != nil {
-		return nil, err
-	}
 	answered, err := s.runs.Answer(ctx, run.ID, Answer{Key: key, Source: source, MaximumAge: s.maximumAge, Now: now})
 	if err != nil {
-		// The run moved on (cancelled, or another path executes it): its log stays as it was.
-		return nil, errors.Join(err, log.Close())
-	}
-	_, writeError := io.WriteString(log, answered.AnswerLine())
-	if err := errors.Join(writeError, log.Close()); err != nil {
-		wideevent.FromContext(ctx).Err("log.error", err).Bool("degraded", true)
+		return nil, err
 	}
 	s.logs.End(run.ID)
 	return answered, nil

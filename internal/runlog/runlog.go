@@ -81,8 +81,8 @@ func (l *Logs) Path(run uuid.UUID) string {
 	return filepath.Join(l.Directory(run), "log")
 }
 
-// Create opens the run's log for its one writer. A run executes once; a log left by an earlier
-// attempt is appended to.
+// Create opens the run's log for its one writer: ErrWriting while another writer has it open. A
+// run executes once; a log left by an earlier attempt is appended to.
 func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 	if err := os.MkdirAll(l.Directory(run), 0o750); err != nil {
 		return nil, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
@@ -98,6 +98,9 @@ func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 	current := l.entryOf(run)
+	if current.writing {
+		return nil, errors.Join(fmt.Errorf("runlog: the log of run %s has a writer already: %w", run, ErrWriting), file.Close())
+	}
 	current.writing, current.size = true, information.Size()
 	return &Writer{logs: l, run: run, file: file, written: information.Size(), head: l.head, tail: newWindow(l.tail)}, nil
 }
@@ -139,40 +142,6 @@ func (l *Logs) Bounds() (head, tail int) {
 	return l.head, l.tail
 }
 
-// Restore writes content as the whole log of an ended run whose log is missing or empty and has
-// no writer, and answers whether it did: the log a server that stopped never wrote, made again
-// from the record (B74). A log that has bytes or a writer is left as it is.
-func (l *Logs) Restore(run uuid.UUID, content []byte) (bool, error) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	current := l.entryOf(run)
-	defer l.release(run, current)
-	if current.writing {
-		return false, nil
-	}
-	information, err := os.Stat(l.Path(run))
-	switch {
-	case err == nil && information.Size() > 0:
-		return false, nil
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		return false, fmt.Errorf("runlog: read the log of run %s: %w", run, err)
-	}
-	if err := os.MkdirAll(l.Directory(run), 0o750); err != nil {
-		return false, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
-	}
-	file, err := os.OpenFile(l.Path(run), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
-	if err != nil {
-		return false, fmt.Errorf("runlog: restore the log of run %s: %w", run, err)
-	}
-	_, err = file.Write(content)
-	if err = errors.Join(err, file.Close()); err != nil {
-		return false, fmt.Errorf("runlog: restore the log of run %s: %w", run, err)
-	}
-	current.size = int64(len(content))
-	current.wake()
-	return true, nil
-}
-
 // Followed answers the runs whose logs have followers now.
 func (l *Logs) Followed() []uuid.UUID {
 	l.mutex.Lock()
@@ -207,7 +176,10 @@ func (l *Logs) release(run uuid.UUID, current *entry) {
 func (l *Logs) grew(run uuid.UUID, size int64) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	current := l.entries[run]
+	current, found := l.entries[run]
+	if !found {
+		return // no follower, and the writer's entry is gone: nobody waits for the size
+	}
 	current.size = size
 	current.wake()
 }
@@ -216,7 +188,10 @@ func (l *Logs) grew(run uuid.UUID, size int64) {
 func (l *Logs) closed(run uuid.UUID, size int64) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	current := l.entries[run]
+	current, found := l.entries[run]
+	if !found {
+		return
+	}
 	current.size, current.writing = size, false
 	current.wake()
 	l.release(run, current)
