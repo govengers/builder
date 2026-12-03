@@ -507,20 +507,48 @@ func requireStopped(t *testing.T, pid int) {
 // An agent that stops reading is a lost connection: the runner ends the job and exits 1 within
 // its bounds, whatever is still to be written. The writer after the command's end is spared and
 // never ends: one the kill ends may leave less than the socket's buffer holds, and the drain
-// would then rightly reach the pipe's end and send `exited`.
+// would then rightly reach the pipe's end and send `exited`. Each writer ends too: the command
+// by the runner's kill, the spared one by the pipe's end once the runner is gone.
 func TestAStalledAgentIsALostConnection(t *testing.T) {
 	t.Parallel()
-	for _, script := range []string{
-		`exec head -c 100000000 /dev/zero`, // the command still runs
-		sparedJob(t, "write") + `; exit 0`, // the command has ended, a descendant writes
+	for _, testCase := range []struct {
+		script string
+		writer func(agent *testAgent, started protocol.Started) int
+	}{
+		{ // the command still runs
+			script: `exec head -c 100000000 /dev/zero`,
+			writer: func(_ *testAgent, started protocol.Started) int { return started.PID },
+		},
+		{ // the command has ended, a descendant writes
+			script: sparedJob(t, "write") + `; exit 0`,
+			writer: func(agent *testAgent, _ protocol.Started) int {
+				content, err := os.ReadFile(filepath.Join(agent.process.Dir, "spared.pid"))
+				require.NoError(t, err)
+				pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
+				require.NoError(t, err)
+				return pid
+			},
+		},
 	} {
 		agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, write: 300 * time.Millisecond, spared: sparedName})
-		agent.Send(runnertest.Shell(script))
+		agent.Send(runnertest.Shell(testCase.script))
+		started := runnertest.Expect[protocol.Started](agent.Agent) // the agent reads nothing after it
 		begun := time.Now()
-		require.Equal(t, 1, agent.waitForExit(), script)
-		require.Less(t, time.Since(begun), 5*time.Second, script)
-		require.Empty(t, descendants(agent.process.Process.Pid), script)
+		require.Equal(t, 1, agent.waitForExit(), testCase.script)
+		require.Less(t, time.Since(begun), 5*time.Second, testCase.script)
+		writer := testCase.writer(agent, started)
+		require.Eventually(t, func() bool { return hasEnded(writer) }, 10*time.Second, 10*time.Millisecond, testCase.script)
 	}
+}
+
+// hasEnded is true once the process is gone or a zombie: its new parent may reap it late.
+func hasEnded(pid int) bool {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return true
+	}
+	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+	return len(fields) > 0 && fields[0] == "Z"
 }
 
 func TestAFrameThatBreaksTheProtocolAfterExitedIsStillAFault(t *testing.T) {
