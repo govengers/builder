@@ -106,3 +106,29 @@ func TestAPassAnAdminRequestedActsAsThatAdmin(t *testing.T) {
 	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT actor FROM livewire_audit WHERE mutation = 'pruneRunFiles'").Scan(&actor))
 	require.Contains(t, actor, admin.ID.String(), "the audit names the admin who asked for the pass (JOB-011, INT-002)")
 }
+
+func TestTheLogOfARunBeingPrunedIsHeldOffWithACloseToResumeAfter(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	awaitVerdict(t, application, requested.ID, "green")
+
+	application.Execution.Logs.Prune(requested.ID) // announced: the mark is committing
+	stream := dialLog(t, application, requested.ID, 0)
+	require.NoError(t, stream.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
+	_, _, err = stream.connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.CloseTryAgainLater, closed.Code, "not final while the mark's outcome is open (B75)")
+	require.Equal(t, "the log is being pruned; try again", closed.Text)
+
+	application.Execution.Logs.Unprune(requested.ID) // the mark did not commit
+	log, frame := dialLog(t, application, requested.ID, 0).readToEnd(t)
+	require.Equal(t, "ok\n", log)
+	require.Equal(t, "green", *frame.Verdict, "the reader that resumes reads on")
+}

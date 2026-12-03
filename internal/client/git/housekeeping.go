@@ -141,8 +141,8 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 // objectExists asks git whether the repository holds the object. git's cat-file -e exits 1 also
 // when it could not look (an object directory it may not search), so an answer of absence is
 // believed only when the server's own look at the object store finds nothing wrong: the loose
-// object's entry is not there (ENOENT, no other error) and the pack directory can be listed
-// (B75). Anything else is the infrastructure's failure, never a missing commit.
+// object's entry is not there (ENOENT, no other error), the pack directory can be listed and
+// every pack and index in it can be opened (B75). Anything else is the infrastructure's failure, never a missing commit.
 func (r *Repositories) objectExists(ctx context.Context, path, object string) (bool, error) {
 	_, err := r.git(ctx, path, gitCall{arguments: []string{"cat-file", "-e", object}})
 	if process.ExitCode(err) != 1 {
@@ -155,8 +155,22 @@ func (r *Repositories) objectExists(ctx context.Context, path, object string) (b
 	if _, err := os.Lstat(filepath.Join(objects, object[:2], object[2:])); !errors.Is(err, fs.ErrNotExist) {
 		return false, fmt.Errorf("git: the object store of %s answers for %s: %w", path, object, errors.Join(err, errAmbiguousAbsence))
 	}
-	if _, err := os.ReadDir(filepath.Join(objects, "pack")); err != nil {
+	packs := filepath.Join(objects, "pack")
+	entries, err := os.ReadDir(packs)
+	if err != nil {
 		return false, fmt.Errorf("git: the packs of %s: %w", path, errors.Join(err, errAmbiguousAbsence))
+	}
+	// A pack or index git could not read looks to it like a pack without the object: each one is
+	// opened here (their number is bounded by the consolidation).
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".pack") && !strings.HasSuffix(entry.Name(), ".idx") {
+			continue
+		}
+		file, err := os.Open(filepath.Join(packs, entry.Name())) //nolint:gosec // G304: the repository's own packs
+		if err != nil {
+			return false, fmt.Errorf("git: the pack %s of %s: %w", entry.Name(), path, errors.Join(err, errAmbiguousAbsence))
+		}
+		_ = file.Close() // opened for reading only
 	}
 	return false, nil
 }
@@ -202,6 +216,10 @@ func (r *Repositories) Consolidate(ctx context.Context, project uuid.UUID) error
 	// holds a copy of the descriptor until it executes its program (then close-on-exec drops it),
 	// and the lock would live on with that copy for that instant.
 	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }() // a closed descriptor's lock is gone anyway
-	_, err = r.git(ctx, path, gitCall{arguments: []string{"repack", "-d", "-q", "--geometric=2"}, ownGroup: true, extraFiles: []*os.File{lock}})
+	_, err = r.git(ctx, path, gitCall{
+		// One thread: a consolidation is background work and never takes the CPUs of the runs.
+		configuration: []string{"pack.threads=1"},
+		arguments:     []string{"repack", "-d", "-q", "--geometric=2"}, ownGroup: true, extraFiles: []*os.File{lock},
+	})
 	return err
 }

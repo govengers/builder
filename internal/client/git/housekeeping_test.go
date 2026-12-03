@@ -271,6 +271,23 @@ func TestAPinHoldsACommitHiddenAndTellsAMissingCommitFromAFailure(t *testing.T) 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, model.ErrCommitNotFound, "an unsearchable object directory is no proof of absence")
 
+	// The commit is packed, and its pack's index cannot be read.
+	packed := uuid.Must(uuid.NewV7())
+	gitOutput(t, repositories.Path(project), "repack", "-a", "-d", "-q")
+	require.NoFileExists(t, filepath.Join(prefix, looseCommit[2:]), "the commit is packed now")
+	indexes, err := filepath.Glob(filepath.Join(objects, "pack", "*.idx"))
+	require.NoError(t, err)
+	require.NotEmpty(t, indexes)
+	for _, index := range indexes {
+		require.NoError(t, os.Chmod(index, 0o000))
+	}
+	err = repositories.Pin(t.Context(), project, packed, looseCommit)
+	for _, index := range indexes {
+		require.NoError(t, os.Chmod(index, 0o400))
+	}
+	require.Error(t, err)
+	require.NotErrorIs(t, err, model.ErrCommitNotFound, "an unreadable pack index is no proof of absence")
+
 	runs, err := repositories.RunRefs(t.Context(), project)
 	require.NoError(t, err)
 	require.Equal(t, []uuid.UUID{run}, runs)

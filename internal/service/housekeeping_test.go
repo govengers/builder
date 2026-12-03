@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
@@ -603,25 +605,41 @@ func TestAPassRecordsTheEndsOfAnOlderHistoryBeforeItsRetention(t *testing.T) {
 	require.NotNil(t, pruned.FilesPrunedAt)
 }
 
-// hookedRecord is the record with a hook between the announcement of a mark and its commit, or,
-// with failCommit, a commit that fails after the announcement.
+// hookedRecord is the record with a hook between the announcement of a mark and its commit;
+// with failCommit a commit that fails after the announcement, with loseAnswer a commit whose
+// answer is lost, and with failReads reads of the runs' files that fail.
 type hookedRecord struct {
 	*repository.HousekeepingRepository
 	hook       func(runs []uuid.UUID)
 	failCommit bool
+	loseAnswer bool
+	failReads  atomic.Bool
 }
 
 func (r *hookedRecord) MarkPruned(ctx context.Context, retention time.Duration, maximum int, announce func(runs []uuid.UUID)) ([]model.PrunedRun, error) {
 	committing, cancel := context.WithCancel(ctx)
 	defer cancel()
-	return r.HousekeepingRepository.MarkPruned(committing, retention, maximum, func(runs []uuid.UUID) {
+	marked, err := r.HousekeepingRepository.MarkPruned(committing, retention, maximum, func(runs []uuid.UUID) {
 		announce(runs)
 		if r.failCommit {
 			cancel() // the transaction's commit fails
 			return
 		}
-		r.hook(runs)
+		if r.hook != nil {
+			r.hook(runs)
+		}
 	})
+	if r.loseAnswer && err == nil && len(marked) > 0 {
+		return nil, errors.New("the connection broke before the commit's answer")
+	}
+	return marked, err
+}
+
+func (r *hookedRecord) RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error) {
+	if r.failReads.Load() {
+		return nil, errors.New("the record cannot be read")
+	}
+	return r.HousekeepingRepository.RunFiles(ctx, ids)
 }
 
 // hookedHousekeeping is a housekeeping service of the application on record.
@@ -653,9 +671,9 @@ func TestTheLogIsWithdrawnFromItsReadersBeforeTheMarkCommits(t *testing.T) {
 		require.Equal(t, []uuid.UUID{run}, runs)
 		require.False(t, early.AdmitEnd(), "the reader that came first sends no end frame from now on")
 		_, _, waitError := early.Wait(t.Context(), 1<<40)
-		require.ErrorIs(t, waitError, runlog.ErrPruned, "and is ended with 1008")
+		require.ErrorIs(t, waitError, runlog.ErrPruned, "and is ended, to resume")
 		_, followError := application.Execution.LogService.Follow(t.Context(), run)
-		require.ErrorIs(t, followError, model.ErrFilesPruned, "a reader that comes between the announcement and the commit is refused")
+		require.ErrorIs(t, followError, model.ErrFilesPruning, "a reader that comes between the announcement and the commit is held off")
 	}}
 
 	require.NoError(t, hookedHousekeeping(t, application, record).Pass(t.Context()))
@@ -673,12 +691,28 @@ func TestAnAnnouncedPruneWhoseMarkFailsIsWithdrawn(t *testing.T) {
 	endedAgo(t, application, run, 31*24*time.Hour)
 	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, failCommit: true}
 
+	early, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { _ = early.Close() }()
+
 	require.Error(t, hookedHousekeeping(t, application, record).Pass(t.Context()))
 
 	reader, err := application.Execution.LogService.Follow(t.Context(), run)
-	require.NoError(t, err, "the log is served again")
+	require.NoError(t, err, "the log is served again: the reader resumes and reads on")
 	require.True(t, reader.AdmitEnd())
 	require.NoError(t, reader.Close())
+}
+
+// lateAccept is the git remote whose accept takes the push's whole duration: the clock is past it
+// once the accept returns.
+type lateAccept struct {
+	*git.Repositories
+	late *atomic.Bool
+}
+
+func (r lateAccept) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
+	r.late.Store(true)
+	return r.Repositories.Accept(ctx, project, run, snapshot)
 }
 
 func TestAPushWhoseAcceptRanPastItsDurationIsNotQueued(t *testing.T) {
@@ -690,18 +724,12 @@ func TestAPushWhoseAcceptRanPastItsDurationIsNotQueued(t *testing.T) {
 		}
 		return time.Now()
 	}
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Now: clock})
-	projectID, seed := project(t, application)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Now: clock, IntakeRemote: func(remote *git.Repositories) service.Remote { return lateAccept{Repositories: remote, late: &late} },
+	})
+	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	unblock := blockAccept(t, application, projectID, requested.ID, seed)
-	// The first accept fails at once and the next comes a second later: meanwhile the push's 30
-	// minutes run out, and the accept then succeeds.
-	flipped := time.AfterFunc(300*time.Millisecond, func() {
-		late.Store(true)
-		unblock()
-	})
-	defer flipped.Stop()
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 
@@ -714,4 +742,47 @@ func TestAPushWhoseAcceptRanPastItsDurationIsNotQueued(t *testing.T) {
 	require.Equal(t, model.SummaryNoPush, run.Summary)
 	require.False(t, refExists(t, application, projectID, "refs/accepted/"+requested.ID.String()), "the push is dropped")
 	require.False(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
+}
+
+func TestAMarkWhoseCommitAnswerIsLostIsSettledByTheRecord(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	early, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { _ = early.Close() }()
+	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, loseAnswer: true}
+
+	require.Error(t, hookedHousekeeping(t, application, record).Pass(t.Context()), "the pass reports the lost answer")
+
+	require.False(t, early.AdmitEnd(), "no verdict ever for a run whose mark committed")
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned, "the reader's retry gets the final refusal")
+	require.Empty(t, application.Execution.Logs.Pending(), "the record settled it")
+}
+
+func TestAnUnsettledPruneStaysClosedUntilTheRecordAnswers(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, loseAnswer: true}
+	record.failReads.Store(true)
+	housekeeping := hookedHousekeeping(t, application, record)
+
+	require.Error(t, housekeeping.Pass(t.Context()))
+
+	require.Equal(t, []uuid.UUID{run}, application.Execution.Logs.Pending())
+	_, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruning, "held off: neither a verdict nor a final refusal while the outcome is open")
+
+	record.failReads.Store(false)
+	record.loseAnswer = false
+	require.NoError(t, housekeeping.Pass(t.Context()), "the next pass settles it")
+	require.Empty(t, application.Execution.Logs.Pending())
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned)
 }

@@ -89,6 +89,10 @@ within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs;
 lands as a pack; once a repository holds more than 32, a consolidation (`git repack --geometric=2`) merges them. The
 metrics `builder_housekeeping_*` and `builder_data_directory_bytes` say what it removed and what is left.
 
+An entry housekeeping moved into `trash/` that turned out not to be the one it decided on is kept there as
+`<id>.replaced` and counted in `builder_housekeeping_quarantined_entries`: something replaced a directory of the
+server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
+
 Housekeeping prunes no git object yet: a pruned run's commit, trees and blobs stay in its project's repository until
 the object collection of W17b. A repository grows by what its runs change, as a snapshot on a base is sent as the
 difference to it; watch `builder_data_directory_bytes{kind="git"}`.

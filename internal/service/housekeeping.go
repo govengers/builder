@@ -197,8 +197,14 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport) error
 	}
 	defer func() { _ = removing.close() }() // a directory handle
 	// What a pass that stopped left in the trash goes first.
-	if _, err := removing.emptyTrash(ctx); err != nil {
+	_, quarantined, err := removing.emptyTrash(ctx)
+	report.quarantined += quarantined
+	if err != nil {
 		report.failures = append(report.failures, fmt.Errorf("empty the trash: %w", err))
+	}
+	// Prunes an earlier pass announced and could not settle are settled first.
+	if err := s.settleAnnounced(ctx, s.logs.Pending()); err != nil {
+		report.failures = append(report.failures, err)
 	}
 	complete, err := s.backfill(ctx, report)
 	if err != nil {
@@ -256,20 +262,52 @@ func (s *HousekeepingService) markPruned(ctx context.Context, report *passReport
 			}
 		}
 		marked, err := s.record.MarkPruned(ctx, s.retention, min(pruneBatch, maximumPrunedRuns-report.marked), announce)
-		for _, run := range announced {
-			if err != nil {
-				s.logs.Unprune(run)
-			} else {
-				s.logs.Settle(run)
-			}
-		}
 		if err != nil {
-			return err
+			// The commit's answer may be lost although it committed: only the record says.
+			return errors.Join(err, s.settleAnnounced(ctx, announced))
+		}
+		for _, run := range announced {
+			s.logs.Settle(run)
 		}
 		if len(marked) == 0 {
 			return nil
 		}
 		report.marked += len(marked)
+	}
+	return nil
+}
+
+// settleAttempts bounds the reads of the record that settle announced prunes in one pass; what
+// stays open, the next pass settles.
+const settleAttempts = 3
+
+// settleAnnounced decides announced prunes whose mark's outcome is not established, by reading
+// the record (B75): a run marked keeps its log closed for good, one not marked is served again.
+// While the record cannot be read, the logs stay closed to new followers and ends: never a
+// verdict for a run that may be marked, never a final refusal for one that may not.
+func (s *HousekeepingService) settleAnnounced(ctx context.Context, runs []uuid.UUID) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	var records map[uuid.UUID]model.RunFiles
+	attempt := 0
+	_, err := retry(ctx, func() error {
+		attempt++
+		reading, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordAttemptTimeout)
+		defer cancel()
+		var err error
+		records, err = s.record.RunFiles(reading, runs)
+		return err
+	}, func(error) bool { return attempt >= settleAttempts })
+	if err != nil {
+		return fmt.Errorf("settle %d announced prunes: %w", len(runs), err)
+	}
+	for _, run := range runs {
+		if record, found := records[run]; found && record.FilesPrunedAt != nil {
+			s.logs.Settle(run)
+		} else {
+			s.logs.Unprune(run)
+		}
 	}
 	return nil
 }
@@ -557,6 +595,7 @@ type passReport struct {
 	sizes       map[model.DataKind]int64
 	marked      int
 	backfilled  int
+	quarantined int
 	oldestAge   time.Duration
 	oldestFound bool
 	oldestKnown bool
@@ -574,9 +613,13 @@ func (r *passReport) discard(ctx context.Context, removing remover, path string,
 	r.count(kind, removed, err, path)
 }
 
-// count records a removal of kind that freed removed bytes, or its failure.
+// count records a removal of kind that freed removed bytes, or its failure; an entry that was
+// not the one decided on is quarantined in the trash.
 func (r *passReport) count(kind model.RemovedKind, removed int64, err error, name string) {
 	r.bytes[kind] += removed
+	if errors.Is(err, errReplaced) {
+		r.quarantined++
+	}
 	if err != nil {
 		r.failures = append(r.failures, fmt.Errorf("remove %s: %w", name, err))
 		return
@@ -587,7 +630,8 @@ func (r *passReport) count(kind model.RemovedKind, removed int64, err error, nam
 // record writes the pass onto its wide event.
 func (r *passReport) record(we *wideevent.Event, result string, duration time.Duration) {
 	we.String("housekeeping.result", result).Duration("housekeeping.duration", duration).
-		Int("housekeeping.marked", r.marked).Int("housekeeping.backfilled", r.backfilled)
+		Int("housekeeping.marked", r.marked).Int("housekeeping.backfilled", r.backfilled).
+		Int("housekeeping.quarantined", r.quarantined)
 	for _, kind := range model.RemovedKinds() {
 		we.Int("housekeeping.removed."+string(kind), r.counts[kind]).Int64("housekeeping.removed_bytes."+string(kind), r.bytes[kind])
 	}
@@ -606,6 +650,7 @@ type housekeepingMetrics struct {
 	duration    *prometheus.HistogramVec
 	lastSuccess prometheus.Gauge
 	dataSize    *prometheus.GaugeVec
+	quarantined prometheus.Gauge
 	mutex       sync.Mutex
 	// oldestAge is the database's age of the oldest retained run when it was read, read at
 	// oldestRead by the monotonic clock: the gauge adds the time since (B75: the database's
@@ -634,6 +679,10 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 			Namespace: namespace, Subsystem: "housekeeping", Name: "last_success_timestamp_seconds",
 			Help: "When the last housekeeping pass completed or reached its bound without a failure, as a Unix time; 0 before the first.",
 		}),
+		quarantined: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "housekeeping", Name: "quarantined_entries",
+			Help: "Entries of the trash that were not the ones a removal decided on, kept for an operator (B75).",
+		}),
 		dataSize: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "data_directory", Name: "bytes",
 			Help: "Bytes of the files of the data directory after the last housekeeping pass, by part: git, runs, cache.",
@@ -650,7 +699,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		Namespace: namespace, Subsystem: "housekeeping", Name: "oldest_retained_run_age_seconds",
 		Help: "Age of the end of the oldest run whose files are kept, by the database's clock at the last pass plus the time since; 0 without one.",
 	}, metrics.oldestRetainedAge)
-	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, oldest} {
+	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, metrics.quarantined, oldest} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("housekeeping service: register metrics: %w", err)
 		}
@@ -664,6 +713,7 @@ func (m *housekeepingMetrics) observe(report *passReport, result string, duratio
 	if result == passCompleted || result == passLimited {
 		m.lastSuccess.SetToCurrentTime()
 	}
+	m.quarantined.Set(float64(report.quarantined))
 	for kind, count := range report.counts {
 		m.removed.WithLabelValues(string(kind)).Add(float64(count))
 	}

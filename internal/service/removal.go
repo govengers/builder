@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -67,10 +69,11 @@ func (m remover) close() error {
 }
 
 // discard removes the entry at path, relative to the data directory, which was inspected as
-// inspected: it is moved into the trash under a new name, checked to be the inspected entry, and
-// removed there. An entry that is not the inspected one is moved back, or kept in the trash under
-// a name no pass empties, and errReplaced answered. It answers the bytes of the regular files the
-// entry held; a missing entry holds none.
+// inspected. It is moved into the trash under a pending name that carries the inspected identity
+// (device and inode) and that no pass empties as such; there its identity is checked, and only an
+// entry that matches is promoted to a removable name and removed. One that does not match is
+// quarantined (B75): nothing is ever moved back over a name another entry may hold by then. It
+// answers the bytes of the regular files the entry held; a missing entry holds none.
 func (m remover) discard(ctx context.Context, path string, inspected fs.FileInfo) (int64, error) {
 	if m.trash == nil {
 		return 0, errNoTrash
@@ -78,47 +81,140 @@ func (m remover) discard(ctx context.Context, path string, inspected fs.FileInfo
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if m.beforeMove != nil {
-		m.beforeMove(path)
-	}
-	name := uuid.NewString()
-	if err := m.data.Rename(path, trashDirectory+"/"+name); err != nil {
-		return 0, ignoreMissing(err)
-	}
-	moved, err := m.trash.Lstat(name)
-	if err != nil || !os.SameFile(inspected, moved) {
-		if backError := m.data.Rename(trashDirectory+"/"+name, path); backError != nil {
-			backError = m.trash.Rename(name, name+keptSuffix)
-			err = errors.Join(err, backError)
-		}
-		return 0, errors.Join(fmt.Errorf("%s: %w", path, errReplaced), err)
-	}
-	return m.remove(ctx, m.trash, name)
-}
-
-// keptSuffix marks an entry of the trash that a removal moved there although it was not the one
-// decided on, and could not move back: no pass removes it.
-const keptSuffix = ".replaced"
-
-// emptyTrash removes what a pass that stopped left in the trash, a bounded batch of names at a
-// time; only the names a removal gives are touched.
-func (m remover) emptyTrash(ctx context.Context) (int64, error) {
-	if m.trash == nil {
-		return 0, errNoTrash
-	}
-	ids, err := directoryIDs(ctx, m.trash)
+	pending, err := pendingName(inspected)
 	if err != nil {
 		return 0, err
 	}
+	if m.beforeMove != nil {
+		m.beforeMove(path)
+	}
+	if err := m.data.Rename(path, trashDirectory+"/"+pending); err != nil {
+		return 0, ignoreMissing(err)
+	}
+	return m.settle(ctx, pending)
+}
+
+// settle checks the identity of a pending entry of the trash against the one in its name: a match
+// is promoted and removed, anything else quarantined, and errReplaced answered.
+func (m remover) settle(ctx context.Context, pending string) (int64, error) {
+	staged, parsed := parsePending(pending)
+	moved, err := m.trash.Lstat(pending)
+	if err != nil {
+		return 0, ignoreMissing(err)
+	}
+	movedDevice, movedInode, known := identity(moved)
+	id := staged.id
+	if !parsed {
+		id = uuid.New()
+	}
+	if !parsed || !known || movedDevice != staged.device || movedInode != staged.inode {
+		quarantine := id.String() + quarantineSuffix
+		return 0, errors.Join(fmt.Errorf("%s: %w; quarantined as %s", pending, errReplaced, quarantine), m.trash.Rename(pending, quarantine))
+	}
+	if err := m.trash.Rename(pending, id.String()); err != nil {
+		return 0, fmt.Errorf("promote %s: %w", pending, err)
+	}
+	return m.remove(ctx, m.trash, id.String())
+}
+
+// The names of the trash: <uuid> is removable, pending-<uuid>-<device>-<inode> waits for its
+// identity check, <uuid>.replaced is quarantined and never removed by a pass.
+const (
+	pendingPrefix    = "pending-"
+	quarantineSuffix = ".replaced"
+)
+
+func pendingName(inspected fs.FileInfo) (string, error) {
+	device, inode, known := identity(inspected)
+	if !known {
+		return "", errors.New("the file system gives no device and inode to check a removal against")
+	}
+	return fmt.Sprintf("%s%s-%d-%d", pendingPrefix, uuid.NewString(), device, inode), nil
+}
+
+// pendingEntry is what the name of a pending entry of the trash says.
+type pendingEntry struct {
+	id     uuid.UUID
+	device uint64
+	inode  uint64
+}
+
+func parsePending(name string) (pendingEntry, bool) {
+	rest, isPending := strings.CutPrefix(name, pendingPrefix)
+	if !isPending || len(rest) < 37 {
+		return pendingEntry{}, false
+	}
+	id, err := uuid.Parse(rest[:36])
+	if err != nil || rest[36] != '-' {
+		return pendingEntry{}, false
+	}
+	deviceText, inodeText, found := strings.Cut(rest[37:], "-")
+	device, deviceError := strconv.ParseUint(deviceText, 10, 64)
+	inode, inodeError := strconv.ParseUint(inodeText, 10, 64)
+	return pendingEntry{id: id, device: device, inode: inode}, found && deviceError == nil && inodeError == nil
+}
+
+// emptyTrash finishes what a pass that stopped left in the trash, a bounded batch of names at a
+// time: a removable entry goes, a pending one is settled by the identity in its name, a
+// quarantined one stays. It answers the bytes it freed and the entries in quarantine.
+func (m remover) emptyTrash(ctx context.Context) (int64, int, error) {
+	if m.trash == nil {
+		return 0, 0, errNoTrash
+	}
+	names, err := allNames(ctx, m.trash)
+	if err != nil {
+		return 0, 0, err
+	}
 	var total int64
-	for _, id := range ids {
-		size, err := m.remove(ctx, m.trash, id.String())
+	quarantined := 0
+	var failures []error
+	for _, name := range names {
+		var size int64
+		switch {
+		case strings.HasSuffix(name, quarantineSuffix):
+			quarantined++
+			continue
+		case strings.HasPrefix(name, pendingPrefix):
+			size, err = m.settle(ctx, name)
+			if errors.Is(err, errReplaced) {
+				quarantined++
+			}
+		default:
+			if id, parseError := uuid.Parse(name); parseError != nil || id.String() != name {
+				continue // not a name a removal gives
+			}
+			size, err = m.remove(ctx, m.trash, name)
+		}
 		total += size
-		if err != nil {
-			return total, err
+		failures = append(failures, err)
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	return total, nil
+	return total, quarantined, errors.Join(failures...)
+}
+
+// allNames reads every name of directory, a bounded batch at a time; it stops when ctx ends.
+func allNames(ctx context.Context, directory *os.Root) ([]string, error) {
+	listing, err := directory.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
+	}
+	defer func() { _ = listing.Close() }() // a directory handle
+	var names []string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := listing.Readdirnames(readBatch)
+		names = append(names, batch...)
+		if errors.Is(err, io.EOF) || len(batch) == 0 {
+			return names, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
+		}
+	}
 }
 
 // openDirectory opens the directory name of parent as a handle of its own: a link or a file in

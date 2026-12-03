@@ -14,8 +14,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/google/uuid"
@@ -59,8 +61,9 @@ type entry struct {
 	changed chan struct{} // closed and replaced by every change
 }
 
-// ErrPruned is a log housekeeping took (B75): its followers end with it.
-var ErrPruned = errors.New("runlog: the log was pruned")
+// ErrPruned is a log housekeeping announced it takes (B75): its followers end with it, until the
+// record says whether the mark committed.
+var ErrPruned = errors.New("runlog: the log is being pruned")
 
 // New checks the options.
 func New(options *Options) (*Logs, error) {
@@ -138,6 +141,14 @@ func (l *Logs) Prune(run uuid.UUID) {
 	}
 }
 
+// Pending answers the runs whose prune is announced and neither settled nor withdrawn: the record
+// decides them (B75).
+func (l *Logs) Pending() []uuid.UUID {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	return slices.Collect(maps.Keys(l.pruning))
+}
+
 // Settle ends the announcement of a prune whose mark committed: the record refuses the run's
 // new followers now; the followers the prune ended stay ended.
 func (l *Logs) Settle(run uuid.UUID) {
@@ -157,12 +168,13 @@ func (l *Logs) Unprune(run uuid.UUID) {
 	}
 }
 
-// Follow starts following the run's log; ErrPruned while followers of a pruned log are still
-// ending. Close the follower when done.
+// Follow starts following the run's log; ErrPruned while a prune of it is announced and not
+// settled (after that the record refuses a pruned run's followers). Close the follower when
+// done.
 func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	if current, found := l.entries[run]; l.pruning[run] || found && current.pruned {
+	if l.pruning[run] {
 		return nil, fmt.Errorf("runlog: the log of run %s: %w", run, ErrPruned)
 	}
 	current := l.entryOf(run)

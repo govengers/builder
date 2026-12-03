@@ -163,6 +163,14 @@ func (s *Sandboxes) Remove(_ context.Context, run uuid.UUID) error {
 	return nil
 }
 
+// intakeRemote is the remote the intake of a test application works with.
+func intakeRemote(options ExecutionOptions, remote *git.Repositories) service.Remote {
+	if options.IntakeRemote != nil {
+		return options.IntakeRemote(remote)
+	}
+	return remote
+}
+
 // waitingDeadline is the run's waiting deadline of a test application.
 func waitingDeadline(options ExecutionOptions) time.Duration {
 	if options.WaitingDeadline > 0 {
@@ -232,6 +240,9 @@ type ExecutionOptions struct {
 	RecoveryTimeout time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
+	// IntakeRemote replaces the git remote the intake works with, for a test that watches or
+	// steers it; nil for the real one.
+	IntakeRemote func(remote *git.Repositories) service.Remote
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
 	BeforeOpen func(name string)
 }
@@ -257,7 +268,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: execution.Remote, Consolidations: repositories.Housekeeping,
+		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote), Consolidations: repositories.Housekeeping,
 		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now, RecoveryTimeout: options.RecoveryTimeout,
 	})
 	require.NoError(t, err)
