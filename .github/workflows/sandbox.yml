@@ -1,17 +1,27 @@
-name: Sandbox image
+name: Sandbox and compose
 
-# Builds docker/sandbox.Dockerfile (design B73) whenever it changes, so an edit or a Dependabot bump of its
-# digest-pinned bases is built before it merges (DEP-004). The reusable go-service workflow builds only the
-# server image. The image is not pushed: a host builds its own sandbox image (docs/deployment.md).
+# Proves on Linux, on every change of the images or the deployment (DEP-004):
+# - sandbox: docker/sandbox.Dockerfile builds, and this repository's `just check-sandbox` passes in it the way
+#   a run executes (design B70, B73): uid 1000:1000, no capabilities, no-new-privileges, an init, a network of
+#   its own, the four caches mounted, the server's environment, a workspace that is a snapshot without history
+#   (B67, B69). It runs twice, with empty and with warm caches, and prints both wall times.
+# - compose: deploy/compose/compose.yaml comes up with a locally built server image and a throw-away bootstrap
+#   key, both health checks pass, the API answers on the bound address, and the server container is as
+#   hardened as the file says.
+# The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
   pull_request:
     paths:
-      - docker/sandbox.Dockerfile
+      - docker/**
+      - deploy/**
+      - justfile
       - .github/workflows/sandbox.yml
   push:
     branches: [main]
     paths:
-      - docker/sandbox.Dockerfile
+      - docker/**
+      - deploy/**
+      - justfile
       - .github/workflows/sandbox.yml
 
 permissions:
@@ -22,22 +32,87 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  sandbox:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build
+      - name: Build the sandbox image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/sandbox.Dockerfile
           load: true
           tags: builder-sandbox:ci
-      - name: Tools and the baked PostgreSQL are there for user 1000
+      - name: Caches and a network as the server creates them for a run (B70)
         run: |
-          docker run --rm builder-sandbox:ci bash -euo pipefail -c '
-            test "$(id -u):$(id -g)" = 1000:1000
-            git --version && go version && just --version && bun --version && golangci-lint version --short
-            ls -d "$HOME"/.embedded-postgres-go/postgrestest/postgres-*'
+          echo "RUN=$RUNNER_TEMP/run" >> "$GITHUB_ENV"
+          RUN="$RUNNER_TEMP/run"
+          mkdir -p "$RUN"/cache/go-build "$RUN"/cache/go-mod "$RUN"/cache/bun "$RUN"/cache/golangci-lint
+          sudo chown -R 1000:1000 "$RUN"/cache
+          docker network create builder-run-ci
+      - name: just check-sandbox, empty caches
+        run: .github/sandbox-run.sh cold
+      - name: just check-sandbox, warm caches, fresh workspace
+        run: .github/sandbox-run.sh warm
+      - name: Times
+        if: always()
+        run: cat "$RUN"/times.md >> "$GITHUB_STEP_SUMMARY"
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the server image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: docker/server.Dockerfile
+          build-args: VERSION=ci
+          load: true
+          tags: builder-server:ci
+      - name: Up with a throw-away bootstrap key
+        working-directory: deploy/compose
+        run: |
+          sudo mkdir -p /var/lib/builder && sudo chown 1000:1000 /var/lib/builder
+          key="$(openssl rand -base64 32)"
+          echo "::add-mask::$key"
+          umask 077
+          {
+            echo BUILDER_IMAGE=builder-server
+            echo BUILDER_TAG=ci
+            echo BUILDER_BIND=127.0.0.1
+            echo BUILDER_PORT=8080
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)"
+            echo "BOOTSTRAP_ADMIN_KEY=$key"
+            echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)"
+          } > .env
+          docker compose -p builder up -d --wait --wait-timeout 180
+          docker compose -p builder ps
+      - name: Health, an authenticated call, the bound address, the hardening
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          key="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' .env)"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/health)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/ready)" = 200
+          curl -sf http://127.0.0.1:8080/api/v1/version
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/v1/projects)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" http://127.0.0.1:8080/api/v1/projects)" = 200
+          test "$(docker inspect -f '{{.State.Health.Status}}' builder-server-1)" = healthy
+          test "$(docker inspect -f '{{.State.Health.Status}}' builder-postgres-1)" = healthy
+          # published on the bound address only, the metrics port and PostgreSQL not at all
+          test "$(docker port builder-server-1)" = "8080/tcp -> 127.0.0.1:8080"
+          test -z "$(docker port builder-postgres-1)"
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.Config.User}}' builder-server-1)" = "true [ALL] [no-new-privileges:true] 1000:1000"
+      - name: Logs
+        if: failure()
+        working-directory: deploy/compose
+        run: docker compose -p builder logs --no-color --tail 200
+      - name: Down
+        if: always()
+        working-directory: deploy/compose
+        run: docker compose -p builder down -v
