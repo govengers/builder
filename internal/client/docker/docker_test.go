@@ -52,6 +52,7 @@ func newFakeRuntime() *fakeRuntime {
 		"network ls":     {stdout: "network-id\n"},
 		"network rm":     {},
 		"pull":           {},
+		"events":         {},
 	}}
 }
 
@@ -209,6 +210,7 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 		inspect  answer
 		start    answer
 		timedOut bool
+		events   string
 		expected model.Termination
 	}{
 		{name: "exit status 0", state: `{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationExited}},
@@ -225,6 +227,10 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 				_, _ = io.WriteString(invocation.Stdout, "[FATAL tini (7)] exec just failed: No such file or directory\n")
 			}},
 			expected: model.Termination{Kind: model.TerminationNotStarted, ExitCode: 127, Detail: "[FATAL tini (7)] exec just failed: No such file or directory"},
+		},
+		{
+			name: "a child killed for memory under the init", state: `{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`,
+			events: "oom\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{name: "a script whose command is missing", state: `{"Status":"exited","ExitCode":127,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationExited, ExitCode: 127}},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
@@ -255,6 +261,7 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 				}
 			}
 			runtime.set("start", start)
+			runtime.set("events", answer{stdout: testCase.events})
 			sandboxes := newSandboxes(t, runtime, timer)
 			var log bytes.Buffer
 			termination, err := sandboxes.Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, &log)

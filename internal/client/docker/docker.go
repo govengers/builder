@@ -189,7 +189,29 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 		// --init ran, the recipe's command did not: the sandbox did not start (B63).
 		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: state.ExitCode, Detail: failure}, nil
 	}
+	if !state.OOMKilled && state.ExitCode != 0 && !timedOut.Load() {
+		state.OOMKilled = s.killedForMemory(ctx, sandbox.Container, started)
+	}
 	return classify(state, timedOut.Load(), startError), nil
+}
+
+// eventsMargin covers a clock of the runtime's that runs behind the server's; the runtime runs on
+// the server's host in M1 (B50), so --until is the server's now.
+const eventsMargin = time.Minute
+
+// killedForMemory asks the runtime whether the kernel killed a process of the container for
+// memory while it ran. The container's state says so only for its first process, which under
+// --init is the init, not the command's process the kernel picks: the runtime's oom events cover
+// every process. It reads the events up to now only (--until), so it waits on nothing.
+func (s *Sandboxes) killedForMemory(ctx context.Context, container string, started time.Time) bool {
+	since := started.Add(-eventsMargin).Unix()
+	output, err := s.docker(ctx, nil, "events", "--since", strconv.FormatInt(since, 10), "--until", strconv.FormatInt(time.Now().Unix()+1, 10),
+		"--filter", "type=container", "--filter", "container="+container, "--filter", "event=oom", "--format", "{{.Action}}")
+	if err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.events_error", err)
+		return false
+	}
+	return strings.Contains(string(output), "oom")
 }
 
 // The exit statuses of an init process that could not execute the command.

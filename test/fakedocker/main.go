@@ -88,6 +88,8 @@ func run(arguments []string) (int, error) {
 		return fake.inspect(arguments[len(arguments)-1])
 	case "stop":
 		return 0, fake.stop(arguments[len(arguments)-1])
+	case "events":
+		return 0, nil // no container of the fake is ever killed for memory
 	case "ps":
 		return 0, fake.list("container", label(arguments))
 	case "rm":
