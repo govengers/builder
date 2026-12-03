@@ -283,6 +283,10 @@ func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending
 	switch {
 	case end.cancelled:
 		return model.Termination{Kind: model.TerminationCancelled}, nil
+	case end.timedOut && (errors.Is(err, errStoppedAnswering) || err == nil && end.state.Status != exitedStatus):
+		// The deadline passed and the container was stopped for it; the bound cut the stop or the
+		// read after it: the run timed out all the same (B63).
+		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: end.state.ExitCode}, nil
 	case errors.Is(err, errStoppedAnswering):
 		return model.Termination{Kind: model.TerminationLost, Detail: errStoppedAnswering.Error()}, nil
 	case errors.Is(err, errNoSuchObject):
