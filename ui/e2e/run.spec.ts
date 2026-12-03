@@ -100,7 +100,10 @@ test('a run the CLI pushed prints coloured output live, resumes by offset after 
   await expect(page.getByText('Running', { exact: true }).first()).toBeVisible()
   await expect(log.getByText('second')).toHaveCSS('color', 'rgb(192, 38, 38)', { timeout: 10_000 })
   await expect(log.getByText('third')).toBeVisible({ timeout: 10_000 })
-  await expect(log.getByRole('status')).toHaveText('complete', { timeout: 10_000 })
+  // when the run ends is the server's again (its verdict and the sandbox's removal wait on the runtime, which a
+  // busy runner answers late); once it ended, the end frame on the page is the page's: the default 5 s
+  await awaitState(admin, id, 'finished')
+  await expect(log.getByRole('status')).toHaveText('complete')
   await expect(page.getByText('Green', { exact: true }).first()).toBeVisible()
   // the end frame's own verdict, as the server sent it
   await expect(log.getByText(/end of log at byte \d+ · finished, verdict green, exit code 0/)).toBeVisible()
