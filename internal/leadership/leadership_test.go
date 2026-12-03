@@ -627,7 +627,7 @@ func TestTheLockSessionRunsWithTheProvenSettings(t *testing.T) {
 		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout", "client_connection_check_interval",
 	})
 	require.NoError(t, err)
-	userTimeout := "8s"
+	userTimeout := "8000" // milliseconds, as current_setting shows it
 	if runtime.GOOS != "linux" {
 		userTimeout = "0" // PostgreSQL applies TCP_USER_TIMEOUT on Linux only, where the servers run
 	}
