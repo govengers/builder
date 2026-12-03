@@ -376,14 +376,14 @@ func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 			}
 		} else {
 			if ctx.Err() != nil {
-				return nil
+				return nil //nolint:nilerr // the server stops; its establishment failed with it
 			}
 			l.pause(causeEstablish, hooks)
 		}
 		err = l.resumeWithBackoff(ctx, hooks)
 		switch {
 		case ctx.Err() != nil:
-			return nil
+			return nil //nolint:nilerr // the server stops while paused; Close releases what is left
 		case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
 			return err
 		}
