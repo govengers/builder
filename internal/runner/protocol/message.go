@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -21,8 +24,9 @@ type Hello struct {
 	PID     int `json:"pid"`
 }
 
-// Started acknowledges that execve of the command succeeded; At is read when the start returned,
-// an upper bound of the command's start, not of its first instruction (B87, B99).
+// Started acknowledges, after the fact, that execve of the command succeeded; At is read when
+// the runner's fork and exec returned and bounds neither the command's start nor its first
+// instruction (B87, B99).
 type Started struct {
 	PID int       `json:"pid"`
 	At  time.Time `json:"at"`
@@ -33,8 +37,12 @@ type Failed struct {
 	Reason string `json:"reason"`
 }
 
-// Output is a piece of the command's standard output and error, which share one pipe.
+// Output is a piece of the command's standard output and error, which share one pipe; at most
+// MaximumOutput bytes per frame.
 type Output []byte
+
+// MaximumOutput bounds one `output` frame (B87), below the bound of every frame.
+const MaximumOutput = 64 << 10
 
 // Exited ends the command: Status is its exit code, or 128 plus the signal that ended it; At is
 // when the runner reaped it; Cut says the drain ended at its bound with a writer still holding
@@ -109,7 +117,12 @@ func (f Failed) validate() error {
 	return nil
 }
 
-func (Output) validate() error { return nil }
+func (o Output) validate() error {
+	if len(o) > MaximumOutput {
+		return fmt.Errorf("output of %d bytes over %d", len(o), MaximumOutput)
+	}
+	return nil
+}
 
 func (e Exited) validate() error {
 	if e.Status < 0 || e.Status > 255 || e.Signal < 0 || e.Signal > maximumSignal || e.At.IsZero() {
@@ -160,6 +173,15 @@ func Encode(message Message) (Frame, error) {
 		payload = typed
 	case Release:
 		payload = nil
+	case Job:
+		if typed.Environment == nil {
+			typed.Environment = []string{} // the strict decoder takes no null
+		}
+		encoded, err := json.Marshal(typed)
+		if err != nil {
+			return Frame{}, fmt.Errorf("encode %s: %w", message.frameType(), err)
+		}
+		payload = encoded
 	default:
 		encoded, err := json.Marshal(message)
 		if err != nil {
@@ -183,7 +205,11 @@ func DecodeFromRunner(frame Frame) (Message, error) {
 	case TypeFailed:
 		return decodeJSON[Failed](frame)
 	case TypeOutput:
-		return Output(bytes.Clone(frame.Payload)), nil
+		output := Output(bytes.Clone(frame.Payload))
+		if err := output.validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrBroken, err)
+		}
+		return output, nil
 	case TypeExited:
 		return decodeJSON[Exited](frame)
 	case TypeEcho:
@@ -212,23 +238,87 @@ func DecodeFromAgent(frame Frame) (Message, error) {
 	}
 }
 
-// decodeJSON accepts exactly one JSON object of the message's fields and nothing after it: a
-// field the version does not know is a broken frame, not something to skip.
+// decodeJSON accepts exactly one JSON object holding every field of the message exactly once,
+// spelt exactly as its tag, with no null anywhere and nothing after it: encoding/json alone would
+// fill a missing field with its zero value, match names without regard to case and keep the last
+// of duplicate keys. A field the version does not know is a broken frame, not something to skip.
 func decodeJSON[M Message](frame Frame) (Message, error) {
 	var message M
-	if !bytes.HasPrefix(bytes.TrimLeft(frame.Payload, " \t\r\n"), []byte("{")) {
-		return nil, fmt.Errorf("%w: %s: the payload is not a JSON object", ErrBroken, frame.Type)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(frame.Payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&message); err != nil {
+	if err := checkStrictly(frame.Payload, fieldNames(reflect.TypeOf(message))); err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrBroken, frame.Type, err)
 	}
-	if decoder.More() || decoder.InputOffset() != int64(len(bytes.TrimRight(frame.Payload, " \t\r\n"))) {
-		return nil, fmt.Errorf("%w: %s: data after the object", ErrBroken, frame.Type)
+	if err := json.Unmarshal(frame.Payload, &message); err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrBroken, frame.Type, err)
 	}
 	if err := message.validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBroken, err)
 	}
 	return message, nil
+}
+
+// fieldNames are the JSON names of a message's fields.
+func fieldNames(messageType reflect.Type) []string {
+	names := make([]string, 0, messageType.NumField())
+	for index := range messageType.NumField() {
+		name, _, _ := strings.Cut(messageType.Field(index).Tag.Get("json"), ",")
+		names = append(names, name)
+	}
+	return names
+}
+
+// checkStrictly walks the payload's tokens: one object whose keys are exactly names, each once,
+// whose values hold no null, and nothing after it.
+func checkStrictly(payload []byte, names []string) error {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return errors.New("the payload is not a JSON object")
+	}
+	seen := make(map[string]bool, len(names))
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("read a key: %w", err)
+		}
+		key, _ := token.(string)
+		if !slices.Contains(names, key) || seen[key] {
+			return fmt.Errorf("unknown or repeated field %q", key)
+		}
+		seen[key] = true
+		if err := skipValueWithoutNull(decoder); err != nil {
+			return fmt.Errorf("field %q: %w", key, err)
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return fmt.Errorf("end of the object: %w", err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("data after the object")
+	}
+	if len(seen) != len(names) {
+		return fmt.Errorf("fields missing: the frame needs %v", names)
+	}
+	return nil
+}
+
+// skipValueWithoutNull reads one value, arrays and objects with all they hold, and refuses null.
+func skipValueWithoutNull(decoder *json.Decoder) error {
+	depth := 0
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("read a value: %w", err)
+		}
+		switch token {
+		case nil:
+			return errors.New("null")
+		case json.Delim('['), json.Delim('{'):
+			depth++
+		case json.Delim(']'), json.Delim('}'):
+			depth--
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
 }

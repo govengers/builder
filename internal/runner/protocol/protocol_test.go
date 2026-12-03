@@ -82,6 +82,14 @@ func TestMalformedPayloadsBreakTheProtocol(t *testing.T) {
 		{"grace over the bound", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":3601}`)}},
 		{"release with a payload", protocol.Frame{Type: protocol.TypeRelease, Payload: []byte(`{}`)}},
 		{"wrong field type", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"nonce":"1"}`)}},
+		{"missing field", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{}`)}},
+		{"missing environment", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"]}`)}},
+		{"null scalar", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":null}`)}},
+		{"null environment", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":null}`)}},
+		{"null in an array", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true",null],"environment":[]}`)}},
+		{"duplicate key", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":30,"graceSeconds":0}`)}},
+		{"key in another case", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"Nonce":1}`)}},
+		{"trailing garbage", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"nonce":1} x`)}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -117,10 +125,7 @@ func TestAFrameOverTheBoundIsRefusedBeforeItsPayloadIsRead(t *testing.T) {
 
 	err = protocol.WriteFrame(io.Discard, protocol.Frame{Type: protocol.TypeOutput, Payload: make([]byte, protocol.MaximumPayload+1)})
 	require.ErrorIs(t, err, protocol.ErrTooLarge)
-	_, err = protocol.Encode(protocol.Output(make([]byte, protocol.MaximumPayload+1)))
-	require.ErrorIs(t, err, protocol.ErrTooLarge)
-
-	largest := protocol.Frame{Type: protocol.TypeOutput, Payload: make([]byte, protocol.MaximumPayload)}
+	largest := protocol.Frame{Type: protocol.TypeFailed, Payload: make([]byte, protocol.MaximumPayload)}
 	var wire bytes.Buffer
 	require.NoError(t, protocol.WriteFrame(&wire, largest))
 	read, err := protocol.ReadFrame(&wire)
@@ -132,6 +137,27 @@ func TestAFrameOverTheBoundIsRefusedBeforeItsPayloadIsRead(t *testing.T) {
 type neverEnding struct{}
 
 func (neverEnding) Read(buffer []byte) (int, error) { return len(buffer), nil }
+
+func TestOutputHasItsOwnBoundInBothDirections(t *testing.T) {
+	t.Parallel()
+	_, err := protocol.Encode(protocol.Output(make([]byte, protocol.MaximumOutput+1)))
+	require.ErrorIs(t, err, protocol.ErrBroken)
+	_, err = protocol.DecodeFromRunner(protocol.Frame{Type: protocol.TypeOutput, Payload: make([]byte, protocol.MaximumOutput+1)})
+	require.ErrorIs(t, err, protocol.ErrBroken)
+	largest, err := protocol.Encode(protocol.Output(make([]byte, protocol.MaximumOutput)))
+	require.NoError(t, err)
+	_, err = protocol.DecodeFromRunner(largest)
+	require.NoError(t, err)
+}
+
+func TestAJobWithoutVariablesTravelsAsAnEmptyList(t *testing.T) {
+	t.Parallel()
+	frame, err := protocol.Encode(protocol.Job{Command: []string{"true"}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"command":["true"],"environment":[]}`, string(frame.Payload))
+	_, err = protocol.DecodeFromAgent(frame)
+	require.NoError(t, err)
+}
 
 func TestACleanCloseIsEOFAndACutFrameIsNot(t *testing.T) {
 	t.Parallel()
