@@ -29,16 +29,23 @@ func signIn(t *testing.T, application *testapplication.Application, key string) 
 	return response.Cookies()[0]
 }
 
-// send sends a request with the headers and answers its status.
-func send(t *testing.T, application *testapplication.Application, method, path, body string, headers map[string]string, cookie *http.Cookie) int {
+// browserRequest is a request as a browser or a script sends it.
+type browserRequest struct {
+	method, path, body string
+	headers            map[string]string
+	cookie             *http.Cookie
+}
+
+// send sends the request and answers its status.
+func send(t *testing.T, application *testapplication.Application, sent browserRequest) int {
 	t.Helper()
-	request, err := http.NewRequestWithContext(t.Context(), method, application.Server.URL+path, strings.NewReader(body))
+	request, err := http.NewRequestWithContext(t.Context(), sent.method, application.Server.URL+sent.path, strings.NewReader(sent.body))
 	require.NoError(t, err)
-	for name, value := range headers {
+	for name, value := range sent.headers {
 		request.Header.Set(name, value)
 	}
-	if cookie != nil {
-		request.AddCookie(cookie)
+	if sent.cookie != nil {
+		request.AddCookie(sent.cookie)
 	}
 	response, err := application.Server.Client().Do(request)
 	require.NoError(t, err)
@@ -97,9 +104,9 @@ func TestACookieCannotCarryAWriteFromAnotherOrigin(t *testing.T) {
 		{http.MethodPost, "/auth/logout", ``},
 	}
 	for _, write := range writes {
-		require.Equal(t, http.StatusForbidden, send(t, application, write.method, write.path, write.body, forged, cookie), write.path)
+		require.Equal(t, http.StatusForbidden, send(t, application, browserRequest{method: write.method, path: write.path, body: write.body, headers: forged, cookie: cookie}), write.path)
 		withoutOrigin := map[string]string{"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"}
-		require.Equal(t, http.StatusForbidden, send(t, application, write.method, write.path, write.body, withoutOrigin, cookie), write.path)
+		require.Equal(t, http.StatusForbidden, send(t, application, browserRequest{method: write.method, path: write.path, body: write.body, headers: withoutOrigin, cookie: cookie}), write.path)
 	}
 	// nothing happened: no project, the run still waits, no key; the cookie still works
 	_, err = admin.GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: "forged"})
@@ -113,13 +120,13 @@ func TestACookieCannotCarryAWriteFromAnotherOrigin(t *testing.T) {
 	runs, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{})
 	require.NoError(t, err)
 	require.Len(t, runs.Items, 1)
-	require.Equal(t, http.StatusOK, send(t, application, http.MethodGet, "/api/v1/projects", "", nil, cookie))
+	require.Equal(t, http.StatusOK, send(t, application, browserRequest{method: http.MethodGet, path: "/api/v1/projects", cookie: cookie}))
 
 	// the same page's own writes and the CLI's (a key, no browser headers) pass
 	same := map[string]string{"Content-Type": "application/json", "Origin": application.Server.URL, "Sec-Fetch-Site": "same-origin"}
-	require.Equal(t, http.StatusCreated, send(t, application, http.MethodPost, "/api/v1/projects", `{"name":"own","image":"sandbox:1"}`, same, cookie))
+	require.Equal(t, http.StatusCreated, send(t, application, browserRequest{method: http.MethodPost, path: "/api/v1/projects", body: `{"name":"own","image":"sandbox:1"}`, headers: same, cookie: cookie}))
 	cli := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + testapplication.AdminKey}
-	require.Equal(t, http.StatusOK, send(t, application, http.MethodPost, "/api/v1/runs/"+requested.ID.String()+"/cancel", "", cli, nil))
+	require.Equal(t, http.StatusOK, send(t, application, browserRequest{method: http.MethodPost, path: "/api/v1/runs/" + requested.ID.String() + "/cancel", headers: cli}))
 }
 
 func TestACookieCannotOpenASocketFromAnotherOrigin(t *testing.T) {
@@ -143,8 +150,8 @@ func TestARevokedKeyClosesItsSessionsAndSocketsAtOnce(t *testing.T) {
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: id}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 4401, closeCode(t, connection))
-	require.Equal(t, http.StatusUnauthorized, send(t, application, http.MethodGet, "/api/v1/projects", "", nil, cookie))
-	require.Equal(t, http.StatusUnauthorized, send(t, application, http.MethodGet, "/auth/me", "", nil, cookie))
+	require.Equal(t, http.StatusUnauthorized, send(t, application, browserRequest{method: http.MethodGet, path: "/api/v1/projects", cookie: cookie}))
+	require.Equal(t, http.StatusUnauthorized, send(t, application, browserRequest{method: http.MethodGet, path: "/auth/me", cookie: cookie}))
 }
 
 func TestASignOutClosesItsSocketsAndKeepsTheOthers(t *testing.T) {
@@ -154,11 +161,11 @@ func TestASignOutClosesItsSocketsAndKeepsTheOthers(t *testing.T) {
 	leaving, staying := signIn(t, application, key), signIn(t, application, key)
 	closing, _ := dial(t, application, leaving, application.Server.URL)
 	open, _ := dial(t, application, staying, application.Server.URL)
-	require.Equal(t, http.StatusNoContent, send(t, application, http.MethodPost, "/auth/logout", "", nil, leaving))
+	require.Equal(t, http.StatusNoContent, send(t, application, browserRequest{method: http.MethodPost, path: "/auth/logout", cookie: leaving}))
 	require.Equal(t, 4401, closeCode(t, closing))
 	require.NoError(t, open.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
 	_, _, err := open.ReadMessage()
 	var closed *websocket.CloseError
 	require.NotErrorAs(t, err, &closed, "the other session's socket stays open")
-	require.Equal(t, http.StatusOK, send(t, application, http.MethodGet, "/api/v1/projects", "", nil, staying))
+	require.Equal(t, http.StatusOK, send(t, application, browserRequest{method: http.MethodGet, path: "/api/v1/projects", cookie: staying}))
 }
