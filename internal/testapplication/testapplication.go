@@ -102,12 +102,8 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	remote, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: dataDirectory, MaximumPackBytes: MaximumPackBytes})
 	require.NoError(t, err)
 	require.NoError(t, remote.Prepare())
-	bounds := options.TreeBounds
-	if bounds == (model.TreeBounds{}) {
-		bounds = model.TreeBounds{MaximumFiles: 10000, MaximumBytes: MaximumPackBytes}
-	}
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Trees: remote, TreeBounds: bounds,
+		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Trees: remote, TreeBounds: treeBounds(options),
 	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))

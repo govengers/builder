@@ -4,9 +4,9 @@
 -- transition time is the clock's at its statement (clock_timestamp), not its transaction's
 -- start, so the times keep their order: requested, queued, finished.
 INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
-                  created_at, queued_at, tree_files, tree_bytes, tree_submodules)
+                  fresh, created_at, queued_at, tree_files, tree_bytes, tree_submodules)
 VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @tree_hash, @push_token_hash, @requested_by,
-        LEAST(@requested_at::timestamptz, clock_timestamp()), CASE WHEN @state::text = 'queued' THEN clock_timestamp() END,
+        @fresh, LEAST(@requested_at::timestamptz, clock_timestamp()), CASE WHEN @state::text = 'queued' THEN clock_timestamp() END,
         sqlc.narg(tree_files), sqlc.narg(tree_bytes), sqlc.narg(tree_submodules))
 RETURNING id;
 
@@ -29,9 +29,17 @@ UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
     tree_files = sqlc.narg(tree_files), tree_bytes = sqlc.narg(tree_bytes), tree_submodules = sqlc.narg(tree_submodules),
+    answered_from = @answered_from, saved_seconds = @saved_seconds,
+    workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN clock_timestamp() ELSE started_at END,
+    -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
+    -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
+    -- before it (design B74).
     finished_at = CASE WHEN @state::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
+    -- an executed run the recipe judged takes its place in the key's order while it holds the
+    -- key's lock (design B74)
+    judged_order = CASE WHEN @judged::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN @state::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
 WHERE id = @id AND state = @expected_state;
 
@@ -54,3 +62,56 @@ SELECT tree_files::bigint AS files, tree_bytes::bigint AS bytes, tree_submodules
 FROM runs
 WHERE project_id = @project_id AND tree_hash = @tree_hash AND tree_files IS NOT NULL
 LIMIT 1;
+
+-- name: NewestJudgedRun :one
+-- The newest executed run of the key of design B74 that the recipe judged (green or red; errored
+-- is the infrastructure's): newest by judged_order, never by a clock, which can step back. Whether
+-- it finished at most maximum_age_seconds ago by the database's clock comes beside it. The one read
+-- that answers a run from the record, on the index runs_answer; only a green one within the age
+-- answers.
+SELECT sqlc.embed(runs), projects.name AS project,
+    (runs.finished_at >= now() - make_interval(secs => @maximum_age_seconds::double precision))::boolean AS within_age
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
+  AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
+  AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
+  AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
+  AND runs.judged_order IS NOT NULL
+ORDER BY runs.judged_order DESC
+LIMIT 1;
+
+-- name: AnswerRun :execrows
+-- The answer from the record (design B74), one guarded statement (B62) after LockAnswerKey and
+-- LockQueuedRun: the run is still queued, and its source is still the newest judged run of the key
+-- by judged_order, green, and within the age by the database's clock now (clock_timestamp(), not
+-- the transaction's start: the locks may have been waited for). A red that finished since, or a source grown too old, writes
+-- nothing, and the run executes.
+UPDATE runs SET
+    state = 'finished', verdict = 'green', exit_code = 0, summary = @summary,
+    tree_hash = @tree_hash, image_digest = @image_digest, workspace_commit = @workspace_commit,
+    execution_policy = @execution_policy, answered_from = @answered_from, saved_seconds = @saved_seconds,
+    finished_at = clock_timestamp()
+WHERE runs.id = @id AND runs.state = 'queued'
+  AND @answered_from::uuid = (
+    SELECT judged.id FROM runs AS judged
+    WHERE judged.project_id = @project_id AND judged.tree_hash = @tree_hash AND judged.image_digest = @image_digest
+      AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
+      AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
+      AND judged.command = @command::text[] AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
+      AND judged.judged_order IS NOT NULL
+    ORDER BY judged.judged_order DESC
+    LIMIT 1)
+  AND EXISTS (
+    SELECT 1 FROM runs AS green WHERE green.id = @answered_from AND green.verdict = 'green'
+      AND green.finished_at >= clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision));
+
+
+-- name: LockAnswerKey :exec
+-- Orders, within one transaction, an answer from the record and the finish of an executed run of
+-- the same key (design B74): the answer's re-check then sees a red that finished before it.
+SELECT pg_advisory_xact_lock(@key::bigint);
+
+-- name: LockQueuedRun :one
+-- Takes the row lock of a run an answer is about to move (design B74), before its guarded
+-- statement checks the source's age: a move that holds the row (a cancel) is waited for first.
+SELECT state FROM runs WHERE id = @id FOR UPDATE;

@@ -251,6 +251,37 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	return err
 }
 
+// TreeOf answers the tree of a commit the project's repository holds; model.ErrCommitNotFound
+// when it does not hold it, or when commit names another object, a tree too, which a checkout
+// refuses (B69).
+func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return "", err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", commit + "^{commit}^{tree}"}})
+	if process.ExitCode(err) > 0 {
+		return "", fmt.Errorf("tree of %s: %w", commit, model.ErrCommitNotFound)
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(bytes.TrimSpace(output)), nil
+}
+
+// SnapshotCommit writes P(T) of tree into the project's repository and answers its id: the
+// commit a pushed snapshot's workspace is checked out at, whatever parent was pushed, so equal
+// trees give an equal workspace (B67, B74). Writing it again is harmless.
+func (r *Repositories) SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return "", err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"hash-object", "-w", "-t", "commit", "--stdin"}, stdin: bytes.NewReader(BaseCommit(tree))})
+	if err != nil {
+		return "", fmt.Errorf("write the snapshot of tree %s: %w", tree, err)
+	}
+	return string(bytes.TrimSpace(output)), nil
+}
+
 // Discard drops a push that is not taken (its run no longer waits): its ref of refs/runs and of
 // refs/accepted, where the intake moves a snapshot before it decides the run (B92), whichever
 // exist.
