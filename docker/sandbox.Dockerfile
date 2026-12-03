@@ -3,7 +3,8 @@
 # `openapi-check` needs the base branch's history, which a run's workspace does not have, and stays in CI.
 # Build context is the repository root; only hack/fetch-postgres.sh, hack/postgres.lock and hack/jarmember.go
 # are copied from it:
-#   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+#   docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+# linux/amd64 only, the one host of version 1 (design B50): on another host pass the platform as above.
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
 # (govengers/.github go-library.yml): golangci-lint, just, Bun.
 
@@ -22,8 +23,7 @@ ARG JUST_VERSION=1.59.0
 RUN set -eux; \
     case "${TARGETARCH}" in \
         amd64) arch=x86_64; sum=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e ;; \
-        arm64) arch=aarch64; sum=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d ;; \
-        *) echo "no just release for ${TARGETARCH}" >&2; exit 1 ;; \
+        *) echo "the sandbox image is built for linux/amd64 only (design B50), not ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL -o /tmp/just.tar.gz "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-${arch}-unknown-linux-musl.tar.gz"; \
     echo "${sum}  /tmp/just.tar.gz" | sha256sum -c -; \
