@@ -91,6 +91,10 @@ type Run struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time
+	// TreeTotals are the totals of the run's tree, counted once at intake (B92); nil for a run
+	// that waits for its push, a run with a ref whose commit the repository lacks at its request,
+	// and every run from before W8c.
+	TreeTotals *TreeTotals
 }
 
 // The summaries of a run the server ended on its own (B66).
