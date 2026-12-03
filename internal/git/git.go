@@ -23,6 +23,8 @@ type Invocation struct {
 	Environment []string
 	// Stdin is git's standard input; nil is none.
 	Stdin io.Reader
+	// MaximumOutputBytes bounds git's standard output; more fails the run. Zero is no bound.
+	MaximumOutputBytes int
 }
 
 // waitDelay bounds how long Run waits for git's output after ctx ended and the process group
@@ -51,10 +53,14 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
 	killGroupOnCancel(command)
-	var stdout, stderr bytes.Buffer
-	command.Stdout = &stdout
+	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes}
+	var stderr bytes.Buffer
+	command.Stdout = stdout
 	command.Stderr = &stderr
 	err := command.Run()
+	if stdout.exceeded {
+		return nil, fmt.Errorf("git %s: more than %d bytes of output", strings.Join(invocation.Arguments, " "), stdout.limit)
+	}
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
 		return nil, &ExitError{
@@ -66,7 +72,24 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w", strings.Join(invocation.Arguments, " "), err)
 	}
-	return stdout.Bytes(), nil
+	return stdout.buffer.Bytes(), nil
+}
+
+// cappedBuffer keeps git's output up to limit bytes (no limit when zero) and drops the rest:
+// git still runs to its end, as an output it could not write would block it, but memory stays
+// bounded and Run fails.
+type cappedBuffer struct {
+	buffer   bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (c *cappedBuffer) Write(data []byte) (int, error) {
+	if c.exceeded || c.limit > 0 && c.buffer.Len()+len(data) > c.limit {
+		c.exceeded = true
+		return len(data), nil
+	}
+	return c.buffer.Write(data)
 }
 
 // Without answers environment without the variables whose name drop selects.

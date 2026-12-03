@@ -30,9 +30,9 @@ const (
 
 const gitlinkMode = "160000"
 
-// Snapshot is the commit of a working tree: a commit without a parent whose tree is the working
-// tree as `git add -A` sees it. The push may commit the same tree again onto a base the server
-// holds (CommitOnto, B68); the tree is what a run judges.
+// Snapshot is the commit of a working tree: P(T) of B67, the parentless commit with the fixed
+// identity whose tree T is the working tree as `git add -A` sees it. The push may commit T again
+// with a base as parent (CommitOnto, B68); the tree is what a run judges.
 type Snapshot struct {
 	Commit string
 	Tree   string
@@ -255,11 +255,11 @@ func (i privateIndex) writeTree(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// CommitOnto writes the snapshot commit of tree into the object database of the repository that
-// holds directory and answers its id: fixed author, committer, date and message, so equal trees
-// on equal parents give equal commits (B67). parent is a base the server advertises (B68), or
-// empty for none. Signing is switched off and the encoding fixed, because either would change
-// the commit.
+// CommitOnto writes the snapshot commit of tree into the object database of the repository at
+// directory (a work tree or a bare repository) and answers its id. Without a parent it is P(T)
+// of B67: fixed author, committer, date and message, so the server computes the same id. parent
+// is a base the server advertises (B68), itself a P. Signing is switched off and the encoding
+// fixed, because either would change the commit.
 func CommitOnto(ctx context.Context, directory, tree, parent string) (string, error) {
 	arguments := []string{"-c", "i18n.commitEncoding=UTF-8", "commit-tree", "--no-gpg-sign", "-m", snapshotMessage}
 	if parent != "" {

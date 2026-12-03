@@ -58,3 +58,14 @@ func TestRunKillsGitAndItsHelpersWhenTheContextEnds(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, time.Since(started), 3*time.Second, "the helper died with git, Run did not wait for its output")
 }
+
+func TestRunFailsOnOutputOverItsBound(t *testing.T) {
+	_, err := git.Run(t.Context(), git.Invocation{
+		Directory:          t.TempDir(),
+		Arguments:          []string{"--help"},
+		Environment:        []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_PAGER=cat", "PAGER=cat", "PATH=" + os.Getenv("PATH")},
+		MaximumOutputBytes: 16,
+	})
+
+	require.ErrorContains(t, err, "more than 16 bytes of output")
+}

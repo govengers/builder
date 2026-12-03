@@ -83,6 +83,24 @@ func TestTakeLeavesHeadIndexAndWorkingTreeUntouched(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(repository.root, "other.txt"))
 }
 
+// TestTakeWritesPOfTByteForByte pins B67's recipe: the server writes the same bytes for P(T).
+func TestTakeWritesPOfTByteForByte(t *testing.T) {
+	repository := newRepository(t)
+	repository.git("config", "commit.gpgSign", "true")
+	repository.git("config", "i18n.commitEncoding", "ISO-8859-1")
+	repository.write("file.txt", "x\n")
+
+	taken, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+
+	want := "tree " + taken.Tree + "\n" +
+		"author builder <snapshot@builder.invalid> 946684800 +0000\n" +
+		"committer builder <snapshot@builder.invalid> 946684800 +0000\n" +
+		"\n" +
+		"builder snapshot"
+	require.Equal(t, want, repository.git("cat-file", "commit", taken.Commit))
+}
+
 func TestTakeGivesEqualTreesEqualCommits(t *testing.T) {
 	first := newRepository(t)
 	first.write("a.txt", "a\n")

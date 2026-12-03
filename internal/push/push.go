@@ -79,9 +79,9 @@ func New(options *Options) (*Pusher, error) {
 }
 
 // Push pushes the snapshot from the repository that holds directory to target as
-// `refs/runs/<run id>` and answers the commit it pushed. When the server advertises a base that
-// the repository holds, the snapshot's tree is committed onto the newest one first, so the pack
-// carries only the change (B68); otherwise the snapshot's own parentless commit goes.
+// `refs/runs/<run id>` and answers the commit it pushed: the snapshot's tree with the newest
+// base the server advertises and the repository holds as its parent, so the pack carries only
+// the change (B68), or the snapshot's parentless commit P(T) (B67).
 func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snapshot, target Target) (string, error) {
 	remote, err := remoteURL(target)
 	if err != nil {
@@ -100,13 +100,9 @@ func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snap
 	if err := borrowObjects(ctx, scratch, source); err != nil {
 		return "", err
 	}
-	commit := taken.Commit
-	if parent := newestLocalBase(ctx, remote, scratch, target); parent != "" {
-		// written into the caller's repository, so the next snapshot finds it as a base
-		commit, err = snapshot.CommitOnto(ctx, directory, taken.Tree, parent)
-		if err != nil {
-			return "", err
-		}
+	commit, err := commitToPush(ctx, scratch, taken, newestLocalBase(ctx, remote, scratch, target))
+	if err != nil {
+		return "", err
 	}
 	invocation := git.Invocation{
 		Directory:   scratch,
@@ -117,6 +113,18 @@ func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snap
 		return commit, fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
 	}
 	return commit, nil
+}
+
+// commitToPush answers the commit whose tree is the snapshot's: P(T) itself without a base or
+// when the base is P(T) (an accepted run had the same tree), else the commit of T with the base
+// as its parent. A base is always a parentless P (B67), so no chain grows beyond two commits and
+// old snapshots stay prunable on both sides. That commit is written into the scratch repository
+// only: what the caller keeps is P(T), which Take wrote, for a later push to find as a base.
+func commitToPush(ctx context.Context, scratch string, taken snapshot.Snapshot, base string) (string, error) {
+	if base == "" || base == taken.Commit {
+		return taken.Commit, nil
+	}
+	return snapshot.CommitOnto(ctx, scratch, taken.Tree, base)
 }
 
 func (p *Pusher) pushWithRetries(ctx context.Context, invocation git.Invocation) error {

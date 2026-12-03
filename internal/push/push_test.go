@@ -1,6 +1,7 @@
 package push_test
 
 import (
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -203,7 +204,18 @@ func TestPushWorksFromADirectoryWithALineBreak(t *testing.T) {
 
 func TestPushSendsOnlyTheChangeOnTopOfAnAdvertisedBase(t *testing.T) {
 	isolateGit(t)
-	remote := newGitRemote(t)
+	requireOnlyTheChange(t, newGitRemote(t))
+}
+
+func TestPushReadsTheBasesBehindAPrivateCertificateAuthority(t *testing.T) {
+	isolateGit(t)
+	requireOnlyTheChange(t, newTLSGitRemote(t))
+}
+
+// requireOnlyTheChange pushes a large tree, lets the server keep it as a base and pushes a change
+// of one file: B68's proof.
+func requireOnlyTheChange(t *testing.T, remote *gitRemote) {
+	t.Helper()
 	caller := newCallerRepository(t)
 	for index := range 200 {
 		caller.write(fmt.Sprintf("files/%03d.txt", index), strings.Repeat(fmt.Sprintf("line %d of a file that differs\n", index), 40))
@@ -212,11 +224,9 @@ func TestPushSendsOnlyTheChangeOnTopOfAnAdvertisedBase(t *testing.T) {
 	require.NoError(t, err)
 	pushed, err := newPusher(t).Push(t.Context(), caller.root, first, remote.target())
 	require.NoError(t, err)
-	require.Equal(t, first.Commit, pushed, "no base advertised: the parentless snapshot goes")
+	require.Equal(t, first.Commit, pushed, "no base advertised: P(T) goes")
 	wholeTree := remote.receivedBytes()
-	// The server keeps the accepted snapshot as a base (B68) and the run's ref is gone.
-	remote.git("update-ref", "refs/bases/0195f2a4-0000-7000-8000-000000000000", pushed)
-	remote.git("update-ref", "-d", "refs/runs/"+runID)
+	remote.acceptAsBase(first)
 	caller.write("files/007.txt", "one changed file\n")
 	second, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
@@ -224,10 +234,48 @@ func TestPushSendsOnlyTheChangeOnTopOfAnAdvertisedBase(t *testing.T) {
 	pushed, err = newPusher(t).Push(t.Context(), caller.root, second, remote.target())
 
 	require.NoError(t, err)
-	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"), "the snapshot sits on the base")
+	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"), "the snapshot sits on the base P(T1)")
 	require.Equal(t, second.Tree, remote.git("rev-parse", pushed+"^{tree}"))
 	change := remote.receivedBytes() - wholeTree
 	require.Less(t, change*20, wholeTree, "the pack carries the change, not the tree: %d bytes after %d", change, wholeTree)
+}
+
+func TestPushKeepsEveryChainTwoCommitsDeep(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	first, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	_, err = newPusher(t).Push(t.Context(), caller.root, first, remote.target())
+	require.NoError(t, err)
+	remote.acceptAsBase(first)
+	for change := range 3 {
+		caller.write("file.txt", fmt.Sprintf("change %d\n", change))
+		taken, err := snapshot.Take(t.Context(), caller.root)
+		require.NoError(t, err)
+
+		pushed, err := newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+		require.NoError(t, err)
+		require.Equal(t, "2", remote.git("rev-list", "--count", pushed), "a snapshot and its parentless base, never a longer chain")
+		remote.acceptAsBase(taken) // the server keeps P(T) of the accepted tree, not the pushed commit
+	}
+}
+
+func TestPushSendsPOfTWhenTheBaseHasTheSameTree(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	_, err = newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+	require.NoError(t, err)
+	remote.acceptAsBase(taken)
+
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, taken.Commit, pushed, "the same tree again: P(T) itself")
 }
 
 func TestPushIgnoresABaseTheRepositoryDoesNotHold(t *testing.T) {
@@ -238,8 +286,7 @@ func TestPushIgnoresABaseTheRepositoryDoesNotHold(t *testing.T) {
 	require.NoError(t, err)
 	_, err = newPusher(t).Push(t.Context(), elsewhere.root, foreign, remote.target())
 	require.NoError(t, err)
-	remote.git("update-ref", "refs/bases/0195f2a4-0000-7000-8000-000000000000", foreign.Commit)
-	remote.git("update-ref", "-d", "refs/runs/"+runID)
+	remote.acceptAsBase(foreign)
 	caller := newCallerRepository(t)
 	caller.write("other.txt", "another repository\n")
 	taken, err := snapshot.Take(t.Context(), caller.root)
@@ -283,6 +330,7 @@ type gitRemote struct {
 	unavailable  int
 	unauthorized int
 	packBytes    int64
+	bases        int
 }
 
 // count increments counter and answers its new value.
@@ -300,6 +348,23 @@ func newGitRemote(t *testing.T) *gitRemote {
 
 func newGitRemoteIn(t *testing.T, objectFormat string) *gitRemote {
 	t.Helper()
+	return newGitRemoteWith(t, objectFormat, httptest.NewServer)
+}
+
+// newTLSGitRemote serves over TLS with a certificate authority of its own, which only
+// GIT_SSL_CAINFO names: a private CA.
+func newTLSGitRemote(t *testing.T) *gitRemote {
+	t.Helper()
+	remote := newGitRemoteWith(t, "sha1", httptest.NewTLSServer)
+	authority := filepath.Join(t.TempDir(), "authority.pem")
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: remote.server.Certificate().Raw})
+	require.NoError(t, os.WriteFile(authority, certificate, 0o600))
+	t.Setenv("GIT_SSL_CAINFO", authority)
+	return remote
+}
+
+func newGitRemoteWith(t *testing.T, objectFormat string, newServer func(http.Handler) *httptest.Server) *gitRemote {
+	t.Helper()
 	root := t.TempDir()
 	remote := &gitRemote{t: t, root: root}
 	runGit(t, root, "init", "-q", "--bare", "--object-format="+objectFormat, "project.git")
@@ -315,7 +380,7 @@ func newGitRemoteIn(t *testing.T, objectFormat string) *gitRemote {
 			"REMOTE_USER=" + runID,
 		},
 	}
-	remote.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	remote.server = newServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		remote.serve(writer, request, backend)
 	}))
 	t.Cleanup(remote.server.Close)
@@ -474,4 +539,28 @@ func (r *gitRemote) receivedBytes() int64 {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	return r.packBytes
+}
+
+// acceptAsBase does what the server does once a run is accepted (B68): it writes P(T) of the
+// run's tree by B67's recipe, points a new refs/bases/<run id> at it, and the run's ref goes
+// away, so the next push may create it again. That the server's P(T) equals the CLI's is part
+// of the contract.
+func (r *gitRemote) acceptAsBase(accepted snapshot.Snapshot) {
+	r.t.Helper()
+	command := exec.CommandContext(r.t.Context(), "git", "commit-tree", "-m", "builder snapshot", accepted.Tree)
+	command.Dir = filepath.Join(r.root, "project.git")
+	command.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=snapshot@builder.invalid", "GIT_AUTHOR_DATE=946684800 +0000",
+		"GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=snapshot@builder.invalid", "GIT_COMMITTER_DATE=946684800 +0000",
+	)
+	output, err := command.Output()
+	require.NoError(r.t, err)
+	serverP := strings.TrimSpace(string(output))
+	require.Equal(r.t, accepted.Commit, serverP, "the server's P(T) is the CLI's")
+	r.mutex.Lock()
+	r.bases++
+	name := fmt.Sprintf("refs/bases/0195f2a4-0000-7000-8000-%012d", r.bases)
+	r.mutex.Unlock()
+	r.git("update-ref", name, serverP)
+	r.git("update-ref", "-d", "refs/runs/"+runID)
 }
