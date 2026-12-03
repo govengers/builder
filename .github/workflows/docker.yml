@@ -44,6 +44,26 @@ jobs:
           go-version: ${{ steps.go.outputs.version }}
           check-latest: true
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      # PostgreSQL for postgrestest, kept between runs (its download from Maven Central fails now and then): the
+      # children of ~/.embedded-postgres-go, not a test server's state, as the organisation's service workflow does.
+      - name: Postgrestest version
+        id: postgrestest
+        run: echo "version=$(go list -m -f '{{.Version}}' github.com/govengers/postgrestest)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.embedded-postgres-go/*
+            !~/.embedded-postgres-go/*-test
+            !~/.embedded-postgres-go/postgrestest
+          key: embedded-postgres-${{ runner.os }}-${{ steps.postgrestest.outputs.version }}
+      - name: Fetch PostgreSQL, with retries
+        run: |
+          for attempt in 1 2 3 4; do
+            if go tool postgrestest true; then exit 0; fi
+            echo "::warning::fetching PostgreSQL failed (attempt $attempt), trying again"
+            sleep $((attempt * 15))
+          done
+          exit 1
       - name: Docker
         run: docker version
       - name: just test-docker
