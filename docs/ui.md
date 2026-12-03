@@ -38,6 +38,10 @@ that changes state live on the Live page) run on every change.
 | `ui/src/log/` | the log stream client (`stream.ts`), the ANSI parser (`ansi.ts`), the line buffer and the virtualised view. |
 | `ui/src/runs/` | pure functions of runs: status, times and durations, the Live page's figures. |
 
+Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
+`dd.MM.yyyy`, in the browser's time zone; durations through `formatClock` (`ui/src/runs/time.ts`).
+No page formats a date with `toLocaleString` or `Intl` defaults.
+
 Surfaces, ink and lines are the library's tokens in both themes; the data palette (status tones,
 series s1 to s6, neutral) is the mockup's, validated there for colour-blind separation. Text is
 never drawn in a series colour, every mark has a tooltip and an `aria-label`, and a status always

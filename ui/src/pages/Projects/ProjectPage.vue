@@ -12,7 +12,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Page from '@/ui/Page/Page.vue'
 import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
-import { formatDateTime } from '@/ui/format'
+import { formatDateTime } from '@/datetime'
 import ProjectForm from './ProjectForm.vue'
 
 const props = defineProps<{ name: string }>()
@@ -42,8 +42,8 @@ const editing = ref(false)
         <dl class="facts">
           <dt>Image</dt><dd class="mono">{{ project.image }}</dd>
           <dt>Origin</dt><dd class="mono">{{ project.originUrl ?? 'none' }}</dd>
-          <dt>Created</dt><dd>{{ formatDateTime(project.createdAt, 'en') }}</dd>
-          <dt>Changed</dt><dd>{{ formatDateTime(project.updatedAt, 'en') }}</dd>
+          <dt>Created</dt><dd>{{ formatDateTime(project.createdAt) }}</dd>
+          <dt>Changed</dt><dd>{{ formatDateTime(project.updatedAt) }}</dd>
         </dl>
       </section>
       <section class="card">

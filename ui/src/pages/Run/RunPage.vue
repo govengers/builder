@@ -23,7 +23,7 @@ import Page from '@/ui/Page/Page.vue'
 import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import { toast } from '@/ui/Toast/toast'
-import { formatDateTime } from '@/ui/format'
+import { formatDateTime } from '@/datetime'
 
 const props = defineProps<{ id: string }>()
 const pair = useLivePair()
@@ -109,7 +109,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
           <ol class="times">
             <li v-for="mark in timeline(run)" :key="mark.label">
               <span class="times__label">{{ mark.label }}</span>
-              <time class="num" :datetime="mark.at">{{ formatDateTime(mark.at, 'en', { dateStyle: 'medium', timeStyle: 'medium' }) }}</time>
+              <time class="num" :datetime="mark.at">{{ formatDateTime(mark.at) }}</time>
               <span class="times__since num">{{ mark.since === undefined ? '' : `+${formatClock(mark.since)}` }}</span>
             </li>
           </ol>
