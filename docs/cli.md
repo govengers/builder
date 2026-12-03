@@ -152,7 +152,7 @@ something, `errored` means try again.
 
 What the CLI sends, for the server's side (design "API of M1", B64, B72):
 
-- API: `Authorization: Bearer <API key>` on `POST /api/v1/runs` (body `project`, `recipe`,
+- API (through the generated client, `pkg/apiclient`): `Authorization: Bearer <API key>` on `POST /api/v1/runs` (body `project`, `recipe`,
   optional `ref`), `GET /api/v1/runs/{id}`, `POST /api/v1/runs/{id}/cancel` and
   `GET /api/v1/runs?filter=...&limit=50`; mutations carry an `Idempotency-Key`.
 - Git: `<url>/git/<project>.git`, HTTP basic authentication with the run id as the user and the
@@ -161,5 +161,12 @@ What the CLI sends, for the server's side (design "API of M1", B64, B72):
   bytes, a text frame `{"type":"end",...}` ends it. A connection silent for 75 s (no data, no
   ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.
 
-The generated API commands (every route of the API, as JSON) are a separate tree once the
-generated client exists; see the pull request that adds it.
+## `builder api`: every route of the API
+
+`builder api ...` is the command tree generated from the API's declaration (`pkg/command`): one
+command per read and mutation (`builder api runs list --sort -createdAt`, `builder api runs item
+--id <run id>`, `builder api create-project --body '{...}'`, `builder api create-key ...`).
+`builder api --help` lists them. It writes the server's JSON as it is and has exit codes of its
+own: 0 success, 1 the server failed or could not be reached, 2 usage, 3 the server refused (4xx).
+It reads `BUILDER_BASE_URL` (the base URL with `/api/v1`), which defaults to `BUILDER_URL` plus
+`/api/v1`, and `BUILDER_API_KEY`; the configuration files do not apply to it.
