@@ -37,6 +37,8 @@ type Push struct {
 	Deadline time.Time
 	// Began is when the push was authenticated; it may take PushDuration from then.
 	Began time.Time
+	// release ends the push's registration against the run's deadline (Authenticate, Done).
+	release func()
 }
 
 // PushDuration bounds one push from its authentication to its admission, upload included: a
@@ -109,7 +111,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 // discoveries and retried pushes. An unknown project is model.ErrNotFound; a wrong run, token
 // or a run that no longer waits is auth.ErrUnauthenticated, alike, so a caller learns nothing
 // of other runs.
-func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, token string) (Push, error) {
+func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, token string, forPush bool) (Push, error) {
 	we := wideevent.FromContext(ctx)
 	we.String("project.name", projectName)
 	project, err := s.projects.ByName(ctx, projectName)
@@ -128,26 +130,72 @@ func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, to
 		return Push{}, auth.ErrUnauthenticated
 	}
 	we.UUID("run.id", run)
+	// A push registers against its run's deadline before anything else is read: from here on, a
+	// deadline that meets it waits for its end (F2 of the review, B66). Released on every refusal
+	// here and by Done.
+	release := func() {}
+	if forPush {
+		release = s.register(run)
+	}
+	refuse := func(reason string) (Push, error) {
+		release()
+		we.String("authn.reason", reason)
+		return Push{}, auth.ErrUnauthenticated
+	}
 	waiting, err := s.runs.AuthenticatePush(ctx, run, token)
 	switch {
 	case errors.Is(err, model.ErrNotFound):
-		we.String("authn.reason", "unknown run or wrong push token")
-		return Push{}, auth.ErrUnauthenticated
+		return refuse("unknown run or wrong push token")
 	case errors.Is(err, model.ErrConflict):
-		we.String("authn.reason", "the run waits for no push")
-		return Push{}, auth.ErrUnauthenticated
+		return refuse("the run waits for no push")
 	case err != nil:
+		release()
 		return Push{}, err
 	case waiting.ProjectID != project.ID:
-		we.String("authn.reason", "the run is of another project")
-		return Push{}, auth.ErrUnauthenticated
+		return refuse("the run is of another project")
 	case s.clock().After(waiting.CreatedAt.Add(s.deadline)):
 		// A push that begins after its run's deadline is refused (B66); the deadline cancels the
 		// run.
-		we.String("authn.reason", "the run's waiting deadline passed")
-		return Push{}, auth.ErrUnauthenticated
+		return refuse("the run's waiting deadline passed")
 	}
-	return Push{Project: project.ID, Run: run, Deadline: waiting.CreatedAt.Add(s.deadline), Began: s.clock()}, nil
+	return Push{Project: project.ID, Run: run, Deadline: waiting.CreatedAt.Add(s.deadline), Began: s.clock(), release: release}, nil
+}
+
+// Done ends a push's registration against its run's deadline; every path of a push that
+// Authenticate admitted ends with it.
+func (s *IntakeService) Done(push Push) {
+	if push.release != nil {
+		push.release()
+	}
+}
+
+// register counts a push against its run's deadline until the returned function runs: a
+// reconciliation then answers ErrPushInFlight and the deadline waits for AfterPush.
+func (s *IntakeService) register(run uuid.UUID) func() {
+	s.mutex.Lock()
+	current, found := s.admissions[run]
+	if !found {
+		current = &admission{held: make(chan struct{}, 1)}
+		s.admissions[run] = current
+	}
+	current.users++
+	s.mutex.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { s.leave(run, current) }) }
+}
+
+// leave ends one user of the run's admission and calls its waiters for the end once none is left.
+func (s *IntakeService) leave(run uuid.UUID, current *admission) {
+	s.mutex.Lock()
+	var after []func()
+	if current.users--; current.users == 0 {
+		delete(s.admissions, run)
+		after = current.after
+	}
+	s.mutex.Unlock()
+	for _, then := range after {
+		then()
+	}
 }
 
 // Advertise writes the refs a push of the run sees (B68).
@@ -270,18 +318,13 @@ func (s *IntakeService) admit(ctx context.Context, run uuid.UUID, wait bool) (fu
 		s.admissions[run] = current
 	}
 	current.users++
+	others := current.users > 1
 	s.mutex.Unlock()
-	release := func() {
-		s.mutex.Lock()
-		var after []func()
-		if current.users--; current.users == 0 {
-			delete(s.admissions, run)
-			after = current.after
-		}
-		s.mutex.Unlock()
-		for _, then := range after {
-			then()
-		}
+	release := func() { s.leave(run, current) }
+	if !wait && others {
+		// A push registered or admitted for the run: it decides.
+		release()
+		return nil, ErrPushInFlight
 	}
 	if !wait {
 		select {

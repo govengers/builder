@@ -71,7 +71,7 @@ func (c *GitController) advertise(ginContext *gin.Context) {
 		writeRouteError(ginContext, livewire.NotFound())
 		return
 	}
-	push, ok := c.authenticate(ginContext)
+	push, ok := c.authenticate(ginContext, false)
 	if !ok {
 		return
 	}
@@ -90,10 +90,11 @@ func (c *GitController) receive(ginContext *gin.Context) {
 		writeRouteError(ginContext, livewire.NotFound())
 		return
 	}
-	push, ok := c.authenticate(ginContext)
+	push, ok := c.authenticate(ginContext, true)
 	if !ok {
 		return
 	}
+	defer c.intake.Done(push) // the push's registration against its run's deadline
 	ctx := ginContext.Request.Context()
 	we := wideevent.FromContext(ctx)
 	controller := http.NewResponseController(ginContext.Writer)
@@ -129,7 +130,7 @@ func (c *GitController) receive(ginContext *gin.Context) {
 
 // authenticate checks the push's basic authentication and answers 404 for a path that names
 // no project's repository, 401 for wrong credentials.
-func (c *GitController) authenticate(ginContext *gin.Context) (service.Push, bool) {
+func (c *GitController) authenticate(ginContext *gin.Context, forPush bool) (service.Push, bool) {
 	repository := ginContext.Param("repository")
 	project, isRepository := strings.CutSuffix(repository, ".git")
 	if !isRepository || project == "" {
@@ -141,7 +142,7 @@ func (c *GitController) authenticate(ginContext *gin.Context) (service.Push, boo
 		writeRouteError(ginContext, auth.ErrUnauthenticated)
 		return service.Push{}, false
 	}
-	push, err := c.intake.Authenticate(ginContext.Request.Context(), project, user, token)
+	push, err := c.intake.Authenticate(ginContext.Request.Context(), project, user, token, forPush)
 	switch {
 	case errors.Is(err, model.ErrNotFound):
 		writeRouteError(ginContext, livewire.NotFound())

@@ -553,3 +553,30 @@ func TestADeadlineThatMeetsAPushIsDecidedWhenThePushEnds(t *testing.T) {
 	release()
 	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 }
+
+// A push registers against its run's deadline at its authentication, before its body is read: a
+// deadline that meets it then waits for its end (B66).
+func TestAPushIsRegisteredAgainstTheDeadlineFromItsAuthentication(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	intake := application.Execution.Intake
+	push, err := intake.Authenticate(t.Context(), "builder", requested.ID.String(), *requested.PushToken, true)
+	require.NoError(t, err)
+	_, err = intake.Reconcile(t.Context(), *run)
+	require.ErrorIs(t, err, service.ErrPushInFlight, "registered before any byte of its body")
+	ended := make(chan struct{})
+	intake.AfterPush(run.ID, func() { close(ended) })
+	intake.Done(push)
+	<-ended
+
+	_, err = intake.Authenticate(t.Context(), "builder", requested.ID.String(), "bldpush_wrong", true)
+	require.Error(t, err)
+	taken, err := intake.Reconcile(t.Context(), *run)
+	require.NoError(t, err, "a refused authentication leaves no registration behind")
+	require.False(t, taken)
+}

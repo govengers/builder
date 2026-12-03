@@ -372,6 +372,9 @@ func (d *Dispatcher) holdLeftover(ctx context.Context, leftover model.Leftover, 
 	d.mutex.Unlock()
 	if !held {
 		d.scheduler.Reserve(holder)
+		// A queued run of that id that waits for a slot must not get one before its leftover is
+		// gone (it is offered again then).
+		d.scheduler.Withdraw(run)
 	}
 	d.afterFunc(backoff(attempt), func() {
 		d.goOwned(func() {
@@ -571,10 +574,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.arm(ctx, run)
 	case model.RunStateQueued:
 		d.disarm(run.ID)
-		d.mutex.Lock()
-		_, leftBehind := d.stuck[run.ID]
-		d.mutex.Unlock()
-		if leftBehind {
+		if d.leftBehind(run.ID) {
 			// Its old sandbox is still being removed: a new one would share its labels and name.
 			return
 		}
@@ -665,6 +665,14 @@ func (d *Dispatcher) startExecution(run uuid.UUID) {
 	}
 }
 
+// leftBehind says whether a leftover sandbox of the run is still being removed.
+func (d *Dispatcher) leftBehind(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	_, held := d.stuck[run]
+	return held
+}
+
 // closeStarts ends every send of a start, once.
 func (d *Dispatcher) closeStarts() {
 	d.closing.Do(func() { close(d.closed) })
@@ -681,6 +689,12 @@ func (d *Dispatcher) executeStarts(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case run := <-d.starts:
+			if d.leftBehind(run) {
+				// Its old sandbox is still being removed; the removal offers it again. The slot is
+				// freed on a goroutine of its own: freeing it may hand a start back to this loop.
+				d.goOwned(func() { d.scheduler.Done(run) })
+				continue
+			}
 			d.goOwned(func() {
 				defer d.scheduler.Done(run)
 				d.executions.Execute(ctx, run)
