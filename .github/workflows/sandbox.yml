@@ -61,11 +61,31 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      # The PostgreSQL archive the image bakes, kept between runs by the lock file's hash: Maven Central
+      # answers a download on every build with 429 now and then. Handed to the build as the context
+      # postgres-cache, so it never enters the repository's context or the image.
+      - name: PostgreSQL's archive, cached by hack/postgres.lock
+        id: postgres
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/postgres-home/.embedded-postgres-go/embedded-postgres-binaries-*.txz
+          key: sandbox-postgres-${{ runner.os }}-${{ hashFiles('hack/postgres.lock') }}
+      - if: steps.postgres.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Fetch PostgreSQL once, verified against hack/postgres.lock
+        if: steps.postgres.outputs.cache-hit != 'true'
+        env:
+          HOME: ${{ runner.temp }}/postgres-home
+        run: hack/fetch-postgres.sh
       - name: Build the sandbox image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/sandbox.Dockerfile
+          build-contexts: postgres-cache=${{ runner.temp }}/postgres-home/.embedded-postgres-go
           load: true
           tags: builder-sandbox:ci
       - name: Caches and a network as the server creates them for a run (B70)

@@ -4,9 +4,16 @@
 # Build context is the repository root; only hack/fetch-postgres.sh, hack/postgres.lock and hack/jarmember.go
 # are copied from it:
 #   docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+# CI hands in its cache of the PostgreSQL archive as the build context postgres-cache
+# (--build-context postgres-cache=<directory>); without it the stage below is empty and the archive is
+# downloaded.
 # linux/amd64 only, the one host of version 1 (design B50): on another host pass the platform as above.
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
 # (govengers/.github go-library.yml): golangci-lint, just, Bun.
+
+# The PostgreSQL archive a build may already have (hack/fetch-postgres.sh, FETCH_POSTGRES_FROM): empty unless
+# the build context postgres-cache replaces it; never part of the image.
+FROM scratch AS postgres-cache
 
 FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
 FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
@@ -55,7 +62,8 @@ ARG POSTGRESTEST_VERSION=v0.1.0
 # The archive comes verified against hack/postgres.lock; the launcher then only unpacks it, and the check
 # fails the build when the launcher wanted another version than the lock pins.
 COPY --chown=1000:1000 hack/fetch-postgres.sh hack/postgres.lock hack/jarmember.go /tmp/bake/
-RUN export GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
+RUN --mount=type=bind,from=postgres-cache,target=/tmp/postgres-cache \
+    export GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw FETCH_POSTGRES_FROM=/tmp/postgres-cache \
     && /tmp/bake/fetch-postgres.sh \
     && go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
     && /tmp/bake/fetch-postgres.sh check \
