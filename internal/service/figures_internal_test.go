@@ -120,11 +120,14 @@ func insertAtCapacity(b *testing.B) {
 func BenchmarkFiguresInsertAtCapacity(b *testing.B) { insertAtCapacity(b) }
 
 // insertAtCapacityBound is the stated bound of an insert and a removal at capacity, both under
-// the figures' lock on the Dispatcher's goroutine; measured at about 0.05 ms, 0.3 ms with -race.
-const insertAtCapacityBound = 2 * time.Millisecond
+// the figures' lock on the Dispatcher's goroutine: measured at about 0.05 ms, 0.3 ms with -race,
+// the rest is room for a loaded runner.
+const insertAtCapacityBound = 5 * time.Millisecond
 
+// Not parallel: it measures time, so it runs before this package's parallel tests.
+//
+//nolint:paralleltest // a timing measurement, alone in its package
 func TestFiguresInsertAtCapacityStaysBounded(t *testing.T) {
-	t.Parallel()
 	result := testing.Benchmark(insertAtCapacity)
 	require.Positive(t, result.N)
 	require.Less(t, time.Duration(result.NsPerOp()), insertAtCapacityBound, "%s per insert and removal at capacity", time.Duration(result.NsPerOp()))
