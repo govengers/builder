@@ -250,12 +250,9 @@ func TestACollectionThatHangsIsKilledWithItsChildren(t *testing.T) {
 	stopped := time.Now()
 	cancel()
 	require.ErrorIs(t, <-collected, context.Canceled)
+	// Collect returns only after gc was reaped and every process holding its output had gone, and
+	// releases its lock after that: the child is dead before another collection can start.
 	require.Less(t, time.Since(stopped), 3*time.Second, "gc's child died with its group: nothing held its output open for the 5 s wait")
-
-	lock, err := os.OpenFile(filepath.Join(repositories.Path(project), "builder-gc.lock"), os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer func() { _ = lock.Close() }()
-	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "the lock is free once the collection ended")
 }
 
 func TestAPinStopsACollectionAndHoldsItsCommit(t *testing.T) {

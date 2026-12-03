@@ -81,7 +81,7 @@ Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOU
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
 and its ref `refs/accepted/<run id>`, the directories under `runs/` that no run owns, the workspaces ended runs left,
 and the caches of projects that no longer exist; then `git gc` packs each project's repository and prunes the
-objects no ref reaches that are older than `GIT_PRUNE_GRACE_HOURS`. The run's record stays and says it with
+objects no ref reaches that are older than `GIT_PRUNE_GRACE_HOURS`. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds its commit until its own files go. The run's record stays and says it with
 `filesPrunedAt`; `builder log` of such a run says the log was pruned and exits 4. An admin starts a pass with
 `builder api run-housekeeping`; a worker takes it within a minute. One pass runs at most 30 minutes and marks at
 most 10 000 runs; the next pass continues. The metrics `builder_housekeeping_*` and `builder_data_directory_bytes`
