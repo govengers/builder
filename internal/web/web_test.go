@@ -37,6 +37,11 @@ func TestTheUIAnswersDeepLinksAndRefusesLostAssets(t *testing.T) {
 			require.Equal(t, test.status, recorder.Code)
 			require.Contains(t, recorder.Body.String(), test.body)
 			require.Contains(t, recorder.Header().Get("Cache-Control"), test.caches)
+			require.Contains(t, recorder.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'")
+			require.Contains(t, recorder.Header().Get("Content-Security-Policy"), "default-src 'self'")
+			require.Equal(t, "DENY", recorder.Header().Get("X-Frame-Options"))
+			require.Equal(t, "nosniff", recorder.Header().Get("X-Content-Type-Options"))
+			require.Equal(t, "same-origin", recorder.Header().Get("Referrer-Policy"))
 		})
 	}
 }

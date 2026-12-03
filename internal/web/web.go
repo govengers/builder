@@ -18,6 +18,13 @@ var files embed.FS
 // assets is the directory of Vite's content-hashed files: a name there never changes content.
 const assets = "assets/"
 
+// contentSecurityPolicy allows the UI exactly what it loads: its own scripts, styles, images and
+// connections (REST and the sockets, same origin), no plugin, no base or form elsewhere, and no
+// framing by any page. Styles the UI sets at run time go through the CSSOM, which style-src does
+// not restrict.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; " +
+	"connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 // Handler serves the embedded UI: the build when there is one, else the placeholder.
 func Handler() (http.Handler, error) {
 	root, err := fs.Sub(files, "html")
@@ -40,6 +47,7 @@ func handler(root fs.FS) http.Handler {
 		case strings.HasPrefix(name, assets) && exists(root, name):
 			writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		case strings.HasPrefix(name, assets):
+			secure(writer.Header())
 			http.NotFound(writer, request)
 			return
 		case name == "" || name == "index.html" || !exists(root, name):
@@ -50,9 +58,18 @@ func handler(root fs.FS) http.Handler {
 		default:
 			writer.Header().Set("Cache-Control", "public, max-age=3600")
 		}
-		writer.Header().Set("X-Content-Type-Options", "nosniff")
+		secure(writer.Header())
 		fileServer.ServeHTTP(writer, request)
 	})
+}
+
+// secure sets the headers of every UI response: the content security policy, no framing, no
+// type sniffing, no referrer to another site.
+func secure(header http.Header) {
+	header.Set("Content-Security-Policy", contentSecurityPolicy)
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Referrer-Policy", "same-origin")
 }
 
 // exists reports whether name is a file of root; a directory, the root included, is not.
