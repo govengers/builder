@@ -41,7 +41,7 @@ func TestRunAgainstAServerThatSpeaksTheWireFormat(t *testing.T) {
 		Stdout:           &stdout,
 		Stderr:           &stderr,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {
-			return cli.NewRESTClient(&cli.RESTClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
+			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})

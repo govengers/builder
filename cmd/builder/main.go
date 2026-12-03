@@ -1,5 +1,6 @@
 // Command builder is the CLI of a builder server (docs/cli.md): `builder run <recipe>`
-// snapshots the working tree, pushes it and follows the run to its verdict.
+// snapshots the working tree, pushes it and follows the run to its verdict; `builder api` is the
+// generated command of every API route (pkg/command).
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 	"github.com/govengers/builder/internal/follow"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
+	"github.com/govengers/builder/pkg/command"
 )
 
 // version is set at build time (-ldflags "-X main.version=...").
@@ -54,14 +56,28 @@ func newCLI() (*cli.CLI, error) {
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {
-			return cli.NewRESTClient(&cli.RESTClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
+			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		TakeSnapshot: snapshot.Take,
 		PushSnapshot: push.Push,
+		APICommands:  apiCommands,
 	})
+}
+
+// apiCommands runs the generated commands (pkg/command). They read BUILDER_BASE_URL, the API's
+// base with its path; it defaults to BUILDER_URL's, so one variable configures both.
+func apiCommands(ctx context.Context, arguments []string) int {
+	serverURL := os.Getenv("BUILDER_URL")
+	if os.Getenv("BUILDER_BASE_URL") == "" && serverURL != "" {
+		if err := os.Setenv("BUILDER_BASE_URL", strings.TrimSuffix(serverURL, "/")+"/api/v1"); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "builder: %v\n", err) // nowhere else to report it
+			return int(cli.ExitFailure)
+		}
+	}
+	return command.Run(ctx, arguments, os.Stdin, os.Stdout, os.Stderr)
 }
 
 // environment is the process environment as a map, the one place the CLI reads it (CFG-006).

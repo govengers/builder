@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/cli"
@@ -342,7 +343,7 @@ func TestCancelCancelsTheRun(t *testing.T) {
 
 func TestCancelReportsARefusal(t *testing.T) {
 	harness := newHarness(t)
-	harness.api.cancelError = &cli.APIError{Status: 409, Code: "conflict", Message: "the run is finished"}
+	harness.api.cancelError = &client.Error{Status: 409, Code: "conflict", Message: "the run is finished"}
 
 	require.Equal(t, cli.ExitFailure, harness.run("cancel", runID, "--json"))
 	events := decodeEvents(t, harness.stdout.String())
@@ -371,6 +372,21 @@ func TestAWrongCommandLineKeepsStandardOutputForEvents(t *testing.T) {
 	require.Len(t, events, 1, "no help on standard output")
 	require.Equal(t, "error", events[0]["event"])
 	require.Contains(t, events[0]["message"], "bogus")
+}
+
+func TestAPIPassesItsArgumentsAndExitCodeThrough(t *testing.T) {
+	harness := newHarness(t)
+	var received []string
+	harness.options.APICommands = func(_ context.Context, arguments []string) int {
+		received = arguments
+		return 3
+	}
+
+	exit := harness.run("api", "runs", "list", "--limit", "5")
+
+	require.Equal(t, cli.ExitCode(3), exit)
+	require.Equal(t, []string{"builder", "runs", "list", "--limit", "5"}, received)
+	require.Empty(t, harness.stderr.String(), "the generated command reports for itself")
 }
 
 func TestNewRefusesMissingCollaborators(t *testing.T) {
