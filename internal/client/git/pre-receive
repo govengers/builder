@@ -3,6 +3,8 @@
 # directory it owns and points receive-pack at it with core.hooksPath; it names the one ref the
 # authenticated run may create in BUILDER_PUSH_REF. The whole push is refused unless it holds
 # exactly one command, and that command creates the run's ref: no update, no delete, no other ref.
+# The pushed object is a snapshot commit (B67, B68): no parent, or exactly one that is one of the
+# advertised base refs.
 set -u
 expected="${BUILDER_PUSH_REF:-}"
 if [ -z "$expected" ]; then
@@ -22,6 +24,7 @@ while read -r old new ref; do
         exit 1
         ;;
     esac
+    pushed="$new"
     case "$new" in
     *[!0]*) ;;
     *)
@@ -36,6 +39,21 @@ if [ "$commands" -ne 1 ]; then
 fi
 if git rev-parse --quiet --verify "refs/accepted/${expected#refs/runs/}" > /dev/null; then
     echo "builder: $expected was pushed already; a run takes one push" >&2
+    exit 1
+fi
+if [ "$(git cat-file -t "$pushed")" != commit ]; then
+    echo "builder: $expected must name a commit" >&2
+    exit 1
+fi
+# shellcheck disable=SC2046 # the words are object ids
+set -- $(git rev-list --parents -n 1 "$pushed")
+shift
+if [ "$#" -gt 1 ]; then
+    echo "builder: a snapshot has at most one parent" >&2
+    exit 1
+fi
+if [ "$#" -eq 1 ] && ! git for-each-ref --format='%(objectname)' refs/bases/ | grep -qx "$1"; then
+    echo "builder: the parent of a snapshot must be one of the advertised base refs" >&2
     exit 1
 fi
 exit 0

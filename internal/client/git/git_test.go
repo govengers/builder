@@ -1,6 +1,7 @@
 package git_test
 
 import (
+	"bytes"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -111,7 +112,12 @@ func (c *checkout) git(arguments ...string) string {
 }
 
 func (c *checkout) run(arguments ...string) (string, error) {
+	return c.runInput("", arguments...)
+}
+
+func (c *checkout) runInput(input string, arguments ...string) (string, error) {
 	command := exec.CommandContext(c.t.Context(), "git", append([]string{"-C", c.directory}, arguments...)...)
+	command.Stdin = strings.NewReader(input)
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=builder@example.com")
 	output, err := command.CombinedOutput()
@@ -130,6 +136,26 @@ func (c *checkout) snapshot() string {
 	c.t.Helper()
 	c.git("add", "-A")
 	return c.git("commit-tree", "-m", "snapshot", c.git("write-tree"))
+}
+
+// tree stages the working tree and answers its tree.
+func (c *checkout) tree() string {
+	c.t.Helper()
+	c.git("add", "-A")
+	return c.git("write-tree")
+}
+
+// commit writes a snapshot commit as the CLI does (B67): the fixed identity, time and message,
+// with the parents given; without parents it is P(T), the base of the tree.
+func (c *checkout) commit(tree string, parents ...string) string {
+	c.t.Helper()
+	content := string(git.BaseCommit(tree))
+	for _, parent := range parents {
+		content = strings.Replace(content, "\nauthor ", "\nparent "+parent+"\nauthor ", 1)
+	}
+	output, err := c.runInput(content, "hash-object", "-w", "-t", "commit", "--stdin")
+	require.NoError(c.t, err, output)
+	return strings.TrimSpace(output)
 }
 
 func (c *checkout) push(url, refspec string) (string, error) {
@@ -151,14 +177,24 @@ func TestAPushOfARunIsTakenReadAndAccepted(t *testing.T) {
 	require.Equal(t, commit, snapshot.Commit)
 	require.Equal(t, caller.git("rev-parse", commit+"^{tree}"), snapshot.Tree)
 
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, commit))
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, commit), "accepting twice is harmless")
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot), "accepting twice is harmless")
 	again, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
 	require.NoError(t, err)
-	require.Equal(t, snapshot, again, "the accepted ref still names the snapshot")
+	require.Equal(t, snapshot, again, "the accepted ref still names the pushed commit")
 
+	// P(T) as the CLI writes it with git commit-tree and the fixed identity: the same bytes, the
+	// same id, so the base the server advertises is the one the caller holds.
+	fixed := []string{
+		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=snapshot@builder.invalid", "GIT_AUTHOR_DATE=946684800 +0000",
+		"GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=snapshot@builder.invalid", "GIT_COMMITTER_DATE=946684800 +0000",
+	}
+	command := exec.CommandContext(t.Context(), "git", "-C", caller.directory, "commit-tree", "-m", "builder snapshot", snapshot.Tree)
+	command.Env = append(os.Environ(), append(fixed, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)...)
+	base, err := command.Output()
+	require.NoError(t, err)
 	advertised := served.advertisement(t)
-	require.Contains(t, advertised, "refs/bases/"+served.run.String())
+	require.Contains(t, advertised, strings.TrimSpace(string(base))+" refs/bases/"+served.run.String(), "the base is P(T), never the pushed commit")
 	require.NotContains(t, advertised, "refs/runs/")
 	require.NotContains(t, advertised, "refs/accepted/")
 }
@@ -199,13 +235,26 @@ func TestTheHookRefusesEveryPushButTheCreationOfTheRunsRef(t *testing.T) {
 	output, err = caller.push(served.url(), ":"+runRef)
 	require.Error(t, err, "a delete is refused: %s", output)
 
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, commit))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: caller.git("rev-parse", commit+"^{tree}")}))
 	output, err = caller.push(served.url(), second+":"+runRef)
 	require.Error(t, err, "an accepted run takes no second push")
 	require.Contains(t, output, "pushed already")
 	snapshot, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
 	require.NoError(t, err)
 	require.Equal(t, commit, snapshot.Commit)
+
+	served.run = uuid.Must(uuid.NewV7())
+	tree := caller.tree()
+	for name, pushed := range map[string]string{
+		"a parent that is no base": caller.commit(tree, commit),
+		"two parents":              caller.commit(tree, caller.commit(tree), caller.commit(caller.git("rev-parse", commit+"^{tree}"))),
+	} {
+		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
+		require.Error(t, err, name)
+		require.Contains(t, output, "pre-receive hook declined", name)
+	}
+	output, err = caller.push(served.url(), caller.commit(tree, caller.commit(caller.git("rev-parse", commit+"^{tree}")))+":refs/runs/"+served.run.String())
+	require.NoError(t, err, "a snapshot on an advertised base is taken: %s", output)
 }
 
 func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
@@ -214,7 +263,14 @@ func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	hook := filepath.Join(filepath.Dir(filepath.Dir(repositories.Path(project))), "hooks", "pre-receive")
-	zero, commit := strings.Repeat("0", 40), strings.Repeat("a", 40)
+	zero := strings.Repeat("0", 40)
+	empty, err := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "hash-object", "-w", "-t", "tree", os.DevNull).Output()
+	require.NoError(t, err)
+	writer := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "hash-object", "-w", "-t", "commit", "--stdin")
+	writer.Stdin = bytes.NewReader(git.BaseCommit(strings.TrimSpace(string(empty))))
+	written, err := writer.Output()
+	require.NoError(t, err)
+	commit := strings.TrimSpace(string(written))
 	run := "refs/runs/" + uuid.NewString()
 	cases := []struct {
 		name     string
@@ -245,29 +301,42 @@ func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
 	}
 }
 
-func TestBaseRefsKeepTheNewestFiftySnapshots(t *testing.T) {
+// Bases are P(T) of the newest 50 accepted trees and never chain: after 60 runs whose snapshots
+// each sit on the newest base, the base refs reach at most 50 commits in all (B68).
+func TestBaseRefsKeepTheNewestFiftyTreesWithoutChains(t *testing.T) {
 	t.Parallel()
 	served := newRemote(t)
 	caller := newCheckout(t)
-	caller.write("file", "content")
-	commit := caller.snapshot()
 	var runs []uuid.UUID
-	for range 52 {
+	parent := ""
+	for index := range 60 {
+		caller.write("file", fmt.Sprintf("content %d", index))
+		tree := caller.tree()
+		var pushed string
+		if parent == "" {
+			pushed = caller.commit(tree)
+		} else {
+			pushed = caller.commit(tree, parent)
+		}
 		served.run = uuid.Must(uuid.NewV7())
 		runs = append(runs, served.run)
-		output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
 		require.NoError(t, err, output)
-		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, commit))
+		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: pushed, Tree: tree}))
+		parent = caller.commit(tree) // P(T), the base the server now advertises
 	}
 	advertised := served.advertisement(t)
 	require.Equal(t, 50, strings.Count(advertised, "refs/bases/"))
-	require.NotContains(t, advertised, runs[0].String())
-	require.NotContains(t, advertised, runs[1].String())
-	require.Contains(t, advertised, runs[51].String())
+	require.NotContains(t, advertised, runs[9].String())
+	require.Contains(t, advertised, runs[10].String())
+	require.Contains(t, advertised, runs[59].String())
+	listed, err := exec.CommandContext(t.Context(), "git", "-C", served.repositories.Path(served.project), "rev-list", "--count", "--glob=refs/bases/*").Output()
+	require.NoError(t, err)
+	require.Equal(t, "50", strings.TrimSpace(string(listed)), "the bases reach their own 50 commits, no chain behind them")
 }
 
-// A snapshot whose parent is an advertised base ref and that differs from it in one file sends
-// a pack in proportion to the change (B68). git excludes objects along commit ancestry only: a
+// A snapshot whose parent is an advertised base, P(T) of an accepted tree, and that differs
+// from it in one file sends a pack in proportion to the change (B68). git excludes objects along commit ancestry only: a
 // parentless snapshot sends its whole tree whatever the server advertises.
 func TestAOneFileChangeOnABaseSendsASmallPack(t *testing.T) {
 	t.Parallel()
@@ -276,18 +345,18 @@ func TestAOneFileChangeOnABaseSendsASmallPack(t *testing.T) {
 	for index := range 40 {
 		caller.write(fmt.Sprintf("package%d/file.bin", index), randomText(t, 16<<10))
 	}
-	first := caller.snapshot()
+	firstTree := caller.tree()
+	first := caller.commit(firstTree)
 	served.run = uuid.Must(uuid.NewV7())
 	output, err := caller.push(served.url(), first+":refs/runs/"+served.run.String())
 	require.NoError(t, err, output)
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, first))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: first, Tree: firstTree}))
 	full := served.received.Load()
 	require.Greater(t, full, int64(300<<10), "the first push sends the whole tree")
 
 	caller.write("package7/file.bin", randomText(t, 16<<10))
-	caller.git("add", "-A")
-	tree := caller.git("write-tree")
-	onBase := caller.git("commit-tree", "-p", first, "-m", "snapshot", tree)
+	tree := caller.tree()
+	onBase := caller.commit(tree, first)
 	served.run = uuid.Must(uuid.NewV7())
 	output, err = caller.push(served.url(), onBase+":refs/runs/"+served.run.String())
 	require.NoError(t, err, output)

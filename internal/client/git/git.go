@@ -187,16 +187,29 @@ func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (mo
 	return model.Snapshot{Commit: fields[1], Tree: fields[2]}, nil
 }
 
+// BaseCommit is P(T), the base of a tree (B67, B68): the parentless commit of the tree with the
+// fixed identity, time and message the CLI writes too, byte for byte, so both sides name the
+// same commit.
+func BaseCommit(tree string) []byte {
+	return []byte("tree " + tree + "\nauthor builder <snapshot@builder.invalid> 946684800 +0000\n" +
+		"committer builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n")
+}
+
 // Accept moves an accepted push out of the advertisement into refs/accepted, where receive-pack
-// hides it, and makes its commit a base ref, keeping the newest maximumBaseRefs (B68): run ids
-// are UUIDv7, so their names sort by age. All in one ref transaction; accepting twice is
-// harmless.
-func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, commit string) error {
+// hides it, writes P(T) of its tree and makes it the run's base ref, keeping the newest
+// maximumBaseRefs (B68): run ids are UUIDv7, so their names sort by age. A base is never the
+// pushed commit, so no base chains to an older snapshot and every old snapshot can be pruned.
+// The refs move in one transaction; accepting twice is harmless.
+func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
 	lock, _ := r.bases.LoadOrStore(project, &sync.Mutex{})
 	mutex := lock.(*sync.Mutex) //nolint:forcetypeassert // the map holds mutexes only
 	mutex.Lock()
 	defer mutex.Unlock()
 	path := r.Path(project)
+	base, err := r.git(ctx, path, gitCall{arguments: []string{"hash-object", "-w", "-t", "commit", "--stdin"}, stdin: bytes.NewReader(BaseCommit(snapshot.Tree))})
+	if err != nil {
+		return err
+	}
 	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", runRefs + run.String(), baseRefs}})
 	if err != nil {
 		return err
@@ -204,8 +217,8 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, commi
 	refs := strings.Fields(string(output))
 	var commands strings.Builder
 	commands.WriteString("start\n")
-	fmt.Fprintf(&commands, "update %s%s %s\n", acceptedRefs, run, commit)
-	fmt.Fprintf(&commands, "update %s%s %s\n", baseRefs, run, commit)
+	fmt.Fprintf(&commands, "update %s%s %s\n", acceptedRefs, run, snapshot.Commit)
+	fmt.Fprintf(&commands, "update %s%s %s\n", baseRefs, run, bytes.TrimSpace(base))
 	var bases []string
 	for _, ref := range refs {
 		if ref == runRefs+run.String() {

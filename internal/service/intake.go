@@ -21,7 +21,7 @@ type Remote interface {
 	Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
-	Accept(ctx context.Context, project, run uuid.UUID, commit string) error
+	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 }
 
@@ -148,14 +148,14 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 }
 
 // take reads the run's snapshot from the repository, never from the caller (B12), moves it out
-// of the advertisement into the base refs and queues the run; model.ErrNotFound when no push
+// of the advertisement, makes P(T) of its tree a base and queues the run; model.ErrNotFound when no push
 // created the run's ref.
 func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.remote.Accept(ctx, push.Project, push.Run, snapshot.Commit); err != nil {
+	if err := s.remote.Accept(ctx, push.Project, push.Run, snapshot); err != nil {
 		return nil, err
 	}
 	return s.runs.Queue(ctx, push.Run, snapshot)
