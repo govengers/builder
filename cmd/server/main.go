@@ -273,7 +273,7 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor) (*services, err
 	var created services
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, ProjectRepository: projectRepository})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository})
 	return &created, errors.Join(failures[:]...)
 }
 

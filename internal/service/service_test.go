@@ -42,7 +42,7 @@ func newServices(t *testing.T) *services {
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, ProjectRepository: repositories.Projects})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
 	require.NoError(t, err)
 	return &services{keys: keys, projects: projects, runs: runs}
 }

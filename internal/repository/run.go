@@ -83,7 +83,6 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 // NewRunParameters is what Create writes: the run with the copies of its recipe and image (B61),
 // who requested it and, for a run that waits for its push, the hash of its push token.
 type NewRunParameters struct {
-	ProjectID     uuid.UUID
 	Recipe        model.Recipe
 	Image         string
 	State         model.RunState
@@ -92,14 +91,29 @@ type NewRunParameters struct {
 	RequestedBy   uuid.UUID
 }
 
-// Create stores a requested run and answers it.
-func (r *RunRepository) Create(ctx context.Context, parameters NewRunParameters) (*model.Run, error) {
+// Create stores a run of the project of that name: it holds the project with its recipes against
+// an update (FOR SHARE, DAT-008), asks prepare for the run of that one version of it and stores
+// the run, all in one transaction, so the run copies an image and recipes that belong together
+// (B61). An unknown project is model.ErrNotFound.
+func (r *RunRepository) Create(ctx context.Context, projectName string, prepare func(project model.Project) (NewRunParameters, error)) (*model.Run, error) {
 	var created *model.Run
-	recipe := parameters.Recipe
-	change := Change{Operation: "requestRun", Parameters: map[string]string{"recipe": recipe.Name}}
+	change := Change{Operation: "requestRun", Parameters: map[string]string{"project": projectName}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.ShareProjectByName(ctx, projectName)
+		if err != nil {
+			return err
+		}
+		project, err := withRecipes(ctx, r.transactions.database(ctx), row)
+		if err != nil {
+			return err
+		}
+		parameters, err := prepare(*project)
+		if err != nil {
+			return err
+		}
+		recipe := parameters.Recipe
 		id, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-			ProjectID: parameters.ProjectID, Recipe: recipe.Name, Command: recipe.Command,
+			ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy,
@@ -111,7 +125,7 @@ func (r *RunRepository) Create(ctx context.Context, parameters NewRunParameters)
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create a run of recipe %q: %w", recipe.Name, mapError(err))
+		return nil, fmt.Errorf("create a run of project %q: %w", projectName, mapError(err))
 	}
 	return created, nil
 }

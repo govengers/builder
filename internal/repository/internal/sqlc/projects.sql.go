@@ -167,6 +167,28 @@ func (q *Queries) LockProjectByName(ctx context.Context, name string) (Project, 
 	return i, err
 }
 
+const shareProjectByName = `-- name: ShareProjectByName :one
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at FROM projects WHERE name = $1 FOR SHARE
+`
+
+// Holds the project against an update until the transaction ends, so a run copies an image and
+// recipes of one version of the project (B61).
+func (q *Queries) ShareProjectByName(ctx context.Context, name string) (Project, error) {
+	row := q.db.QueryRow(ctx, shareProjectByName, name)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Image,
+		&i.OriginUrl,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.UpdatedBy,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const updateProject = `-- name: UpdateProject :one
 UPDATE projects SET image = $1, origin_url = $2, updated_by = $3, updated_at = now()
 WHERE id = $4

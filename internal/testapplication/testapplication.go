@@ -87,7 +87,7 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 	require.NoError(t, err)
 	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, ProjectRepository: repositories.Projects})
+	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})

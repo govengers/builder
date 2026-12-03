@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -44,8 +45,10 @@ func queuedRun(t *testing.T, repositories *testapplication.Repositories) *model.
 	require.NoError(t, err)
 	project, err := repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
 	require.NoError(t, err)
-	run, err := repositories.Runs.Create(ctx, repository.NewRunParameters{
-		ProjectID: project.ID, Recipe: checkRecipe(), Image: project.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
+	run, err := repositories.Runs.Create(ctx, project.Name, func(shared model.Project) (repository.NewRunParameters, error) {
+		return repository.NewRunParameters{
+			Recipe: shared.Recipes[0], Image: shared.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
+		}, nil
 	})
 	require.NoError(t, err)
 	return run
@@ -190,8 +193,11 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 	require.Equal(t, 0, *finished.ExitCode)
 	require.NotNil(t, finished.FinishedAt)
 
-	_, err = repositories.Runs.Create(system, repository.NewRunParameters{ProjectID: uuid.New(), Recipe: checkRecipe(), Image: "sandbox:1", State: model.RunStateWaiting, RequestedBy: run.RequestedBy})
-	require.ErrorIs(t, err, model.ErrInvalid, "an unknown project breaks the foreign key")
+	_, err = repositories.Runs.Create(system, "missing", func(model.Project) (repository.NewRunParameters, error) {
+		t.Fatal("prepare runs only for an existing project")
+		return repository.NewRunParameters{}, nil
+	})
+	require.ErrorIs(t, err, model.ErrNotFound)
 	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
 	require.ErrorIs(t, err, model.ErrNotFound)
 	hash, err := repositories.Runs.PushTokenHash(system, run.ID)
@@ -238,4 +244,40 @@ func TestCancelRacesStart(t *testing.T) {
 	}
 	_, err = repositories.Runs.Move(context.Background(), run.ID, "startRun", moves["startRun"])
 	require.ErrorIs(t, err, model.ErrConflict, "a terminal state never changes")
+}
+
+func TestARunCopiesOneVersionOfItsProject(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	_, err = repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+	require.NoError(t, err)
+
+	// An update of the project in progress: image and recipes changed, not yet committed.
+	update, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = update.Rollback(context.Background()) }() // committed below; a failed test rolls back
+	_, err = update.Exec(t.Context(), "UPDATE projects SET image = 'sandbox:2' WHERE name = 'builder'")
+	require.NoError(t, err)
+	_, err = update.Exec(t.Context(), "UPDATE recipes SET timeout_seconds = 3600 WHERE name = 'check'")
+	require.NoError(t, err)
+
+	created := make(chan *model.Run, 1)
+	go func() {
+		run, err := repositories.Runs.Create(context.Background(), "builder", func(project model.Project) (repository.NewRunParameters, error) {
+			return repository.NewRunParameters{Recipe: project.Recipes[0], Image: project.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID}, nil
+		})
+		assert.NoError(t, err)
+		created <- run
+	}()
+	// Create waits for the update's lock and then reads the committed version; a Create that ran
+	// only after the commit reads it too, so the order of the two never fails the test. Without
+	// FOR SHARE, Create would read the old image at once.
+	require.NoError(t, update.Commit(t.Context()))
+	run := <-created
+	require.NotNil(t, run)
+	require.Equal(t, "sandbox:2", run.Image)
+	require.Equal(t, time.Hour, run.Recipe.Timeout, "image and recipe of the same version (B61)")
 }
