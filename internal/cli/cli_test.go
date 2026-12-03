@@ -162,6 +162,27 @@ func TestRunCancelsTheRunWhenInterruptedBeforeThePushEnds(t *testing.T) {
 	require.Equal(t, "cancelled", events[len(events)-1]["event"])
 }
 
+func TestRunFollowsAPushWhoseAnswerWasLost(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushError = errors.New("git push: exit status 1: ! [remote rejected] (the ref exists)")
+	harness.api.run.Commit = commit // the server holds the snapshot: the first attempt arrived
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Empty(t, harness.api.cancels)
+	require.True(t, harness.follower.called)
+}
+
+func TestRunCancelsWhenTheServerHoldsAnotherCommit(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushError = errors.New("push refused")
+	harness.api.run.Commit = "3333333333333333333333333333333333333333"
+
+	require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
+	require.Equal(t, []string{runID}, harness.api.cancels)
+}
+
 func TestRunWithoutFollowStopsAfterThePush(t *testing.T) {
 	harness := newHarness(t)
 

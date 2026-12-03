@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,12 +29,39 @@ import (
 // REST client to one test server that speaks the routes of "API of M1", B64 and B72: what W2's
 // server must match.
 func TestRunAgainstAServerThatSpeaksTheWireFormat(t *testing.T) {
+	server := newWireServer(t)
+
+	exit, stdout, stderr := runAgainst(t, server)
+
+	require.Equal(t, cli.ExitRed, exit, stderr)
+	require.Equal(t, "the recipe ran\nand failed\n", stdout)
+	pushed := server.git("rev-parse", "refs/runs/"+runID)
+	require.Equal(t, "in the snapshot\n", server.git("show", pushed+":uncommitted.txt")+"\n")
+	require.Contains(t, stderr, "red  exit 1  run "+runID)
+}
+
+// TestRunFollowsAPushWhoseAnswerTheServerDropped is B66's retried push: the server takes the
+// pack, the answer never reaches the CLI, and every retry is refused because the ref exists.
+// The run left waiting with the snapshot's commit, so the CLI follows it.
+func TestRunFollowsAPushWhoseAnswerTheServerDropped(t *testing.T) {
+	server := newWireServer(t)
+	server.dropPushAnswer = true
+
+	exit, stdout, stderr := runAgainst(t, server)
+
+	require.Equal(t, cli.ExitRed, exit, stderr)
+	require.Equal(t, "the recipe ran\nand failed\n", stdout)
+	require.Positive(t, server.refusedRetries.Load(), "the CLI did try again and was refused")
+	require.False(t, server.cancelled.Load(), "the run is not cancelled")
+}
+
+func runAgainst(t *testing.T, server *wireServer) (cli.ExitCode, string, string) {
+	t.Helper()
 	repository := t.TempDir()
 	commitInRepository(t, repository)
 	writeFile(t, filepath.Join(repository, "uncommitted.txt"), "in the snapshot\n")
-	server := newWireServer(t)
 	var stdout, stderr bytes.Buffer
-	pusher, err := push.New(&push.Options{})
+	pusher, err := push.New(&push.Options{InitialBackoff: time.Millisecond})
 	require.NoError(t, err)
 	application, err := cli.New(&cli.Options{
 		Version:          "test",
@@ -52,20 +80,20 @@ func TestRunAgainstAServerThatSpeaksTheWireFormat(t *testing.T) {
 		PushSnapshot: pusher.Push,
 	})
 	require.NoError(t, err)
-
 	exit := application.Run(t.Context(), []string{"builder", "run", "check"})
-
-	require.Equal(t, cli.ExitRed, exit, stderr.String())
-	require.Equal(t, "the recipe ran\nand failed\n", stdout.String())
-	pushed := server.git("rev-parse", "refs/runs/"+runID)
-	require.Equal(t, "in the snapshot\n", server.git("show", pushed+":uncommitted.txt")+"\n")
-	require.Contains(t, stderr.String(), "red  exit 1  run "+runID)
+	return exit, stdout.String(), stderr.String()
 }
 
 type wireServer struct {
 	t      *testing.T
 	root   string
 	server *httptest.Server
+	// dropPushAnswer makes the server take the first push and close the connection instead of
+	// answering it.
+	dropPushAnswer bool
+	received       atomic.Bool
+	refusedRetries atomic.Int32
+	cancelled      atomic.Bool
 }
 
 func newWireServer(t *testing.T) *wireServer {
@@ -88,8 +116,11 @@ func newWireServer(t *testing.T) *wireServer {
 			writer.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		request.URL.Path = strings.TrimPrefix(request.URL.Path, "/git")
-		backend.ServeHTTP(writer, request)
+		wire.serveGit(writer, request, backend)
+	})
+	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", func(writer http.ResponseWriter, _ *http.Request) {
+		wire.cancelled.Store(true)
+		_, _ = io.WriteString(writer, runJSON)
 	})
 	wire.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		isGit := strings.HasPrefix(request.URL.Path, "/git/")
@@ -111,8 +142,43 @@ func (w *wireServer) requestRun(writer http.ResponseWriter, request *http.Reques
 	_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":{"id":"`+runID+`","project":"project","recipe":"check","state":"waiting","verdict":null,"createdAt":"2026-12-01T10:00:00Z"},"refName":"refs/runs/`+runID+`","pushToken":"`+pushToken+`"}`)
 }
 
+// serveGit is B65's remote: one push creates the ref, every later one is refused.
+func (w *wireServer) serveGit(writer http.ResponseWriter, request *http.Request, backend http.Handler) {
+	if w.received.Load() {
+		w.refusedRetries.Add(1)
+		http.Error(writer, "the ref of this run exists", http.StatusForbidden)
+		return
+	}
+	request.URL.Path = strings.TrimPrefix(request.URL.Path, "/git")
+	isPack := request.Method == http.MethodPost
+	if !isPack {
+		backend.ServeHTTP(writer, request)
+		return
+	}
+	if !w.dropPushAnswer {
+		backend.ServeHTTP(writer, request)
+		w.received.Store(true)
+		return
+	}
+	backend.ServeHTTP(httptest.NewRecorder(), request) // the pack is taken, the answer is lost
+	w.received.Store(true)
+	connection, _, err := http.NewResponseController(writer).Hijack()
+	require.NoError(w.t, err)
+	require.NoError(w.t, connection.Close())
+}
+
+// getRun answers the run as the server sees it: waiting until its ref exists, then queued with
+// the pushed commit; the summary's times come from runJSON.
 func (w *wireServer) getRun(writer http.ResponseWriter, _ *http.Request) {
-	_, _ = io.WriteString(writer, runJSON)
+	var run map[string]any
+	require.NoError(w.t, json.Unmarshal([]byte(runJSON), &run))
+	pushed, err := exec.CommandContext(context.WithoutCancel(w.t.Context()), "git", "-C", filepath.Join(w.root, "project.git"), "rev-parse", "--verify", "--quiet", "refs/runs/"+runID).Output()
+	if err != nil {
+		run["state"], run["commit"], run["verdict"] = "waiting", nil, nil
+	} else {
+		run["commit"] = strings.TrimSpace(string(pushed))
+	}
+	require.NoError(w.t, json.NewEncoder(writer).Encode(run))
 }
 
 func (w *wireServer) streamLog(writer http.ResponseWriter, request *http.Request) {

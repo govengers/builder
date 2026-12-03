@@ -87,7 +87,9 @@ the process list, the configuration files and every output.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
-snapshot or the push fails, the CLI cancels the run it requested and exits 4. Ctrl-C while
+snapshot or the push fails, the CLI first reads the run: when it already left `waiting` with the
+snapshot's commit, the push had arrived and only its answer was lost, and the CLI follows the
+run. Otherwise it cancels the run it requested and exits 4. Ctrl-C while
 following stops following, prints `builder log <run id>` to re-attach, and exits 4; the run goes
 on. Ctrl-C before the push ended cancels the run (exit 3): it could never start.
 

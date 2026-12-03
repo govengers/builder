@@ -124,7 +124,7 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 	err = r.cli.options.PushSnapshot(ctx, r.cli.options.WorkingDirectory, taken.Commit, push.Target{
 		ServerURL: r.settings.ServerURL, Project: r.settings.Project, RunID: requested.Run.ID, PushToken: requested.PushToken,
 	})
-	if err != nil {
+	if err != nil && !r.pushArrived(ctx, requested.Run.ID, taken.Commit) {
 		return RequestedRun{}, r.abandon(ctx, requested, err)
 	}
 	r.measured.Push = new(time.Since(pushStarted))
@@ -168,6 +168,21 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	}))
 	err := group.Wait()
 	return taken, requested, err
+}
+
+// pushArrived says whether a push that failed on the CLI's side reached the server anyway: its
+// answer was lost, or a retry was refused because the first attempt had created the ref (B66).
+// The run then left waiting with the snapshot's commit. An interrupt is never a push that
+// arrived: the caller asked to stop.
+func (r *runVerb) pushArrived(ctx context.Context, runID, commit string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	run, err := r.api.Run(ctx, runID)
+	if err != nil {
+		return false // the push failure stands; the run is cancelled with it
+	}
+	return run.State != RunStateWaiting && run.Commit == commit
 }
 
 // requestRun asks for the run on a context an interrupt does not end: a request that went out
