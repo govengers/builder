@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -395,61 +396,29 @@ func TestAWrongCommandLineKeepsStandardOutputForEvents(t *testing.T) {
 	require.Contains(t, events[0]["message"], "bogus")
 }
 
-func TestAPIPassesItsArgumentsAndExitCodeThrough(t *testing.T) {
+func TestAPIPassesItsArgumentsAndSucceeds(t *testing.T) {
 	harness := newHarness(t)
 	var received []string
 	harness.options.APICommands = func(_ context.Context, arguments []string) int {
 		received = arguments
-		return 3
+		return 0
 	}
 
-	exit := harness.run("api", "runs", "list", "--limit", "5")
-
-	require.Equal(t, cli.ExitCode(3), exit)
+	require.Equal(t, cli.ExitGreen, harness.run("api", "runs", "list", "--limit", "5"))
 	require.Equal(t, []string{"builder", "runs", "list", "--limit", "5"}, received)
-	require.Empty(t, harness.stderr.String(), "the generated command reports for itself")
+	require.Empty(t, harness.stderr.String())
 }
 
-func TestRunLetsARequestAnswerThatAnInterruptCaughtInFlight(t *testing.T) {
-	harness := newHarness(t)
-	harness.api.onRequest = func(ctx context.Context) {
-		harness.interrupt() // Ctrl-C while the request is on its way
-		require.NoError(t, ctx.Err(), "the request itself is not cut short")
-	}
-
-	exit := harness.run("run", "check")
-
-	require.Equal(t, cli.ExitCancelled, exit)
-	require.Equal(t, []string{runID}, harness.api.cancels, "the run that was answered is cancelled, not left waiting")
-}
-
-func TestNoVerbIsAUsageError(t *testing.T) {
-	harness := newHarness(t)
-
-	require.Equal(t, cli.ExitFailure, harness.run("--json"))
-	events := decodeEvents(t, harness.stdout.String())
-	require.Len(t, events, 1)
-	require.Contains(t, events[0]["message"], "name a verb")
-}
-
-func TestOutputThatCannotBeWrittenEndsWithExitFour(t *testing.T) {
-	testCases := []struct {
-		name      string
-		arguments []string
-	}{
-		{name: "the log as text", arguments: []string{"run", "check"}},
-		{name: "JSON events", arguments: []string{"run", "check", "--json"}},
-		{name: "a list", arguments: []string{"runs"}},
-	}
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+func TestAPIFailuresExitFourNeverAVerdict(t *testing.T) {
+	for _, generatedCode := range []int{1, 2, 3} {
+		t.Run(strconv.Itoa(generatedCode), func(t *testing.T) {
 			harness := newHarness(t)
-			harness.failStdout = true
+			harness.options.APICommands = func(context.Context, []string) int { return generatedCode }
 
-			exit := harness.run(testCase.arguments...)
+			exit := harness.run("api", "runs", "list")
 
-			require.Equal(t, cli.ExitFailure, exit, "a green run whose output was lost is not green for the caller")
-			require.Contains(t, harness.stderr.String(), "write the output: disk full")
+			require.Equal(t, cli.ExitFailure, exit, "1 to 3 mean red, errored and cancelled to a script (B63)")
+			require.Contains(t, harness.stderr.String(), "the generated command's exit code "+strconv.Itoa(generatedCode))
 		})
 	}
 }

@@ -170,7 +170,9 @@ What the CLI sends, for the server's side (design "API of M1", B64, B72):
 `builder api ...` is the command tree generated from the API's declaration (`pkg/command`): one
 command per read and mutation (`builder api runs list --sort -createdAt`, `builder api runs item
 --id <run id>`, `builder api create-project --body '{...}'`, `builder api create-key ...`).
-`builder api --help` lists them. It writes the server's JSON as it is and has exit codes of its
-own: 0 success, 1 the server failed or could not be reached, 2 usage, 3 the server refused (4xx).
+`builder api --help` lists them. It writes the server's JSON as it is. It exits 0 on success and
+4 on every failure, so its exit never reads as a verdict; the message on standard error names the
+generated command's own code (1 the server failed or could not be reached, 2 usage, 3 the server
+refused with 4xx).
 It reads `BUILDER_BASE_URL` (the base URL with `/api/v1`), which defaults to `BUILDER_URL` plus
 `/api/v1`, and `BUILDER_API_KEY`; the configuration files do not apply to it.

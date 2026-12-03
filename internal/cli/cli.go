@@ -48,7 +48,7 @@ type Options struct {
 	PushSnapshot func(ctx context.Context, directory, commit string, target push.Target) error
 	// APICommands, when set, is mounted as `builder api`: the generated command of every API
 	// route (pkg/command). It gets the arguments after `api`, the program's name first, and
-	// answers its own exit code, which the CLI passes on.
+	// answers its own exit code; the CLI exits 4 for any that is not 0 (B63).
 	APICommands func(ctx context.Context, arguments []string) int
 }
 
@@ -174,12 +174,14 @@ func (c *CLI) command() *cli.Command {
 func (c *CLI) apiCommand() *cli.Command {
 	return &cli.Command{
 		Name:            "api",
-		Usage:           "call any route of the API, JSON in and out (generated; see builder api --help)",
+		Usage:           "call any route of the API, JSON in and out (generated; see builder api --help); exits 0 or 4",
 		SkipFlagParsing: true,
 		Action: func(ctx context.Context, command *cli.Command) error {
 			code := c.options.APICommands(ctx, append([]string{"builder"}, command.Args().Slice()...))
 			if code != 0 {
-				return &verdictError{code: ExitCode(code)}
+				// Its codes 1 to 3 would read as red, errored and cancelled (B63): every failure of
+				// the generated command is the CLI's failure, 4, with its own code in the message.
+				return fmt.Errorf("api failed with the generated command's exit code %d (1 server or network, 2 usage, 3 refused)", code)
 			}
 			return nil
 		},
