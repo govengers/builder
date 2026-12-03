@@ -116,13 +116,19 @@ The findings of the review rounds of pull request #14 and the proofs its contrac
 |---|---------|----------------------|
 | R1-15 | Mutable image reference (refuted, accepted) | Unchanged: B83 states the window, digests in the project close it. |
 | 1 | BLOCKER: an over-long `ok` line under `-cover` filed as shared | B96: no length limit; the program tracks the first bytes of the current and the previous line while it spools and applies Go's own check (the line the final line break ends begins with `ok  \t`) whatever its length; compiled objects stay shared; the guard test runs the sequence K2/A, K1/B, K2/B with `-cover` and an over-long line. |
-| 2 | A statement of a dead server commits after the takeover | B81: every session carries `builder/<installation id>/<epoch>` in `application_name`; the new leader raises the epoch, ends every older session of its installation with `pg_terminate_backend(pid, 5000)` and checks none remains before it reconciles (else it does not lead); a resuming leader does the same for its own older sessions. |
+| 2 | A statement of a dead server commits after the takeover | B81: every session carries its installation and process in `application_name`; the new leader raises the epoch, ends every session of its installation that is not its own process's with `pg_terminate_backend(pid, 5000)` and checks none remains before it reconciles (else it does not lead); after Opus round 4 the resume path drains nothing. |
 | 3 | A `stale` answer lost with the socket | B83: the rejection is remembered per {run, fence}, sent again on the duplicate `assign`, retired by a higher fence. |
 | 4 | A hello ends the store's protection | B85, B95: protection per sandbox until its `released` (sent for every removal, a start's leftovers included) or `forgetAgent`; a hello only reconciles which sandboxes exist. |
 | 5 | One anonymous entry and an open socket do not prove PID 1 | B87, B88: after the reads the agent sends `probe {nonce}` and decides only on the runner's echo (alive after the reads, so the one entry was PID 1); no echo within 1 s: the slow path; an exec fallback expects two entries. |
 | 6 | The uid-999 fallback cannot signal the job | B87: the fallback is uid 0 with only CAP_KILL, CAP_SETUID, CAP_SETGID for the runner, the job as uid 1000 with empty capability sets, SETUID and SETGID dropped after the start; B90's `--user` then 0:0; tested for termination and resistance; only if proof 2 fails. |
 | 7 | Proof 8's fallback with hard links | Independent copies or reflinks, verified by an in-place write (proof 8). |
 | 8 | Done-when 2 with `cacheWriter` against W5b before W9b | Done-when 2 uses the `clean` writer of W5b. |
+
+## Review findings (Opus, round 4, read at `88d0db7`)
+
+| # | Finding | Change or refutation |
+|---|---------|----------------------|
+| 1 | MAJOR: the drain ends the new leader's own sessions (they carry the previous epoch or none): a loop | B81: sessions named by process, `builder:<installation id>:<process id>` (57 bytes, within PostgreSQL's 63); the drain ends every session of the installation that is not the leader's own process's and leads only when none remains; the resume path drains nothing and only checks the row; direct connections are a stated prerequisite (a pooler shares sessions, renames `application_name` and breaks the session advisory lock). |
 
 ## To prove on Linux before the package starts
 
