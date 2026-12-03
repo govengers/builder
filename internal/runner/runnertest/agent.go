@@ -82,6 +82,13 @@ func (a *Agent) SendBytes(wire []byte) {
 	require.NoError(a.t, err)
 }
 
+// TryToSendBytes writes raw bytes and returns the write's error instead of failing the test, so
+// it may run on a goroutine of its own and outlive the runner.
+func (a *Agent) TryToSendBytes(wire []byte) error {
+	_, err := a.connection.Write(wire)
+	return err
+}
+
 // Receive reads the runner's next message.
 func (a *Agent) Receive() protocol.Message {
 	a.t.Helper()

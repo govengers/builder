@@ -135,8 +135,12 @@ func waitForAnyChild() (int, syscall.WaitStatus, error) {
 // reapAll collects every child that has ended, the job's orphans included, and reports the
 // command's status when the command is among them. The command's status is taken once, at its
 // own end: a later process of the job may be given the same pid and end within the same call. A
-// child reported stopped is the job's own tracee of the runner (PTRACE_TRACEME), never an end: it
-// is detached and keeps its stop signal, so it stays stopped like any stopped command (B87).
+// child reported stopped made itself the runner's tracee (PTRACE_TRACEME) and is never an end: it
+// is detached and keeps its stop signal, so it stays stopped like any stopped command (B87). The
+// detach is sure for the command only, whose tracer is the loop's thread that started it. An
+// orphan adopted by the runner has as tracer the thread it was reparented to (the leader of PID
+// 1), in general not the loop's, so its detach fails (ESRCH) and it stays trace-stopped until
+// the kill after the command's end.
 func reapAll(commandPID int, wait waitFunction) reaped {
 	var result reaped
 	for {
@@ -162,7 +166,8 @@ func reapAll(commandPID int, wait waitFunction) reaped {
 }
 
 // detach ends the trace a child put itself under and hands it its stop signal back. Only the
-// thread that started the job may detach it, so the loop stays on its thread (eventLoop.run).
+// tracer thread may detach: for the command the thread that started it, so the loop stays on
+// its thread (eventLoop.run).
 func detach(pid int, signal syscall.Signal) {
 	_, _, _ = syscall.RawSyscall6(syscall.SYS_PTRACE, syscall.PTRACE_DETACH, uintptr(pid), 0, uintptr(signal), 0, 0) // ESRCH: it ended meanwhile, its end comes next
 }

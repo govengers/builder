@@ -198,15 +198,16 @@ func (l *eventLoop) awaitRelease(ctx context.Context) error {
 				// The command has ended; a late stop has nothing left to stop.
 			default:
 				if err := l.answer(message); err != nil {
-					return err
+					return endAfterCompletion(err)
 				}
 			}
 		}
 	}
 }
 
-// endAfterCompletion is the connection's end after `exited` or `failed`: a close or a reset ends
-// the runner's work, a frame that breaks the protocol is still a fault of the peer.
+// endAfterCompletion is the connection's end after `exited` or `failed` (B87's exit codes): a
+// close, a reset or a failed write ends the runner's work (exit 0), a frame that breaks the
+// protocol, is cut short or is a second job is still a fault of the peer (exit 1).
 func endAfterCompletion(err error) error {
 	if errors.Is(err, protocol.ErrBroken) || errors.Is(err, protocol.ErrTooLarge) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return err
