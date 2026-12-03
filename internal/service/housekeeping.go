@@ -137,8 +137,9 @@ func (s *HousekeepingService) Pass(ctx context.Context) error {
 	bounded, cancel := context.WithTimeout(ctx, passLimit)
 	err := s.run(bounded, report)
 	cancel()
-	// The sizes are measured whatever the pass reached, on a bound of their own.
-	measuring, stopMeasuring := context.WithTimeout(context.WithoutCancel(ctx), measureTimeout)
+	// The sizes are measured also when the pass reached its limit, on a bound of their own; a
+	// stopping server ends them.
+	measuring, stopMeasuring := context.WithTimeout(ctx, measureTimeout)
 	report.failures = append(report.failures, s.measure(measuring, report))
 	stopMeasuring()
 	result := passCompleted
