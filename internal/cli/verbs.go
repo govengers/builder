@@ -1,0 +1,189 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/urfave/cli/v3"
+
+	"github.com/govengers/builder/internal/follow"
+)
+
+const (
+	flagOffset = "offset"
+	flagState  = "state"
+)
+
+func (c *CLI) logCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "log",
+		Usage:     "follow a run's log from its start (or --offset) to its verdict",
+		ArgsUsage: "<run>",
+		Flags: []cli.Flag{
+			&cli.Int64Flag{Name: flagOffset, Usage: "start at this byte of the log"},
+		},
+		Action: func(ctx context.Context, command *cli.Command) error {
+			runID, err := requireArgument(command, "run id")
+			if err != nil {
+				return err
+			}
+			offset := command.Int64(flagOffset)
+			if offset < 0 {
+				return fmt.Errorf("--%s %d is negative", flagOffset, offset)
+			}
+			resolved, api, err := c.connect(command)
+			if err != nil {
+				return err
+			}
+			follower, err := c.follower(resolved)
+			if err != nil {
+				return err
+			}
+			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command)}
+			return verb.follow(ctx, runID, offset)
+		},
+	}
+}
+
+// logVerb is one `builder log`.
+type logVerb struct {
+	api      API
+	follower LogFollower
+	reporter reporter
+}
+
+// follow writes the log, then the summary; its durations are the run's own.
+func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
+	end, err := followLog(ctx, l.follower, l.reporter, runID, offset)
+	if err != nil && ctx.Err() != nil {
+		l.reporter.detached(runID)
+		return &verdictError{code: ExitFailure}
+	}
+	if err != nil {
+		return fmt.Errorf("follow run %s: %w", runID, err)
+	}
+	run := runAfterEnd(ctx, l.api, runID, end)
+	measured := durations{}
+	measured.Queue, measured.Run = stageDurations(run)
+	measured.Total = runTotal(run)
+	return report(l.reporter, run, measured)
+}
+
+func (c *CLI) runsCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "runs",
+		Usage: "list the newest runs, of the project and in the state if given",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: flagState, Usage: "only runs in this state: waiting, queued, running, finished or cancelled"},
+		},
+		Action: func(ctx context.Context, command *cli.Command) error {
+			state := RunState(command.String(flagState))
+			if state != "" && !slices.Contains(runStates(), state) {
+				return fmt.Errorf("--%s %s is not one of waiting, queued, running, finished, cancelled", flagState, state)
+			}
+			resolved, api, err := c.connect(command)
+			if err != nil {
+				return err
+			}
+			runs, err := api.Runs(ctx, RunFilter{Project: resolved.Project, State: state})
+			if err != nil {
+				return fmt.Errorf("list runs: %w", err)
+			}
+			output := c.reporterFor(command)
+			for _, run := range runs {
+				output.listed(run)
+			}
+			return nil
+		},
+	}
+}
+
+func runStates() []RunState {
+	return []RunState{RunStateWaiting, RunStateQueued, RunStateRunning, RunStateFinished, RunStateCancelled}
+}
+
+func (c *CLI) cancelCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "cancel",
+		Usage:     "cancel a waiting, queued or running run",
+		ArgsUsage: "<run>",
+		Action: func(ctx context.Context, command *cli.Command) error {
+			runID, err := requireArgument(command, "run id")
+			if err != nil {
+				return err
+			}
+			_, api, err := c.connect(command)
+			if err != nil {
+				return err
+			}
+			run, err := api.CancelRun(ctx, runID)
+			if err != nil {
+				return fmt.Errorf("cancel run %s: %w", runID, err)
+			}
+			c.reporterFor(command).cancelled(run)
+			return nil
+		},
+	}
+}
+
+// followLog writes the run's log through the reporter and answers the end frame.
+func followLog(ctx context.Context, follower LogFollower, output reporter, runID string, offset int64) (follow.End, error) {
+	log := output.log(runID)
+	end, err := follower.Follow(ctx, runID, offset, log)
+	if closeError := log.Close(); closeError != nil && err == nil {
+		err = closeError
+	}
+	return end, err
+}
+
+// runAfterEnd is the run as the end frame left it, with its times from the API. The end frame
+// decides state, verdict and exit code (B72); the times only feed the summary, so a failed read
+// costs the queue and run durations and nothing else.
+func runAfterEnd(ctx context.Context, api API, runID string, end follow.End) Run {
+	run, err := api.Run(ctx, runID)
+	if err != nil {
+		run = Run{ID: runID}
+	}
+	run.State, run.Verdict, run.ExitCode = RunState(end.State), Verdict(end.Verdict), end.ExitCode
+	return run
+}
+
+// stageDurations are the time a run waited for a sandbox and the time it ran (or ran until it
+// was cancelled); nil where the run did not reach the stage.
+func stageDurations(run Run) (queue, running *time.Duration) {
+	stopped := run.FinishedAt
+	if stopped == nil {
+		stopped = run.CancelledAt
+	}
+	if run.QueuedAt != nil && run.StartedAt != nil {
+		queue = new(run.StartedAt.Sub(*run.QueuedAt))
+	}
+	if run.StartedAt != nil && stopped != nil {
+		running = new(stopped.Sub(*run.StartedAt))
+	}
+	return queue, running
+}
+
+// runTotal is the time from a run's request to its end, or zero when the times are unknown.
+func runTotal(run Run) time.Duration {
+	stopped := run.FinishedAt
+	if stopped == nil {
+		stopped = run.CancelledAt
+	}
+	if stopped == nil || run.CreatedAt.IsZero() {
+		return 0
+	}
+	return stopped.Sub(run.CreatedAt)
+}
+
+// report writes the outcome of a followed run and ends the verb with its exit code.
+func report(output reporter, run Run, measured durations) error {
+	exit := exitCodeOf(run.State, run.Verdict)
+	output.ended(runOutcome{Run: run, Exit: exit, Durations: measured})
+	if exit != ExitGreen {
+		return &verdictError{code: exit}
+	}
+	return nil
+}

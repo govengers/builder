@@ -1,0 +1,77 @@
+package cli
+
+import (
+	"context"
+	"time"
+)
+
+// API is what the verbs need of the server's API ("API of M1" in docs/design.md).
+type API interface {
+	RequestRun(ctx context.Context, request RunRequest) (RequestedRun, error)
+	Run(ctx context.Context, id string) (Run, error)
+	CancelRun(ctx context.Context, id string) (Run, error)
+	Runs(ctx context.Context, filter RunFilter) ([]Run, error)
+}
+
+// RunState is where a run is (B62).
+type RunState string
+
+// The states of a run.
+const (
+	RunStateWaiting   RunState = "waiting"
+	RunStateQueued    RunState = "queued"
+	RunStateRunning   RunState = "running"
+	RunStateFinished  RunState = "finished"
+	RunStateCancelled RunState = "cancelled"
+)
+
+// Verdict is the answer of a finished run (B14).
+type Verdict string
+
+// The verdicts of a finished run.
+const (
+	VerdictGreen   Verdict = "green"
+	VerdictRed     Verdict = "red"
+	VerdictErrored Verdict = "errored"
+)
+
+// Run is a run as the API answers it; the JSON names are the API's, so `--json` prints a run as
+// the server describes it.
+type Run struct {
+	ID          string     `json:"id"`
+	Project     string     `json:"project"`
+	Recipe      string     `json:"recipe"`
+	State       RunState   `json:"state"`
+	Verdict     Verdict    `json:"verdict,omitempty"`
+	Commit      string     `json:"commit,omitempty"`
+	Tree        string     `json:"tree,omitempty"`
+	ExitCode    *int       `json:"exitCode,omitempty"`
+	Summary     string     `json:"summary,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	QueuedAt    *time.Time `json:"queuedAt,omitempty"`
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
+}
+
+// RunRequest asks for a run of a project's recipe; Ref is a commit on the project's origin, or
+// empty for a run that waits for its snapshot (B11).
+type RunRequest struct {
+	Project string
+	Recipe  string
+	Ref     string
+}
+
+// RequestedRun is a run just requested: the ref its snapshot goes to and the push token, which
+// the server shows this once and which is empty for a run with a ref.
+type RequestedRun struct {
+	Run       Run
+	RefName   string
+	PushToken string
+}
+
+// RunFilter narrows the list of runs; an empty field does not filter.
+type RunFilter struct {
+	Project string
+	State   RunState
+}
