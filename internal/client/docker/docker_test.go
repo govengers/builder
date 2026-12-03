@@ -681,6 +681,35 @@ func TestARuntimeThatStopsAnsweringEndsTheRunAtTheBound(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped answering"}, termination)
-	require.Less(t, time.Since(began), 5*time.Second, "the bound, not the hanging inspect, ended it")
+	require.Less(t, time.Since(began), 10*time.Second, "the bound and the final read's 5 s, not the hanging inspect, ended it")
 	require.NoError(t, sandboxes.Remove(t.Context(), sandbox.Job.Run), "the cleanup that follows still runs")
+}
+
+// An exit without its die inside the bound and before the deadline: the state read at the bound's
+// end shows it, and the exit decides, green, not errored (B63).
+func TestTheStateIsReadOnceMoreAtTheBound(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{
+		stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`),
+		run: func(context.Context, process.Invocation) {
+			runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2000-01-01T00:00:00Z"}`)})
+		},
+	})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		<-ctx.Done() // the die never comes
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard) // the job's deadline is a minute away
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
+	require.Empty(t, runtime.commandsStartingWith("stop"))
 }

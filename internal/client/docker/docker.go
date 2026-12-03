@@ -274,11 +274,17 @@ func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending
 		end.cancelled = true // the run's cancel or the server's stop came during a runtime call
 		s.removeCancelled(ctx, end.container)
 	}
+	if !end.cancelled && ctx.Err() == nil && bounded.Err() != nil && end.state.Status != exitedStatus {
+		// The bound passed: the state is read once more, under a budget of its own, so an exit
+		// that came without its die still decides; only a state that still shows no exit, or
+		// cannot be read, is errored.
+		err = s.readAtTheBound(ctx, end)
+	}
 	switch {
 	case end.cancelled:
 		return model.Termination{Kind: model.TerminationCancelled}, nil
-	case err != nil && errors.Is(bounded.Err(), context.DeadlineExceeded):
-		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped answering"}, nil
+	case errors.Is(err, errStoppedAnswering):
+		return model.Termination{Kind: model.TerminationLost, Detail: errStoppedAnswering.Error()}, nil
 	case errors.Is(err, errNoSuchObject):
 		return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
 	case err != nil:
@@ -357,6 +363,28 @@ func (s *Sandboxes) readAndStopAtDeadline(ctx context.Context, end *ending) erro
 	end.state, err = s.state(ctx, end.container)
 	return err
 }
+
+// finalReadBudget bounds the one read of the state at the end of the verdict's bound (B63).
+const finalReadBudget = 5 * time.Second
+
+// readAtTheBound reads the container's state once more after the verdict's bound passed;
+// errStoppedAnswering when the runtime does not answer within finalReadBudget.
+func (s *Sandboxes) readAtTheBound(ctx context.Context, end *ending) error {
+	reading, cancel := context.WithTimeout(ctx, finalReadBudget)
+	defer cancel()
+	state, err := s.state(reading, end.container)
+	if err != nil {
+		if errors.Is(err, errNoSuchObject) {
+			return err
+		}
+		return errors.Join(errStoppedAnswering, err)
+	}
+	end.state = state
+	return nil
+}
+
+// errStoppedAnswering is a runtime that did not answer within the verdict's bound (B63).
+var errStoppedAnswering = errors.New("the runtime stopped answering")
 
 // removeCancelled removes the container of a run whose context ended, as every cancel does; its
 // own bound, the removal's.
