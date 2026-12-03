@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"strings"
@@ -91,6 +92,19 @@ type Run struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time
+	// Fresh is a run its requester asked to execute whatever the record holds (B74).
+	Fresh bool
+	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
+	// execution time (B74); both nil for a run that executed.
+	AnsweredFrom *uuid.UUID
+	SavedSeconds *int
+	// Pushed is a run whose snapshot was pushed (B10), not one requested with a ref.
+	Pushed bool
+	// WorkspaceCommit is the commit the run's workspace was checked out at, P(T) of a pushed
+	// snapshot (B67); ExecutionPolicy the fingerprint of the limits and fixed settings it executed
+	// under (ExecutionPolicy). Both are set when it starts, and are part of the key (B74).
+	WorkspaceCommit string
+	ExecutionPolicy string
 }
 
 // The summaries of a run the server ended on its own (B66).
@@ -138,15 +152,45 @@ func (r Run) Queued(snapshot Snapshot) (Run, error) {
 	return moved, err
 }
 
-// Started answers the run running: a sandbox of the image with that digest took it (B61).
-func (r Run) Started(imageDigest string) (Run, error) {
-	if !imageDigestPattern.MatchString(imageDigest) {
-		return Run{}, &ValidationError{Fields: map[string]string{"imageDigest": "an image digest such as sha256:<hex>"}}
+// Start is what a run starts with: the digest of the image a sandbox took it with (B61), the
+// tree and commit its workspace was checked out at, and the execution policy's fingerprint (B74).
+type Start struct {
+	ImageDigest     string
+	Tree            string
+	WorkspaceCommit string
+	ExecutionPolicy string
+}
+
+// Started answers the run running, as start says. A run with a ref learns its tree here; a
+// pushed run's tree is the pushed one and a checkout of another is refused.
+func (r Run) Started(start Start) (Run, error) {
+	broken := violations{}
+	if !imageDigestPattern.MatchString(start.ImageDigest) {
+		broken.add("imageDigest", "an image digest such as sha256:<hex>")
+	}
+	if !objectIDPattern.MatchString(start.Tree) || r.Tree != "" && start.Tree != r.Tree {
+		broken.add("tree", "the full id of the tree checked out, the run's own when it has one")
+	}
+	if !objectIDPattern.MatchString(start.WorkspaceCommit) {
+		broken.add("workspaceCommit", "the full id of the commit checked out")
+	}
+	if !policyPattern.MatchString(start.ExecutionPolicy) {
+		broken.add("executionPolicy", "a fingerprint such as sha256:<hex>")
+	}
+	if err := broken.err(); err != nil {
+		return Run{}, err
 	}
 	moved, err := r.moved(RunStateRunning)
-	moved.ImageDigest = imageDigest
-	return moved, err
+	if err != nil {
+		return Run{}, err
+	}
+	moved.ImageDigest, moved.Tree = start.ImageDigest, start.Tree
+	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, start.ExecutionPolicy
+	return moved, nil
 }
+
+// policyPattern is an execution policy's fingerprint.
+var policyPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // Finished answers the run finished with its outcome (B63): green exited 0; red exited otherwise
 // or ran into its timeout; errored is the infrastructure's and may not have run at all, so only
@@ -246,6 +290,7 @@ type NewRun struct {
 	Project string
 	Recipe  string
 	Ref     *string
+	Fresh   bool // execute whatever the record holds (B74)
 }
 
 // Validate names the fields of the run that break a rule.
@@ -277,4 +322,97 @@ func (r NewRun) InitialState() RunState {
 type RequestedRun struct {
 	Run
 	PushToken string
+}
+
+// Answerable says whether the record may answer the run (B74): never a `full` recipe, which runs
+// everything, and never a run asked for fresh.
+func (r Run) Answerable() bool {
+	return !r.Fresh && r.Recipe.Kind != RecipeKindFull
+}
+
+// AnswerKey is what an earlier run must share with a run to answer it (B74): project, tree, the
+// commit its workspace sits at, image digest, execution policy, and the recipe's command, kind
+// and timeout.
+type AnswerKey struct {
+	Project         uuid.UUID
+	Tree            string
+	WorkspaceCommit string
+	ImageDigest     string
+	ExecutionPolicy string
+	Command         []string
+	Kind            RecipeKind
+	Timeout         time.Duration
+}
+
+// LockID is the key's number for the database's advisory lock that orders an answer and the
+// finish of an executed run of the same key (B74): equal keys, equal numbers.
+func (k AnswerKey) LockID() int64 {
+	hash := fnv.New64a()
+	_, _ = fmt.Fprintf(hash, "%s\x00%s\x00%s\x00%s\x00%s\x00%q\x00%s\x00%d", k.Project, k.Tree, k.WorkspaceCommit, k.ImageDigest,
+		k.ExecutionPolicy, k.Command, k.Kind, k.Timeout) // a hash.Hash never fails to write
+	return int64(hash.Sum64()) //nolint:gosec // G115: the lock's number is the hash's bits
+}
+
+// AnswerKey is the key the run was executed under (B74), from what it recorded when it started.
+func (r Run) AnswerKey() AnswerKey {
+	return AnswerKey{
+		Project: r.ProjectID, Tree: r.Tree, WorkspaceCommit: r.WorkspaceCommit, ImageDigest: r.ImageDigest, ExecutionPolicy: r.ExecutionPolicy,
+		Command: r.Recipe.Command, Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout,
+	}
+}
+
+// Answered answers the queued run with the verdict of source, an executed green run of its key
+// (B74): finished green at once, without a sandbox, with the tree and digest of the key, the
+// source named and the time the answer saved, the source's execution time. now is the answer's
+// time, for the summary's age.
+func (r Run) Answered(source Run, key AnswerKey, now time.Time) (Run, error) {
+	if source.State != RunStateFinished || source.Verdict != VerdictGreen || source.AnsweredFrom != nil || source.FinishedAt == nil {
+		return Run{}, fmt.Errorf("run %s cannot answer: it is no executed green run: %w", source.ID, ErrInvalid)
+	}
+	if r.State != RunStateQueued {
+		return Run{}, fmt.Errorf("run %s is %s, only a queued run is answered: %w", r.ID, r.State, ErrConflict)
+	}
+	if !r.Answerable() {
+		return Run{}, fmt.Errorf("run %s is not answered from the record: %w", r.ID, ErrInvalid)
+	}
+	saved := 0
+	if source.StartedAt != nil {
+		saved = min(maximumSavedSeconds, max(0, int(source.FinishedAt.Sub(*source.StartedAt)/time.Second)))
+	}
+	moved, err := r.moved(RunStateFinished)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.Verdict, moved.ExitCode = VerdictGreen, new(0)
+	moved.Tree, moved.ImageDigest = key.Tree, key.ImageDigest
+	moved.WorkspaceCommit, moved.ExecutionPolicy = key.WorkspaceCommit, key.ExecutionPolicy
+	moved.AnsweredFrom, moved.SavedSeconds = &source.ID, &saved
+	// The whole id: a UUIDv7's first digits are its time, the same for the runs of a minute.
+	moved.Summary = SummaryLine(fmt.Sprintf("answered from run %s, green %s ago", source.ID, roughAge(now.Sub(*source.FinishedAt))))
+	return moved, nil
+}
+
+// AnswerLine is the log of a run answered from the record (B74): one line that names the source
+// and how to read its log.
+func (r Run) AnswerLine() string {
+	return fmt.Sprintf("[builder] %s: the same tree, recipe and image were green there (design B74); its log: builder log --source %s\n", r.Summary, r.ID)
+}
+
+// maximumSavedSeconds bounds the time an answer saved, as the database does: a day.
+const maximumSavedSeconds = 86400
+
+// roughAge says a duration in its largest unit, for a person; a negative one, from clocks that
+// differ, is none.
+func roughAge(age time.Duration) string {
+	age = max(age, 0)
+	switch {
+	case age < time.Minute:
+		return fmt.Sprintf("%d s", int(age/time.Second))
+	case age < time.Hour:
+		return fmt.Sprintf("%d min", int(age/time.Minute))
+	case age < 48*time.Hour:
+		return fmt.Sprintf("%d h", int(age/time.Hour))
+	default:
+		return fmt.Sprintf("%d d", int(age/(24*time.Hour)))
+	}
 }

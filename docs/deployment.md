@@ -30,6 +30,7 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is `errored` before anything is written: a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
+| `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 
 ## Endpoints
 

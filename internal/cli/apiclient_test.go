@@ -72,6 +72,34 @@ func TestAPIClientReadsARun(t *testing.T) {
 	require.Equal(t, 1, *run.ExitCode)
 	require.NotNil(t, run.FinishedAt)
 	require.Nil(t, run.CancelledAt)
+	require.False(t, run.Replayed)
+	require.Empty(t, run.SourceRun)
+}
+
+func TestAPIClientReadsAnAnsweredRunAndAsksForAFreshOne(t *testing.T) {
+	answered := `{"id":"` + runID + `","project":"project","recipe":"check","state":"finished","verdict":"green","exitCode":0,
+"summary":"answered from run ` + sourceRunID + `, green 3 min ago","requestedBy":"` + sourceRunID + `","createdAt":"2026-12-01T10:00:00Z",
+"fresh":false,"replayed":true,"sourceRun":"` + sourceRunID + `","savedSeconds":83}`
+	var received map[string]any
+	apiClient := newAPIClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet {
+			_, _ = io.WriteString(writer, answered)
+			return
+		}
+		require.NoError(t, json.NewDecoder(request.Body).Decode(&received))
+		writer.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":`+runJSON+`,"refName":"refs/runs/`+runID+`","pushToken":null}`)
+	})
+
+	run, err := apiClient.Run(t.Context(), runID)
+	require.NoError(t, err)
+	require.True(t, run.Replayed)
+	require.Equal(t, sourceRunID, run.SourceRun)
+	require.Equal(t, new(83), run.SavedSeconds)
+
+	_, err = apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", Ref: commit, Fresh: true})
+	require.NoError(t, err)
+	require.Equal(t, true, received["fresh"])
 }
 
 func TestAPIClientCancelsARun(t *testing.T) {

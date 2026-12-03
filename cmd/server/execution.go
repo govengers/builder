@@ -20,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
@@ -40,8 +41,14 @@ func (c executionConfiguration) validate() error {
 	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.workspaceMaximumFiles < 1 || c.waitingDeadlineSeconds < 1 {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
+	if c.answerMaximumAgeHours < 1 || c.answerMaximumAgeHours > maximumAnswerAgeHours {
+		return fmt.Errorf("ANSWER_MAXIMUM_AGE_HOURS must be 1 to %d", maximumAnswerAgeHours)
+	}
 	return nil
 }
+
+// maximumAnswerAgeHours bounds ANSWER_MAXIMUM_AGE_HOURS: a year.
+const maximumAnswerAgeHours = 24 * 366
 
 // newClients builds the git repositories, with their hook directory written before anything
 // serves, the container runtime's client and the run logs.
@@ -206,6 +213,30 @@ type execution struct {
 	dispatcher *service.Dispatcher
 }
 
+// newExecutors wires the services that execute a run and that answer one from the record, both
+// under one execution policy (B74).
+func newExecutors(options *applicationOptions, businessServices *services, reached *clients) (*service.ExecutionService, *service.AnswerService, error) {
+	values := options.Execution
+	head, tail := reached.logs.Bounds()
+	policy := model.ExecutionPolicy{
+		Sandbox: reached.sandboxes.Policy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
+		WorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, WorkspaceFiles: int64(values.workspaceMaximumFiles),
+	}.Fingerprint()
+	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
+		RunService: businessServices.runs, Remote: reached.remote, Sandboxes: reached.sandboxes, Logs: reached.logs,
+		DataDirectory: values.dataDirectory, ExecutionPolicy: policy, Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
+		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
+		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	return executions, answers, err
+}
+
 // newExecution wires the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
 func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
@@ -226,10 +257,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
-	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
-		RunService: businessServices.runs, Remote: remote, Sandboxes: sandboxes, Logs: logs, DataDirectory: values.dataDirectory,
-		Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
-	})
+	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
 		return nil, err
 	}
@@ -249,8 +277,8 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 		return nil, err
 	}
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
-		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, Sandboxes: sandboxes, Logs: logs,
-		ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, AnswerService: answers, Sandboxes: sandboxes,
+		Logs: logs, ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

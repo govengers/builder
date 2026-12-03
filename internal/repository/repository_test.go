@@ -34,6 +34,14 @@ const (
 	imageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
+// policy is the fingerprint of an execution policy.
+const policy = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// startOf is a start of the run with a ref at commitHash, whose tree is commitHash too.
+func startOf(model.Run) model.Start {
+	return model.Start{ImageDigest: imageDigest, Tree: commitHash, WorkspaceCommit: commitHash, ExecutionPolicy: policy}
+}
+
 // checkRecipe is the recipe a run copies.
 func checkRecipe() model.Recipe {
 	return model.Recipe{Name: "check", Command: []string{"just", "check"}, Timeout: time.Minute, Kind: model.RecipeKindCheck}
@@ -185,7 +193,7 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 	require.NotNil(t, run.QueuedAt)
 
 	system := context.Background()
-	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
+	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
 	require.NoError(t, err)
 	require.NotNil(t, started.StartedAt)
 	require.Equal(t, imageDigest, started.ImageDigest)
@@ -210,7 +218,7 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 		return repository.NewRunParameters{}, nil
 	})
 	require.ErrorIs(t, err, model.ErrNotFound)
-	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
+	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
 	require.ErrorIs(t, err, model.ErrNotFound)
 	hash, err := repositories.Runs.PushTokenHash(system, run.ID)
 	require.NoError(t, err)
@@ -250,7 +258,7 @@ func race(t *testing.T, runs *repository.RunRepository, id uuid.UUID, winner, lo
 func TestCancelRacesStart(t *testing.T) {
 	t.Parallel()
 	cancel := func(current model.Run) (model.Run, error) { return current.Aborted("cancelled") }
-	start := func(current model.Run) (model.Run, error) { return current.Started(imageDigest) }
+	start := func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) }
 
 	t.Run("the start commits first", func(t *testing.T) {
 		t.Parallel()
@@ -355,4 +363,194 @@ func TestEveryOpenRunIsReadPastOnePage(t *testing.T) {
 		}
 		return strings.Compare(left.ID.String(), right.ID.String())
 	}))
+}
+
+func TestTheNewestJudgedRunIsReadForTheWholeKey(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	finished, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	require.Equal(t, commitHash, finished.Tree, "a run with a ref records the tree it checked out")
+	recipe := checkRecipe()
+	key := model.AnswerKey{Project: source.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy, Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout}
+	const before = time.Hour // the age a source may have
+
+	found, err := repositories.Runs.NewestJudgedRun(system, key, before)
+	require.NoError(t, err)
+	require.Equal(t, source.ID, found.ID)
+
+	misses := map[string]func(key *model.AnswerKey){
+		"project": func(key *model.AnswerKey) { key.Project = uuid.New() },
+		"tree":    func(key *model.AnswerKey) { key.Tree = strings.Repeat("e", 40) },
+		"digest":  func(key *model.AnswerKey) { key.ImageDigest = "sha256:" + strings.Repeat("f", 64) },
+		"command": func(key *model.AnswerKey) { key.Command = []string{"just", "check", "-v"} },
+		"kind":    func(key *model.AnswerKey) { key.Kind = model.RecipeKindFull },
+		"timeout": func(key *model.AnswerKey) { key.Timeout = 2 * time.Minute },
+		"commit":  func(key *model.AnswerKey) { key.WorkspaceCommit = strings.Repeat("d", 40) },
+		"policy":  func(key *model.AnswerKey) { key.ExecutionPolicy = "sha256:" + strings.Repeat("b", 64) },
+	}
+	for name, change := range misses {
+		changed := key
+		change(&changed)
+		_, err := repositories.Runs.NewestJudgedRun(system, changed, before)
+		require.ErrorIs(t, err, model.ErrNotFound, name)
+	}
+	_, err = repositories.Runs.NewestJudgedRun(system, key, time.Nanosecond)
+	require.ErrorIs(t, err, model.ErrNotFound, "too old")
+	// a later errored run is the infrastructure's and does not count; a later red one does (B74)
+	errored := anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictErrored, Summary: "the sandbox was lost"})
+	found, err = repositories.Runs.NewestJudgedRun(system, key, before)
+	require.NoError(t, err)
+	require.Equal(t, source.ID, found.ID, "not the errored run %s", errored)
+	red := anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	found, err = repositories.Runs.NewestJudgedRun(system, key, before)
+	require.NoError(t, err)
+	require.Equal(t, red, found.ID)
+	require.Equal(t, model.VerdictRed, found.Verdict)
+}
+
+// anotherRun executes one more run of queuedRun's project and commit, with outcome.
+func anotherRun(t *testing.T, repositories *testapplication.Repositories, outcome model.Outcome) uuid.UUID {
+	t.Helper()
+	run := anotherQueuedRun(t, repositories)
+	system := context.Background()
+	_, err := repositories.Runs.Move(system, run, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	_, err = repositories.Runs.Move(system, run, "finishRun", func(current model.Run) (model.Run, error) { return current.Finished(outcome) })
+	require.NoError(t, err)
+	return run
+}
+
+func TestTheAnswerMoveRechecksItsSourceByTheDatabasesClock(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	green, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: source.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+	answer := func(maximumAge time.Duration) (*model.Run, error) {
+		queued := anotherQueuedRun(t, repositories)
+		return repositories.Runs.Answer(system, queued, key, maximumAge, func(current model.Run) (model.Run, error) {
+			return current.Answered(*green, key, time.Now())
+		})
+	}
+
+	answered, err := answer(time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, &green.ID, answered.AnsweredFrom)
+	require.Equal(t, model.VerdictGreen, answered.Verdict)
+
+	_, err = answer(time.Nanosecond)
+	require.ErrorIs(t, err, model.ErrConflict, "the source grew too old by the database's clock")
+
+	anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	_, err = answer(time.Hour)
+	require.ErrorIs(t, err, model.ErrConflict, "a red finished after the lookup: the source no longer answers")
+}
+
+// anotherQueuedRun requests one more run of queuedRun's project and commit.
+func anotherQueuedRun(t *testing.T, repositories *testapplication.Repositories) uuid.UUID {
+	t.Helper()
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	run, err := repositories.Runs.Create(ctx, "builder", func(shared model.Project) (repository.NewRunParameters, error) {
+		return repository.NewRunParameters{
+			Recipe: shared.Recipes[0], Image: shared.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
+		}, nil
+	})
+	require.NoError(t, err)
+	return run.ID
+}
+
+// A cancel that holds the run's row and rolls back after the source expired: the answer waits for
+// the row before it checks the age, so it no longer goes through (B74).
+func TestAnAnswerChecksTheAgeAfterTheRowIsItsOwn(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	green, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: source.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+	queued := anotherQueuedRun(t, repositories)
+	holding, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = holding.Exec(t.Context(), "UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1", queued)
+	require.NoError(t, err, "a cancel holds the row")
+
+	answered := make(chan error, 1)
+	go func() {
+		// the source is younger than this when the answer begins, older when the cancel ends
+		_, err := repositories.Runs.Answer(system, queued, key, time.Since(*green.FinishedAt)+500*time.Millisecond, func(current model.Run) (model.Run, error) {
+			return current.Answered(*green, key, time.Now())
+		})
+		answered <- err
+	}()
+	time.Sleep(time.Second) // the cancel holds the row past the source's age: a deadline of the test, the server polls nothing
+	require.NoError(t, holding.Rollback(t.Context()))
+	require.ErrorIs(t, <-answered, model.ErrConflict, "the evidence expired while the answer waited for the row")
+	run, err := repositories.Runs.ByID(system, queued)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, run.State)
+}
+
+// "Newest" is the order in which executed runs of a key were judged under its lock, never a clock
+// (B74): a red judged after a green is the newest even when the database's clock stepped back
+// between them.
+func TestTheNewestVerdictIsTheLastJudgedWhateverTheClock(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	first := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, first.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	green, err := repositories.Runs.Move(system, first.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	red := anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	_, err = pool.Exec(t.Context(), "UPDATE runs SET finished_at = $2 WHERE id = $1", red, green.FinishedAt.Add(-time.Minute))
+	require.NoError(t, err, "the clock stepped back between the two finishes")
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: first.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+
+	newest, err := repositories.Runs.NewestJudgedRun(system, key, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, red, newest.ID)
+	_, err = repositories.Runs.Answer(system, anotherQueuedRun(t, repositories), key, time.Hour, func(current model.Run) (model.Run, error) {
+		return current.Answered(*green, key, time.Now())
+	})
+	require.ErrorIs(t, err, model.ErrConflict, "the answer's re-check orders by the same")
+	_, err = pool.Exec(t.Context(), "UPDATE runs SET judged_order = NULL WHERE id = $1", red)
+	require.NoError(t, err)
+	newest, err = repositories.Runs.NewestJudgedRun(system, key, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, green.ID, newest.ID, "a run judged before the order existed is no source")
 }

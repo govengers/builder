@@ -133,14 +133,22 @@ type RunItem struct {
 	StartedAt      *time.Time `json:"startedAt"`
 	FinishedAt     *time.Time `json:"finishedAt"`
 	CancelledAt    *time.Time `json:"cancelledAt"`
+	// Fresh is a run that executes whatever the record holds; Replayed one answered from the
+	// record (design B74): green from SourceRun, an executed run, which saved SavedSeconds.
+	Fresh        bool       `json:"fresh"`
+	Replayed     bool       `json:"replayed"`
+	SourceRun    *uuid.UUID `json:"sourceRun"`
+	SavedSeconds *int       `json:"savedSeconds"`
 }
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's
-// origin, which queues the run at once (design B11).
+// origin, which queues the run at once (design B11). Fresh executes the run even when the record
+// could answer it (design B74).
 type RequestRunRequest struct {
 	Project string  `json:"project" validate:"required"`
 	Recipe  string  `json:"recipe" validate:"required"`
 	Ref     *string `json:"ref,omitempty"`
+	Fresh   *bool   `json:"fresh,omitempty"`
 }
 
 // RequestedRunItem is a run just requested: the run, the ref its snapshot is pushed to and,
