@@ -101,12 +101,40 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 	}
 }
 
+// A kill for memory is out_of_memory (B63), whether the victim is PID 1 or a child, at once or
+// later in the sandbox's life. The evidence is the engine's: an engine of at least
+// docker.MinimumReliableEngine reports every kill, and the test requires out_of_memory there. An
+// older engine (CI's runners) loses some kills without a trace: no oom event, State.OOMKilled
+// false, exit 137, which Run reports as an exit with 137. There the test takes that signature as
+// the measured precondition of such an engine, logs which one it saw, and fails on anything else.
+// It is not a retry and not a longer wait.
 func TestAKillForMemoryIsReported(t *testing.T) {
 	t.Parallel()
-	sandboxes := newSandboxes(t, 16<<20)
-	termination, _, err := execute(t.Context(), t, sandboxes, job(t, time.Minute, "sh", "-c", `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`))
+	version, err := newSandboxes(t, 16<<20).EngineVersion(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, model.TerminationOutOfMemory, termination.Kind)
+	reliable := docker.ReportsEveryMemoryKill(version)
+	childHog := `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`
+	shellHog := `x=a; while :; do x="$x$x"; done`
+	hogs := map[string]string{
+		"pid 1 at once":     shellHog,
+		"a child at once":   childHog,
+		"pid 1 after 1 s":   "sleep 1; " + shellHog,
+		"a child after 1 s": "sleep 1; " + childHog,
+	}
+	for name, hog := range hogs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			termination, _, err := execute(t.Context(), t, newSandboxes(t, 16<<20), job(t, time.Minute, "sh", "-c", hog))
+			require.NoError(t, err)
+			if reliable || termination.Kind == model.TerminationOutOfMemory {
+				require.Equal(t, model.TerminationOutOfMemory, termination.Kind, "engine %s reports every kill", version)
+				return
+			}
+			require.Equal(t, model.Termination{Kind: model.TerminationExited, ExitCode: 137}, termination,
+				"engine %s below %s: out_of_memory or the lost kill's signature, nothing else", version, docker.MinimumReliableEngine)
+			t.Logf("engine %s lost this kill: exit 137 without an oom event or State.OOMKilled", version)
+		})
+	}
 }
 
 func TestAMissingImageIsMissing(t *testing.T) {

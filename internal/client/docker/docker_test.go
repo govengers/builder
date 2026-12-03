@@ -269,8 +269,9 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 			timedOut: true, events: "create container-id\noom container-id\ndie container-id\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{
+			// B63: the exited state decides; a stream that ends before the die changes nothing
 			name: "events that end before the die", state: `{"Status":"exited","ExitCode":1,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "create container-id\n", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
+			events: "create container-id\n", expected: model.Termination{Kind: model.TerminationExited, ExitCode: 1},
 		},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
 		{name: "removed underneath", inspect: missingContainer, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
@@ -426,10 +427,12 @@ func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T
 	require.Error(t, sandboxes.RemoveLeftover(t.Context(), byRun[second]))
 }
 
-func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
+// The attachment can end a moment before the runtime records the exit: the state that is still
+// running is read again after the container's next event, and that state decides (B63).
+func TestAnExitRecordedAfterTheAttachmentIsWaitedForByItsEvent(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
-	late := answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`)}
+	late := answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)}
 	late.run = func(context.Context, process.Invocation) {
 		runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"OOMKilled":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
 	}
@@ -438,6 +441,24 @@ func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
 	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}, termination)
+}
+
+// The verdict never waits for the die (B63): with the exit in the state and a stream that has not
+// shown the die, Run returns at once.
+func TestTheVerdictDoesNotWaitForTheDie(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		<-ctx.Done() // the die comes late, or never
+	}})
+	sandboxes := newSandboxes(t, runtime, nil)
+	began := time.Now()
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
+	require.Less(t, time.Since(began), 5*time.Second, "far below the 30 s bound of an event wait")
 }
 
 // created creates the sandbox of a fresh job, which opens its event stream, as Run needs.
@@ -505,4 +526,24 @@ func TestALeftoverRemovalWhoseAnswerWasLostSucceedsWhenTriedAgain(t *testing.T) 
 	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: No such container: c1"})
 	runtime.set("network rm", answer{exit: 1, stderr: "Error response from daemon: network n1 not found"})
 	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), leftover), "gone is removed")
+}
+
+func TestAnEngineReportsEveryMemoryKillFromTheMeasuredVersionOn(t *testing.T) {
+	t.Parallel()
+	for version, reports := range map[string]bool{
+		"29.6.1": true, "29.6.2": true, "29.10.0": true, "30.0.0": true, "29.6.1-rc1": true,
+		"29.6.0": false, "28.0.4": false, "29.5.9": false, "": false, "29.6": false, "abc.def.ghi": false, "29.6.x": false,
+	} {
+		require.Equal(t, reports, docker.ReportsEveryMemoryKill(version), version)
+	}
+}
+
+func TestTheEngineVersionIsTheServers(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("version", answer{stdout: "29.6.1\n"})
+	version, err := newSandboxes(t, runtime, nil).EngineVersion(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "29.6.1", version)
+	require.Equal(t, []string{"version", "--format", "{{.Server.Version}}"}, runtime.commandsStartingWith("version")[0])
 }

@@ -222,25 +222,32 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	if err != nil {
 		return model.Termination{}, errors.Join(err, startError)
 	}
+	if classify(state, stops.hasTimedOut(), startError).Kind != model.TerminationNotStarted && state.Status != exitedStatus {
+		// The attachment can end a moment before the runtime records the exit. The next event of
+		// the container (its die) or the bound, never a poll; then the state decides.
+		events.wait(eventsBound)
+		state, err = s.state(ctx, sandbox.Container)
+		if errors.Is(err, errNoSuchObject) {
+			return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
+		}
+		if err != nil {
+			return model.Termination{}, errors.Join(err, startError)
+		}
+	}
 	termination := classify(state, stops.hasTimedOut(), startError)
 	if termination.Kind == model.TerminationNotStarted {
 		return termination, nil
 	}
-	oom, complete := events.wait(eventsBound)
-	// The die ends the stream; an oom the runtime records after it shows in the state, which is
-	// read once more now.
-	if again, err := s.state(ctx, sandbox.Container); err == nil {
-		state.OOMKilled = state.OOMKilled || again.OOMKilled
-	}
-	switch {
-	case oom || state.OOMKilled:
+	// The exited state is final (B63): the engine records a kill for memory before the exit,
+	// as State.OOMKilled and as an oom event the stream may already hold. Nothing waits for die.
+	if state.OOMKilled || events.sawOOM() {
 		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: state.ExitCode}, nil
-	case !complete:
-		return model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"}, nil
-	default:
-		return termination, nil
 	}
+	return termination, nil
 }
+
+// exitedStatus is the state of a container whose process ended.
+const exitedStatus = "exited"
 
 // attachmentGrace is how long an attachment may outlive a stop or a removal of its container
 // before it is cut: the runtime normally ends it at once.
@@ -514,20 +521,21 @@ func (e *eventWatch) waitCreated(bound time.Duration) bool {
 	}
 }
 
-// wait waits for the die event within bound and answers whether an oom was seen and whether the
-// stream reached the die.
-func (e *eventWatch) wait(bound time.Duration) (oom, complete bool) {
+// wait waits within bound for the die event, which ends the stream.
+func (e *eventWatch) wait(bound time.Duration) {
 	timer := time.NewTimer(bound)
 	defer timer.Stop()
 	select {
 	case <-e.ended:
 	case <-timer.C:
-		e.cancel()
-		<-e.ended
 	}
+}
+
+// sawOOM says whether the stream showed an oom event of the container so far.
+func (e *eventWatch) sawOOM() bool {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	return e.oom, e.died
+	return e.oom
 }
 
 // close ends the stream and waits for it.
@@ -668,6 +676,50 @@ func (s *Sandboxes) labels(run uuid.UUID) []string {
 func (s *Sandboxes) docker(ctx context.Context, output io.Writer, arguments ...string) ([]byte, error) {
 	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: arguments, Stdout: output, Stderr: output})
 	return result.Stdout, err
+}
+
+// MinimumReliableEngine is the oldest Docker Engine whose evidence of a kill for memory was
+// measured complete (B63): on Engine 29.6.1 (containerd 2.2.5, cgroup v2) every one of 340 kills,
+// of PID 1 and of a child, at once and later, came as an oom event before the exit and as
+// State.OOMKilled at the first inspect after it; Engine 28.0.4 lost 15 to 27 % of them (no event,
+// OOMKilled false, exit 137). Raise it when a newer measurement says so.
+const MinimumReliableEngine = "29.6.1"
+
+// EngineVersion answers the version of the runtime's engine.
+func (s *Sandboxes) EngineVersion(ctx context.Context) (string, error) {
+	output, err := s.docker(ctx, nil, "version", "--format", "{{.Server.Version}}")
+	if err != nil {
+		return "", fmt.Errorf("read the engine's version: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+// ReportsEveryMemoryKill says whether an engine of version is at least MinimumReliableEngine; a
+// version it cannot read is not.
+func ReportsEveryMemoryKill(version string) bool {
+	have, readable := versionNumbers(version)
+	least, _ := versionNumbers(MinimumReliableEngine)
+	return readable && slices.Compare(have, least) >= 0
+}
+
+// versionNumbers reads "major.minor.patch" and whatever follows the patch ("29.6.1-rc1": 29 6 1).
+func versionNumbers(version string) ([]int, bool) {
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) != 3 {
+		return nil, false
+	}
+	if end := strings.IndexFunc(parts[2], func(r rune) bool { return r < '0' || r > '9' }); end >= 0 {
+		parts[2] = parts[2][:end]
+	}
+	numbers := make([]int, 0, 3)
+	for _, part := range parts {
+		number, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, false
+		}
+		numbers = append(numbers, number)
+	}
+	return numbers, true
 }
 
 // name is the container's and the network's name.

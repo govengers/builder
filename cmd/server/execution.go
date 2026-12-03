@@ -15,6 +15,7 @@ import (
 	"github.com/govengers/livewire/postgresadapter"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
@@ -70,6 +71,41 @@ func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clie
 	}
 	created.logs, err = runlog.New(&runlog.Options{DataDirectory: values.dataDirectory})
 	return &created, err
+}
+
+// engineReadTimeout bounds the start's one read of the engine's version.
+const engineReadTimeout = 10 * time.Second
+
+// reportEngine says once, at the start, whether the runtime's engine reports every kill for
+// memory (B63, docker.MinimumReliableEngine): in a wide event, degraded when it does not, and in
+// the gauge builder_runtime_memory_kills_reported. Readiness does not fail for it: an older engine
+// still runs every run, and may report a kill for memory as red with exit 137.
+func reportEngine(sandboxes *docker.Sandboxes, emitter wideevent.Emitter, registerer prometheus.Registerer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), engineReadTimeout)
+	defer cancel()
+	version, err := sandboxes.EngineVersion(ctx)
+	reported := err == nil && docker.ReportsEveryMemoryKill(version)
+	we := wideevent.Begin(emitter, "startup.runtime")
+	we.String("engine.version", version).String("engine.minimum_reliable", docker.MinimumReliableEngine).Bool("engine.reports_every_memory_kill", reported)
+	if err != nil {
+		we.Err("engine.error", err)
+	}
+	if !reported {
+		we.Bool("degraded", true)
+	}
+	we.Success()
+	we.Emit()
+	gauge := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: server.Namespace, Subsystem: "runtime", Name: "memory_kills_reported",
+		Help: "1 when the container runtime's engine is one that reports every kill for memory (B63), 0 when it may report one as red with exit 137.",
+	})
+	if reported {
+		gauge.Set(1)
+	}
+	if err := registerer.Register(gauge); err != nil {
+		return fmt.Errorf("register the runtime's gauge: %w", err)
+	}
+	return nil
 }
 
 // installationFile holds the installation's id in the data directory.
@@ -176,6 +212,9 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	values := options.Execution
 	reached, err := newClients(values, options.Emitter)
 	if err != nil {
+		return nil, err
+	}
+	if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
 		return nil, err
 	}
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
