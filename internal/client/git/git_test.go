@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -255,15 +256,61 @@ func TestTheHookRefusesEveryPushButTheCreationOfTheRunsRef(t *testing.T) {
 		require.Error(t, err, name)
 		require.Contains(t, output, "pre-receive hook declined", name)
 	}
-	// a real gitlink, deep in the tree
+	output, err = caller.push(served.url(), caller.commit(tree, caller.commit(caller.git("rev-parse", commit+"^{tree}")))+":refs/runs/"+served.run.String())
+	require.NoError(t, err, "a snapshot on an advertised base is taken: %s", output)
+
+	// A gitlink deep in the tree passes the hook: the intake refuses it with the run errored (B92).
+	served.run = uuid.Must(uuid.NewV7())
 	caller.git("update-index", "--add", "--cacheinfo", "160000,"+commit+",vendor/module/sub")
 	withGitlink := caller.commit(caller.git("write-tree"))
 	caller.git("update-index", "--force-remove", "vendor/module/sub")
 	output, err = caller.push(served.url(), withGitlink+":refs/runs/"+served.run.String())
-	require.Error(t, err, "a gitlink is refused")
-	require.Contains(t, output, "holds no submodule")
-	output, err = caller.push(served.url(), caller.commit(tree, caller.commit(caller.git("rev-parse", commit+"^{tree}")))+":refs/runs/"+served.run.String())
-	require.NoError(t, err, "a snapshot on an advertised base is taken: %s", output)
+	require.NoError(t, err, "the hook reads no tree: %s", output)
+}
+
+// The hook reads the pushed commit and the base refs, never a tree (B92): a one-file change on a
+// base of many files costs it the same few git commands as on an empty one: which commands, not
+// how long, so a few hundred files show it.
+func TestTheHookReadsNoTree(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	for index := range 300 {
+		caller.write(fmt.Sprintf("directory/%d/file.txt", index), strconv.Itoa(index))
+	}
+	base := caller.snapshot()
+	output, err := caller.push(served.url(), base+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: base, Tree: caller.git("rev-parse", base+"^{tree}")}, true))
+	baseRef := "refs/bases/" + served.run.String()
+	advertised := served.advertisement(t)
+	position := strings.Index(advertised, " "+baseRef)
+	require.GreaterOrEqual(t, position, 40)
+	parent := advertised[position-40 : position] // the object id before the ref's name
+	caller.git("fetch", "--quiet", served.repositories.Path(served.project), baseRef)
+	caller.write("directory/0/file.txt", "changed")
+	pushed := caller.commit(caller.tree(), parent)
+	caller.git("push", "--quiet", served.repositories.Path(served.project), pushed+":refs/incoming/probe") // the objects, as receive-pack holds them
+
+	trace := filepath.Join(t.TempDir(), "trace")
+	run := "refs/runs/" + uuid.NewString()
+	command := exec.CommandContext(t.Context(), filepath.Join(filepath.Dir(filepath.Dir(served.repositories.Path(served.project))), "hooks", "pre-receive"))
+	command.Dir = served.repositories.Path(served.project)
+	command.Env = append(os.Environ(), "BUILDER_PUSH_REF="+run, "GIT_DIR="+served.repositories.Path(served.project), "GIT_TRACE="+trace)
+	command.Stdin = strings.NewReader(strings.Repeat("0", 40) + " " + pushed + " " + run + "\n")
+	hookOutput, err := command.CombinedOutput()
+	require.NoError(t, err, string(hookOutput))
+
+	traced, err := os.ReadFile(trace) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(t, err)
+	var commands []string
+	for line := range strings.Lines(string(traced)) {
+		if _, call, found := strings.Cut(line, "trace: built-in: git "); found {
+			commands = append(commands, strings.Fields(call)[0])
+		}
+	}
+	require.Equal(t, []string{"rev-parse", "cat-file", "rev-list", "for-each-ref"}, commands, "no command of the hook reads a tree")
 }
 
 func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
