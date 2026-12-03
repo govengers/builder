@@ -156,13 +156,14 @@ func (nopCloser) Close() error { return nil }
 
 // jsonReporter writes one JSON object per line, each with its kind in "event" (docs/cli.md).
 type jsonReporter struct {
-	encoder *json.Encoder
+	encoder  *json.Encoder
+	failures *outputFailures
 }
 
-func newJSONReporter(stdout io.Writer) *jsonReporter {
+func newJSONReporter(stdout io.Writer, failures *outputFailures) *jsonReporter {
 	encoder := json.NewEncoder(stdout)
 	encoder.SetEscapeHTML(false)
-	return &jsonReporter{encoder: encoder}
+	return &jsonReporter{encoder: encoder, failures: failures}
 }
 
 func (j *jsonReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
@@ -179,7 +180,7 @@ func (j *jsonReporter) pushed(requested RequestedRun, commit string, duration ti
 
 func (j *jsonReporter) log(runID string) io.WriteCloser {
 	return &logLines{emit: func(text string) error {
-		return j.encoder.Encode(map[string]any{"event": "log", "run": runID, "text": text})
+		return j.encode(map[string]any{"event": "log", "run": runID, "text": text})
 	}}
 }
 
@@ -216,8 +217,18 @@ func (j *jsonReporter) failed(err error) {
 	j.emit(map[string]any{"event": "error", "message": err.Error(), "exit": ExitFailure})
 }
 
+// emit writes one event. A failure, of the encoding or of the write, is recorded for CLI.Run,
+// which then exits 4; the verb goes on, so the caller still learns as much as can be written.
 func (j *jsonReporter) emit(event any) {
-	_ = j.encoder.Encode(event) // a failed write is recorded by CLI.Run, which then exits 4
+	_ = j.encode(event) // recorded by encode
+}
+
+func (j *jsonReporter) encode(event any) error {
+	err := j.encoder.Encode(event)
+	if err != nil {
+		j.failures.record(fmt.Errorf("encode an event: %w", err))
+	}
+	return err
 }
 
 func nullable(value string) any {

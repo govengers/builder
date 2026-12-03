@@ -10,6 +10,8 @@ builder run check                      # snapshot, push, follow; exit code = ver
 builder run check --json               # the same as JSON events, one per line
 ```
 
+The CLI runs the `git` on `PATH`, which must be git 2.35 or newer (for `git add --sparse`).
+
 ## Exit codes
 
 Every verb exits with one of these (design B63):
@@ -72,7 +74,8 @@ Judges the working tree with the project's recipe `<recipe>`:
 3. follows the log live to the verdict and exits with its code.
 
 The snapshot holds what `git add -A` would stage from the repository's root: tracked and
-untracked files, deletions, never ignored files. It is built with an index of its own, so `HEAD`,
+untracked files, deletions, never ignored files. In a sparse checkout every file in the working
+tree counts, inside the cone or not; a file left out by sparseness keeps the content of `HEAD`. It is built with an index of its own, so `HEAD`,
 the index and the working tree stay untouched. It is a commit with a fixed author and time,
 committed onto the newest earlier snapshot that the server offers as a base and the repository
 holds, so the push carries only the change; none of the repository's own history is uploaded.

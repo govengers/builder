@@ -207,8 +207,11 @@ func hiddenPaths(listing []byte, present func(path string) bool) flaggedPaths {
 	return hidden
 }
 
+// stageWorkingTree stages the working tree as it is. --sparse (git 2.35) also stages a file
+// outside a sparse checkout's cone that is in the working tree; an entry absent by sparseness
+// keeps its skip-worktree flag and so HEAD's content (clearHidingFlags).
 func (i privateIndex) stageWorkingTree(ctx context.Context) error {
-	if _, err := i.git(ctx, "add", "--all"); err != nil {
+	if _, err := i.git(ctx, "add", "--sparse", "--all"); err != nil {
 		return fmt.Errorf("snapshot: stage the working tree: %w", err)
 	}
 	return nil

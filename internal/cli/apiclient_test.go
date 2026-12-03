@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire/client"
@@ -131,6 +132,26 @@ func TestAPIClientAnswersARefusal(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, refusal.Status)
 	require.Equal(t, "not_found", string(refusal.Code))
 	require.Equal(t, "no such run", refusal.Message)
+}
+
+func TestAPIClientGivesUpAServerThatNeverAnswers(t *testing.T) {
+	release := make(chan struct{})
+	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, `{"limit":50,"items":[`) // the body starts and never ends
+		http.NewResponseController(writer).Flush()             //nolint:errcheck // a test server; the client's timeout is what is tested
+		<-release
+	}))
+	t.Cleanup(testServer.Close)
+	t.Cleanup(func() { close(release) })
+	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{ServerURL: testServer.URL, APIKey: "key", RequestTimeout: 200 * time.Millisecond})
+	require.NoError(t, err)
+	started := time.Now()
+
+	_, err = apiClient.Runs(t.Context(), cli.RunFilter{})
+
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 5*time.Second)
 }
 
 func TestNewAPIClientRefusesBadOptions(t *testing.T) {

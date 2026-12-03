@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,3 +172,21 @@ func TestLogLinesCutsAtACharacterBoundary(t *testing.T) {
 
 	require.Equal(t, []string{strings.Repeat("x", maximumLogLine-1), "ätail"}, emitted)
 }
+
+func TestJSONReporterRecordsAnEventItCannotEncode(t *testing.T) {
+	failures := &outputFailures{}
+	var stdout strings.Builder
+	reporter := newJSONReporter(&stdout, failures)
+
+	reporter.emit(unencodable{})
+	log := reporter.log("run-1")
+	_, err := log.Write([]byte("line\n"))
+
+	require.NoError(t, err)
+	require.ErrorContains(t, failures.first(), "encode an event")
+	require.Equal(t, "{\"event\":\"log\",\"run\":\"run-1\",\"text\":\"line\"}\n", stdout.String(), "later events still go out")
+}
+
+type unencodable struct{}
+
+func (unencodable) MarshalJSON() ([]byte, error) { return nil, errors.New("cannot be encoded") }

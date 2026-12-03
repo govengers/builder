@@ -56,6 +56,8 @@ type Options struct {
 // CLI runs the verbs.
 type CLI struct {
 	options Options
+	// failures is set for one Run: where the output that could not be produced is recorded.
+	failures *outputFailures
 }
 
 // New answers a CLI, or an error naming a missing collaborator.
@@ -80,12 +82,12 @@ func New(options *Options) (*CLI, error) {
 // full disk, a closed pipe) makes the exit code 4, whatever the verdict: the caller did not get
 // what it asked for.
 func (c *CLI) Run(ctx context.Context, arguments []string) ExitCode {
-	stdout := &recordingWriter{writer: c.options.Stdout}
-	stderr := &recordingWriter{writer: c.options.Stderr}
-	current := &CLI{options: c.options}
-	current.options.Stdout, current.options.Stderr = stdout, stderr
+	failures := &outputFailures{}
+	current := &CLI{options: c.options, failures: failures}
+	current.options.Stdout = &recordingWriter{writer: c.options.Stdout, failures: failures}
+	current.options.Stderr = &recordingWriter{writer: c.options.Stderr, failures: failures}
 	code := current.run(ctx, arguments)
-	if failure := errors.Join(stdout.failed(), stderr.failed()); failure != nil {
+	if failure := failures.first(); failure != nil {
 		_, _ = fmt.Fprintf(c.options.Stderr, "builder: write the output: %v\n", failure) // the last attempt to say why; it may fail too
 		return ExitFailure
 	}
@@ -107,28 +109,40 @@ func (c *CLI) run(ctx context.Context, arguments []string) ExitCode {
 	return exitCodeOfError(err)
 }
 
-// recordingWriter remembers the first error of its writer, so a lost line of output is not
-// lost silently.
-type recordingWriter struct {
+// outputFailures keeps the first output that could not be produced: a write that failed or an
+// event that could not be encoded. Either loses output, and either ends the run with exit 4.
+type outputFailures struct {
 	mutex   sync.Mutex
-	writer  io.Writer
 	failure error
 }
 
-func (r *recordingWriter) Write(data []byte) (int, error) {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-	written, err := r.writer.Write(data)
-	if err != nil && r.failure == nil {
-		r.failure = err
+func (o *outputFailures) record(err error) {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+	if o.failure == nil {
+		o.failure = err
 	}
-	return written, err
 }
 
-func (r *recordingWriter) failed() error {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-	return r.failure
+func (o *outputFailures) first() error {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+	return o.failure
+}
+
+// recordingWriter records every error of its writer, so a lost line of output is not lost
+// silently.
+type recordingWriter struct {
+	writer   io.Writer
+	failures *outputFailures
+}
+
+func (r *recordingWriter) Write(data []byte) (int, error) {
+	written, err := r.writer.Write(data)
+	if err != nil {
+		r.failures.record(err)
+	}
+	return written, err
 }
 
 // The flags every verb shares.
@@ -202,7 +216,7 @@ func (c *CLI) versionCommand() *cli.Command {
 
 func (c *CLI) reporterFor(command *cli.Command) reporter {
 	if command.Bool(flagJSON) {
-		return newJSONReporter(c.options.Stdout)
+		return newJSONReporter(c.options.Stdout, c.failures)
 	}
 	return &humanReporter{stdout: c.options.Stdout, stderr: c.options.Stderr}
 }

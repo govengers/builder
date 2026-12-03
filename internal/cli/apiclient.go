@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -20,12 +21,15 @@ type APIClient struct {
 }
 
 // APIClientOptions configure an APIClient. ServerURL is the server's base URL without the API's
-// path; RequestTimeout bounds each request (the generated client's default when zero).
+// path; RequestTimeout bounds each request with its answer's body (default 30 s, RES-001).
 type APIClientOptions struct {
 	ServerURL      string
 	APIKey         string
 	RequestTimeout time.Duration
 }
+
+// defaultRequestTimeout bounds a request of the API when the options name none.
+const defaultRequestTimeout = 30 * time.Second
 
 // runsPageSize is how many runs `builder runs` lists.
 const runsPageSize = 50
@@ -40,10 +44,17 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	if err != nil || (server.Scheme != "http" && server.Scheme != "https") || server.Host == "" {
 		return nil, fmt.Errorf("api client: server URL %q is not an http or https URL", options.ServerURL)
 	}
+	timeout := options.RequestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
 	generated, err := apiclient.New(&client.Options{
-		BaseURL:        server.JoinPath("api", "v1").String(),
-		APIKey:         options.APIKey,
-		RequestTimeout: options.RequestTimeout,
+		BaseURL: server.JoinPath("api", "v1").String(),
+		APIKey:  options.APIKey,
+		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
+		// client of their own whose timeout covers the answer's body.
+		HTTP:           &http.Client{Timeout: timeout},
+		RequestTimeout: timeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("api client: %w", err)

@@ -273,6 +273,22 @@ func TestTakeKeepsWhatASparseCheckoutLeftOut(t *testing.T) {
 	require.Equal(t, "left out\n", repository.show(taken.Commit, "left-out/file.txt"), "absent by sparseness is not deleted")
 }
 
+func TestTakeHoldsAnEditOutsideTheSparseCone(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("kept/file.txt", "kept\n")
+	repository.write("outside/edited.txt", "committed\n")
+	repository.write("outside/absent.txt", "absent\n")
+	repository.commitAll("first")
+	repository.git("sparse-checkout", "set", "--no-cone", "/kept/")
+	repository.write("outside/edited.txt", "edited outside the cone\n") // materialised by hand
+
+	taken, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+
+	require.Equal(t, "edited outside the cone\n", repository.show(taken.Commit, "outside/edited.txt"))
+	require.Equal(t, "absent\n", repository.show(taken.Commit, "outside/absent.txt"), "a path absent by sparseness keeps HEAD's content")
+}
+
 func TestTakeWritesNothingIntoTheCallersGitDirectory(t *testing.T) {
 	repository := newRepository(t)
 	repository.git("config", "core.splitIndex", "true")
