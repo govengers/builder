@@ -98,6 +98,41 @@ describe('log stream', () => {
     expect(unreachable.timers).toHaveLength(1)
   })
 
+  test('a retry during a handshake waits for it: one attempt at a time, a superseded socket is ignored', async () => {
+    const { stream, sockets, timers, bytes, last } = harness(404)
+    last().open()
+    last().send(frame(1))
+    last().drop()
+    timers[0]!.run() // the reconnect's handshake is under way
+    expect(sockets).toHaveLength(2)
+    stream.retry()
+    expect(sockets).toHaveLength(2)
+    last().open()
+    last().send(frame(2))
+    expect(bytes).toEqual([1, 2])
+    // a socket replaced by open() delivers nothing
+    sockets[0]!.send(frame(9))
+    expect(bytes).toEqual([1, 2])
+  })
+
+  test('a state change during the diagnosis of a 404 asks again afterwards', async () => {
+    let answer: (status: number) => void = () => undefined
+    const sockets: FakeSocket[] = []
+    const stream = new LogStream({
+      runID: 'run-2', origin: { protocol: 'http:', host: 'localhost' }, onBytes: () => undefined, onEnd: () => undefined,
+      connect: (url) => { const socket = new FakeSocket(url); sockets.push(socket); return socket },
+      probe: () => new Promise((resolve) => { answer = resolve }),
+      delay: () => () => undefined,
+    })
+    sockets[0]!.drop()
+    stream.retry() // the run started while the 404 was asked
+    answer(404)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(sockets).toHaveLength(2)
+    expect(stream.status).toBe('connecting')
+  })
+
   test('close stops everything; frames after it are ignored', () => {
     const { stream, bytes, last } = harness()
     const socket = last()

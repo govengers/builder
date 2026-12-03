@@ -69,6 +69,8 @@ export class LogStream {
   private socket: SocketLike | undefined
   private attempts = 0
   private cancelDelay: (() => void) | undefined
+  private diagnosing = false
+  private retryPending = false
   private state: LogStatus = 'connecting'
   private readonly options: Required<Omit<LogStreamOptions, 'onStatus'>> & Pick<LogStreamOptions, 'onStatus'>
 
@@ -96,9 +98,18 @@ export class LogStream {
     return this.offset
   }
 
-  /** Opens the stream again after `missing` (the run's state changed) or a long wait; no effect otherwise. */
+  /**
+   * Asks for the log again: the run's state changed, so a log may exist now. After `missing` or
+   * during a reconnect's wait it opens at once; while a socket is connecting or a failed one is
+   * being diagnosed it is kept and runs once that attempt failed, so a change is never dropped and
+   * there is never more than one attempt at a time. An open, ended or closed stream ignores it.
+   */
   retry(): void {
-    if (this.state !== 'missing' && this.state !== 'reconnecting') return
+    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'open') return
+    if (this.socket !== undefined || this.diagnosing) {
+      this.retryPending = true
+      return
+    }
     this.cancelDelay?.()
     this.cancelDelay = undefined
     this.attempts = 0
@@ -120,18 +131,25 @@ export class LogStream {
     return `${prefix}://${host}/api/v1/runs/${encodeURIComponent(this.options.runID)}/log?offset=${this.offset}`
   }
 
+  /** One attempt: the socket before it, if any, is released, and its callbacks are ignored from now on. */
   private open(): void {
+    this.release()
+    this.retryPending = false
     this.setStatus(this.attempts === 0 ? 'connecting' : 'reconnecting')
     let opened = false
     const socket = this.options.connect(this.url('ws'))
     this.socket = socket
     socket.binaryType = 'arraybuffer'
     socket.onopen = () => {
+      if (this.socket !== socket) return
       opened = true
       this.attempts = 0
+      this.retryPending = false // the log flows: nothing left to ask
       this.setStatus('open')
     }
-    socket.onmessage = (event) => this.receive(event.data)
+    socket.onmessage = (event) => {
+      if (this.socket === socket) this.receive(event.data)
+    }
     socket.onerror = () => undefined // the close event follows and decides
     socket.onclose = () => {
       if (this.socket !== socket) return
@@ -160,16 +178,26 @@ export class LogStream {
 
   /** A socket that never opened: a 404 is a run without a log; anything else is retried. */
   private async diagnose(): Promise<void> {
+    this.diagnosing = true
     let status = 0
     try {
       status = await this.options.probe(this.url('http'))
     } catch {
       status = 0 // unreachable: retried like a drop
+    } finally {
+      this.diagnosing = false
     }
     if (this.state === 'closed') return
-    if (status === 404) this.setStatus('missing')
-    else if (status === 401 || status === 403) this.setStatus('refused')
-    else this.reconnect()
+    if (status === 401 || status === 403) {
+      this.setStatus('refused')
+    } else if (this.retryPending) {
+      this.attempts = 0
+      this.open() // the run moved while this attempt failed: ask again now
+    } else if (status === 404) {
+      this.setStatus('missing')
+    } else {
+      this.reconnect()
+    }
   }
 
   private reconnect(): void {

@@ -1,9 +1,12 @@
-// ANSI rendering of a run's log, safely: the parser turns bytes already decoded to text into
-// lines of segments, each a plain string with a style of known values (a palette index, an RGB
-// triple, flags). The view renders a segment as text in a span with classes and a colour it
-// computes from numbers, never as HTML, so no byte of a log can inject markup. Every escape
-// sequence other than SGR (colours and attributes) is dropped; a carriage return without a line
-// feed starts its line again, as a terminal's progress bar does.
+// ANSI rendering of a run's log, safely and within bounds. A line is parsed into segments, each a
+// plain string with a style of known values (a palette index, an RGB triple, flags); the view
+// renders a segment as text in a span with classes and a colour it computes from numbers, never as
+// HTML, so no byte of a log can inject markup. Every escape sequence other than SGR (colours and
+// attributes) is dropped; a sequence never reaches past its line nor past `maximumSequence`
+// characters, so a stray one hides nothing after it. A carriage return without a line feed starts
+// its line again, as a terminal's progress bar does. A line shows at most `maximumLineCharacters`
+// characters in at most `maximumSegments` segments (equal neighbours merged); the rest is counted
+// as cut, and the raw log stays downloadable (LogView.vue).
 
 /** A colour: an index of the 256-colour palette, or an RGB triple. */
 export type Colour = { index: number } | { rgb: [number, number, number] }
@@ -22,137 +25,153 @@ export interface Segment {
   style: Style
 }
 
-export type Line = Segment[]
+/** A line as the view renders it: its segments and how many characters of it were cut. */
+export interface ParsedLine {
+  segments: Segment[]
+  cut: number
+}
+
+export const plain: Style = Object.freeze({}) as Style
+
+/** The longest escape sequence kept: a hyperlink's OSC with its URL fits; anything longer is a stray. */
+export const maximumSequence = 512
+/** The characters a line shows; a longer line is cut there (B71: a log line may be 16 MiB). */
+export const maximumLineCharacters = 4096
+/** The segments a line shows; past it the text keeps the last segment's style. */
+export const maximumSegments = 256
+/** The characters of a line a render scans at most, escape sequences included. */
+const maximumScan = maximumLineCharacters * 16
 
 const escape = '\u001b'
 
-/** The longest escape sequence kept: a hyperlink's OSC with its URL fits; anything longer is a stray. */
-const maximumSequence = 512
-
 /**
- * A parser that keeps its state across chunks: the style in force, an escape sequence cut by the
- * chunk's end and the line not yet ended. push answers the lines that a chunk completed; the
- * open line is `current`.
+ * The escape sequence at index of a line: its length and, for SGR, its parameters. A sequence
+ * that does not end on its line or within maximumSequence is a stray of two characters.
  */
-export class AnsiParser {
-  private style: Style = {}
-  private pending = ''
-  private line: Line = []
-
-  /** The lines the text completes. */
-  push(text: string): Line[] {
-    const completed: Line[] = []
-    const input = this.pending + text
-    this.pending = ''
-    let plain = ''
-    const flush = (): void => {
-      if (plain !== '') this.append(plain)
-      plain = ''
+function sequenceAt(line: string, index: number, lineEnd = line.length): { length: number; select?: string } {
+  const kind = index + 1 < lineEnd ? line[index + 1] : undefined
+  if (kind === undefined) return { length: 1 }
+  if (kind !== '[' && kind !== ']') return { length: 2 }
+  const limit = Math.min(lineEnd, index + maximumSequence)
+  for (let end = index + 2; end < limit; end++) {
+    const character = line[end]!
+    if (kind === '[' && character >= '@' && character <= '~') {
+      return character === 'm' ? { length: end - index + 1, select: line.slice(index + 2, end) } : { length: end - index + 1 }
     }
-    let index = 0
-    while (index < input.length) {
-      const character = input[index]!
-      if (character === '\n') {
-        flush()
-        completed.push(this.line)
-        this.line = []
-        index++
-      } else if (character === '\r') {
-        flush()
-        if (index + 1 >= input.length) {
-          this.pending = '\r' // a CRLF may be cut by the chunk's end
-          index++
-        } else {
-          if (input[index + 1] !== '\n') this.line = []
-          index++
-        }
-      } else if (character === escape) {
-        flush()
-        const consumed = this.sequence(input, index)
-        if (consumed === 0) {
-          this.pending = input.slice(index) // cut by the chunk's end: wait for the rest
-          break
-        }
-        index += consumed
-      } else {
-        plain += character
-        index++
+    // an operating system command (a title, a hyperlink) ends with BEL or ESC \
+    if (kind === ']' && character === '\u0007') return { length: end - index + 1 }
+    if (kind === ']' && character === escape && end + 1 < lineEnd && line[end + 1] === '\\') return { length: end - index + 2 }
+  }
+  return { length: 2 }
+}
+
+/** The style after an SGR sequence's parameters; the same object when nothing changed. */
+export function applySelect(style: Style, parameters: string): Style {
+  const codes = parameters === '' ? [0] : parameters.split(/[;:]/).map((code) => Number.parseInt(code, 10) || 0)
+  let next: Style = { ...style }
+  for (let index = 0; index < codes.length; index++) {
+    const code = codes[index]!
+    if (code === 0) next = {}
+    else if (code === 1) next.bold = true
+    else if (code === 2) next.dim = true
+    else if (code === 3) next.italic = true
+    else if (code === 4) next.underline = true
+    else if (code === 22) { delete next.bold; delete next.dim }
+    else if (code === 23) delete next.italic
+    else if (code === 24) delete next.underline
+    else if (code >= 30 && code <= 37) next.foreground = { index: code - 30 }
+    else if (code >= 90 && code <= 97) next.foreground = { index: code - 90 + 8 }
+    else if (code === 39) delete next.foreground
+    else if (code >= 40 && code <= 47) next.background = { index: code - 40 }
+    else if (code >= 100 && code <= 107) next.background = { index: code - 100 + 8 }
+    else if (code === 49) delete next.background
+    else if (code === 38 || code === 48) {
+      const [colour, used] = extendedColour(codes, index + 1)
+      if (colour !== undefined) {
+        if (code === 38) next.foreground = colour
+        else next.background = colour
       }
+      index += used
     }
-    flush()
-    return completed
   }
+  if (sameStyle(next, style)) return style
+  return Object.keys(next).length === 0 ? plain : next
+}
 
-  /** The line still open: what came after the last line feed. */
-  get current(): Line {
-    return this.line
+/** Whether two styles render the same. */
+export function sameStyle(first: Style, second: Style): boolean {
+  if (first === second) return true
+  return first.bold === second.bold && first.dim === second.dim && first.italic === second.italic && first.underline === second.underline &&
+    sameColour(first.foreground, second.foreground) && sameColour(first.background, second.background)
+}
+
+function sameColour(first: Colour | undefined, second: Colour | undefined): boolean {
+  if (first === undefined || second === undefined) return first === second
+  if ('index' in first) return 'index' in second && first.index === second.index
+  return 'rgb' in second && first.rgb[0] === second.rgb[0] && first.rgb[1] === second.rgb[1] && first.rgb[2] === second.rgb[2]
+}
+
+/** The style in force after the text from..to (a line or several), its SGR sequences applied. */
+export function styleAfter(text: string, from: number, to: number, style: Style): Style {
+  let current = style
+  let lineEnd = from - 1
+  let index = text.indexOf(escape, from)
+  while (index !== -1 && index < to) {
+    if (index > lineEnd) {
+      lineEnd = text.indexOf('\n', index)
+      if (lineEnd === -1 || lineEnd > to) lineEnd = to
+    }
+    const sequence = sequenceAt(text, index, lineEnd)
+    if (sequence.select !== undefined) current = applySelect(current, sequence.select)
+    index = text.indexOf(escape, index + sequence.length)
   }
+  return current
+}
 
-  private append(text: string): void {
-    // control characters other than tab, newline and carriage return show nothing
-    const visible = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+/** Parses one line (no line feed in it) from the style in force at its start. */
+export function parseLine(line: string, style: Style): ParsedLine {
+  let segments: Segment[] = []
+  let shown = 0
+  let current = style
+  let index = 0
+  const append = (text: string): void => {
+    const visible = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, maximumLineCharacters - shown)
     if (visible === '') return
-    const last = this.line[this.line.length - 1]
-    if (last !== undefined && last.style === this.style) last.text += visible
-    else this.line.push({ text: visible, style: this.style })
+    shown += visible.length
+    const last = segments[segments.length - 1]
+    if (last !== undefined && (sameStyle(last.style, current) || segments.length >= maximumSegments)) last.text += visible
+    else segments.push({ text: visible, style: current })
   }
-
-  /**
-   * Reads the escape sequence at index; answers its length, 0 when the text ends inside it. A
-   * sequence never reaches past its line: a line feed before its end makes it a stray, and so does
-   * a sequence longer than `maximumSequence`; a stray drops only its two characters of introducer,
-   * so no log content can hide the text after it (a failure on the next line included).
-   */
-  private sequence(input: string, index: number): number {
-    const kind = input[index + 1]
-    if (kind === undefined) return 0
-    if (kind !== '[' && kind !== ']') return 2 // a two-character escape: dropped
-    for (let end = index + 2; end < input.length && end - index <= maximumSequence; end++) {
-      const character = input[end]!
-      if (character === '\n') return 2
-      if (kind === '[' && /[\u0040-\u007e]/.test(character)) {
-        if (character === 'm') this.select(input.slice(index + 2, end))
-        return end - index + 1
-      }
-      // an operating system command (a title, a hyperlink) ends with BEL or ESC \
-      if (kind === ']' && character === '\u0007') return end - index + 1
-      if (kind === ']' && character === escape && input[end + 1] === '\\') return end - index + 2
+  const limit = Math.min(line.length, maximumScan)
+  while (index < limit && shown < maximumLineCharacters) {
+    const next = nextControl(line, index, limit)
+    if (next > index) append(line.slice(index, next))
+    if (next >= limit) {
+      index = limit
+      break
     }
-    return input.length - index > maximumSequence ? 2 : 0
-  }
-
-  /** Applies the parameters of an SGR sequence to the style in force; a new style object each time. */
-  private select(parameters: string): void {
-    const codes = parameters === '' ? [0] : parameters.split(/[;:]/).map((code) => Number.parseInt(code, 10) || 0)
-    const style: Style = { ...this.style }
-    for (let index = 0; index < codes.length; index++) {
-      const code = codes[index]!
-      if (code === 0) {
-        for (const key of Object.keys(style) as (keyof Style)[]) delete style[key]
-      } else if (code === 1) style.bold = true
-      else if (code === 2) style.dim = true
-      else if (code === 3) style.italic = true
-      else if (code === 4) style.underline = true
-      else if (code === 22) { delete style.bold; delete style.dim }
-      else if (code === 23) delete style.italic
-      else if (code === 24) delete style.underline
-      else if (code >= 30 && code <= 37) style.foreground = { index: code - 30 }
-      else if (code >= 90 && code <= 97) style.foreground = { index: code - 90 + 8 }
-      else if (code === 39) delete style.foreground
-      else if (code >= 40 && code <= 47) style.background = { index: code - 40 }
-      else if (code >= 100 && code <= 107) style.background = { index: code - 100 + 8 }
-      else if (code === 49) delete style.background
-      else if (code === 38 || code === 48) {
-        const [colour, used] = extendedColour(codes, index + 1)
-        if (colour !== undefined) {
-          if (code === 38) style.foreground = colour
-          else style.background = colour
-        }
-        index += used
+    if (line[next] === '\r') {
+      if (next + 1 < line.length) {
+        segments = []
+        shown = 0
       }
+      index = next + 1
+    } else {
+      const sequence = sequenceAt(line, next)
+      if (sequence.select !== undefined) current = applySelect(current, sequence.select)
+      index = next + sequence.length
     }
-    this.style = style
   }
+  return { segments, cut: Math.max(0, line.length - index) }
+}
+
+/** The index of the next escape or carriage return at or after from, or limit. */
+function nextControl(line: string, from: number, limit: number): number {
+  for (let index = from; index < limit; index++) {
+    const character = line[index]
+    if (character === escape || character === '\r') return index
+  }
+  return limit
 }
 
 /** The colour of `5;n` or `2;r;g;b` at codes[from]; answers it and the codes it used. */

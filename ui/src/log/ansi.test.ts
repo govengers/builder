@@ -1,83 +1,106 @@
 import { describe, expect, test } from 'bun:test'
-import { AnsiParser, colourCSS, segmentClasses, segmentStyle } from './ansi'
+import { colourCSS, maximumLineCharacters, maximumSegments, parseLine, plain, segmentClasses, segmentStyle, styleAfter } from './ansi'
 import { LogBuffer } from './buffer'
 
-const text = (line: { text: string }[]): string => line.map((segment) => segment.text).join('')
+const text = (line: { segments: { text: string }[] }): string => line.segments.map((segment) => segment.text).join('')
+const encode = (value: string): Uint8Array => new TextEncoder().encode(value)
+
+/** A buffer fed the text in chunks of the given sizes, the rest in one. */
+function buffer(value: string, ...sizes: number[]): LogBuffer {
+  const log = new LogBuffer()
+  const bytes = encode(value)
+  let at = 0
+  for (const size of sizes) {
+    log.append(bytes.slice(at, at + size))
+    at += size
+  }
+  log.append(bytes.slice(at))
+  return log
+}
 
 describe('ansi', () => {
-  test('colours and attributes become styles, a reset clears them', () => {
-    const parser = new AnsiParser()
-    const [line] = parser.push('\u001b[1;31mFAIL\u001b[0m ok \u001b[38;5;208mX\u001b[38;2;1;2;3mY\u001b[39mZ\n')
-    expect(line!.map((segment) => segment.text)).toEqual(['FAIL', ' ok ', 'X', 'Y', 'Z'])
-    expect(line![0]!.style).toEqual({ bold: true, foreground: { index: 1 } })
-    expect(line![1]!.style).toEqual({})
-    expect(colourCSS(line![2]!.style.foreground!)).toBe('rgb(255 135 0)')
-    expect(segmentStyle(line![3]!.style)).toEqual({ color: 'rgb(1 2 3)' })
-    expect(segmentClasses(line![0]!.style)).toEqual(['log-bold'])
-    expect(segmentStyle(line![4]!.style)).toEqual({})
+  test('colours and attributes become styles, a reset clears them, equal neighbours merge', () => {
+    const line = parseLine('\u001b[1;31mFAIL\u001b[0m ok \u001b[38;5;208mX\u001b[38;2;1;2;3mY\u001b[39mZ\u001b[0m\u001b[mW', plain)
+    expect(line.segments.map((segment) => segment.text)).toEqual(['FAIL', ' ok ', 'X', 'Y', 'ZW'])
+    expect(line.segments[0]!.style).toEqual({ bold: true, foreground: { index: 1 } })
+    expect(colourCSS(line.segments[2]!.style.foreground!)).toBe('rgb(255 135 0)')
+    expect(segmentStyle(line.segments[3]!.style)).toEqual({ color: 'rgb(1 2 3)' })
+    expect(segmentClasses(line.segments[0]!.style)).toEqual(['log-bold'])
+    expect(segmentStyle(line.segments[4]!.style)).toEqual({})
   })
 
   test('markup in a log is text: it never becomes an element', () => {
-    const [line] = new AnsiParser().push('<img src=x onerror=alert(1)>\u001b[31m<script>\n')
-    expect(text(line!)).toBe('<img src=x onerror=alert(1)><script>')
+    const line = parseLine('<img src=x onerror=alert(1)>\u001b[31m<script>', plain)
+    expect(text(line)).toBe('<img src=x onerror=alert(1)><script>')
     // a style is numbers and flags only: nothing of the log reaches a CSS value
-    expect(segmentStyle(line![1]!.style)).toEqual({ color: 'var(--log-ansi-1)' })
-  })
-
-  test('an escape sequence cut by a chunk boundary waits for its rest', () => {
-    const parser = new AnsiParser()
-    expect(parser.push('a\u001b[3')).toEqual([])
-    const [line] = parser.push('2mb\n')
-    expect(line).toEqual([{ text: 'a', style: {} }, { text: 'b', style: { foreground: { index: 2 } } }])
+    expect(segmentStyle(line.segments[1]!.style)).toEqual({ color: 'var(--log-ansi-1)' })
   })
 
   test('other sequences and control characters are dropped, a bare carriage return restarts the line', () => {
-    const parser = new AnsiParser()
-    const lines = parser.push('\u001b]0;title\u0007\u001b[2Kx\u0007y\n10%\r50%\r100%\r\ndone\r')
-    expect(lines.map(text)).toEqual(['xy', '100%'])
-    expect(text(parser.push('\n')[0]!)).toBe('done')
+    expect(text(parseLine('\u001b]0;title\u0007\u001b[2Kx\u0007y', plain))).toBe('xy')
+    expect(text(parseLine('10%\r50%\r100%\r', plain))).toBe('100%')
   })
 
-  test('an unterminated sequence hides nothing after its line, whatever the chunks', () => {
-    const parser = new AnsiParser()
-    const lines = [...parser.push('build \u001b]8;;https://example.com'), ...parser.push('\n--- FAIL: TestHidden\n')]
-    expect(lines.map(text)).toEqual(['build 8;;https://example.com', '--- FAIL: TestHidden'])
-    const long = new AnsiParser().push(`\u001b]0;${'x'.repeat(600)}`)
-    expect(long).toEqual([])
-    const csi = new AnsiParser().push('\u001b[12;34\nnext\n')
-    expect(csi.map(text)).toEqual(['12;34', 'next'])
+  test('an unterminated sequence hides nothing after it', () => {
+    const log = buffer('build \u001b]8;;https://example.com\n--- FAIL: TestHidden\n', 9)
+    expect(text(log.line(0))).toBe('build 8;;https://example.com')
+    expect(text(log.line(1))).toBe('--- FAIL: TestHidden')
+    expect(text(parseLine(`\u001b]0;${'x'.repeat(600)}`, plain))).toBe(`0;${'x'.repeat(600)}`)
+    expect(text(parseLine('\u001b[12;34', plain))).toBe('12;34')
   })
 
-  test('a long unterminated sequence turns into text once past the bound', () => {
-    const parser = new AnsiParser()
-    parser.push(`\u001b]0;${'x'.repeat(600)}`)
-    expect(text(parser.current)).toBe(`0;${'x'.repeat(600)}`)
-  })
-
-  test('the style carries over to the next line until reset', () => {
-    const lines = new AnsiParser().push('\u001b[32mone\ntwo\u001b[m\nthree\n')
-    expect(lines.map((line) => line[0]!.style.foreground)).toEqual([{ index: 2 }, { index: 2 }, undefined])
+  test('the style carries over to the next line until reset, also across chunks', () => {
+    const log = buffer('\u001b[32mone\ntwo\u001b[m\nthree\n', 3, 2)
+    expect([0, 1, 2].map((index) => log.line(index).segments[0]!.style.foreground)).toEqual([{ index: 2 }, { index: 2 }, undefined])
+    expect(styleAfter('\u001b[31ma\u001b[1mb', 0, 13, plain)).toEqual({ foreground: { index: 1 }, bold: true })
   })
 })
 
 describe('buffer', () => {
   test('UTF-8 split across chunks decodes whole, the open line counts', () => {
-    const buffer = new LogBuffer()
-    const bytes = new TextEncoder().encode('grün\nweiter')
-    buffer.append(bytes.slice(0, 4)) // inside the ü
-    buffer.append(bytes.slice(4))
-    expect(text(buffer.line(0))).toBe('grün')
-    expect(buffer.count).toBe(2)
-    expect(text(buffer.line(1))).toBe('weiter')
-    expect(buffer.size).toBe(bytes.byteLength)
+    const log = buffer('grün\nweiter', 4) // inside the ü
+    expect(text(log.line(0))).toBe('grün')
+    expect(log.count).toBe(2)
+    expect(text(log.line(1))).toBe('weiter')
+    expect(log.size).toBe(encode('grün\nweiter').byteLength)
   })
 
-  test('16 MiB of log parse in a few seconds at most', () => {
-    const buffer = new LogBuffer()
-    const chunk = new TextEncoder().encode('\u001b[32mok\u001b[0m   github.com/example/project/internal/package 0.123s coverage: 81.2% of statements\n'.repeat(8192))
+  test('a 16 MiB line of styles is shown cut, in bounded segments', () => {
+    const log = new LogBuffer()
+    const chunk = encode('\u001b[31ma\u001b[32mb'.repeat(65_536))
+    for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
+    log.append(encode('\nnext\n'))
+    const line = log.line(0)
+    expect(line.segments.length).toBeLessThanOrEqual(maximumSegments)
+    expect(text(line).length).toBe(maximumLineCharacters)
+    expect(line.cut).toBeGreaterThan(15 << 20)
+    expect(text(log.line(1))).toBe('next')
+    expect(log.line(1).segments[0]!.style.foreground).toEqual({ index: 2 }) // the style at the end of the cut line
+  })
+
+  test('16 MiB of the shortest lines stay within a small multiple of the log', () => {
+    Bun.gc(true)
+    const before = process.memoryUsage().heapUsed
+    const log = new LogBuffer()
+    const chunk = encode('x\n'.repeat(32_768))
     const started = performance.now()
-    for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) buffer.append(chunk)
+    for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
     expect(performance.now() - started).toBeLessThan(5000)
-    expect(buffer.count).toBeGreaterThan(150_000)
+    Bun.gc(true)
+    const grown = process.memoryUsage().heapUsed - before
+    expect(log.count).toBe(8 << 20)
+    expect(text(log.line((8 << 20) - 1))).toBe('x')
+    // the raw bytes (16 MiB) and the text, 6 bytes per line besides: never a segment per line
+    expect(grown).toBeLessThan(160 << 20)
+  })
+
+  test('16 MiB of coloured test output parse in a few seconds', () => {
+    const chunk = encode('\u001b[32mok\u001b[0m   github.com/example/project/internal/package 0.123s coverage: 81.2% of statements\n'.repeat(8192))
+    const log = new LogBuffer()
+    const started = performance.now()
+    for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
+    for (let index = 0; index < 200; index++) log.line(index * 700)
+    expect(performance.now() - started).toBeLessThan(5000)
+    expect(log.count).toBeGreaterThan(150_000)
   })
 })

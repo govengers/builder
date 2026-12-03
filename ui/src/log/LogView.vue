@@ -3,7 +3,8 @@
 // and this view renders only the lines in its window, so a 16 MiB log (B71) stays responsive.
 // It follows the tail until the reader scrolls up (or presses Pause) and follows again on Follow.
 // Every segment is text in a span with classes and a computed colour: no byte of a log becomes
-// markup (ansi.ts). A run without a log yet shows so, and the stream is asked again when the
+// markup (ansi.ts). A line longer than the view shows ends with what was cut; Download saves the
+// raw log. A run without a log yet shows so, and the stream is asked again when the
 // run's state changes; the verdict is the run's, never read from a closed socket.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { RunState } from '@/api/types'
@@ -88,7 +89,7 @@ const window_ = computed(() => {
   void version.value
   const first = Math.max(0, Math.floor(scrollTop.value / lineHeight) - overscan)
   const last = Math.min(count.value, Math.ceil((scrollTop.value + viewport.value) / lineHeight) + overscan)
-  return { first, lines: Array.from({ length: Math.max(0, last - first) }, (_, offset) => ({ number: first + offset + 1, segments: buffer.value.line(first + offset) })) }
+  return { first, lines: Array.from({ length: Math.max(0, last - first) }, (_, offset) => ({ number: first + offset + 1, ...buffer.value.line(first + offset) })) }
 })
 const size = computed(() => {
   void version.value
@@ -111,6 +112,19 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(frame)
 })
 
+/** A run that ended has its whole log, or none. */
+const ended = computed(() => props.state === 'finished' || props.state === 'cancelled')
+
+/** The raw log as received, the lines past the view's cut included. */
+function download(): void {
+  const url = URL.createObjectURL(buffer.value.raw())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `run-${props.run}.log`
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
 const statusText = computed(() => ({
   connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', missing: 'no log yet', refused: 'not allowed', ended: 'complete', closed: 'closed',
 })[status.value])
@@ -122,17 +136,24 @@ const statusText = computed(() => ({
       <span class="log__status" :data-status="status" role="status">{{ statusText }}</span>
       <span class="log__size num">{{ formatBytes(size, 'en') }} · {{ count }} lines</span>
       <span v-if="end" class="log__end">end of log at byte {{ end.offset }}</span>
+      <span class="log__actions">
+      <Button v-if="size > 0" size="sm" variant="ghost" data-action="downloadLog" @click="download">
+        <template #icon><Icon name="download" /></template>Download
+      </Button>
       <Button v-if="status !== 'missing'" size="sm" variant="ghost" data-action="followLog" :aria-pressed="follow" @click="toggleFollow">
         <template #icon><Icon :name="follow ? 'pause' : 'arrow-down'" /></template>{{ follow ? 'Pause' : 'Follow' }}
       </Button>
+      </span>
     </div>
-    <p v-if="status === 'missing'" class="log__empty">No log yet. It starts when the run starts; this page follows it then.</p>
+    <p v-if="status === 'missing' && ended" class="log__empty">This run has no log: it ended before its recipe started.</p>
+    <p v-else-if="status === 'missing'" class="log__empty">No log yet. It starts when the run starts; this page follows it then.</p>
     <p v-else-if="status === 'refused'" class="log__empty">This session may not read the log.</p>
     <div v-show="status !== 'missing' && status !== 'refused'" ref="scroller" class="log__scroller" tabindex="0" @scroll.passive="onScroll">
       <div class="log__space" :style="{ height: `${count * lineHeight}px` }">
         <div class="log__window" :style="{ transform: `translateY(${window_.first * lineHeight}px)` }">
           <div v-for="line in window_.lines" :key="line.number" class="log__line"><span class="log__number num" aria-hidden="true">{{ line.number }}</span><span
-            v-for="(segment, index) in line.segments" :key="index" :class="segmentClasses(segment.style)" :style="segmentStyle(segment.style)">{{ segment.text }}</span></div>
+            v-for="(segment, index) in line.segments" :key="index" :class="segmentClasses(segment.style)" :style="segmentStyle(segment.style)">{{ segment.text }}</span><span
+            v-if="line.cut > 0" class="log__cut">… {{ line.cut }} more characters, in the downloaded log</span></div>
         </div>
       </div>
     </div>
@@ -143,7 +164,8 @@ const statusText = computed(() => ({
 .log { display: grid; gap: var(--ui-space-2); min-width: 0; }
 .log__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-3); color: var(--ui-muted); font-size: var(--ui-text-xs); }
 .log__status { padding: 2px 8px; border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-pill); color: var(--ui-ink-2); }
-.log__bar :deep(.ui-button) { margin-inline-start: auto; }
+.log__actions { display: flex; gap: var(--ui-space-1); margin-inline-start: auto; }
+.log__cut { margin-inline-start: var(--ui-space-2); color: var(--ui-muted); font-style: italic; }
 .log__empty { padding: var(--ui-space-6); border: var(--ui-border-width) dashed var(--ui-border); border-radius: var(--ui-radius-control); color: var(--ui-muted); text-align: center; }
 .log__scroller {
   height: min(65dvh, 44rem);
