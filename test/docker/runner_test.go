@@ -223,11 +223,11 @@ func (s sandbox) processes(t *testing.T) int {
 // hasStopped says whether a process of that command name is in a group stop (T), not a trace stop (t).
 func (s sandbox) hasStopped(t *testing.T, name string) bool {
 	t.Helper()
-	output, err := exec.CommandContext(t.Context(), "docker", "top", s.name, "-o", "stat,comm").CombinedOutput()
+	output, err := exec.CommandContext(t.Context(), "docker", "top", s.name, "-o", "pid,stat,comm").CombinedOutput()
 	require.NoError(t, err, string(output))
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == name && strings.HasPrefix(fields[0], "T") {
+		if len(fields) == 3 && fields[2] == name && strings.HasPrefix(fields[1], "T") {
 			return true
 		}
 	}

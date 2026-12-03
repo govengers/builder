@@ -149,10 +149,13 @@ const (
 	FaultSignalsOutput = "132 133 135 136 139 144 159 \ncaught 4\ncaught 5\ncaught 7\ncaught 8\ncaught 11\ncaught 16\ncaught 31\n"
 )
 
-// DescriptorsScript lists the descriptors of the job's shell, a process just exec'd by the
-// runner that opened nothing of its own (ls runs as its child): exactly its standard input,
-// output and error, DescriptorsOutput, prove the runner leaks none of its own.
+// DescriptorsScript lists the descriptors of the job's shell, a process the runner just
+// exec'd: a child shell reads them (busybox runs ls inside the shell that calls it, so the shell
+// that is listed must not be the one that lists), and `; true` keeps the job's shell from
+// exec'ing its last command. Exactly its standard input, output and error, DescriptorsOutput,
+// prove the runner leaks none of its own. A Go program cannot be the listed process: its
+// runtime keeps the cgroup's cpu.max open.
 const (
-	DescriptorsScript = `ls /proc/$$/fd`
+	DescriptorsScript = `sh -c 'ls /proc/$PPID/fd'; true`
 	DescriptorsOutput = "0\n1\n2\n"
 )
