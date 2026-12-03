@@ -2,3 +2,8 @@
 sandbox/
 *.test
 .env
+# The UI: dependencies, the build Go embeds (internal/web) and Playwright's output
+node_modules/
+internal/web/html/dist/
+ui/test-results/
+ui/playwright-report/
