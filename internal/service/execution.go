@@ -55,6 +55,8 @@ type ExecutionService struct {
 	// pendingStages are the cancelled runs whose stages wait in their outcome file for the
 	// record (settleCancelled), guarded by mutex.
 	pendingStages map[uuid.UUID]struct{}
+	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
+	syncOutcome func(directory string) error
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
@@ -131,7 +133,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, emitter: options.Emitter, metrics: metrics,
-		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{},
+		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{}, syncOutcome: syncOutcome,
 	}, nil
 }
 
@@ -217,19 +219,19 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 		// decided (B62, B66).
 		we.Bool("run.recovered_verdict", true)
 		earlier := kept.stages()
-		return s.finish(ctx, server, run, ending{log: nil, outcome: kept.Outcome, stages: &earlier})
+		return s.finish(ctx, server, run, nil, ending{outcome: kept.Outcome, stages: &earlier})
 	}
 	log, err := s.logs.Create(run.ID)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.error", err)
-		return s.finish(ctx, server, run, ending{log: nil, outcome: model.Errored("the log could not be written"), stages: stages})
+		return s.finish(ctx, server, run, nil, ending{outcome: model.Errored("the log could not be written"), stages: stages})
 	}
 	// Closed on every way out, a panic too: an open writer would refuse the run's next attempt
 	// (runlog.ErrWriting). Closing twice is harmless.
 	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
-	termination, err := s.sandbox(ctx, run, workspace, log, stages)
+	termination, started, err := s.sandbox(ctx, run, workspace, log, stages)
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
@@ -244,7 +246,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	case err != nil:
 		we.Err("run.error", err)
 		s.metrics.failures.WithLabelValues(failureClass(err)).Inc()
-		return s.finish(ctx, server, run, ending{log: log, outcome: failureOutcome(err), stages: stages})
+		return s.finish(ctx, server, run, log, ending{outcome: failureOutcome(err), started: started, stages: stages})
 	}
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
 	if !decided {
@@ -254,7 +256,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	if outcome.Verdict == model.VerdictErrored {
 		s.metrics.failures.WithLabelValues(string(termination.Kind)).Inc()
 	}
-	return s.finish(ctx, server, run, ending{log: log, outcome: outcome, stages: stages})
+	return s.finish(ctx, server, run, log, ending{outcome: outcome, started: true, stages: stages})
 }
 
 // cancelled ends the execution of a run cancelled meanwhile: its log is closed, and the stages it
@@ -294,39 +296,40 @@ func (s *ExecutionService) removeSandbox(server context.Context, run uuid.UUID) 
 }
 
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
-// and runs the sandbox. A sandbox an earlier server left for the run is removed first.
-func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer, stages *model.Stages) (model.Termination, error) {
+// and runs the sandbox. A sandbox an earlier server left for the run is removed first. started
+// says whether the record holds the run as running.
+func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer, stages *model.Stages) (termination model.Termination, started bool, err error) {
 	// A server that stopped during an earlier attempt may have left a partial checkout.
 	if err := removeTree(workspace); err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	stages.CheckoutBegan = now()
 	commit, err := s.workspaceCommit(ctx, run)
 	if err != nil {
 		stages.CheckoutEnded = now()
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	checkout, err := s.remote.Checkout(ctx, run.ProjectID, commit, workspace)
 	stages.CheckoutEnded = now() // a failed checkout's time counts too
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	stages.CheckoutFiles, stages.CheckoutBytes = &checkout.Files, &checkout.Bytes
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
 	caches, err := s.ensureCaches(run.ProjectID)
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	job.Caches = caches
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	stages.SandboxPrepared = now()
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
 	// A failed creation still answers the steps it measured.
 	stages.ImageReady, stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.ImageReady), reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	stages.SandboxCreated = now()
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
@@ -334,18 +337,18 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		ImageDigest: sandbox.ImageDigest, Tree: checkout.Tree, WorkspaceCommit: commit, ExecutionPolicy: s.policy,
 	}, *stages); err != nil {
 		if errors.Is(err, model.ErrConflict) {
-			return model.Termination{Kind: model.TerminationCancelled}, nil
+			return model.Termination{Kind: model.TerminationCancelled}, false, nil
 		}
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	if ctx.Err() != nil {
 		// The run was cancelled meanwhile, or the server stops: the launch ends here (B62).
-		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
+		return model.Termination{Kind: model.TerminationCancelled}, true, nil //nolint:nilerr // a cancel is no failure of the launch
 	}
 	stages.CommandStarted = now()
-	termination, err := s.sandboxes.Run(ctx, sandbox, log)
+	termination, err = s.sandboxes.Run(ctx, sandbox, log)
 	stages.CommandEnded = now()
-	return termination, err
+	return termination, true, err
 }
 
 // workspaceCommit is the commit a run's workspace is checked out at: P(T) of a pushed snapshot,
@@ -414,18 +417,18 @@ func failureOutcome(err error) model.Outcome {
 	}
 }
 
-// finish closes the log, so its every byte is written before the verdict is, and records the
-// outcome (B72). A run cancelled meanwhile keeps its cancel.
-// ending is how an execution ends: its log (nil when none was written), its outcome and the stages
-// it passed (B8).
+// ending is how an execution ended: its outcome, whether the record held the run as running, and
+// the stages it passed (B8).
 type ending struct {
-	log     *runlog.Writer
 	outcome model.Outcome
+	started bool
 	stages  *model.Stages
 }
 
-func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, end ending) string {
-	log, outcome, stages := end.log, end.outcome, end.stages
+// finish closes the log, so its every byte is written before the verdict is, and records the
+// outcome (B72). A run cancelled meanwhile keeps its cancel.
+func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, log *runlog.Writer, end ending) string {
+	outcome, stages := end.outcome, end.stages
 	we := wideevent.FromContext(ctx)
 	if log != nil {
 		if outcome.Verdict == model.VerdictErrored {
@@ -436,9 +439,19 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, e
 	}
 	we.String("run.summary", outcome.Summary)
 	// The verdict is kept beside the log before the record gets it: a server that stops before
-	// the write succeeds finishes the run from it at its next start (B66).
-	if err := saveOutcome(s.logs.Directory(run.ID), keptOutcome{Outcome: outcome, Stages: stages}); err != nil {
-		we.Err("run.outcome_error", err).Bool("degraded", true)
+	// the write succeeds finishes the run from it at its next start (B66). The outcome of a run
+	// that has not started (its setup failed while queued) is synced at once: lost, the run would
+	// execute again and might end green. A started run's is synced only once a write to the record
+	// failed (keepOutcome): lost, the run ends errored, and its verdict waits for no disk flush.
+	directory := s.logs.Directory(run.ID)
+	saveError := saveOutcome(directory, keptOutcome{Outcome: outcome, Stages: stages})
+	if saveError != nil {
+		we.Err("run.outcome_error", saveError).Bool("degraded", true)
+	}
+	synced := saveError != nil // nothing saved, nothing to sync
+	if !synced && !end.started {
+		s.syncKept(ctx, directory)
+		synced = true
 	}
 	var finished *model.Run
 	attempts, err := retry(server, func() error {
@@ -448,6 +461,9 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, e
 		defer cancel()
 		var err error
 		finished, err = s.runs.Finish(attempt, run.ID, outcome, *stages)
+		if !synced && s.keepOutcome(attempt, directory, err) {
+			synced = true
+		}
 		return err
 	}, finalError)
 	if attempts > 1 {
@@ -532,39 +548,58 @@ func (k keptOutcome) stages() model.Stages {
 	return *k.Stages
 }
 
-// saveOutcome writes the outcome into the run's directory, replacing it whole and durably: the
-// file is synced before its rename and the directory after it, so a crash leaves the old state or
-// the new one.
+// saveOutcome writes the outcome into the run's directory, replacing it whole: the file is
+// written beside it and renamed over it, so a reader finds the old state or the new one. It is not
+// synced: a stopped server finds it in the page cache, and a crash of the machine before the
+// record holds the verdict may lose it, which loadOutcome reads as no verdict kept (B66).
 func saveOutcome(directory string, kept keptOutcome) error {
 	encoded, err := json.Marshal(kept)
 	if err != nil {
 		return fmt.Errorf("encode the outcome: %w", err)
 	}
 	staged := filepath.Join(directory, outcomeFile+".new")
-	if err := writeSynced(staged, encoded); err != nil {
+	if err := os.WriteFile(staged, encoded, 0o600); err != nil {
 		return fmt.Errorf("write the outcome: %w", err)
 	}
 	if err := os.Rename(staged, filepath.Join(directory, outcomeFile)); err != nil {
 		return fmt.Errorf("write the outcome: %w", err)
 	}
-	return syncDirectory(directory)
+	return nil
 }
 
-func writeSynced(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the run's own directory
-	if err != nil {
-		return err
+// keepOutcome syncs a saved outcome whose write to the record failed, and answers whether it
+// did: the record may stay down for long, or refuse the write for good, and the file carries the
+// verdict over a crash of the machine from now on (B66). A conflict is no failure: the record
+// holds an end, and the file goes.
+func (s *ExecutionService) keepOutcome(ctx context.Context, directory string, err error) bool {
+	if err == nil || errors.Is(err, model.ErrConflict) {
+		return false
 	}
-	_, err = file.Write(content)
-	return errors.Join(err, file.Sync(), file.Close())
+	s.syncKept(ctx, directory)
+	return true
 }
 
-func syncDirectory(path string) error {
-	directory, err := os.Open(path) //nolint:gosec // G304: the run's own directory
+// syncKept syncs a saved outcome; a failure is recorded, the verdict still goes to the record.
+func (s *ExecutionService) syncKept(ctx context.Context, directory string) {
+	if err := s.syncOutcome(directory); err != nil {
+		wideevent.FromContext(ctx).Err("run.outcome_error", err).Bool("degraded", true)
+	}
+}
+
+// syncOutcome makes a saved outcome durable: the file, then the directory that holds its rename.
+func syncOutcome(directory string) error {
+	return errors.Join(syncPath(filepath.Join(directory, outcomeFile)), syncPath(directory))
+}
+
+func syncPath(path string) error {
+	opened, err := os.Open(path) //nolint:gosec // G304: the run's own directory
 	if err != nil {
 		return fmt.Errorf("sync %s: %w", path, err)
 	}
-	return errors.Join(directory.Sync(), directory.Close())
+	if err := errors.Join(opened.Sync(), opened.Close()); err != nil {
+		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	return nil
 }
 
 // loadOutcome reads an outcome a stopped server left, with its stages when the file has them;
@@ -581,8 +616,12 @@ func loadOutcome(directory string) (keptOutcome, bool) {
 	return kept, true
 }
 
+// removeOutcome removes the outcome once the record holds the end, and a staged copy a crash in
+// the middle of saveOutcome left.
 func removeOutcome(directory string) {
-	_ = os.Remove(filepath.Join(directory, outcomeFile)) // the record holds the verdict; a leftover file is read only for a running run
+	for _, name := range []string{outcomeFile, outcomeFile + ".new"} {
+		_ = os.Remove(filepath.Join(directory, name)) // a leftover file is read only for a running or queued run
+	}
 }
 
 // removeTree removes a workspace the sandbox wrote, read-only directories included (Go's module

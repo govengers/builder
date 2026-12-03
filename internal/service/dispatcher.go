@@ -359,6 +359,9 @@ func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, recover
 		// The run ended meanwhile; cancelled, it takes the kept stages beside its cancel (B8).
 		return d.executions.settleKeptStages(ctx, run, recovered)
 	case err != nil:
+		// The file a stopped server left may never have been synced: it carries the verdict
+		// while the write is retried (B66).
+		d.executions.keepOutcome(ctx, d.logs.Directory(run), err)
 		d.goOwned(func() { d.finishLater(ctx, run, recovered) })
 		return err
 	}

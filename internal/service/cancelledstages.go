@@ -16,9 +16,9 @@ import (
 const cancelledStagesBudget = time.Minute
 
 // recordCancelledStages writes the stages a cancelled run passed beside the cancel (B8, B62). They
-// go into the run's outcome file first and stay there until the guarded write succeeded: each
-// attempt is bounded and retried with backoff within cancelledStagesBudget while the server lives;
-// a write that ran out of it leaves the file, which the next start (Dispatcher.reconcile) and the
+// go into the run's outcome file first (synced once the record refused a write, keepOutcome) and
+// stay there until the guarded write succeeded: each attempt is bounded and retried with backoff
+// within cancelledStagesBudget while the server lives; a write that ran out of it leaves the file, which the next start (Dispatcher.reconcile) and the
 // next contact with the record (settleCancelled) write through the same guarded update.
 func (s *ExecutionService) recordCancelledStages(server context.Context, run uuid.UUID, stages model.Stages) {
 	we := wideevent.FromContext(server)
@@ -28,7 +28,14 @@ func (s *ExecutionService) recordCancelledStages(server context.Context, run uui
 	}
 	budget, cancel := context.WithTimeout(server, cancelledStagesBudget)
 	defer cancel()
-	attempts, err := retry(budget, func() error { return s.writeCancelledStages(budget, run, stages) }, finalError)
+	synced := false
+	attempts, err := retry(budget, func() error {
+		err := s.writeCancelledStages(budget, run, stages)
+		if !synced && s.keepOutcome(budget, directory, err) {
+			synced = true
+		}
+		return err
+	}, finalError)
 	if attempts > 1 {
 		we.Int("run.stages_attempts", attempts)
 	}
