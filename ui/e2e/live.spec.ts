@@ -1,0 +1,39 @@
+// covers: ui/src/pages/Live ui/src/charts ui/src/runs ui/src/clock.ts
+import { expect, test } from '@playwright/test'
+import { api, cancelRun, createProject, requestRun, signIn, unique } from './helpers'
+
+test('@smoke the Live page shows a run and follows it as it changes state', async ({ page }) => {
+  const admin = await api()
+  const project = unique('live')
+  await createProject(admin, project)
+  await signIn(page)
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'Live runs' })).toBeVisible()
+
+  const id = await requestRun(admin, project)
+  const row = page.locator(`[data-run="${id}"]`)
+  await expect(row).toBeVisible()
+  await expect(row.getByText('Waiting for push')).toBeVisible()
+  await expect(row.getByText(project)).toBeVisible()
+  // the clock ticks from the request
+  const first = await row.locator('.run__clock').textContent()
+  await expect(row.locator('.run__clock')).not.toHaveText(first!)
+
+  await cancelRun(admin, id)
+  const ended = page.locator('section', { has: page.getByRole('heading', { name: 'Ended today' }) }).locator(`[data-run="${id}"]`)
+  await expect(ended.getByText('Cancelled')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Live runs' }).locator(`[data-run="${id}"]`)).toHaveCount(0)
+})
+
+test('a run with a commit is queued at once and counts in the queued figure', async ({ page }) => {
+  const admin = await api()
+  const project = unique('queue')
+  await createProject(admin, project)
+  await signIn(page)
+  await page.goto('/')
+  const id = await requestRun(admin, project, 'a'.repeat(40))
+  const row = page.locator(`[data-run="${id}"]`)
+  await expect(row.getByText('Queued', { exact: true })).toBeVisible()
+  await expect(page.getByRole('group', { name: 'Queued runs, now' })).not.toContainText('nothing waits')
+  await cancelRun(admin, id)
+})
