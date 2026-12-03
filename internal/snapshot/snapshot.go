@@ -276,6 +276,22 @@ func CommitOnto(ctx context.Context, directory, tree, parent string) (string, er
 	return strings.TrimSpace(string(output)), nil
 }
 
+// IsSnapshotOf says whether object, the content of a commit as `git cat-file commit` prints it,
+// is P(T) of B67 for some tree T: no parent, the fixed identity, time and message, nothing else.
+// A base the server advertises is used only when it is one (B68).
+func IsSnapshotOf(object []byte) bool {
+	header, _, found := strings.Cut(string(object), "\n")
+	tree, isTree := strings.CutPrefix(header, "tree ")
+	return found && isTree && string(object) == string(ParentlessCommit(tree))
+}
+
+// ParentlessCommit is the content of P(T) for tree, byte for byte (B67): what CommitOnto writes
+// without a parent.
+func ParentlessCommit(tree string) []byte {
+	signature := snapshotIdentity + " <" + snapshotEmail + "> " + snapshotDate
+	return []byte("tree " + tree + "\nauthor " + signature + "\ncommitter " + signature + "\n\n" + snapshotMessage + "\n")
+}
+
 func identityEnvironment() []string {
 	return []string{
 		"GIT_AUTHOR_NAME=" + snapshotIdentity,

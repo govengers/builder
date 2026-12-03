@@ -133,7 +133,10 @@ func TestRunCancelsTheRunWhenTheSnapshotOrPushFails(t *testing.T) {
 		want    string
 	}{
 		{name: "snapshot", prepare: func(harness *harness) { harness.snapshotError = snapshot.ErrSubmodule }, want: "submodule"},
-		{name: "push", prepare: func(harness *harness) { harness.pushError = errors.New("push refused") }, want: "push refused"},
+		{name: "push", prepare: func(harness *harness) {
+			harness.pushError = errors.New("push refused")
+			harness.api.run.State = cli.RunStateWaiting // the server says the push did not arrive
+		}, want: "push refused"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -175,12 +178,51 @@ func TestRunFollowsAPushWhoseAnswerWasLost(t *testing.T) {
 	require.True(t, harness.follower.called)
 }
 
-func TestRunCancelsWhenTheServerHoldsAnotherTree(t *testing.T) {
+func TestRunLeavesARunWithAnotherTreeAlone(t *testing.T) {
 	harness := newHarness(t)
 	harness.pushError = errors.New("push refused")
 	harness.api.run.Tree = "3333333333333333333333333333333333333333"
 
 	require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
+	require.Empty(t, harness.api.cancels)
+	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
+}
+
+func TestRunLeavesTheRunAloneWhenItCannotBeRead(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushError = errors.New("the connection was reset")
+	harness.api.runErrors = 100
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Empty(t, harness.api.cancels, "the server may have accepted the push")
+	require.Equal(t, 3, harness.api.reads, "a bounded number of re-reads")
+	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
+}
+
+func TestRunFollowsARunThatLeavesWaitingOnTheSecondRead(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushError = errors.New("the connection was reset")
+	harness.api.run.Tree = tree
+	harness.api.waitingReads = 1 // the server had not reconciled the push yet
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Empty(t, harness.api.cancels)
+	require.True(t, harness.follower.called)
+}
+
+func TestRunCancelsARunThatStaysWaiting(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushError = errors.New("push refused")
+	harness.api.waitingReads = 100
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Equal(t, 3, harness.api.reads)
 	require.Equal(t, []string{runID}, harness.api.cancels)
 }
 
@@ -468,6 +510,7 @@ func newHarness(t *testing.T) *harness {
 		},
 		HomeDirectory:    t.TempDir(),
 		WorkingDirectory: t.TempDir(),
+		RecheckInterval:  time.Millisecond,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {
 			built.connectionLock.Lock()
 			defer built.connectionLock.Unlock()
@@ -517,13 +560,16 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 }
 
 type fakeAPI struct {
-	onRequest   func(ctx context.Context)
-	mutex       sync.Mutex
-	run         cli.Run
-	requests    []cli.RunRequest
-	cancels     []string
-	filters     []cli.RunFilter
-	cancelError error
+	onRequest    func(ctx context.Context)
+	runErrors    int // reads of the run that fail before it answers
+	waitingReads int // reads of the run that answer waiting before it answers run
+	reads        int
+	mutex        sync.Mutex
+	run          cli.Run
+	requests     []cli.RunRequest
+	cancels      []string
+	filters      []cli.RunFilter
+	cancelError  error
 }
 
 func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
@@ -538,6 +584,17 @@ func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.R
 }
 
 func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.reads++
+	if f.runErrors > 0 {
+		f.runErrors--
+		return cli.Run{}, errors.New("the server could not be reached")
+	}
+	if f.waitingReads > 0 {
+		f.waitingReads--
+		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting}, nil
+	}
 	return f.run, nil
 }
 

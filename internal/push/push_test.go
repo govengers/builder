@@ -298,6 +298,23 @@ func TestPushIgnoresABaseTheRepositoryDoesNotHold(t *testing.T) {
 	require.Equal(t, taken.Commit, pushed, "a base the caller lacks cannot be a parent")
 }
 
+func TestPushIgnoresABaseThatIsNoSnapshot(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	head := caller.git("rev-parse", "HEAD")
+	remote.git("fetch", "-q", caller.root, "HEAD")
+	// A broken or hostile server names the caller's own HEAD as a base.
+	remote.git("update-ref", "refs/bases/0195f2a4-0000-7000-8000-000000000099", head)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, taken.Commit, pushed, "an ordinary commit is never a parent: no history goes up")
+}
+
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 	testCases := []struct {
 		name   string

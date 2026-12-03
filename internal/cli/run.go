@@ -124,8 +124,10 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 	pushed, err := r.cli.options.PushSnapshot(ctx, r.cli.options.WorkingDirectory, taken, push.Target{
 		ServerURL: r.settings.ServerURL, Project: r.settings.Project, RunID: requested.Run.ID, PushToken: requested.PushToken,
 	})
-	if err != nil && !r.pushArrived(ctx, requested.Run.ID, taken.Tree) {
-		return RequestedRun{}, r.abandon(ctx, requested, err)
+	if err != nil {
+		if err := r.recoverPush(ctx, requested, taken.Tree, err); err != nil {
+			return RequestedRun{}, err
+		}
 	}
 	r.measured.Push = new(time.Since(pushStarted))
 	r.reporter.pushed(requested, pushed, *r.measured.Push)
@@ -170,20 +172,73 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	return taken, requested, err
 }
 
-// pushArrived says whether a push that failed on the CLI's side reached the server anyway: its
-// answer was lost, or a retry was refused because the first attempt had created the ref (B66).
-// The run then left waiting with the snapshot's tree; the tree, not the commit, because the
-// commit depends on the base it was put on (B68). An interrupt is never a push that arrived:
-// the caller asked to stop.
-func (r *runVerb) pushArrived(ctx context.Context, runID, tree string) bool {
+// pushOutcome is what the server says about a push that failed on the CLI's side.
+type pushOutcome int
+
+const (
+	// pushArrived: the run left waiting with the snapshot's tree; only the answer was lost, or a
+	// retry was refused because the first attempt had created the ref (B66).
+	pushArrived pushOutcome = iota
+	// pushNotAccepted: the run is still waiting after every re-read.
+	pushNotAccepted
+	// pushUnknown: the server could not be read, or the run is in a state that says neither.
+	pushUnknown
+)
+
+// recheckAttempts and the doubling recheck interval (Options.RecheckInterval, 1 s by default)
+// give the server about 3 s to reconcile a push whose answer was lost.
+const recheckAttempts = 3
+
+// recoverPush decides what a failed push means. It goes on (nil) when the push arrived, cancels
+// the run only when the server says it is still waiting, and otherwise leaves the run alone and
+// says how to follow it: the run may have been accepted, and a cancel would throw it away.
+func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree string, failure error) error {
 	if ctx.Err() != nil {
+		return r.abandon(ctx, requested, failure) // the caller asked to stop
+	}
+	switch r.pushOutcome(ctx, requested.Run.ID, tree) {
+	case pushArrived:
+		return nil
+	case pushNotAccepted:
+		return r.abandon(ctx, requested, failure)
+	case pushUnknown:
+	}
+	return fmt.Errorf("%w; the server may have the snapshot, so run %s is left as it is: follow it with %s", failure, requested.Run.ID, reattachCommand(requested.Run.ID))
+}
+
+// pushOutcome reads the run up to recheckAttempts times, with a doubling wait, while it is
+// waiting or cannot be read. The tree decides, not the commit, which depends on the base (B68).
+func (r *runVerb) pushOutcome(ctx context.Context, runID, tree string) pushOutcome {
+	outcome := pushUnknown
+	for attempt := range recheckAttempts {
+		if attempt > 0 && !sleepFor(ctx, r.cli.options.RecheckInterval<<(attempt-1)) {
+			return pushUnknown
+		}
+		run, err := r.api.Run(ctx, runID)
+		switch {
+		case err != nil:
+			outcome = pushUnknown
+		case run.State == RunStateWaiting:
+			outcome = pushNotAccepted
+		case run.Tree == tree:
+			return pushArrived
+		default:
+			return pushUnknown
+		}
+	}
+	return outcome
+}
+
+// sleepFor waits for duration and answers false when ctx ended first.
+func sleepFor(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
 		return false
 	}
-	run, err := r.api.Run(ctx, runID)
-	if err != nil {
-		return false // the push failure stands; the run is cancelled with it
-	}
-	return run.State != RunStateWaiting && run.Tree == tree
 }
 
 // requestRun asks for the run on a context an interrupt does not end: a request that went out

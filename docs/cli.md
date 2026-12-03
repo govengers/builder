@@ -93,9 +93,12 @@ the process list, the configuration files and every output.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
-snapshot or the push fails, the CLI first reads the run: when it already left `waiting` with the
-snapshot's commit, the push had arrived and only its answer was lost, and the CLI follows the
-run. Otherwise it cancels the run it requested and exits 4. Ctrl-C while
+snapshot fails, the CLI cancels the run it requested and exits 4. If the push fails, the CLI
+reads the run, up to three times within about 3 s: when it left `waiting` with the snapshot's
+tree, the push had arrived and only its answer was lost, and the CLI follows the run; when it is
+still `waiting` after the last read, the CLI cancels it and exits 4. When the run cannot be read,
+or is in another state, the CLI leaves it alone (the server may have accepted the push) and exits
+4 with `builder log <run id>` to follow it. Ctrl-C while
 following stops following, prints `builder log <run id>` to re-attach, and exits 4; the run goes
 on. Ctrl-C before the push ended cancels the run (exit 3): it could never start.
 
@@ -169,7 +172,10 @@ What the CLI sends, for the server's side (design "API of M1", B64, B72):
   push token as the password, one ref `refs/runs/<run id>` created. Before the push the CLI reads
   the receive-pack advertisement once more, through git's own transport, for
   `refs/bases/<run id>` (B68), and parents its commit on the newest base it holds locally; run
-  ids are UUIDv7, so the greatest is the newest. A base must be P(T) of B67.
+  ids are UUIDv7, so the greatest is the newest. Only a base with a canonical UUIDv7 name, a full
+object id and one commit, held locally as P(T) of B67 (no parent, the fixed identity, time and
+message), is used; anything else is ignored, so no commit of the repository's history is
+uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A connection silent for 75 s (no data, no
   ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.

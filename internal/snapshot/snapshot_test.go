@@ -89,6 +89,7 @@ func TestTakeWritesPOfTByteForByte(t *testing.T) {
 	repository.git("config", "commit.gpgSign", "true")
 	repository.git("config", "i18n.commitEncoding", "ISO-8859-1")
 	repository.write("file.txt", "x\n")
+	repository.git("-c", "commit.gpgSign=false", "commit", "-q", "--allow-empty", "-m", "ordinary")
 
 	taken, err := snapshot.Take(t.Context(), repository.root)
 	require.NoError(t, err)
@@ -99,6 +100,9 @@ func TestTakeWritesPOfTByteForByte(t *testing.T) {
 		"\n" +
 		"builder snapshot"
 	require.Equal(t, want, repository.git("cat-file", "commit", taken.Commit))
+	require.Equal(t, want+"\n", string(snapshot.ParentlessCommit(taken.Tree)))
+	require.True(t, snapshot.IsSnapshotOf(snapshot.ParentlessCommit(taken.Tree)))
+	require.False(t, snapshot.IsSnapshotOf([]byte(repository.git("cat-file", "commit", "HEAD")+"\n")), "an ordinary commit is no snapshot")
 }
 
 func TestTakeGivesEqualTreesEqualCommits(t *testing.T) {
