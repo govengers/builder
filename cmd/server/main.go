@@ -42,6 +42,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/web"
 )
 
 // version is set at build time with -ldflags "-X main.version=<version>" (DEP-005).
@@ -73,6 +74,7 @@ type configuration struct {
 	allowedOrigins        []string
 	developmentLogs       bool
 	readinessDelaySeconds int
+	insecureSessionCookie bool
 }
 
 // readinessDelay is READINESS_DELAY_SECONDS as a duration; loadConfiguration bounded it first.
@@ -109,6 +111,7 @@ func run() error {
 	defer pool.Close()
 	application, err := newApplication(&applicationOptions{
 		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version,
+		InsecureSessionCookie: values.insecureSessionCookie,
 	})
 	if err != nil {
 		return err
@@ -130,6 +133,8 @@ func loadConfiguration() (*configuration, error) {
 		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
+		// plain HTTP on a host other than localhost only: a browser drops a Secure cookie there
+		config.Bool("SESSION_INSECURE_COOKIE").Default(false).Into(&values.insecureSessionCookie),
 	})
 	if err != nil {
 		return nil, err
@@ -191,6 +196,8 @@ type applicationOptions struct {
 	Metrics        *prometheus.Registry
 	AllowedOrigins []string
 	Version        string
+	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
+	InsecureSessionCookie bool
 }
 
 // application is the wired service: what serve runs and the tests drive.
@@ -237,7 +244,9 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	identities, err := authentication.New(&authentication.Options{KeyService: businessServices.keys, Observer: authginadapter.Observe})
+	identities, err := authentication.New(&authentication.Options{
+		KeyService: businessServices.keys, Observer: authginadapter.Observe, InsecureCookie: options.InsecureSessionCookie,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -253,8 +262,12 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	ui, err := web.Handler()
+	if err != nil {
+		return nil, err
+	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics, Health: probes, Version: options.Version,
+		Engine: engine, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics, Health: probes, Version: options.Version, UI: ui,
 	})
 	if err != nil {
 		return nil, err

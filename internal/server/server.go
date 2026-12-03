@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	authginadapter "github.com/govengers/auth/ginadapter"
@@ -37,9 +38,11 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required but Public. Public mounts routes on the
-// router's root outside the API key, with the wide events and the request metrics of every route:
-// the git remote, which takes HTTP basic authentication with a run's push token (design B64).
+// Options configures the router; every field is required but Public and UI. Public mounts routes on
+// the router's root outside the API key, with the wide events and the request metrics of every
+// route: the git remote, which takes HTTP basic authentication with a run's push token (design
+// B64). UI serves every GET outside the API, the session and the git routes: the embedded UI
+// (internal/web, DEP-001); without it those paths answer 404 too.
 type Options struct {
 	Engine         *livewire.Engine
 	Authentication *authentication.Authentication
@@ -48,7 +51,11 @@ type Options struct {
 	Health         *health.Health
 	Version        string
 	Public         func(router gin.IRouter)
+	UI             http.Handler
 }
+
+// serverPaths are the prefixes the UI never answers: an unknown path below them is a JSON 404.
+var serverPaths = []string{"/api/", "/auth/", "/git/"}
 
 // version is the body of VersionPath.
 type version struct {
@@ -81,8 +88,10 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	}
 	router := gin.New()
 	router.Use(recovery(), wideEvents, countQueries, requestMetrics)
-	router.NoRoute(func(ginContext *gin.Context) { writeError(ginContext, livewire.NotFound()) })
+	router.NoRoute(notFound(options.UI))
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
+	// A browser's sign-in with a key and its session (docs/ui.md), outside the API's key.
+	authginadapter.RegisterRoutes(router, options.Authentication.Routes())
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
 	if options.Public != nil {
 		options.Public(router)
@@ -100,6 +109,29 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 		socket(ginContext)
 	})
 	return router, nil
+}
+
+// notFound answers what no route serves: a GET or HEAD outside the server's own paths is the UI's
+// (registered last, API-010), anything else the one error body.
+func notFound(ui http.Handler) gin.HandlerFunc {
+	return func(ginContext *gin.Context) {
+		request := ginContext.Request
+		if ui != nil && (request.Method == http.MethodGet || request.Method == http.MethodHead) && !isServerPath(request.URL.Path) {
+			ginContext.Status(http.StatusOK) // gin presets 404 for what no route serves
+			ui.ServeHTTP(ginContext.Writer, request)
+			return
+		}
+		writeError(ginContext, livewire.NotFound())
+	}
+}
+
+func isServerPath(path string) bool {
+	for _, prefix := range serverPaths {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // recovery answers a panic with the one error body and prints nothing, so no header or API key

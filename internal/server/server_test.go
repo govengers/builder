@@ -109,3 +109,27 @@ func TestNewRouterNeedsItsOptions(t *testing.T) {
 	_, err := server.NewRouter(&server.Options{})
 	require.Error(t, err)
 }
+
+func TestTheUIAnswersEveryPathOutsideTheServersOwn(t *testing.T) {
+	t.Parallel()
+	ui := func(options *server.Options) {
+		options.UI = http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(writer, "the ui") })
+	}
+	application := testapplication.New(t, postgres, ui)
+	for path, want := range map[string]struct {
+		status int
+		body   string
+	}{
+		"/":                     {http.StatusOK, "the ui"},
+		"/runs/0192":            {http.StatusOK, "the ui"},
+		"/api/v1/unknown":       {http.StatusNotFound, `"not_found"`},
+		"/api/unknown":          {http.StatusNotFound, `"not_found"`},
+		"/auth/unknown":         {http.StatusNotFound, `"not_found"`},
+		"/git/project.git/HEAD": {http.StatusNotFound, `"not_found"`},
+		"/auth/me":              {http.StatusUnauthorized, `"unauthenticated"`},
+	} {
+		status, body := get(t, application, path, "")
+		require.Equal(t, want.status, status, path+" "+body)
+		require.Contains(t, body, want.body, path)
+	}
+}
