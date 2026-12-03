@@ -1,7 +1,7 @@
 # builder-sandbox: the image a run of a Go or Bun project executes in (docs/design.md B70, B73). This
 # repository's `just check-sandbox` passes in it, PostgreSQL for the tests included, without Docker inside;
 # `openapi-check` needs the base branch's history, which a run's workspace does not have, and stays in CI.
-# Build context is the repository root, though nothing is copied from it:
+# Build context is the repository root; only hack/fetch-postgres.sh is copied from it:
 #   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
 # (govengers/.github go-library.yml): golangci-lint, just, Bun.
@@ -9,9 +9,14 @@
 FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
 FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
 
-# The Go toolchain of go.mod, the same base as docker/server.Dockerfile's build stage. It brings git, gcc for
-# -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of downloading one per run.
+# The Go toolchain of go.mod: the Debian image of the same Go minor version as docker/server.Dockerfile's Alpine
+# build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
+# patch versions). It brings git, gcc for -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails
+# instead of downloading one per run.
 FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
+
+# unzip for hack/fetch-postgres.sh, which checks the PostgreSQL archive against the one Maven Central publishes
+RUN apt-get update && apt-get install --yes --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH
 ARG JUST_VERSION=1.59.0
