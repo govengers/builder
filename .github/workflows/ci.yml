@@ -1,0 +1,64 @@
+name: CI
+
+# builder's pipeline, from the govengers service template (govengers/standards templates/service) without the
+# frontend: no UI in M1, so no TypeScript job and no browser journeys.
+#
+# Every pull request and push to main is a hot path run (TST-018), in parallel jobs: lint and vulncheck, unit tests
+# of changed and affected packages (TST-014), the end-to-end suite unless server and suite are unchanged (TST-015),
+# one job per recipe in `recipes`, and the image, built beside them. The required check judges the run against the cap of
+# 600 s (540 s on a pull request), the one hard time limit; the warm and cold budgets only warn. A push to main then
+# tags and attests the image (:main), a v* tag :1.2.3 and the moving :1.2, :1, :latest. Nightly, on v* tags and on
+# demand (workflow_dispatch): every test uncached and shuffled and a fresh vulnerability scan, so a
+# flaky test cannot hide in the cache for longer than a day and a release is never tested from the cache. A red
+# scheduled or dispatched run opens an issue assigned to the logins in the variable CI_ALERT_ASSIGNEES (TST-021).
+# Require the check `service / check / lint, test, e2e, vulncheck` in branch protection.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One group per ref and event: a new push to a pull request cancels its older run; pushes to main, tags and full
+# runs always finish, and a full run never waits for a push or the other way round (TST-021).
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  service:
+    uses: govengers/.github/.github/workflows/go-service.yml@v1
+    with:
+      image: ghcr.io/govengers/builder
+      dockerfile: docker/server.Dockerfile
+      full: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
+      # Bun on every job's PATH for squawk in db-check; no UI, so no TypeScript job
+      bun-version: "1.4.4"
+      typescript: false
+      recipes: '["generate-check", "db-check", "openapi-check"]' # each in its own job
+      hot-path-seconds: 600 # TST-018: the cap from the run's start to the pushed image; fails the run over it
+      budget-warm-seconds: 300 # early warning over 5 minutes (+20 %) with warm caches, never a failure
+      budget-cold-seconds: 480 # and over 8 minutes cold
+    permissions:
+      contents: write # badges branch
+      packages: write # push to ghcr.io
+      id-token: write # keyless signing of the build provenance
+      attestations: write # store the attestation
+      actions: read # check reads the run's job times
+
+  # A red scheduled or dispatched run opens an issue, every further red run comments, the next green one closes it
+  alert:
+    needs: service
+    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
+    with:
+      result: ${{ needs.service.result }}
+      assignees: ${{ vars.CI_ALERT_ASSIGNEES }}
+    permissions:
+      issues: write # the issue of a red scheduled or dispatched run
+      actions: read # its failed jobs
