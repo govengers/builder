@@ -37,3 +37,16 @@ test('a run with a commit is queued at once and counts in the queued figure', as
   await expect(page.getByRole('group', { name: 'Queued runs, now' })).not.toContainText('nothing waits')
   await cancelRun(admin, id)
 })
+
+test('every open run is listed and counted, past a page of the list', async ({ page }) => {
+  const admin = await api()
+  const project = unique('many')
+  await createProject(admin, project)
+  const ids = await Promise.all(Array.from({ length: 105 }, () => requestRun(admin, project)))
+  await signIn(page)
+  await page.goto('/')
+  const live = page.getByRole('region', { name: 'Live runs' })
+  await expect(live.locator('[data-run]').filter({ hasText: project })).toHaveCount(105)
+  await Promise.all(ids.map((id) => cancelRun(admin, id)))
+  await expect(live.locator('[data-run]').filter({ hasText: project })).toHaveCount(0)
+})

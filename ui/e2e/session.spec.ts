@@ -29,10 +29,12 @@ test('@smoke a key signs the browser in; afterwards no script, URL or storage ho
 
 test('an unknown key is refused with a sentence and the field emptied', async ({ page }) => {
   await page.goto('/login')
+  await expect(page.getByLabel('API key')).toBeFocused()
   await page.getByLabel('API key').fill('bld_not-a-key')
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByText('This key is unknown or revoked.')).toBeVisible()
   await expect(page.getByLabel('API key')).toHaveValue('')
+  await expect(page.getByLabel('API key')).toBeFocused()
   expect((await page.context().cookies())).toHaveLength(0)
 })
 
