@@ -64,11 +64,14 @@ unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpac
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.
 
-A run as B70 starts it, which this repository's recipes pass in:
+A run as B70 starts it, which this repository's recipes pass in. The process, CPU and memory limits come
+from the server's configuration; the values here are the ones the measurements below used. `--init` puts a
+minimal init in front of the recipe's command, so the processes a recipe leaves behind (PostgreSQL's, a
+test server's) are reaped and the stop signal reaches the command:
 
 ```sh
-docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096 \
-  --network <a network of the run> \
+docker run --rm --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 4096 --cpus 8 --memory 16g --network <a network of the run> \
   -v <workspace>:/workspace -v <cache>/go-build:/cache/go-build -v <cache>/go-mod:/cache/go-mod -v <cache>/bun:/cache/bun \
   -e HOME=/home/builder -e GOCACHE=/cache/go-build -e GOMODCACHE=/cache/go-mod -e BUN_INSTALL_CACHE_DIR=/cache/bun -e CI=true \
   -w /workspace --entrypoint "" builder-sandbox:dev just lint generate-check db-check test-e2e vulncheck test

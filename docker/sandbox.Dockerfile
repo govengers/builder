@@ -1,5 +1,6 @@
 # builder-sandbox: the image a run of a Go or Bun project executes in (docs/design.md B70, B73). This
-# repository's own `just check` passes in it, PostgreSQL for the tests included, without Docker inside.
+# repository's recipes `just lint generate-check db-check test-e2e vulncheck test` pass in it, PostgreSQL for
+# the tests included, without Docker inside; `openapi-check` needs the base branch's history and stays in CI.
 # Build context is the repository root, though nothing is copied from it:
 #   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI

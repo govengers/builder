@@ -36,9 +36,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    # The server owns the host's data (design "Layout of a host's data") as the user the sandboxes run as
-    # (1000:1000, B70), and starts them through the Docker socket, so it joins the socket's group.
-    user: "${BUILDER_UID:-1000}:${BUILDER_GID:-1000}"
+    # The server owns the host's data (design "Layout of a host's data") as the user the sandboxes run as,
+    # 1000:1000 fixed by B70, and starts them through the Docker socket, so it joins the socket's group.
+    user: "1000:1000"
     group_add:
       - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
     # govengers/config looks for a .env in the working directory; the image's own (the home of uid 65532)
