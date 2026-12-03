@@ -1,0 +1,164 @@
+package server_test
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// signIn signs a browser in with the key and answers its session cookie.
+func signIn(t *testing.T, application *testapplication.Application, key string) *http.Cookie {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, application.Server.URL+"/auth/login", strings.NewReader(`{"key":"`+key+`"}`))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := application.Server.Client().Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Len(t, response.Cookies(), 1)
+	return response.Cookies()[0]
+}
+
+// send sends a request with the headers and answers its status.
+func send(t *testing.T, application *testapplication.Application, method, path, body string, headers map[string]string, cookie *http.Cookie) int {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), method, application.Server.URL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	if cookie != nil {
+		request.AddCookie(cookie)
+	}
+	response, err := application.Server.Client().Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	return response.StatusCode
+}
+
+// dial opens the live socket with the cookie and the origin; it answers the connection, or nil
+// and the status of a refused upgrade.
+func dial(t *testing.T, application *testapplication.Application, cookie *http.Cookie, origin string) (*websocket.Conn, int) {
+	t.Helper()
+	header := http.Header{"Cookie": {cookie.String()}, "Origin": {origin}}
+	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(application.Server.URL, "http")+"/api/v1/socket", header)
+	if response != nil {
+		_ = response.Body.Close() // the upgrade's body is empty
+	}
+	if err != nil {
+		require.NotNil(t, response, err)
+		return nil, response.StatusCode
+	}
+	t.Cleanup(func() { _ = connection.Close() })
+	return connection, http.StatusSwitchingProtocols
+}
+
+// closeCode reads the socket until it closes and answers the close code, failing after a second.
+func closeCode(t *testing.T, connection *websocket.Conn) int {
+	t.Helper()
+	require.NoError(t, connection.SetReadDeadline(time.Now().Add(time.Second)))
+	for {
+		_, _, err := connection.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var closed *websocket.CloseError
+		require.ErrorAs(t, err, &closed, "the socket did not close within a second")
+		return closed.Code
+	}
+}
+
+func TestACookieCannotCarryAWriteFromAnotherOrigin(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "target", Image: "sandbox:1", Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}}}, nil)
+	require.NoError(t, err)
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "target", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	cookie := signIn(t, application, testapplication.AdminKey)
+	// the request of the review: the cookie only, a body a form could send, a sibling origin
+	forged := map[string]string{"Content-Type": "text/plain", "Origin": "https://evil.example.com", "Sec-Fetch-Site": "same-site"}
+	writes := []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/projects", `{"name":"forged","image":"sandbox:1"}`},
+		{http.MethodPost, "/api/v1/runs", `{"project":"target","recipe":"check"}`},
+		{http.MethodPost, "/api/v1/runs/" + requested.ID.String() + "/cancel", ``},
+		{http.MethodPost, "/api/v1/keys", `{"name":"forged","role":"admin"}`},
+		{http.MethodPost, "/auth/logout", ``},
+	}
+	for _, write := range writes {
+		require.Equal(t, http.StatusForbidden, send(t, application, write.method, write.path, write.body, forged, cookie), write.path)
+		withoutOrigin := map[string]string{"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"}
+		require.Equal(t, http.StatusForbidden, send(t, application, write.method, write.path, write.body, withoutOrigin, cookie), write.path)
+	}
+	// nothing happened: no project, the run still waits, no key; the cookie still works
+	_, err = admin.GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: "forged"})
+	require.Error(t, err)
+	run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateWaiting, run.State)
+	keys, err := admin.GetKeys(t.Context())
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 1)
+	runs, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, runs.Items, 1)
+	require.Equal(t, http.StatusOK, send(t, application, http.MethodGet, "/api/v1/projects", "", nil, cookie))
+
+	// the same page's own writes and the CLI's (a key, no browser headers) pass
+	same := map[string]string{"Content-Type": "application/json", "Origin": application.Server.URL, "Sec-Fetch-Site": "same-origin"}
+	require.Equal(t, http.StatusCreated, send(t, application, http.MethodPost, "/api/v1/projects", `{"name":"own","image":"sandbox:1"}`, same, cookie))
+	cli := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + testapplication.AdminKey}
+	require.Equal(t, http.StatusOK, send(t, application, http.MethodPost, "/api/v1/runs/"+requested.ID.String()+"/cancel", "", cli, nil))
+}
+
+func TestACookieCannotOpenASocketFromAnotherOrigin(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	cookie := signIn(t, application, testapplication.AdminKey)
+	connection, status := dial(t, application, cookie, "https://evil.example.com")
+	require.Nil(t, connection)
+	require.Equal(t, http.StatusForbidden, status)
+	connection, status = dial(t, application, cookie, application.Server.URL)
+	require.NotNil(t, connection)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+}
+
+func TestARevokedKeyClosesItsSessionsAndSocketsAtOnce(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	id, key := application.IssueKey(t, "browser", model.RoleMember)
+	cookie := signIn(t, application, key)
+	connection, _ := dial(t, application, cookie, application.Server.URL)
+	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: id}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 4401, closeCode(t, connection))
+	require.Equal(t, http.StatusUnauthorized, send(t, application, http.MethodGet, "/api/v1/projects", "", nil, cookie))
+	require.Equal(t, http.StatusUnauthorized, send(t, application, http.MethodGet, "/auth/me", "", nil, cookie))
+}
+
+func TestASignOutClosesItsSocketsAndKeepsTheOthers(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, key := application.IssueKey(t, "two tabs", model.RoleMember)
+	leaving, staying := signIn(t, application, key), signIn(t, application, key)
+	closing, _ := dial(t, application, leaving, application.Server.URL)
+	open, _ := dial(t, application, staying, application.Server.URL)
+	require.Equal(t, http.StatusNoContent, send(t, application, http.MethodPost, "/auth/logout", "", nil, leaving))
+	require.Equal(t, 4401, closeCode(t, closing))
+	require.NoError(t, open.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+	_, _, err := open.ReadMessage()
+	var closed *websocket.CloseError
+	require.NotErrorAs(t, err, &closed, "the other session's socket stays open")
+	require.Equal(t, http.StatusOK, send(t, application, http.MethodGet, "/api/v1/projects", "", nil, staying))
+}

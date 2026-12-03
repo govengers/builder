@@ -21,6 +21,10 @@ import (
 // BasePath is the prefix of every route of the API.
 const BasePath = "/api/v1"
 
+// MutationRevokeKey is the name of the mutation that revokes a key, whose commit the
+// authentication learns of (server.NewObserver).
+const MutationRevokeKey = "revokeKey"
+
 // The bounds of a filterable read.
 const (
 	maximumPageSize = 100
@@ -99,7 +103,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Issues an API key; the answer shows the key once.",
 			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.createKey,
 		}),
-		livewire.NewMutation("revokeKey", http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
+		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
 			Description: "Revokes an API key; the last active admin key cannot be revoked.",
 			Check:       isAdmin, Handle: declarations.revokeKey,
 		}),

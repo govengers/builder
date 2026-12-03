@@ -52,10 +52,13 @@ type Options struct {
 	Version        string
 	Public         func(router gin.IRouter)
 	UI             http.Handler
+	// TrustedOrigins are the origins (ALLOWED_ORIGINS) a browser's write and socket may come from
+	// besides the server's own.
+	TrustedOrigins []string
 }
 
-// serverPaths are the prefixes the UI never answers: an unknown path below them is a JSON 404.
-var serverPaths = []string{"/api/", "/auth/", "/git/"}
+// serverPaths are the paths the UI never answers: an unknown path at or below them is a JSON 404.
+var serverPaths = []string{"/api", "/auth", "/git"}
 
 // version is the body of VersionPath.
 type version struct {
@@ -86,8 +89,12 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	crossOrigin, err := newCrossOrigin(options.TrustedOrigins)
+	if err != nil {
+		return nil, err
+	}
 	router := gin.New()
-	router.Use(recovery(), wideEvents, countQueries, requestMetrics)
+	router.Use(recovery(), wideEvents, countQueries, requestMetrics, crossOrigin)
 	router.NoRoute(notFound(options.UI))
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	// A browser's sign-in with a key and its session (docs/ui.md), outside the API's key.
@@ -127,7 +134,7 @@ func notFound(ui http.Handler) gin.HandlerFunc {
 
 func isServerPath(path string) bool {
 	for _, prefix := range serverPaths {
-		if strings.HasPrefix(path, prefix) {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
 			return true
 		}
 	}

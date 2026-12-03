@@ -38,16 +38,17 @@ const AdminKey = "test-admin-key-0123456789abcdefghijklmnop"
 
 // Application is builder wired on a test's database and served.
 type Application struct {
-	Pool     *pgxpool.Pool
-	Engine   *livewire.Engine
-	Registry *livewire.Registry
-	Handler  http.Handler
-	Server   *httptest.Server
-	Events   *Events
-	Keys     *service.KeyService
-	Projects *service.ProjectService
-	Runs     *service.RunService
-	Audit    *postgresadapter.AuditStore
+	Pool       *pgxpool.Pool
+	Engine     *livewire.Engine
+	Registry   *livewire.Registry
+	Handler    http.Handler
+	Server     *httptest.Server
+	Events     *Events
+	Keys       *service.KeyService
+	Projects   *service.ProjectService
+	Runs       *service.RunService
+	Audit      *postgresadapter.AuditStore
+	Identities *authentication.Authentication
 }
 
 // Repositories are the repositories of a test that tests them on their own.
@@ -90,9 +91,11 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
-	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
+	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys, InsecureCookie: true})
 	require.NoError(t, err)
+	application.Identities = identities
 	application.Engine = newEngine(t, application, identities)
+	identities.AttachSockets(application.Engine)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
 	require.NoError(t, err)
@@ -117,7 +120,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys,
-		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events),
+		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events),
 	})
 	require.NoError(t, err)
 	transactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})

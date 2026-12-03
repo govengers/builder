@@ -1,9 +1,9 @@
 // Package authentication wires govengers/auth for builder: an API key on every API route
 // (`Authorization: Bearer <key>` or `X-API-Key`), resolved from the keys builder issued, or the
 // session cookie a browser got by signing in with a key (design B43, docs/ui.md), and the
-// IdentitySource the engine re-validates every socket with. A revoked key is refused at its next
-// request and closes its sockets at their next re-validation; a session signed in with it ends
-// at its next refresh, within a minute.
+// IdentitySource the engine re-validates every socket with. A revoked key is refused from the
+// commit of its revocation on, with every session it signed in, and its open sockets close at
+// once (revocation.go); a sign-out closes its session's sockets at once too.
 package authentication
 
 import (
@@ -56,6 +56,8 @@ type Authentication struct {
 	sessions *session.Store
 	guard    *session.Guard
 	observer auth.Observer
+
+	revocations revocations
 }
 
 // Options configures Authentication. KeyService is required; Observer receives every
@@ -114,7 +116,19 @@ func newStore(insecureCookie bool) (*session.Store, error) {
 // Middleware puts the identity of the request's API key or session into its context and refuses
 // a wrong key, and a request with neither, with 401.
 func (a *Authentication) Middleware(next http.Handler) http.Handler {
-	return a.resolver.Middleware()(a.guard.RequireAPI()(next))
+	return a.resolver.Middleware()(a.guard.RequireAPI()(a.refuseRevoked(next)))
+}
+
+// refuseRevoked refuses a session whose key was revoked in this process: its session stays in
+// the store until it expires (docs/dependencies.md), never usable again.
+func (a *Authentication) refuseRevoked(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if a.isRevoked(auth.IdentityFrom(request.Context())) {
+			auth.WriteError(writer, auth.ErrUnauthenticated)
+			return
+		}
+		next.ServeHTTP(writer, request)
+	})
 }
 
 // Identify re-validates a socket by the API key or the session cookie its upgrade request
@@ -124,7 +138,14 @@ func (a *Authentication) Identify(ctx context.Context, request *http.Request) (*
 	if key := presentedKey(request); key != "" {
 		return a.resolve(ctx, key)
 	}
-	return a.guard.Identify(ctx, request)
+	identity, err := a.guard.Identify(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if a.isRevoked(identity) {
+		return nil, auth.ErrUnauthenticated
+	}
+	return identity, nil
 }
 
 // Routes are the routes of a browser's session: sign in with a key, sign out, and who the
@@ -179,13 +200,19 @@ func (a *Authentication) startSession(writer http.ResponseWriter, request *http.
 	return started.SaveIdentity(request.Context(), identity)
 }
 
-// logout ends the request's session and expires its cookie; without one it only expires it.
+// logout ends the request's session and expires its cookie (without one it only expires it),
+// then the sockets of the session's key re-validate at once: those of this session close, those
+// of the key's other sessions and scripts stay.
 func (a *Authentication) logout(writer http.ResponseWriter, request *http.Request) {
+	ending, _ := a.guard.Identify(request.Context(), request) // nobody: nothing to re-validate
 	err := a.sessions.End(request.Context(), writer, request)
-	a.report(request.Context(), auth.ActionLogout, nil, err)
+	a.report(request.Context(), auth.ActionLogout, ending, err)
 	if err != nil {
 		auth.WriteError(writer, err)
 		return
+	}
+	if ending != nil {
+		a.revalidate(ending.UserID)
 	}
 	writer.WriteHeader(http.StatusNoContent)
 }
@@ -214,7 +241,11 @@ func (a *Authentication) resolve(ctx context.Context, key string) (*auth.Identit
 	if err != nil {
 		return nil, err
 	}
-	return actor.IdentityOf(*found), nil
+	identity := actor.IdentityOf(*found)
+	if a.isRevoked(identity) {
+		return nil, auth.ErrUnauthenticated
+	}
+	return identity, nil
 }
 
 // keyRefresher re-checks the key a session signed in with (session.Refresher): a revoked key

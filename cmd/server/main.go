@@ -280,6 +280,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	identities.AttachSockets(engine) // a revocation and a sign-out close their sockets at once
 	worker, err := newWorker(options, livewireStores)
 	if err != nil {
 		return nil, err
@@ -293,7 +294,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics, Health: probes, Version: options.Version, UI: ui,
+		Engine: engine, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics, Health: probes, Version: options.Version, UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
 	if err != nil {
 		return nil, err
@@ -345,7 +346,7 @@ func newEngine(options *applicationOptions, livewireStores *stores, identities *
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys,
-		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter),
+		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter),
 	})
 	if err != nil {
 		return nil, err

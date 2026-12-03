@@ -127,6 +127,10 @@ func TestTheUIAnswersEveryPathOutsideTheServersOwn(t *testing.T) {
 		"/auth/unknown":         {http.StatusNotFound, `"not_found"`},
 		"/git/project.git/HEAD": {http.StatusNotFound, `"not_found"`},
 		"/auth/me":              {http.StatusUnauthorized, `"unauthenticated"`},
+		"/api":                  {http.StatusNotFound, `"not_found"`},
+		"/auth":                 {http.StatusNotFound, `"not_found"`},
+		"/git":                  {http.StatusNotFound, `"not_found"`},
+		"/apis":                 {http.StatusOK, "the ui"},
 	} {
 		status, body := get(t, application, path, "")
 		require.Equal(t, want.status, status, path+" "+body)

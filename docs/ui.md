@@ -55,9 +55,16 @@ cookie `__Host-builder_session` is HttpOnly, Secure and SameSite=Strict and carr
 bytes. The key passes through the page once, in that request body: it is not stored, never in a
 URL, and the field is emptied whatever the answer. Every API route and the live socket accept the
 key in a header (scripts, the CLI) or the session (the browser); a browser cannot set a header on
-a WebSocket, so the cookie of the upgrade authenticates it. A session re-checks its key every
-minute, so a revoked key signs its browsers out within a minute; it lives 12 hours at most.
-`POST /auth/logout` ends it, `GET /auth/me` names it.
+a WebSocket, so the cookie of the upgrade authenticates it. A browser's write (every method but
+GET, HEAD and OPTIONS) and every WebSocket upgrade under `/api/` and `/auth/` must come from the
+server's own origin or one of `ALLOWED_ORIGINS` (Sec-Fetch-Site, else Origin against Host): the
+cookie is SameSite=Strict, which keeps other sites out but not a sibling subdomain or another
+port. A script or the CLI sends neither header and passes; the git routes never take the cookie.
+
+A revocation is pushed (B1): once `revokeKey` committed, the key and every session it signed in
+are refused at once and their open sockets close with 4401. A sign-out closes the sockets of its
+session at once; the key's other sessions stay. As a backstop a session also re-checks its key
+every minute. It lives 12 hours at most. `POST /auth/logout` ends it, `GET /auth/me` names it.
 
 The sessions are in memory under a key drawn at start (docs/dependencies.md): a restart signs every
 browser out. Behind plain HTTP on a host other than `localhost`, set `SESSION_INSECURE_COOKIE=true`
