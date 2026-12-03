@@ -1,0 +1,36 @@
+package git_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/git"
+)
+
+func TestRunAnswersStandardOutput(t *testing.T) {
+	output, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"--version"}})
+
+	require.NoError(t, err)
+	require.Contains(t, string(output), "git version")
+}
+
+func TestRunAnswersAnExitError(t *testing.T) {
+	_, err := git.Run(t.Context(), git.Invocation{
+		Directory:   t.TempDir(),
+		Arguments:   []string{"rev-parse", "--show-toplevel"},
+		Environment: []string{"GIT_CEILING_DIRECTORIES=/", "GIT_CONFIG_NOSYSTEM=1"},
+	})
+
+	var exitError *git.ExitError
+	require.ErrorAs(t, err, &exitError)
+	require.Equal(t, 128, exitError.ExitCode)
+	require.Contains(t, exitError.Stderr, "not a git repository")
+	require.Contains(t, err.Error(), "git rev-parse --show-toplevel: exit status 128")
+}
+
+func TestWithoutRepositoryOverrides(t *testing.T) {
+	environment := []string{"PATH=/bin", "GIT_DIR=/elsewhere", "GIT_INDEX_FILE=/index", "GIT_SSL_CAINFO=/ca.pem", "GIT_WORK_TREE=/tree", "HOME=/home"}
+
+	require.Equal(t, []string{"PATH=/bin", "GIT_SSL_CAINFO=/ca.pem", "HOME=/home"}, git.WithoutRepositoryOverrides(environment))
+}
