@@ -172,73 +172,31 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	return taken, requested, err
 }
 
-// pushOutcome is what the server says about a push that failed on the CLI's side.
-type pushOutcome int
+// recoveryReadTimeout bounds the one read of a run whose push failed.
+const recoveryReadTimeout = 5 * time.Second
 
-const (
-	// pushArrived: the run left waiting with the snapshot's tree; only the answer was lost, or a
-	// retry was refused because the first attempt had created the ref (B66).
-	pushArrived pushOutcome = iota
-	// pushNotAccepted: the run is still waiting after every re-read.
-	pushNotAccepted
-	// pushUnknown: the server could not be read, or the run is in a state that says neither.
-	pushUnknown
-)
-
-// recheckAttempts and the doubling recheck interval (Options.RecheckInterval, 1 s by default)
-// give the server about 3 s to reconcile a push whose answer was lost.
-const recheckAttempts = 3
-
-// recoverPush decides what a failed push means. It goes on (nil) when the push arrived, cancels
-// the run only when the server says it is still waiting, and otherwise leaves the run alone and
-// says how to follow it: the run may have been accepted, and a cancel would throw it away.
+// recoverPush decides what a failed push means (B66). It goes on (nil) when the run left
+// waiting with the snapshot's tree: only the push's answer was lost. It cancels the run only
+// when no pack can have reached the server, or on the caller's interrupt. Anything else is
+// ambiguous, and a cancel could throw away a run the server accepted: the run is left alone, the
+// server's own deadline ends one that never got its push, and the caller learns how to follow it.
 func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree string, failure error) error {
-	if ctx.Err() != nil {
-		return r.abandon(ctx, requested, failure) // the caller asked to stop
-	}
-	switch r.pushOutcome(ctx, requested.Run.ID, tree) {
-	case pushArrived:
-		return nil
-	case pushNotAccepted:
+	if ctx.Err() != nil || errors.Is(failure, push.ErrNotSent) {
 		return r.abandon(ctx, requested, failure)
-	case pushUnknown:
+	}
+	if r.pushArrived(ctx, requested.Run.ID, tree) {
+		return nil
 	}
 	return fmt.Errorf("%w; the server may have the snapshot, so run %s is left as it is: follow it with %s", failure, requested.Run.ID, reattachCommand(requested.Run.ID))
 }
 
-// pushOutcome reads the run up to recheckAttempts times, with a doubling wait, while it is
-// waiting or cannot be read. The tree decides, not the commit, which depends on the base (B68).
-func (r *runVerb) pushOutcome(ctx context.Context, runID, tree string) pushOutcome {
-	outcome := pushUnknown
-	for attempt := range recheckAttempts {
-		if attempt > 0 && !sleepFor(ctx, r.cli.options.RecheckInterval<<(attempt-1)) {
-			return pushUnknown
-		}
-		run, err := r.api.Run(ctx, runID)
-		switch {
-		case err != nil:
-			outcome = pushUnknown
-		case run.State == RunStateWaiting:
-			outcome = pushNotAccepted
-		case run.Tree == tree:
-			return pushArrived
-		default:
-			return pushUnknown
-		}
-	}
-	return outcome
-}
-
-// sleepFor waits for duration and answers false when ctx ended first.
-func sleepFor(ctx context.Context, duration time.Duration) bool {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+// pushArrived reads the run once: it arrived when the run left waiting with the snapshot's
+// tree. The tree decides, not the commit, which depends on the base (B68).
+func (r *runVerb) pushArrived(ctx context.Context, runID, tree string) bool {
+	readContext, stop := context.WithTimeout(ctx, recoveryReadTimeout)
+	defer stop()
+	run, err := r.api.Run(readContext, runID)
+	return err == nil && run.State != RunStateWaiting && run.Tree == tree
 }
 
 // requestRun asks for the run on a context an interrupt does not end: a request that went out

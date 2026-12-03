@@ -19,9 +19,13 @@ import (
 // at P(T), the parentless snapshot commit of an accepted tree T (B67).
 const baseRefPrefix = "refs/bases/"
 
-// advertisementTimeout bounds the read of the server's advertisement; it only makes the pack
-// smaller, so a slow one is skipped.
-const advertisementTimeout = 10 * time.Second
+// baseSelectionTimeout bounds the whole choice of a base: the advertisement and the checks of
+// the named objects. A base only makes the pack smaller, so a slow choice is skipped.
+const baseSelectionTimeout = 10 * time.Second
+
+// maximumSnapshotCommitBytes bounds the commits read to check them as P(T); a P is about 250
+// bytes, so anything larger is no snapshot and is never read.
+const maximumSnapshotCommitBytes = 1024
 
 // maximumAdvertisementBytes bounds what a server's advertisement may make the CLI read: 50 base
 // refs and a few others are a few KiB.
@@ -41,6 +45,8 @@ type base struct {
 // greatest is the newest. Any failure answers "": the push then sends the whole tree and
 // reports a real problem itself.
 func newestLocalBase(ctx context.Context, remote, scratch string, target Target) string {
+	ctx, cancel := context.WithTimeout(ctx, baseSelectionTimeout)
+	defer cancel()
 	bases, err := advertisedBases(ctx, remote, scratch, target)
 	if err != nil || len(bases) == 0 {
 		return ""
@@ -66,8 +72,6 @@ func advertisedBases(ctx context.Context, remote, scratch string, target Target)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, advertisementTimeout)
-	defer cancel()
 	output, err := git.Run(ctx, git.Invocation{
 		Directory:          scratch,
 		Arguments:          []string{"remote-" + address.Scheme, remote, remote},
@@ -115,27 +119,57 @@ func parseRefList(listing string) []base {
 }
 
 // snapshotCommits answers which of the bases' commits the scratch repository, and so the
-// caller's object database it borrows, holds as a P(T).
+// caller's object database it borrows, holds as a P(T). It asks for type and size first and
+// reads only small commits, so an advertisement that names large objects costs nothing.
 func snapshotCommits(ctx context.Context, scratch string, bases []base) (map[string]bool, error) {
-	var input strings.Builder
-	for _, candidate := range bases {
-		input.WriteString(candidate.commit + "\n")
+	candidates, err := smallCommits(ctx, scratch, bases)
+	if err != nil || len(candidates) == 0 {
+		return nil, err
 	}
-	output, err := git.Run(ctx, git.Invocation{
-		Directory:          scratch,
-		Arguments:          []string{"cat-file", "--batch"},
-		Environment:        append(isolatedEnvironment(), "GIT_DIR="+scratch),
-		Stdin:              strings.NewReader(input.String()),
-		MaximumOutputBytes: maximumAdvertisementBytes,
-	})
+	output, err := catFile(ctx, scratch, "--batch", candidates)
 	if err != nil {
 		return nil, err
 	}
 	return parseSnapshotObjects(output), nil
 }
 
+// smallCommits answers the distinct object ids of bases that are commits of at most
+// maximumSnapshotCommitBytes.
+func smallCommits(ctx context.Context, scratch string, bases []base) ([]string, error) {
+	ids := make([]string, 0, len(bases))
+	for _, candidate := range bases {
+		ids = append(ids, candidate.commit)
+	}
+	slices.Sort(ids)
+	output, err := catFile(ctx, scratch, "--batch-check=%(objectname) %(objecttype) %(objectsize)", slices.Compact(ids))
+	if err != nil {
+		return nil, err
+	}
+	var small []string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[1] != "commit" {
+			continue
+		}
+		if size, err := strconv.Atoi(fields[2]); err == nil && size <= maximumSnapshotCommitBytes {
+			small = append(small, fields[0])
+		}
+	}
+	return small, nil
+}
+
+func catFile(ctx context.Context, scratch, mode string, ids []string) ([]byte, error) {
+	return git.Run(ctx, git.Invocation{
+		Directory:          scratch,
+		Arguments:          []string{"--git-dir=" + scratch, "cat-file", mode},
+		Environment:        isolatedEnvironment(),
+		Stdin:              strings.NewReader(strings.Join(ids, "\n") + "\n"),
+		MaximumOutputBytes: maximumAdvertisementBytes,
+	})
+}
+
 // parseSnapshotObjects reads `git cat-file --batch` output ("<id> <type> <size>\n<content>\n"
-// per object, "<id> missing\n" for an absent one) and answers the ids of the P(T) commits.
+// per object) and answers the ids of the P(T) commits.
 func parseSnapshotObjects(output []byte) map[string]bool {
 	snapshots := make(map[string]bool)
 	for len(output) > 0 {
@@ -145,7 +179,7 @@ func parseSnapshotObjects(output []byte) map[string]bool {
 		}
 		fields := strings.Fields(string(header))
 		if len(fields) != 3 {
-			output = rest // "<id> missing"
+			output = rest
 			continue
 		}
 		size, err := strconv.Atoi(fields[2])

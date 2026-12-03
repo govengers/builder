@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -133,10 +134,9 @@ func TestRunCancelsTheRunWhenTheSnapshotOrPushFails(t *testing.T) {
 		want    string
 	}{
 		{name: "snapshot", prepare: func(harness *harness) { harness.snapshotError = snapshot.ErrSubmodule }, want: "submodule"},
-		{name: "push", prepare: func(harness *harness) {
-			harness.pushError = errors.New("push refused")
-			harness.api.run.State = cli.RunStateWaiting // the server says the push did not arrive
-		}, want: "push refused"},
+		{name: "push refused before any pack", prepare: func(harness *harness) {
+			harness.pushError = fmt.Errorf("%w: authentication failed", push.ErrNotSent)
+		}, want: "authentication failed"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -197,33 +197,21 @@ func TestRunLeavesTheRunAloneWhenItCannotBeRead(t *testing.T) {
 
 	require.Equal(t, cli.ExitFailure, exit)
 	require.Empty(t, harness.api.cancels, "the server may have accepted the push")
-	require.Equal(t, 3, harness.api.reads, "a bounded number of re-reads")
+	require.Equal(t, 1, harness.api.reads, "one read, no loop")
 	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
 }
 
-func TestRunFollowsARunThatLeavesWaitingOnTheSecondRead(t *testing.T) {
+func TestRunLeavesAWaitingRunAloneAfterAPackMayHaveGone(t *testing.T) {
 	harness := newHarness(t)
-	harness.pushError = errors.New("the connection was reset")
-	harness.api.run.Tree = tree
-	harness.api.waitingReads = 1 // the server had not reconciled the push yet
-
-	exit := harness.run("run", "check")
-
-	require.Equal(t, cli.ExitGreen, exit)
-	require.Empty(t, harness.api.cancels)
-	require.True(t, harness.follower.called)
-}
-
-func TestRunCancelsARunThatStaysWaiting(t *testing.T) {
-	harness := newHarness(t)
-	harness.pushError = errors.New("push refused")
-	harness.api.waitingReads = 100
+	harness.pushError = errors.New("RPC failed; HTTP 502")
+	harness.api.waitingReads = 100 // the server may not have reconciled the push yet
 
 	exit := harness.run("run", "check")
 
 	require.Equal(t, cli.ExitFailure, exit)
-	require.Equal(t, 3, harness.api.reads)
-	require.Equal(t, []string{runID}, harness.api.cancels)
+	require.Empty(t, harness.api.cancels, "the server's own deadline ends a run that never got its push")
+	require.Equal(t, 1, harness.api.reads)
+	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
 }
 
 func TestRunWithoutFollowStopsAfterThePush(t *testing.T) {
@@ -510,7 +498,6 @@ func newHarness(t *testing.T) *harness {
 		},
 		HomeDirectory:    t.TempDir(),
 		WorkingDirectory: t.TempDir(),
-		RecheckInterval:  time.Millisecond,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {
 			built.connectionLock.Lock()
 			defer built.connectionLock.Unlock()

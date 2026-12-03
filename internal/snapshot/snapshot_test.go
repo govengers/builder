@@ -100,8 +100,8 @@ func TestTakeWritesPOfTByteForByte(t *testing.T) {
 		"\n" +
 		"builder snapshot"
 	require.Equal(t, want, repository.git("cat-file", "commit", taken.Commit))
-	require.Equal(t, want+"\n", string(snapshot.ParentlessCommit(taken.Tree)))
-	require.True(t, snapshot.IsSnapshotOf(snapshot.ParentlessCommit(taken.Tree)))
+	require.Equal(t, want+"\n", string(snapshot.CommitObject(taken.Tree, "")))
+	require.True(t, snapshot.IsSnapshotOf(snapshot.CommitObject(taken.Tree, "")))
 	require.False(t, snapshot.IsSnapshotOf([]byte(repository.git("cat-file", "commit", "HEAD")+"\n")), "an ordinary commit is no snapshot")
 }
 

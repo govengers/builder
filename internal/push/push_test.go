@@ -161,6 +161,7 @@ func TestPushGivesUpAfterTheMaximumAttempts(t *testing.T) {
 	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
 	require.ErrorContains(t, err, "503")
+	require.ErrorIs(t, err, push.ErrNotSent, "every attempt failed at the discovery")
 	require.Equal(t, 4, remote.unavailable, "the read of the bases, then three pushes")
 }
 
@@ -173,7 +174,8 @@ func TestPushDoesNotRetryARefusal(t *testing.T) {
 	target := remote.target()
 	target.PushToken = "wrong"
 
-	require.Error(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target)))
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target))
+	require.ErrorIs(t, err, push.ErrNotSent, "a refused authentication sends no pack")
 	require.Equal(t, 2, remote.unauthorized, "the read of the bases, then one push")
 }
 
@@ -315,6 +317,64 @@ func TestPushIgnoresABaseThatIsNoSnapshot(t *testing.T) {
 	require.Equal(t, taken.Commit, pushed, "an ordinary commit is never a parent: no history goes up")
 }
 
+func TestPushSaysAPackMayHaveGoneWhenTheUploadFailed(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.failPacks = true
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	_, err = newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.ErrorContains(t, err, "502")
+	require.NotErrorIs(t, err, push.ErrNotSent, "the pack went out: the server may have it")
+}
+
+func TestPushCommitsOntoABaseWhateverTheCallersConfiguration(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	first, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	_, err = newPusher(t).Push(t.Context(), caller.root, first, remote.target())
+	require.NoError(t, err)
+	remote.acceptAsBase(first)
+	caller.write("file.txt", "changed again\n")
+	second, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	hostile := filepath.Join(t.TempDir(), "gitconfig")
+	require.NoError(t, os.WriteFile(hostile, []byte("[safe]\n\tbareRepository = explicit\n[commit]\n\tgpgSign = true\n[core]\n\thooksPath = /nonexistent\n"), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", hostile)
+
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, second, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"))
+}
+
+func TestPushSkipsLargeObjectsAnAdvertisementNames(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	caller.write("large.bin", strings.Repeat("0123456789abcdef", 1<<17)) // 2 MiB, over the read bound
+	first, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	_, err = newPusher(t).Push(t.Context(), caller.root, first, remote.target())
+	require.NoError(t, err)
+	remote.acceptAsBase(first)
+	// A newer "base" names the large blob: checking it must not read it.
+	remote.git("update-ref", "refs/bases/0195f2a4-0000-7000-8000-999999999999", remote.git("rev-parse", first.Tree+":large.bin"))
+	caller.write("file.txt", "changed once more\n")
+	second, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, second, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"), "the large object was skipped by its size, the P(T) base used")
+}
+
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 	testCases := []struct {
 		name   string
@@ -348,6 +408,8 @@ type gitRemote struct {
 	unauthorized int
 	packBytes    int64
 	bases        int
+	// failPacks answers 502 to every pack after reading it.
+	failPacks bool
 }
 
 // count increments counter and answers its new value.
@@ -423,6 +485,11 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if r.failPacks && request.Method == http.MethodPost {
+		_, _ = io.Copy(io.Discard, request.Body) // the pack arrives, the answer is an error
+		writer.WriteHeader(http.StatusBadGateway)
+		return
+	}
 	r.mutex.Lock()
 	r.routes = append(r.routes, route)
 	if request.Header.Get("X-Hostile") != "" {
@@ -451,9 +518,16 @@ func (r *gitRemote) hostileHeaders() []string {
 	return append([]string(nil), r.hostile...)
 }
 
+// git runs git on the server's repository with an empty configuration: the server's, not the
+// caller's, whatever a test puts into the caller's.
 func (r *gitRemote) git(arguments ...string) string {
 	r.t.Helper()
-	return strings.TrimSpace(runGit(r.t, filepath.Join(r.root, "project.git"), arguments...))
+	command := exec.CommandContext(r.t.Context(), "git", arguments...)
+	command.Dir = filepath.Join(r.root, "project.git")
+	command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	output, err := command.CombinedOutput()
+	require.NoError(r.t, err, "git %v: %s", arguments, output)
+	return strings.TrimSpace(string(output))
 }
 
 type callerRepository struct {

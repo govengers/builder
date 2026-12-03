@@ -23,7 +23,8 @@ type Invocation struct {
 	Environment []string
 	// Stdin is git's standard input; nil is none.
 	Stdin io.Reader
-	// MaximumOutputBytes bounds git's standard output; more fails the run. Zero is no bound.
+	// MaximumOutputBytes bounds git's standard output and standard error each; crossing it kills
+	// git and fails the run. Zero leaves standard output unbounded and standard error at 1 MiB.
 	MaximumOutputBytes int
 }
 
@@ -47,26 +48,32 @@ func (e *ExitError) Error() string {
 // *ExitError; a git that could not be started answers the start error. When ctx ends, git and
 // every process it started (remote helpers, credential helpers) are killed as one group.
 func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	command := exec.CommandContext(ctx, "git", invocation.Arguments...) //nolint:gosec // G204: the executable is fixed; the arguments are built by this program
 	command.Dir = invocation.Directory
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
 	killGroupOnCancel(command)
-	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes}
-	var stderr bytes.Buffer
+	stderrLimit := defaultStderrLimit
+	if invocation.MaximumOutputBytes > 0 {
+		stderrLimit = invocation.MaximumOutputBytes
+	}
+	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes, exceed: stop}
+	stderr := &cappedBuffer{limit: stderrLimit, exceed: stop}
 	command.Stdout = stdout
-	command.Stderr = &stderr
+	command.Stderr = stderr
 	err := command.Run()
-	if stdout.exceeded {
-		return nil, fmt.Errorf("git %s: more than %d bytes of output", strings.Join(invocation.Arguments, " "), stdout.limit)
+	if stdout.exceeded || stderr.exceeded {
+		return nil, fmt.Errorf("git %s: more than %d bytes of output", strings.Join(invocation.Arguments, " "), max(stdout.limit, stderr.limit))
 	}
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
 		return nil, &ExitError{
 			Arguments: invocation.Arguments,
 			ExitCode:  exitError.ExitCode(),
-			Stderr:    strings.TrimSpace(stderr.String()),
+			Stderr:    strings.TrimSpace(stderr.buffer.String()),
 		}
 	}
 	if err != nil {
@@ -75,18 +82,26 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	return stdout.buffer.Bytes(), nil
 }
 
-// cappedBuffer keeps git's output up to limit bytes (no limit when zero) and drops the rest:
-// git still runs to its end, as an output it could not write would block it, but memory stays
-// bounded and Run fails.
+// defaultStderrLimit bounds git's standard error when the invocation names no bound: a server's
+// messages reach it ("remote: ..."), so it is never unbounded.
+const defaultStderrLimit = 1 << 20
+
+// cappedBuffer keeps git's output up to limit bytes (no limit when zero). Crossing the limit
+// calls exceed, which kills git and its helpers at once, and drops the rest.
 type cappedBuffer struct {
 	buffer   bytes.Buffer
 	limit    int
+	exceed   func()
 	exceeded bool
 }
 
 func (c *cappedBuffer) Write(data []byte) (int, error) {
-	if c.exceeded || c.limit > 0 && c.buffer.Len()+len(data) > c.limit {
+	if c.exceeded {
+		return len(data), nil
+	}
+	if c.limit > 0 && c.buffer.Len()+len(data) > c.limit {
 		c.exceeded = true
+		c.exceed()
 		return len(data), nil
 	}
 	return c.buffer.Write(data)

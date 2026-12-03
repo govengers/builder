@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/urfave/cli/v3"
 
@@ -52,9 +51,6 @@ type Options struct {
 	// route (pkg/command). It gets the arguments after `api`, the program's name first, and
 	// answers its own exit code; the CLI exits 4 for any that is not 0 (B63).
 	APICommands func(ctx context.Context, arguments []string) int
-	// RecheckInterval is the first wait between the reads of a run whose push failed; it
-	// doubles (default 1 s).
-	RecheckInterval time.Duration
 }
 
 // CLI runs the verbs.
@@ -74,9 +70,6 @@ func New(options *Options) (*CLI, error) {
 		return nil, errors.New("cli: WorkingDirectory is required")
 	}
 	resolved := *options
-	if resolved.RecheckInterval <= 0 {
-		resolved.RecheckInterval = time.Second
-	}
 	resolved.Environment = make(map[string]string, len(options.Environment))
 	for name, value := range options.Environment {
 		resolved.Environment[name] = value

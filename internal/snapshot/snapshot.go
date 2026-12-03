@@ -3,6 +3,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ const gitlinkMode = "160000"
 
 // Snapshot is the commit of a working tree: P(T) of B67, the parentless commit with the fixed
 // identity whose tree T is the working tree as `git add -A` sees it. The push may commit T again
-// with a base as parent (CommitOnto, B68); the tree is what a run judges.
+// with a base as parent (CommitObject, B68); the tree is what a run judges.
 type Snapshot struct {
 	Commit string
 	Tree   string
@@ -69,7 +70,7 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	commit, err := CommitOnto(ctx, repository.root, tree, "")
+	commit, err := writeSnapshotCommit(ctx, repository.root, tree)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -255,20 +256,15 @@ func (i privateIndex) writeTree(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// CommitOnto writes the snapshot commit of tree into the object database of the repository at
-// directory (a work tree or a bare repository) and answers its id. Without a parent it is P(T)
-// of B67: fixed author, committer, date and message, so the server computes the same id. parent
-// is a base the server advertises (B68), itself a P. Signing is switched off and the encoding
-// fixed, because either would change the commit.
-func CommitOnto(ctx context.Context, directory, tree, parent string) (string, error) {
-	arguments := []string{"-c", "i18n.commitEncoding=UTF-8", "commit-tree", "--no-gpg-sign", "-m", snapshotMessage}
-	if parent != "" {
-		arguments = append(arguments, "-p", parent)
-	}
+// writeSnapshotCommit writes P(T) into the object database of the repository at directory and
+// answers its id. The bytes are CommitObject's, hashed by git as they are, so no configuration
+// of the caller (signing, encoding, hooks) can change them.
+func writeSnapshotCommit(ctx context.Context, directory, tree string) (string, error) {
 	output, err := git.Run(ctx, git.Invocation{
 		Directory:   directory,
-		Arguments:   append(arguments, tree),
-		Environment: append(git.WithoutRepositoryOverrides(os.Environ()), identityEnvironment()...),
+		Arguments:   []string{"hash-object", "-w", "-t", "commit", "--stdin"},
+		Environment: git.WithoutRepositoryOverrides(os.Environ()),
+		Stdin:       bytes.NewReader(CommitObject(tree, "")),
 	})
 	if err != nil {
 		return "", fmt.Errorf("snapshot: commit the tree: %w", err)
@@ -282,25 +278,18 @@ func CommitOnto(ctx context.Context, directory, tree, parent string) (string, er
 func IsSnapshotOf(object []byte) bool {
 	header, _, found := strings.Cut(string(object), "\n")
 	tree, isTree := strings.CutPrefix(header, "tree ")
-	return found && isTree && string(object) == string(ParentlessCommit(tree))
+	return found && isTree && string(object) == string(CommitObject(tree, ""))
 }
 
-// ParentlessCommit is the content of P(T) for tree, byte for byte (B67): what CommitOnto writes
-// without a parent.
-func ParentlessCommit(tree string) []byte {
+// CommitObject is the content of a snapshot commit of tree, byte for byte (B67): without parent
+// it is P(T); a parent is a base the server advertises (B68), itself a P.
+func CommitObject(tree, parent string) []byte {
 	signature := snapshotIdentity + " <" + snapshotEmail + "> " + snapshotDate
-	return []byte("tree " + tree + "\nauthor " + signature + "\ncommitter " + signature + "\n\n" + snapshotMessage + "\n")
-}
-
-func identityEnvironment() []string {
-	return []string{
-		"GIT_AUTHOR_NAME=" + snapshotIdentity,
-		"GIT_AUTHOR_EMAIL=" + snapshotEmail,
-		"GIT_AUTHOR_DATE=" + snapshotDate,
-		"GIT_COMMITTER_NAME=" + snapshotIdentity,
-		"GIT_COMMITTER_EMAIL=" + snapshotEmail,
-		"GIT_COMMITTER_DATE=" + snapshotDate,
+	parentLine := ""
+	if parent != "" {
+		parentLine = "parent " + parent + "\n"
 	}
+	return []byte("tree " + tree + "\n" + parentLine + "author " + signature + "\ncommitter " + signature + "\n\n" + snapshotMessage + "\n")
 }
 
 func (i privateIndex) git(ctx context.Context, arguments ...string) ([]byte, error) {

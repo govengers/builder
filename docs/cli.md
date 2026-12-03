@@ -93,12 +93,13 @@ the process list, the configuration files and every output.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
-snapshot fails, the CLI cancels the run it requested and exits 4. If the push fails, the CLI
-reads the run, up to three times within about 3 s: when it left `waiting` with the snapshot's
-tree, the push had arrived and only its answer was lost, and the CLI follows the run; when it is
-still `waiting` after the last read, the CLI cancels it and exits 4. When the run cannot be read,
-or is in another state, the CLI leaves it alone (the server may have accepted the push) and exits
-4 with `builder log <run id>` to follow it. Ctrl-C while
+snapshot fails, the CLI cancels the run it requested and exits 4. If the push fails before any
+pack can have reached the server (authentication or reference discovery failed), it cancels the
+run too. Otherwise it reads the run once: when the run left `waiting` with the snapshot's tree,
+the push had arrived and only its answer was lost, and the CLI follows the run. In every other
+case (still `waiting`, the read failed, another state) the CLI leaves the run alone, since the
+server may have the snapshot, and exits 4 with `builder log <run id>` to follow it; a run that
+never got its push is cancelled by the server after ten minutes (B66). Ctrl-C while
 following stops following, prints `builder log <run id>` to re-attach, and exits 4; the run goes
 on. Ctrl-C before the push ended cancels the run (exit 3): it could never start.
 

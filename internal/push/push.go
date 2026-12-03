@@ -13,6 +13,7 @@
 package push
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -85,62 +86,102 @@ func New(options *Options) (*Pusher, error) {
 func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snapshot, target Target) (string, error) {
 	remote, err := remoteURL(target)
 	if err != nil {
-		return "", err
+		return "", notSent(err)
 	}
 	source, err := locateObjects(ctx, directory)
 	if err != nil {
-		return "", err
+		return "", notSent(err)
 	}
 	scratch, err := os.MkdirTemp("", "builder-push-")
 	if err != nil {
-		return "", fmt.Errorf("push: scratch directory: %w", err)
+		return "", notSent(fmt.Errorf("push: scratch directory: %w", err))
 	}
 	defer func() { _ = os.RemoveAll(scratch) }() // only our own scratch repository lives there
 
 	if err := borrowObjects(ctx, scratch, source); err != nil {
-		return "", err
+		return "", notSent(err)
 	}
 	commit, err := commitToPush(ctx, scratch, taken, newestLocalBase(ctx, remote, scratch, target))
 	if err != nil {
-		return "", err
+		return "", notSent(err)
 	}
 	invocation := git.Invocation{
 		Directory:   scratch,
 		Arguments:   []string{"push", "--quiet", "--no-verify", remote, commit + ":refs/runs/" + target.RunID},
 		Environment: pushEnvironment(scratch, target),
 	}
-	if err := p.pushWithRetries(ctx, invocation); err != nil {
-		return commit, fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
+	packMayHaveGone, err := p.pushWithRetries(ctx, invocation)
+	if err != nil {
+		err = fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
+		if !packMayHaveGone {
+			err = notSent(err)
+		}
+		return commit, err
 	}
 	return commit, nil
+}
+
+// ErrNotSent marks a push that failed before any pack could reach the server: the server has
+// not got the snapshot, so its run will never start (B66).
+var ErrNotSent = errors.New("no pack was sent")
+
+func notSent(err error) error {
+	return fmt.Errorf("%w: %w", ErrNotSent, err)
 }
 
 // commitToPush answers the commit whose tree is the snapshot's: P(T) itself without a base or
 // when the base is P(T) (an accepted run had the same tree), else the commit of T with the base
 // as its parent. A base is always a parentless P (B67), so no chain grows beyond two commits and
 // old snapshots stay prunable on both sides. That commit is written into the scratch repository
-// only: what the caller keeps is P(T), which Take wrote, for a later push to find as a base.
+// only, with git's isolated environment: what the caller keeps is P(T), which Take wrote, for a
+// later push to find as a base.
 func commitToPush(ctx context.Context, scratch string, taken snapshot.Snapshot, base string) (string, error) {
 	if base == "" || base == taken.Commit {
 		return taken.Commit, nil
 	}
-	return snapshot.CommitOnto(ctx, scratch, taken.Tree, base)
+	output, err := git.Run(ctx, git.Invocation{
+		Directory:   scratch,
+		Arguments:   []string{"--git-dir=" + scratch, "hash-object", "-w", "-t", "commit", "--stdin"},
+		Environment: isolatedEnvironment(),
+		Stdin:       bytes.NewReader(snapshot.CommitObject(taken.Tree, base)),
+	})
+	if err != nil {
+		return "", fmt.Errorf("push: commit the snapshot onto its base: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
 }
 
-func (p *Pusher) pushWithRetries(ctx context.Context, invocation git.Invocation) error {
+// pushWithRetries pushes, again after a transient failure, and says whether a pack may have
+// reached the server in any attempt: every failure but one of discovery may have come after it.
+func (p *Pusher) pushWithRetries(ctx context.Context, invocation git.Invocation) (bool, error) {
 	var err error
+	packMayHaveGone := false
 	for attempt := range p.options.MaximumAttempts {
 		if attempt > 0 {
 			if waitError := wait(ctx, p.options.InitialBackoff<<(attempt-1)); waitError != nil {
-				return err
+				return packMayHaveGone, err
 			}
 		}
 		_, err = git.Run(ctx, invocation)
+		if err != nil && !failedInDiscovery(err) {
+			packMayHaveGone = true
+		}
 		if err == nil || !transient(err) || ctx.Err() != nil {
-			return err
+			return packMayHaveGone, err
 		}
 	}
-	return err
+	return packMayHaveGone, err
+}
+
+// discoveryFailure matches what git writes when the push failed at the reference discovery,
+// before it sent a pack: curl's "unable to access" (a failure of the POST reads "RPC failed"),
+// a refused authentication (with prompts off git asks for a user name it cannot read), a
+// repository not found.
+var discoveryFailure = regexp.MustCompile(`unable to access '|Authentication failed for '|could not read (Username|Password) for '|repository '[^']*' not found`)
+
+func failedInDiscovery(err error) bool {
+	var exitError *git.ExitError
+	return errors.As(err, &exitError) && discoveryFailure.MatchString(exitError.Stderr)
 }
 
 func wait(ctx context.Context, backoff time.Duration) error {

@@ -69,3 +69,20 @@ func TestRunFailsOnOutputOverItsBound(t *testing.T) {
 
 	require.ErrorContains(t, err, "more than 16 bytes of output")
 }
+
+func TestRunKillsGitAtTheOutputBound(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the shim is a shell script")
+	}
+	shims := t.TempDir()
+	// A git whose helper floods standard error and would run for half a minute.
+	script := "#!/bin/sh\nwhile :; do echo flood >&2; done &\nexec sleep 30\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	started := time.Now()
+
+	_, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"remote-https"}, MaximumOutputBytes: 1024})
+
+	require.ErrorContains(t, err, "more than 1024 bytes of output")
+	require.Less(t, time.Since(started), 3*time.Second, "killed at the bound, not run to its end")
+}
