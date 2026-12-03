@@ -104,7 +104,9 @@ db-check, test, test-e2e, vulncheck):
 | empty | fresh | 218 s |
 | warm (Go build, Go modules, Bun) | fresh: the end-to-end suite and the vulnerability scan run again, their skip markers live in the workspace's `sandbox/` | 31 to 43 s |
 | warm | kept, with its `sandbox/` | 22 s |
-| warm, golangci-lint cache added | fresh | open: not measured yet |
 
-The sandbox workflow (`.github/workflows/sandbox.yml`) runs the same command on every change of the image and
-prints its times in the job log.
+The sandbox workflow (`.github/workflows/sandbox.yml`) runs the same command on every change of the image, on
+a GitHub-hosted Linux runner with 4 CPUs and all four caches (golangci-lint's included), and writes its times
+to the job summary. On 03.12.2026: 221 s with empty caches, 17 s with warm caches and a fresh workspace. The
+golangci-lint cache is what the 31 to 43 s above lacked; the same run on the virtual machine is still to be
+measured.

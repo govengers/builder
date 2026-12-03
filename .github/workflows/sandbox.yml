@@ -58,7 +58,7 @@ jobs:
         run: .github/sandbox-run.sh warm
       - name: Times
         if: always()
-        run: cat "$RUN"/times.md >> "$GITHUB_STEP_SUMMARY"
+        run: if [ -f "$RUN/times.md" ]; then cat "$RUN/times.md" >> "$GITHUB_STEP_SUMMARY"; fi
 
   compose:
     runs-on: ubuntu-latest
