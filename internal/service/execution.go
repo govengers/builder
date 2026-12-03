@@ -66,10 +66,48 @@ type ExecutionServiceOptions struct {
 	Namespace     string
 }
 
-// executionMetrics are the runs' RED metrics (B41 in M1).
+// executionMetrics are the runs' metrics (B41): the runs by project, kind and verdict, how long
+// their executions and their stages took, their logs' sizes and the sandboxes' failures by class.
 type executionMetrics struct {
 	finished *prometheus.CounterVec
 	duration *prometheus.HistogramVec
+	stages   *prometheus.HistogramVec
+	logBytes prometheus.Histogram
+	failures *prometheus.CounterVec
+}
+
+// durationBuckets are the bounds of the duration histograms, in seconds: a stage of milliseconds
+// up to a recipe of an hour.
+var durationBuckets = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60, 120, 300, 600, 1200, 3600}
+
+// The label set of the runs by project is bounded by the projects an admin created, a few dozen,
+// not by the runs (MET-004).
+func newExecutionMetrics(namespace string) executionMetrics {
+	return executionMetrics{
+		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: "runs", Name: "finished_total",
+			Help: "Runs the server executed to their end, by project, kind and verdict (green, red, errored) or cancelled.",
+		}, []string{"project", "kind", "verdict"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace, Subsystem: "runs", Name: "execution_duration_seconds",
+			Help:    "Time from a run's slot to its verdict, checkout and sandbox included, by verdict.",
+			Buckets: durationBuckets,
+		}, []string{"verdict"}),
+		stages: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace, Subsystem: "runs", Name: "stage_duration_seconds",
+			Help:    "Time a finished run spent in each stage (design B8), and from its request to its verdict (stage verdict).",
+			Buckets: durationBuckets,
+		}, []string{"stage"}),
+		logBytes: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: namespace, Subsystem: "runs", Name: "log_bytes",
+			Help:    "The size of a finished run's log, at most 16 MiB (design B71).",
+			Buckets: prometheus.ExponentialBuckets(1024, 4, 8), // 1 KiB to 16 MiB
+		}),
+		failures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: "sandbox", Name: "failures_total",
+			Help: "Runs errored by the infrastructure (design B63), by class.",
+		}, []string{"class"}),
+	}
 }
 
 // NewExecutionService fails without a dependency or when its metrics are registered already.
@@ -78,18 +116,8 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 		!filepath.IsAbs(options.DataDirectory) || options.Emitter == nil || options.Registerer == nil {
 		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, Emitter and Registerer are required")
 	}
-	metrics := executionMetrics{
-		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Namespace: options.Namespace, Subsystem: "runs", Name: "finished_total",
-			Help: "Runs the server executed to their end, by verdict (green, red, errored) or cancelled.",
-		}, []string{"verdict"}),
-		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Namespace: options.Namespace, Subsystem: "runs", Name: "execution_duration_seconds",
-			Help:    "Time from a run's start to its verdict, checkout and sandbox included, by verdict.",
-			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 3600},
-		}, []string{"verdict"}),
-	}
-	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration} {
+	metrics := newExecutionMetrics(options.Namespace)
+	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration, metrics.stages, metrics.logBytes, metrics.failures} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("execution service: register metrics: %w", err)
 		}
@@ -136,9 +164,11 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	we.String("project.name", run.Project).String("run.recipe", run.Recipe.Name).String("run.commit", run.Commit)
-	verdict := s.execute(runContext, ctx, run)
+	// The Scheduler gave the run its slot when it called Execute (B71).
+	stages := &model.Stages{SlotGranted: &started}
+	verdict := s.execute(runContext, ctx, run, stages)
 	we.String("run.verdict", verdict)
-	s.metrics.finished.WithLabelValues(verdict).Inc()
+	s.metrics.finished.WithLabelValues(run.Project, string(run.Recipe.Kind), verdict).Inc()
 	s.metrics.duration.WithLabelValues(verdict).Observe(time.Since(started).Seconds())
 	if !we.HasError() {
 		we.Success()
@@ -172,25 +202,27 @@ const (
 
 // execute runs the queued run and answers the label of how it ended. ctx is the run's own,
 // ended by a cancel; server lives as long as the server does.
-func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) string {
+// stages are the boundaries the run passes here (B8): what Start and Finish record with it.
+func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, stages *model.Stages) string {
 	we := wideevent.FromContext(ctx)
 	if outcome, found := loadOutcome(s.logs.Directory(run.ID)); found {
 		// An earlier attempt decided this run (its setup failed) and the record never got it:
 		// that verdict stands; a run never goes back to queued once decided (B62, B66).
 		we.Bool("run.recovered_verdict", true)
-		return s.finish(ctx, server, run, nil, outcome)
+		return s.finish(ctx, server, run, ending{log: nil, outcome: outcome, stages: stages})
 	}
 	log, err := s.logs.Create(run.ID)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.error", err)
-		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
+		return s.finish(ctx, server, run, ending{log: nil, outcome: model.Errored("the log could not be written"), stages: stages})
 	}
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
-	termination, err := s.sandbox(ctx, run, workspace, log)
+	termination, err := s.sandbox(ctx, run, workspace, log, stages)
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
+	stages.SandboxRemoved = now()
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled):
 		closeLog(ctx, log)
@@ -202,7 +234,8 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		return verdictStopped
 	case err != nil:
 		we.Err("run.error", err)
-		return s.finish(ctx, server, run, log, failureOutcome(err))
+		s.metrics.failures.WithLabelValues(failureClass(err)).Inc()
+		return s.finish(ctx, server, run, ending{log: log, outcome: failureOutcome(err), stages: stages})
 	}
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
 	if !decided {
@@ -211,8 +244,14 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		return verdictCancelled
 	}
 	we.String("sandbox.termination", string(termination.Kind))
-	return s.finish(ctx, server, run, log, outcome)
+	if outcome.Verdict == model.VerdictErrored {
+		s.metrics.failures.WithLabelValues(string(termination.Kind)).Inc()
+	}
+	return s.finish(ctx, server, run, ending{log: log, outcome: outcome, stages: stages})
 }
+
+// now is the server's clock as a stage's time (B8).
+func now() *time.Time { return new(time.Now()) }
 
 // removeSandbox removes the run's container and network, retrying until it succeeds or the
 // server stops: the run keeps its slot meanwhile, so a sandbox the runtime cannot remove never
@@ -231,14 +270,17 @@ func (s *ExecutionService) removeSandbox(server context.Context, run uuid.UUID) 
 
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
 // and runs the sandbox. A sandbox an earlier server left for the run is removed first.
-func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
+func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer, stages *model.Stages) (model.Termination, error) {
 	// A server that stopped during an earlier attempt may have left a partial checkout.
 	if err := removeTree(workspace); err != nil {
 		return model.Termination{}, err
 	}
-	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
+	stages.CheckoutBegan = now()
+	checkout, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace)
+	if err != nil {
 		return model.Termination{}, err
 	}
+	stages.CheckoutEnded, stages.CheckoutFiles, stages.CheckoutBytes = now(), &checkout.Files, &checkout.Bytes
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
 	caches, err := s.ensureCaches(run.ProjectID)
 	if err != nil {
@@ -252,8 +294,9 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	if err != nil {
 		return model.Termination{}, err
 	}
+	stages.SandboxCreated = now()
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
-	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest, *stages); err != nil {
 		if errors.Is(err, model.ErrConflict) {
 			return model.Termination{Kind: model.TerminationCancelled}, nil
 		}
@@ -263,7 +306,10 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		// The run was cancelled meanwhile, or the server stops: the launch ends here (B62).
 		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
 	}
-	return s.sandboxes.Run(ctx, sandbox, log)
+	stages.CommandStarted = now()
+	termination, err := s.sandboxes.Run(ctx, sandbox, log)
+	stages.CommandEnded = now()
+	return termination, err
 }
 
 // ensureCaches creates the project's cache directories, owned by the server's user, which is
@@ -278,6 +324,25 @@ func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error
 		caches = append(caches, cache)
 	}
 	return caches, nil
+}
+
+// failureClass is the class of a failure before a run's command ended, a closed set (MET-004)
+// beside the termination kinds of a sandbox that ran (B63).
+func failureClass(err error) string {
+	switch {
+	case errors.Is(err, model.ErrCommitNotFound):
+		return "commit_not_found"
+	case errors.Is(err, model.ErrSubmodules):
+		return "submodules"
+	case errors.Is(err, model.ErrWorkspaceTooLarge):
+		return "workspace_too_large"
+	case errors.Is(err, model.ErrImageMissing):
+		return "image_missing"
+	case errors.Is(err, model.ErrSandboxNotStarted):
+		return string(model.TerminationNotStarted)
+	default:
+		return "infrastructure"
+	}
 }
 
 // failureOutcome is the errored outcome of a run that failed before its command ended (B63,
@@ -301,13 +366,23 @@ func failureOutcome(err error) model.Outcome {
 
 // finish closes the log, so its every byte is written before the verdict is, and records the
 // outcome (B72). A run cancelled meanwhile keeps its cancel.
-func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, log *runlog.Writer, outcome model.Outcome) string {
+// ending is how an execution ends: its log (nil when none was written), its outcome and the stages
+// it passed (B8).
+type ending struct {
+	log     *runlog.Writer
+	outcome model.Outcome
+	stages  *model.Stages
+}
+
+func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, end ending) string {
+	log, outcome, stages := end.log, end.outcome, end.stages
 	we := wideevent.FromContext(ctx)
 	if log != nil {
 		if outcome.Verdict == model.VerdictErrored {
 			fmt.Fprintf(log, "\n[builder] errored: %s\n", outcome.Summary)
 		}
 		closeLog(ctx, log)
+		stages.LogBytes = new(log.Size())
 	}
 	we.String("run.summary", outcome.Summary)
 	// The verdict is kept beside the log before the record gets it: a server that stops before
@@ -315,12 +390,14 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	if err := saveOutcome(s.logs.Directory(run.ID), outcome); err != nil {
 		we.Err("run.outcome_error", err).Bool("degraded", true)
 	}
+	var finished *model.Run
 	attempts, err := retry(server, func() error {
 		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
 		// the server could not write over to its next start.
 		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
 		defer cancel()
-		_, err := s.runs.Finish(attempt, run.ID, outcome)
+		var err error
+		finished, err = s.runs.Finish(attempt, run.ID, outcome, *stages)
 		return err
 	}, finalError)
 	if attempts > 1 {
@@ -338,7 +415,20 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	if err != nil {
 		return verdictCancelled
 	}
+	s.observeStages(we, finished)
 	return string(outcome.Verdict)
+}
+
+// observeStages puts the stage durations of a finished run on its execution's wide event and into
+// the stage histogram and the log size into its own (B8, LOG-005, MET).
+func (s *ExecutionService) observeStages(we *wideevent.Event, run *model.Run) {
+	for _, stage := range run.StageDurations() {
+		we.Duration("run.stage."+string(stage.Stage), stage.Duration)
+		s.metrics.stages.WithLabelValues(string(stage.Stage)).Observe(stage.Duration.Seconds())
+	}
+	if run.Stages.LogBytes != nil {
+		s.metrics.logBytes.Observe(float64(*run.Stages.LogBytes))
+	}
 }
 
 func closeLog(ctx context.Context, log *runlog.Writer) {

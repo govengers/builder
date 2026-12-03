@@ -121,6 +121,9 @@ func (s *Scheduler) Counts() (executing, waiting int) {
 	return len(s.running), len(s.waiting)
 }
 
+// Slots is how many runs execute at once at most.
+func (s *Scheduler) Slots() int { return s.slots }
+
 func compareWaiting(left, right waitingRun) int {
 	if order := left.queuedAt.Compare(right.queuedAt); order != 0 {
 		return order

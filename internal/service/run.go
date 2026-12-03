@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,12 +20,16 @@ import (
 // RunService requests, reads and moves runs. A move is legal only as model.RunState.CanBecome
 // says; the executor reports the moves of a run through Queue, Start and Finish.
 type RunService struct {
-	runs *repository.RunRepository
+	runs    *repository.RunRepository
+	version string
 }
 
-// RunServiceOptions are the dependencies of a RunService.
+// RunServiceOptions are the dependencies of a RunService. RunRepository is required;
+// ServerVersion is what the runs this server executes or ends record as its version (B41),
+// "dev" by default.
 type RunServiceOptions struct {
-	RunRepository *repository.RunRepository // required
+	RunRepository *repository.RunRepository
+	ServerVersion string
 }
 
 // NewRunService fails without the RunRepository.
@@ -32,7 +37,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 	if options == nil || options.RunRepository == nil {
 		return nil, errors.New("run service: RunRepository is required")
 	}
-	return &RunService{runs: options.RunRepository}, nil
+	return &RunService{runs: options.RunRepository, version: cmp.Or(options.ServerVersion, "dev")}, nil
 }
 
 // Fields are the fields a run read filters, sorts and searches by.
@@ -109,18 +114,27 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 	})
 }
 
-// Queue queues a waiting run whose snapshot arrived (B10, B11).
-func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot) (*model.Run, error) {
+// Queue queues a waiting run whose snapshot arrived (B10, B11), with the stages of its push
+// (B8).
+func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "queueRun", func(current model.Run) (model.Run, error) {
-		return current.Queued(snapshot)
+		queued, err := current.Queued(snapshot)
+		if err != nil || queued.State == current.State {
+			return queued, err // a repeated queue records nothing again
+		}
+		queued.Stages = current.Stages.With(stages)
+		return queued, nil
 	})
 }
 
-// Start marks a queued run running: a sandbox of the image with that digest took it (B61). A
-// run cancelled meanwhile answers model.ErrConflict: the launch removes what it created (B62).
-func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest string) (*model.Run, error) {
+// Start marks a queued run running: a sandbox of the image with that digest took it (B61), after
+// the stages its launch passed (B8). A run cancelled meanwhile answers model.ErrConflict: the
+// launch removes what it created (B62).
+func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest string, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "startRun", func(current model.Run) (model.Run, error) {
-		return current.Started(imageDigest)
+		started, err := current.Started(imageDigest)
+		started.Stages, started.ServerVersion = current.Stages.With(stages), s.version
+		return started, err
 	})
 }
 
@@ -168,9 +182,11 @@ func (s *RunService) AuthenticatePush(ctx context.Context, id uuid.UUID, token s
 
 // Finish finishes a run with its outcome (B63): verdict, exit code and one summary line, cut with
 // model.SummaryLine; model.TimedOut is the outcome of a timeout. A queued run finishes only as
-// errored.
-func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome) (*model.Run, error) {
+// errored. stages are the boundaries the run passed since its start (B8).
+func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
-		return current.Finished(outcome)
+		finished, err := current.Finished(outcome)
+		finished.Stages, finished.ServerVersion = current.Stages.With(stages), cmp.Or(current.ServerVersion, s.version)
+		return finished, err
 	})
 }
