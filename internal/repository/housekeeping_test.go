@@ -103,6 +103,11 @@ func TestEveryEndOfARunIsRecordedForHousekeeping(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(), `SELECT run_files.ended_at, runs.finished_at FROM run_files JOIN runs ON runs.id = run_files.run_id WHERE run_id = $1`, finished).
 		Scan(&endedAt, &finishedAt))
 	require.Equal(t, finishedAt, endedAt, "the database records the end with the transition")
+	var inserted uuid.UUID
+	require.NoError(t, pool.QueryRow(t.Context(), `INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, verdict, commit_hash, requested_by, finished_at)
+		SELECT project_id, recipe, command, timeout_seconds, kind, image, 'finished', 'green', commit_hash, requested_by, now() FROM runs WHERE id = $1 RETURNING id`, finished).Scan(&inserted))
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM run_files WHERE run_id = $1`, inserted).Scan(&ended))
+	require.Equal(t, 1, ended, "a run inserted ended has its end recorded too")
 	_, found, err := repositories.Housekeeping.OldestRetainedAge(t.Context())
 	require.NoError(t, err)
 	require.True(t, found)

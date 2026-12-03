@@ -132,15 +132,25 @@ func (r *Repositories) updateRefsWithoutWaiting(ctx context.Context, project uui
 
 // Pin holds the commit of a run with ref in the project's repository with refs/pins/<run id>,
 // until housekeeping releases it with the run's other refs (B69, B75); model.ErrCommitNotFound
-// when the repository lacks it. A collection of the repository that runs meanwhile is stopped
-// first, its processes gone, and none starts while the pin is written: the pin is written, then
-// the commit is checked once more, so a commit that passes the check is held.
+// when the repository lacks it. No collection starts while the pin is written. One that runs
+// meanwhile is stopped first, its processes gone, unless a ref of the kinds housekeeping keeps
+// through a collection already names the commit: a running collection deleted its refs before it
+// started, so such a ref outlives it, and the commit with it. The pin is written, then the commit
+// is checked once more, so a commit that passes the check is held.
 func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit string) error {
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
-	resume := r.collections.interrupt(project)
+	// From here no collection starts; one that runs started, its ref deletions done, before.
+	stopRunning, resume := r.collections.holdOff(project)
 	defer resume()
+	held, err := r.held(ctx, project, commit)
+	if err != nil {
+		return err
+	}
+	if !held {
+		stopRunning()
+	}
 	defer r.writingRefs(project)()
 	path := r.Path(project)
 	if _, err := r.git(ctx, path, gitCall{arguments: []string{"update-ref", pinRefs + run.String(), commit + "^{commit}"}}); err != nil {
@@ -154,6 +164,21 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 		return errors.Join(fmt.Errorf("pin %s: %w", commit, model.ErrCommitNotFound), deleteError)
 	}
 	return nil
+}
+
+// held says whether a ref of the project's repository names the commit itself: an accepted,
+// base, retired base or pin ref.
+func (r *Repositories) held(ctx context.Context, project uuid.UUID, commit string) (bool, error) {
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{
+		"for-each-ref", "--count=1", "--format=%(refname)", "--points-at=" + commit, acceptedRefs, baseRefs, retiredRefs, pinRefs,
+	}})
+	if err != nil {
+		if process.ExitCode(err) > 0 {
+			return false, nil // not an object of this repository: the pin finds that out
+		}
+		return false, err
+	}
+	return strings.TrimSpace(string(output)) != "", nil
 }
 
 // Collect packs the project's repository and prunes the objects no ref reaches that are older
@@ -220,7 +245,7 @@ func (r *Repositories) exclusively(ctx context.Context, project uuid.UUID, work 
 	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }() // a closed descriptor's lock is gone anyway
 	err = work(running, path)
 	if err != nil && running.Err() != nil && ctx.Err() == nil {
-		return fmt.Errorf("git: a pin stopped the collection of %s: %w", project, model.ErrConflict)
+		return fmt.Errorf("git: a pin stopped the collection of %s: %w", project, errors.Join(model.ErrConflict, model.ErrInterrupted))
 	}
 	return err
 }
@@ -253,18 +278,26 @@ func (r *Repositories) refWritersOf(project uuid.UUID) *sync.RWMutex {
 	return writers.(*sync.RWMutex) //nolint:forcetypeassert // the map holds these mutexes only
 }
 
+// staleRefLockAge is how old a packed-refs.lock must be before housekeeping takes it for stale:
+// a git process holds it for milliseconds, and a git process of a server that crashed, which
+// this server's registry does not know, has ended long before (B75).
+const staleRefLockAge = 10 * time.Minute
+
 // removeStaleRefLock removes a packed-refs.lock that a git process killed with its group left
 // behind, so ref deletions do not fail on it for good (B75). It does so only when no git process
-// of this server that may hold the lock runs: the one server of the data directory is the only
-// writer of its repositories. When one runs, the lock may be its own, and the next collection
-// looks again.
+// of this server that may hold the lock runs (the one server of the data directory is the only
+// writer of its repositories) and the lock is older than staleRefLockAge. Otherwise the lock may
+// be held, and the next collection looks again.
 func (r *Repositories) removeStaleRefLock(project uuid.UUID) {
 	writers := r.refWritersOf(project)
 	if !writers.TryLock() {
 		return
 	}
 	defer writers.Unlock()
-	_ = os.Remove(filepath.Join(r.Path(project), "packed-refs.lock")) // missing: nothing was left
+	lock := filepath.Join(r.Path(project), "packed-refs.lock")
+	if information, err := os.Lstat(lock); err == nil && time.Since(information.ModTime()) > staleRefLockAge {
+		_ = os.Remove(lock) // gone meanwhile: nothing to remove
+	}
 }
 
 // BrokenRefs answers the base, retired base and pin refs of the project whose objects are missing:
@@ -398,19 +431,21 @@ func (c *collections) begin(ctx context.Context, project uuid.UUID) (context.Con
 	}, nil
 }
 
-// interrupt stops the collection of the project that runs, waits until it ended, and holds off
-// every new one until resume.
-func (c *collections) interrupt(project uuid.UUID) (resume func()) {
+// holdOff holds off every new collection of the project until resume; stopRunning stops the
+// one that ran when holdOff was called and waits until it ended.
+func (c *collections) holdOff(project uuid.UUID) (stopRunning, resume func()) {
 	c.mutex.Lock()
 	current := c.of(project)
 	current.pins++
 	stop, stopped := current.stop, current.stopped
 	c.mutex.Unlock()
-	if stop != nil {
-		stop()
-		<-stopped
+	stopRunning = func() {
+		if stop != nil {
+			stop()
+			<-stopped
+		}
 	}
-	return func() {
+	return stopRunning, func() {
 		c.mutex.Lock()
 		defer c.mutex.Unlock()
 		current.pins--

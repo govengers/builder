@@ -352,6 +352,9 @@ func (s *HousekeepingService) collect(ctx context.Context, report *passReport) e
 			report.failures = append(report.failures, fmt.Errorf("refs of project %s: %w", project, repairError))
 		}
 		switch {
+		case errors.Is(err, model.ErrInterrupted):
+			report.busy++
+			report.interrupted++
 		case errors.Is(err, model.ErrConflict):
 			report.busy++
 		case err != nil:
@@ -559,6 +562,7 @@ type passReport struct {
 	busy        int
 	repaired    int
 	dropped     int
+	interrupted int
 	oldestAge   time.Duration
 	oldestFound bool
 	oldestKnown bool
@@ -584,7 +588,7 @@ func (r *passReport) remove(ctx context.Context, removing remover, parent *os.Ro
 // record writes the pass onto its wide event.
 func (r *passReport) record(we *wideevent.Event, result string, duration time.Duration) {
 	we.String("housekeeping.result", result).Duration("housekeeping.duration", duration).
-		Int("housekeeping.marked", r.marked).Int("housekeeping.collected", r.collected).Int("housekeeping.collections_busy", r.busy).
+		Int("housekeeping.marked", r.marked).Int("housekeeping.collected", r.collected).Int("housekeeping.collections_busy", r.busy).Int("housekeeping.collections_interrupted", r.interrupted).
 		Int("housekeeping.refs_repaired", r.repaired).Int("housekeeping.refs_dropped", r.dropped)
 	for _, kind := range model.RemovedKinds() {
 		we.Int("housekeeping.removed."+string(kind), r.counts[kind]).Int64("housekeeping.removed_bytes."+string(kind), r.bytes[kind])
@@ -604,6 +608,8 @@ type housekeepingMetrics struct {
 	duration    *prometheus.HistogramVec
 	lastSuccess prometheus.Gauge
 	dataSize    *prometheus.GaugeVec
+	interrupted prometheus.Counter
+	skipped     prometheus.Gauge
 	mutex       sync.Mutex
 	// oldestAge is the database's age of the oldest retained run when it was read, read at
 	// oldestRead by the monotonic clock: the gauge adds the time since (B75: the database's
@@ -632,6 +638,14 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 			Namespace: namespace, Subsystem: "housekeeping", Name: "last_success_timestamp_seconds",
 			Help: "When the last housekeeping pass completed or reached its bound without a failure, as a Unix time; 0 before the first.",
 		}),
+		interrupted: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: "housekeeping", Name: "collections_interrupted_total",
+			Help: "Collections a pin of a run with ref stopped (B75).",
+		}),
+		skipped: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "housekeeping", Name: "repositories_skipped",
+			Help: "Repositories the last pass could not collect: another collection held them, or a pin stopped theirs.",
+		}),
 		dataSize: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "data_directory", Name: "bytes",
 			Help: "Bytes of the files of the data directory after the last housekeeping pass, by part: git, runs, cache.",
@@ -648,7 +662,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		Namespace: namespace, Subsystem: "housekeeping", Name: "oldest_retained_run_age_seconds",
 		Help: "Age of the end of the oldest run whose files are kept, by the database's clock at the last pass plus the time since; 0 without one.",
 	}, metrics.oldestRetainedAge)
-	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, oldest} {
+	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, metrics.interrupted, metrics.skipped, oldest} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("housekeeping service: register metrics: %w", err)
 		}
@@ -662,6 +676,8 @@ func (m *housekeepingMetrics) observe(report *passReport, result string, duratio
 	if result == passCompleted || result == passLimited {
 		m.lastSuccess.SetToCurrentTime()
 	}
+	m.interrupted.Add(float64(report.interrupted))
+	m.skipped.Set(float64(report.busy))
 	for kind, count := range report.counts {
 		m.removed.WithLabelValues(string(kind)).Add(float64(count))
 	}

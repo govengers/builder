@@ -15,7 +15,9 @@ CREATE TABLE run_files (
 CREATE INDEX run_files_retained ON run_files (ended_at, run_id) WHERE pruned_at IS NULL;
 
 -- builder_run_ended records the end of a run in run_files, whatever statement ended it: every
--- path to finished or cancelled, today's and later ones, is covered by the database itself.
+-- path to finished or cancelled is covered by the database itself, an update of the state (the
+-- executor's verdict, a cancel, and an answer from the record of B74, which moves a queued run to
+-- finished) and an insert of a run that is ended already.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_ended() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -27,6 +29,9 @@ $$;
 -- +goose StatementEnd
 CREATE TRIGGER runs_ended AFTER UPDATE OF state ON runs FOR EACH ROW
     WHEN (OLD.state IS DISTINCT FROM NEW.state AND NEW.state IN ('finished', 'cancelled'))
+    EXECUTE FUNCTION builder_run_ended();
+CREATE TRIGGER runs_inserted_ended AFTER INSERT ON runs FOR EACH ROW
+    WHEN (NEW.state IN ('finished', 'cancelled'))
     EXECUTE FUNCTION builder_run_ended();
 
 -- The runs that ended before this migration.

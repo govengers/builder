@@ -356,6 +356,7 @@ func TestOneCollectionOfARepositoryRunsAtATimeAcrossProcesses(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrConflict, "never waited for")
 	fields := pass(t, application)
 	require.InDelta(t, 1, fields["housekeeping"].(map[string]any)["collections_busy"], 0)
+	require.InDelta(t, 1, gathered(t, application, "builder_housekeeping_repositories_skipped", "", ""), 0, "the alert reads it")
 	require.Equal(t, "completed", fields["housekeeping"].(map[string]any)["result"])
 }
 
@@ -380,7 +381,7 @@ func TestAPassReportsItsMeasures(t *testing.T) {
 	require.NotNil(t, fields["data_directory"].(map[string]any)["bytes"])
 	problems, err := testutil.GatherAndLint(application.Execution.Metrics, "builder_housekeeping_removed_total", "builder_housekeeping_removed_bytes_total",
 		"builder_housekeeping_pass_duration_seconds", "builder_housekeeping_last_success_timestamp_seconds", "builder_housekeeping_oldest_retained_run_age_seconds",
-		"builder_data_directory_bytes")
+		"builder_data_directory_bytes", "builder_housekeeping_collections_interrupted_total", "builder_housekeeping_repositories_skipped")
 	require.NoError(t, err)
 	require.Empty(t, problems)
 }

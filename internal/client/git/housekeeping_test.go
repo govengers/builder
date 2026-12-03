@@ -255,7 +255,7 @@ func TestACollectionThatHangsIsKilledWithItsChildren(t *testing.T) {
 	require.Less(t, time.Since(stopped), 3*time.Second, "gc's child died with its group: nothing held its output open for the 5 s wait")
 }
 
-func TestAPinStopsACollectionAndHoldsItsCommit(t *testing.T) {
+func TestAPinStopsACollectionOnlyForACommitNoKeptRefNames(t *testing.T) {
 	t.Parallel()
 	started := fifo(t, "started")
 	repositories, err := git.New(&git.Options{
@@ -267,24 +267,43 @@ func TestAPinStopsACollectionAndHoldsItsCommit(t *testing.T) {
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	caller := newCheckout(t)
 	caller.write("main.go", "package main\n")
-	commit := caller.snapshot()
-	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/seed")
+	based := caller.snapshot()
+	caller.write("main.go", "package main // loose\n")
+	loose := caller.snapshot()
+	caller.git("push", "--quiet", repositories.Path(project), based+":refs/bases/seed", loose+":refs/other/loose")
 
+	// A base names the commit: the collection runs on, the pin is held off nothing.
+	ctx, cancel := context.WithCancel(t.Context())
 	collected := make(chan error, 1)
+	go func() {
+		_, err := repositories.Collect(ctx, project, time.Now())
+		collected <- err
+	}()
+	readFIFO(t, started)
+	basedRun := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Pin(t.Context(), project, basedRun, based))
+	cancel()
+	err = <-collected
+	require.ErrorIs(t, err, context.Canceled, "the collection ran on until its own end")
+	require.NotErrorIs(t, err, model.ErrInterrupted)
+
+	// No kept ref names the commit: the pin stops the collection first.
 	go func() {
 		_, err := repositories.Collect(t.Context(), project, time.Now())
 		collected <- err
 	}()
 	readFIFO(t, started)
 	run := uuid.Must(uuid.NewV7())
-	require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
-	require.ErrorIs(t, <-collected, model.ErrConflict, "the pin stopped the collection")
-	require.Equal(t, commit, gitOutput(t, repositories.Path(project), "rev-parse", "refs/pins/"+run.String()))
+	require.NoError(t, repositories.Pin(t.Context(), project, run, loose))
+	err = <-collected
+	require.ErrorIs(t, err, model.ErrInterrupted, "the pin stopped the collection")
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.Equal(t, loose, gitOutput(t, repositories.Path(project), "rev-parse", "refs/pins/"+run.String()))
 	require.NotContains(t, advertised(t, repositories, project), "refs/pins/", "a pin is hidden")
 	require.ErrorIs(t, repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), strings.Repeat("e", 40)), model.ErrCommitNotFound)
 	runs, err := repositories.RunRefs(t.Context(), project)
 	require.NoError(t, err)
-	require.Equal(t, []uuid.UUID{run}, runs)
+	require.ElementsMatch(t, []uuid.UUID{basedRun, run}, runs)
 	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, runs))
 	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
 }
@@ -296,9 +315,14 @@ func TestAStalePackedRefsLockGoesOnlyWhenNoRefWriterRuns(t *testing.T) {
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	stale := filepath.Join(repositories.Path(project), "packed-refs.lock")
 	require.NoError(t, os.WriteFile(stale, nil, 0o600))
+	_, err := repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
+	require.NoError(t, err)
+	require.FileExists(t, stale, "a young lock may be held by a git process this server does not know")
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(stale, old, old))
 
 	release := repositories.HoldRefWriter(project)
-	_, err := repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
+	_, err = repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
 	require.NoError(t, err)
 	require.FileExists(t, stale, "a push in flight may hold the lock: it stays")
 	release()

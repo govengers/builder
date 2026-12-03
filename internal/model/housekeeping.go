@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -133,6 +134,9 @@ type BrokenRef struct {
 	// pin, which names a commit nobody can write again.
 	Base bool
 }
+
+// ErrInterrupted is a collection a pin stopped (B75): it is also model.ErrConflict.
+var ErrInterrupted = errors.New("interrupted by a pin")
 
 // QueueHousekeeping is the job queue of the housekeeping passes: a queue of its own, so a long
 // pass never delays livewire's maintenance.
