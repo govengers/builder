@@ -62,6 +62,8 @@ services:
       LISTEN_ADDRESS: ":8080"
       METRICS_ADDRESS: ":9090"
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      TIME_ZONE: ${TIME_ZONE:-UTC}
+      FACT_RETENTION_DAYS: ${FACT_RETENTION_DAYS:-365}
       GOMEMLIMIT: ${GOMEMLIMIT:-920MiB}
     ports:
       # The API and the WebSocket in plain HTTP, on loopback unless BUILDER_BIND names the address a TLS proxy

@@ -28,6 +28,8 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is `errored` before anything is written: a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
+| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
+| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: a daily housekeeping job drops the day partitions of `run_facts` that are older. |
 
 ## Endpoints
 
@@ -39,6 +41,32 @@ health check of the compose deployment.
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
+
+## Metrics
+
+`/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to
+start from (MET-008). The series that say how builder is doing, all prefixed `builder_`:
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `runs_finished_total` | `project`, `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`); `project` is bounded by the projects an admin created |
+| `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`push` to `record`), and `verdict`: from its request to its verdict |
+| `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
+| `runs_log_bytes` | | a finished run's log size |
+| `runs_executing`, `runs_waiting_for_slot`, `runs_slots` | | slots in use, queued runs without a slot (the queue depth), and `RUNS_AT_ONCE` |
+| `git_pushes_total` | `outcome` | pushes by outcome: `accepted`, `refused`, `late`, `failed` |
+| `git_push_bytes` | | the bytes of an accepted push |
+| `sandbox_failures_total` | `class` | runs errored by the infrastructure: `image_missing`, `not_started`, `out_of_memory`, `lost`, `commit_not_found`, `submodules`, `workspace_too_large`, `infrastructure` |
+| `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
+
+## Fact records
+
+Every finished run gets one row in `run_facts` (design B41) after its verdict is out: its project, recipe, kind,
+caller key, verdict, whether it was answered from the record, image digest and server version, and the
+milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
+finished; the server creates today's partition and the next seven days' at its start and daily, and drops the days
+past `FACT_RETENTION_DAYS`. A fact a stopped server did not write is written by the next start's catch-up (it
+looks back two days). Query it from a read-only role; nothing in builder reads it back.
 
 ## What the server's container needs
 
