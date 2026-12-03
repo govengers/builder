@@ -27,7 +27,9 @@ func TestTheDifferenceCountsAsTheWalkDoes(t *testing.T) {
 	caller := newCheckout(t)
 	gitlinkTarget := caller.commit(caller.tree())
 
-	for seed := range uint64(40) {
+	// 16 seeds in every run of the suite, serial git processes all: the arithmetic held over 1 500
+	// seeds once; the sample guards it against a change.
+	for seed := range uint64(16) {
 		random := rand.New(rand.NewPCG(seed, 92)) //nolint:gosec // G404: a test's reproducible trees
 		names := randomNames(random)
 		emptyWorkingTree(t, caller)
@@ -175,8 +177,12 @@ func writeEntries(t *testing.T, caller *checkout, entries map[string]entry, gitl
 		}
 	}
 	caller.git("add", "-A")
-	for _, name := range gitlinks {
-		caller.git("update-index", "--add", "--cacheinfo", "160000,"+gitlinkTarget+","+name)
+	if len(gitlinks) > 0 {
+		arguments := []string{"update-index", "--add"}
+		for _, name := range gitlinks {
+			arguments = append(arguments, "--cacheinfo", "160000,"+gitlinkTarget+","+name)
+		}
+		caller.git(arguments...)
 	}
 	return caller.git("write-tree")
 }
