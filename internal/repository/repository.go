@@ -81,6 +81,12 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 	})
 }
 
+// record writes an audit row of what a write changed, field by field (INT-002), in the
+// transaction of ctx: the engine's or the write's own.
+func (t transactions) record(ctx context.Context, operation string, parameters any) error {
+	return t.auditor.Write(ctx, &livewire.AuditEntry{Identity: identityOf(ctx), Mutation: operation, Parameters: parameters, Status: statusOK})
+}
+
 // identityOf is who a write outside the engine acts as.
 func identityOf(ctx context.Context) *auth.Identity {
 	if identity := auth.IdentityFrom(ctx); identity != nil {

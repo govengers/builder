@@ -107,7 +107,7 @@ func TestBootstrapAdmin(t *testing.T) {
 
 func TestRevokeKeepsTheLastAdmin(t *testing.T) {
 	t.Parallel()
-	repositories, _ := testapplication.NewRepositories(t, postgres)
+	repositories, pool := testapplication.NewRepositories(t, postgres)
 	keys := repositories.Keys
 	ctx := asAdmin(t, keys)
 	caller, err := actor.Caller(ctx)
@@ -130,6 +130,9 @@ func TestRevokeKeepsTheLastAdmin(t *testing.T) {
 	_, err = keys.Create(ctx, model.NewAPIKey{Name: "c\x00i", Role: model.RoleMember}, secret.Hash("nul"))
 	require.ErrorIs(t, err, model.ErrInvalid, "SQLSTATE 22021 is invalid input, not a 500")
 
+	require.Equal(t, 2, auditRows(t, pool, "createKey"), "a key created outside the engine is audited (INT-001)")
+	require.Equal(t, 1, auditRows(t, pool, "revokeKey"), "a repeated revocation writes no second row")
+
 	listed, err := keys.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, listed, 2)
@@ -137,7 +140,7 @@ func TestRevokeKeepsTheLastAdmin(t *testing.T) {
 
 func TestProjects(t *testing.T) {
 	t.Parallel()
-	repositories, _ := testapplication.NewRepositories(t, postgres)
+	repositories, pool := testapplication.NewRepositories(t, postgres)
 	ctx := asAdmin(t, repositories.Keys)
 	projects := repositories.Projects
 	project := model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}}
@@ -156,6 +159,13 @@ func TestProjects(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "sandbox:2", updated.Image)
+	require.Equal(t, 1, auditRows(t, pool, "updateProject"), "the no-op update wrote nothing (INT-003)")
+	var changes string
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT parameters->'changes' FROM livewire_audit WHERE mutation = 'projectChanged'").Scan(&changes))
+	require.JSONEq(t, `[
+		{"field": "image", "before": "sandbox:1", "after": "sandbox:2"},
+		{"field": "recipes", "before": [{"name": "check", "command": ["just", "check"], "timeoutSeconds": 60, "kind": "check"}], "after": []}
+	]`, changes, "every changed field before and after (INT-002)")
 	read, err := projects.ByName(ctx, "builder")
 	require.NoError(t, err)
 	require.Empty(t, read.Recipes)

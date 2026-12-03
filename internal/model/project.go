@@ -76,8 +76,34 @@ func (p Project) Recipe(name string) (Recipe, bool) {
 
 // SameSettings says whether two projects have the same image, origin and recipes.
 func (p Project) SameSettings(other Project) bool {
-	sameOrigin := (p.OriginURL == nil) == (other.OriginURL == nil) && (p.OriginURL == nil || *p.OriginURL == *other.OriginURL)
-	return p.Image == other.Image && sameOrigin && slices.EqualFunc(p.Recipes, other.Recipes, sameRecipe)
+	return len(p.Changes(other)) == 0
+}
+
+// FieldChange is one changed field of a project, with its value before and after, for the
+// audit (INT-002).
+type FieldChange struct {
+	Field  string
+	Before any
+	After  any
+}
+
+// Changes answers the fields that differ from before to p: image, origin URL and recipes.
+func (p Project) Changes(before Project) []FieldChange {
+	var changes []FieldChange
+	if p.Image != before.Image {
+		changes = append(changes, FieldChange{Field: "image", Before: before.Image, After: p.Image})
+	}
+	if !sameOrigin(p.OriginURL, before.OriginURL) {
+		changes = append(changes, FieldChange{Field: "originUrl", Before: before.OriginURL, After: p.OriginURL})
+	}
+	if !slices.EqualFunc(p.Recipes, before.Recipes, sameRecipe) {
+		changes = append(changes, FieldChange{Field: "recipes", Before: before.Recipes, After: p.Recipes})
+	}
+	return changes
+}
+
+func sameOrigin(left, right *string) bool {
+	return (left == nil) == (right == nil) && (left == nil || *left == *right)
 }
 
 func sameRecipe(left, right Recipe) bool {

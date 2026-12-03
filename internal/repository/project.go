@@ -107,8 +107,9 @@ func (r *ProjectRepository) Create(ctx context.Context, project model.NewProject
 	return created, nil
 }
 
-// Update locks a project, asks change for its new settings and writes them, all in one
-// transaction (DAT-008). A change that changes nothing writes nothing (INT-003).
+// Update locks a project, asks change for its new settings and writes them with an audit row of
+// every changed field before and after, all in one transaction (DAT-008, INT-002). A change that
+// changes nothing writes nothing (INT-003).
 func (r *ProjectRepository) Update(ctx context.Context, name string, change func(current model.Project) (model.Project, error)) (*model.Project, error) {
 	var updated *model.Project
 	audit := Change{Operation: "updateProject", Parameters: map[string]string{"name": name}}
@@ -125,17 +126,65 @@ func (r *ProjectRepository) Update(ctx context.Context, name string, change func
 		if err != nil {
 			return err
 		}
-		if changed.SameSettings(*current) {
+		changes := changed.Changes(*current)
+		if len(changes) == 0 {
 			updated = current
-			return nil
+			return errNoChange
 		}
-		updated, err = saveProject(ctx, queries, changed)
-		return err
+		if updated, err = saveProject(ctx, queries, changed); err != nil {
+			return err
+		}
+		return r.transactions.record(ctx, projectChangedOperation, projectChanged{Name: name, Changes: toAuditedFields(changes)})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("update project %q: %w", name, mapError(err))
 	}
 	return updated, nil
+}
+
+// projectChangedOperation names the audit row of a project's changed fields.
+const projectChangedOperation = "projectChanged"
+
+// projectChanged is the audit row of an update: the project and its changed fields, before and
+// after (INT-002). An origin URL carries no credential (model.NewProject.Validate).
+type projectChanged struct {
+	Name    string         `json:"name"`
+	Changes []auditedField `json:"changes"`
+}
+
+// auditedField is a changed field as the audit row stores it.
+type auditedField struct {
+	Field  string `json:"field"`
+	Before any    `json:"before"`
+	After  any    `json:"after"`
+}
+
+// auditedRecipe is a recipe as the audit row stores it, named as the API names it.
+type auditedRecipe struct {
+	Name           string   `json:"name"`
+	Command        []string `json:"command"`
+	TimeoutSeconds int      `json:"timeoutSeconds"`
+	Kind           string   `json:"kind"`
+}
+
+func toAuditedFields(changes []model.FieldChange) []auditedField {
+	audited := make([]auditedField, 0, len(changes))
+	for _, change := range changes {
+		audited = append(audited, auditedField{Field: change.Field, Before: auditedValue(change.Before), After: auditedValue(change.After)})
+	}
+	return audited
+}
+
+func auditedValue(value any) any {
+	recipes, isRecipes := value.([]model.Recipe)
+	if !isRecipes {
+		return value
+	}
+	audited := make([]auditedRecipe, 0, len(recipes))
+	for _, recipe := range recipes {
+		audited = append(audited, auditedRecipe{Name: recipe.Name, Command: recipe.Command, TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind)})
+	}
+	return audited
 }
 
 func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Project) (*model.Project, error) {
