@@ -55,13 +55,28 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Every setting of the server (docs/deployment.md, "Configuration"; `just lint` checks the three agree). Those
+    # this file fixes belong to the container; the rest come from .env with the server's documented defaults.
     environment:
       DATABASE_URL: postgres://builder:${POSTGRES_PASSWORD}@postgres:5432/builder?sslmode=disable
-      # Needed only until another admin key exists (README.md, "The bootstrap admin key").
-      BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:-}
+      DATABASE_MAXIMUM_CONNECTIONS: ${DATABASE_MAXIMUM_CONNECTIONS:-20}
       LISTEN_ADDRESS: ":8080"
       METRICS_ADDRESS: ":9090"
+      # Needed only until another admin key exists (README.md, "The bootstrap admin key").
+      BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      DEVELOPMENT_LOGS: "false"
+      READINESS_DELAY_SECONDS: ${READINESS_DELAY_SECONDS:-5}
+      DATA_DIRECTORY: ${DATA_DIRECTORY:-/var/lib/builder}
+      DOCKER_BINARY: docker
+      RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
+      SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
+      SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}
+      PACK_MAXIMUM_MEBIBYTES: ${PACK_MAXIMUM_MEBIBYTES:-500}
+      WORKSPACE_MAXIMUM_MEBIBYTES: ${WORKSPACE_MAXIMUM_MEBIBYTES:-2048}
+      WORKSPACE_MAXIMUM_FILES: ${WORKSPACE_MAXIMUM_FILES:-200000}
+      WAITING_DEADLINE_SECONDS: ${WAITING_DEADLINE_SECONDS:-600}
       # The UI's session cookie without Secure: plain HTTP on a host other than localhost only (docs/ui.md).
       SESSION_INSECURE_COOKIE: ${SESSION_INSECURE_COOKIE:-false}
       GOMEMLIMIT: ${GOMEMLIMIT:-920MiB}
@@ -72,8 +87,13 @@ services:
     volumes:
       # The same path inside and outside: the server hands host paths of workspaces and caches to the
       # sandboxes it starts (B70), so the two must agree.
-      - /var/lib/builder:/var/lib/builder
-      - /var/run/docker.sock:/var/run/docker.sock
+      # The long syntax: a path with a colon would break the short one.
+      - type: bind
+        source: ${DATA_DIRECTORY:-/var/lib/builder}
+        target: ${DATA_DIRECTORY:-/var/lib/builder}
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
     mem_limit: ${BUILDER_MEMORY:-1g}
     healthcheck:
       # `server probe` asks /api/ready from inside the container; it needs no shell or curl in the image.
