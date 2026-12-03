@@ -51,6 +51,8 @@ type ExecutionService struct {
 	metrics   executionMetrics
 	mutex     sync.Mutex
 	cancels   map[uuid.UUID]context.CancelCauseFunc
+	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
+	syncOutcome func(directory string) error
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
@@ -97,7 +99,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), emitter: options.Emitter, metrics: metrics,
-		cancels: map[uuid.UUID]context.CancelCauseFunc{},
+		cancels: map[uuid.UUID]context.CancelCauseFunc{}, syncOutcome: syncOutcome,
 	}, nil
 }
 
@@ -311,16 +313,28 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	}
 	we.String("run.summary", outcome.Summary)
 	// The verdict is kept beside the log before the record gets it: a server that stops before
-	// the write succeeds finishes the run from it at its next start (B66).
-	if err := saveOutcome(s.logs.Directory(run.ID), outcome); err != nil {
-		we.Err("run.outcome_error", err).Bool("degraded", true)
+	// the write succeeds finishes the run from it at its next start (B66). It is synced only once
+	// the record refused a write, so the verdict path of every run waits for no disk flush.
+	directory := s.logs.Directory(run.ID)
+	saveError := saveOutcome(directory, outcome)
+	if saveError != nil {
+		we.Err("run.outcome_error", saveError).Bool("degraded", true)
 	}
+	synced := saveError != nil // nothing saved, nothing to sync
 	attempts, err := retry(server, func() error {
 		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
 		// the server could not write over to its next start.
 		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
 		defer cancel()
 		_, err := s.runs.Finish(attempt, run.ID, outcome)
+		if err != nil && !finalError(err) && !synced {
+			// The record may stay down for long: from now on the file carries the verdict over a
+			// crash of the machine too.
+			synced = true
+			if err := s.syncOutcome(directory); err != nil {
+				we.Err("run.outcome_error", err).Bool("degraded", true)
+			}
+		}
 		return err
 	}, finalError)
 	if attempts > 1 {
@@ -365,39 +379,39 @@ func finalError(err error) bool {
 // outcomeFile holds a verdict between its decision and its write to the record.
 const outcomeFile = "outcome.json"
 
-// saveOutcome writes the outcome into the run's directory, replacing it whole and durably: the
-// file is synced before its rename and the directory after it, so a crash leaves the old state or
-// the new one.
+// saveOutcome writes the outcome into the run's directory, replacing it whole: the file is
+// written beside it and renamed over it, so a reader finds the old state or the new one. It is not
+// synced: a stopped server finds it in the page cache, and a crash of the machine before the
+// record holds the verdict may lose it, which loadOutcome reads as no verdict kept (B66).
 func saveOutcome(directory string, outcome model.Outcome) error {
 	encoded, err := json.Marshal(outcome)
 	if err != nil {
 		return fmt.Errorf("encode the outcome: %w", err)
 	}
 	staged := filepath.Join(directory, outcomeFile+".new")
-	if err := writeSynced(staged, encoded); err != nil {
+	if err := os.WriteFile(staged, encoded, 0o600); err != nil {
 		return fmt.Errorf("write the outcome: %w", err)
 	}
 	if err := os.Rename(staged, filepath.Join(directory, outcomeFile)); err != nil {
 		return fmt.Errorf("write the outcome: %w", err)
 	}
-	return syncDirectory(directory)
+	return nil
 }
 
-func writeSynced(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the run's own directory
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(content)
-	return errors.Join(err, file.Sync(), file.Close())
+// syncOutcome makes a saved outcome durable: the file, then the directory that holds its rename.
+func syncOutcome(directory string) error {
+	return errors.Join(syncPath(filepath.Join(directory, outcomeFile)), syncPath(directory))
 }
 
-func syncDirectory(path string) error {
-	directory, err := os.Open(path) //nolint:gosec // G304: the run's own directory
+func syncPath(path string) error {
+	opened, err := os.Open(path) //nolint:gosec // G304: the run's own directory
 	if err != nil {
 		return fmt.Errorf("sync %s: %w", path, err)
 	}
-	return errors.Join(directory.Sync(), directory.Close())
+	if err := errors.Join(opened.Sync(), opened.Close()); err != nil {
+		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	return nil
 }
 
 // loadOutcome reads an outcome a stopped server left; found is false without one.

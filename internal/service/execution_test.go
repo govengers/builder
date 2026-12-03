@@ -645,3 +645,56 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 		t.Fatal("Run waits on a retry instead of returning")
 	}
 }
+
+// The verdict path of a run waits for no disk flush: the verdict kept beside the log is synced
+// only when the record refuses it (B66).
+func TestAVerdictTheRecordTakesIsNotSynced(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var synced atomic.Int32
+	application.Execution.Executions.OnSync(func(string) { synced.Add(1) })
+
+	application.Execution.Executions.Execute(t.Context(), run)
+	finished, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Zero(t, synced.Load(), "the record took the verdict at once")
+	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"))
+}
+
+// A verdict the record refuses is synced before the write is tried again, so it outlasts a
+// crash of the machine while the record is down (B66).
+func TestAVerdictTheRecordRefusesIsSyncedBeforeTheNextAttempt(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run, err := application.Runs.ByID(t.Context(), requestRef(t, application, commit))
+	require.NoError(t, err)
+	broken, pool := testapplication.NewRepositories(t, postgres)
+	pool.Close() // the record is down: every write fails
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	require.NoError(t, err)
+	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
+		RunService: runs, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
+		DataDirectory: application.Execution.DataDirectory, Emitter: application.Events, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	directory := application.Execution.Logs.Directory(run.ID)
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	server, stop := context.WithCancel(t.Context())
+	var synced []string
+	executions.OnSync(func(directory string) {
+		synced = append(synced, directory)
+		stop() // the server stops after the first refused write: no second attempt
+	})
+
+	executions.Finish(t.Context(), server, run, model.Errored("the sandbox did not start: refused"))
+	require.Equal(t, []string{directory}, synced, "synced once, after the first refusal")
+	encoded, err := os.ReadFile(filepath.Join(directory, "outcome.json")) //nolint:gosec // G304: the run directory of the test
+	require.NoError(t, err)
+	var kept model.Outcome
+	require.NoError(t, json.Unmarshal(encoded, &kept))
+	require.Equal(t, "the sandbox did not start: refused", kept.Summary, "the file still carries the verdict")
+}
