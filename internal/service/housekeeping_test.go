@@ -1,0 +1,908 @@
+package service_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/runlog"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+)
+
+// housekeepingClock is housekeeping's clock in a test: the real time moved by an offset.
+type housekeepingClock struct {
+	offset atomic.Int64
+}
+
+func (c *housekeepingClock) now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
+
+// newHousekeeping is a test application whose housekeeping runs on clock, with the project
+// builder and its repository.
+func newHousekeeping(t *testing.T, clock *housekeepingClock, options testapplication.ExecutionOptions) (*testapplication.Application, uuid.UUID) {
+	t.Helper()
+	options.HousekeepingNow = clock.now
+	application := testapplication.NewWithExecution(t, postgres, options)
+	projectID, _ := project(t, application)
+	return application, projectID
+}
+
+// pushedRun requests a run, pushes a snapshot holding content over the git remote as the CLI
+// does, and waits for its execution; it answers the run and its commit.
+func pushedRun(t *testing.T, application *testapplication.Application, content string) (uuid.UUID, string) {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", content)
+	commit := caller.Snapshot()
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.NoError(t, err, output)
+	run := awaitExecution(t, application, requested.ID)
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	return requested.ID, commit
+}
+
+// endedAgo moves the end of a finished run into the past.
+func endedAgo(t *testing.T, application *testapplication.Application, run uuid.UUID, ago time.Duration) {
+	t.Helper()
+	tag, err := application.Pool.Exec(t.Context(), "UPDATE run_files SET ended_at = now() - make_interval(secs => $2) WHERE run_id = $1", run, ago.Seconds())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tag.RowsAffected())
+}
+
+// pass runs one housekeeping pass on a wide event of its own and answers its fields.
+func pass(t *testing.T, application *testapplication.Application) map[string]any {
+	t.Helper()
+	name := "test.housekeeping." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	require.NoError(t, application.Execution.Housekeeping.Pass(wideevent.NewContext(t.Context(), we)))
+	we.Emit()
+	return application.Events.Await(t, "name", name)
+}
+
+// refExists says whether the project's repository has the ref.
+func refExists(t *testing.T, application *testapplication.Application, projectID uuid.UUID, ref string) bool {
+	t.Helper()
+	return gitSucceeds(t, application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", ref)
+}
+
+// objectExists says whether the project's repository holds the object.
+func objectExists(t *testing.T, application *testapplication.Application, projectID uuid.UUID, object string) bool {
+	t.Helper()
+	return gitSucceeds(t, application.Execution.Remote.Path(projectID), "cat-file", "-e", object)
+}
+
+// gitSucceeds runs git in the repository with an empty configuration and says whether it
+// succeeded.
+func gitSucceeds(t *testing.T, repository string, arguments ...string) bool {
+	t.Helper()
+	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...)
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	return command.Run() == nil
+}
+
+// removed is the counter of what housekeeping removed, of kind.
+func removed(t *testing.T, application *testapplication.Application, kind model.RemovedKind) float64 {
+	t.Helper()
+	return gathered(t, application, "builder_housekeeping_removed_total", "kind", string(kind))
+}
+
+// gathered is the value of the metric's series whose label holds value; an empty label takes the
+// metric's one series.
+func gathered(t *testing.T, application *testapplication.Application, name, label, value string) float64 {
+	t.Helper()
+	families, err := application.Execution.Metrics.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			if label == "" || hasLabel(metric, label, value) {
+				return valueOf(metric)
+			}
+		}
+	}
+	t.Fatalf("no series %s{%s=%q}", name, label, value)
+	return 0
+}
+
+func hasLabel(metric *dto.Metric, label, value string) bool {
+	for _, pair := range metric.GetLabel() {
+		if pair.GetName() == label && pair.GetValue() == value {
+			return true
+		}
+	}
+	return false
+}
+
+// valueOf is a counter's or a gauge's value, or a histogram's count of observations.
+func valueOf(metric *dto.Metric) float64 {
+	switch {
+	case metric.GetCounter() != nil:
+		return metric.GetCounter().GetValue()
+	case metric.GetHistogram() != nil:
+		return float64(metric.GetHistogram().GetSampleCount())
+	default:
+		return metric.GetGauge().GetValue()
+	}
+}
+
+func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, oldCommit := pushedRun(t, application, "package old\n")
+	recent, _ := pushedRun(t, application, "package recent\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	require.FileExists(t, filepath.Join(runs, old.String(), "log"))
+
+	fields := pass(t, application)
+
+	pruned, err := application.Runs.ByID(t.Context(), old)
+	require.NoError(t, err)
+	require.NotNil(t, pruned.FilesPrunedAt, "the record says it (B75)")
+	require.Equal(t, model.RunStateFinished, pruned.State, "the row stays")
+	require.NoDirExists(t, filepath.Join(runs, old.String()))
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()))
+	require.True(t, refExists(t, application, projectID, "refs/bases/"+old.String()), "a base ref is never removed (B68)")
+	require.True(t, objectExists(t, application, projectID, oldCommit), "an object younger than the grace survives the collection")
+
+	kept, err := application.Runs.ByID(t.Context(), recent)
+	require.NoError(t, err)
+	require.Nil(t, kept.FilesPrunedAt)
+	require.FileExists(t, filepath.Join(runs, recent.String(), "log"))
+	require.True(t, refExists(t, application, projectID, "refs/accepted/"+recent.String()))
+
+	_, err = application.Execution.LogService.Follow(t.Context(), old)
+	require.ErrorIs(t, err, model.ErrFilesPruned)
+	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
+	require.InDelta(t, 1, removed(t, application, model.RemovedRef), 0)
+	require.Equal(t, "completed", fields["housekeeping"].(map[string]any)["result"])
+	require.InDelta(t, 1, fields["housekeeping"].(map[string]any)["marked"], 0)
+
+	again := pass(t, application)
+	require.InDelta(t, 0, again["housekeeping"].(map[string]any)["marked"], 0, "a second pass finds nothing to do")
+	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
+}
+
+func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+
+	// The first pass marked the run and stopped there: a crash before any file went.
+	marked, err := application.Execution.HousekeepingRecords.MarkPruned(t.Context(), 30*24*time.Hour, 10, func([]uuid.UUID) {})
+	require.NoError(t, err)
+	require.Len(t, marked, 1)
+	require.Equal(t, run, marked[0].ID)
+	log := filepath.Join(application.Execution.DataDirectory, "runs", run.String(), "log")
+	require.FileExists(t, log)
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned, "a marked run never serves its log again, though its bytes are still there")
+
+	pass(t, application)
+	require.NoFileExists(t, log, "the next pass removes what the marks say")
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+run.String()))
+	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
+}
+
+func TestOpenRunsAndTheCommitsTheyUseAreKept(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{Slots: 1})
+	old, oldCommit := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	started := make(chan uuid.UUID, 1)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("busy\n", started))
+	running := requestRef(t, application, oldCommit)
+	<-started
+	queued := requestRef(t, application, oldCommit)
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	require.DirExists(t, filepath.Join(runs, running.String(), "workspace"))
+
+	fields := pass(t, application)
+
+	require.InDelta(t, 0, fields["housekeeping"].(map[string]any)["marked"], 0, "an open run checks out the old run's commit, so its ref stays")
+	kept, err := application.Runs.ByID(t.Context(), old)
+	require.NoError(t, err)
+	require.Nil(t, kept.FilesPrunedAt)
+	require.True(t, refExists(t, application, projectID, "refs/accepted/"+old.String()))
+	require.DirExists(t, filepath.Join(runs, running.String(), "workspace"), "the workspace of a running run stays")
+	waiting, err := application.Runs.ByID(t.Context(), queued)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, waiting.State)
+	require.Nil(t, waiting.FilesPrunedAt)
+}
+
+func TestOrphansAndLeftoversGoWithoutFollowingALink(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	leftBehind, _ := pushedRun(t, application, "package a\n")
+	mounted, _ := pushedRun(t, application, "package b\n")
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	caches := filepath.Join(application.Execution.DataDirectory, "cache")
+
+	outside := t.TempDir()
+	precious := filepath.Join(outside, "precious")
+	require.NoError(t, os.WriteFile(precious, []byte("keep"), 0o600))
+	workspace := filepath.Join(runs, leftBehind.String(), "workspace")
+	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "module"), 0o750))
+	require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "escape")))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "module", "go.mod"), []byte("module x\n"), 0o400))
+	require.NoError(t, os.Chmod(filepath.Join(workspace, "module"), 0o500)) //nolint:gosec // G302: read-only as Go's module cache leaves it
+	inUse := filepath.Join(runs, mounted.String(), "workspace")
+	require.NoError(t, os.MkdirAll(inUse, 0o750))
+	application.Execution.Sandboxes.LeaveBehind(mounted, nil)
+	orphan := filepath.Join(runs, uuid.NewString())
+	require.NoError(t, os.MkdirAll(orphan, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(orphan, "log"), []byte("lost"), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(runs, uuid.NewString())))
+	foreign := filepath.Join(runs, "not-a-run")
+	require.NoError(t, os.MkdirAll(foreign, 0o750))
+	goneProject := filepath.Join(caches, uuid.NewString(), "go-build")
+	require.NoError(t, os.MkdirAll(goneProject, 0o750))
+	livingProject := filepath.Join(caches, projectID.String(), "go-build")
+	require.NoError(t, os.MkdirAll(livingProject, 0o750))
+
+	pass(t, application)
+
+	require.NoDirExists(t, workspace, "an ended run's leftover workspace goes")
+	require.FileExists(t, filepath.Join(runs, leftBehind.String(), "log"), "its log stays within the retention")
+	require.FileExists(t, precious, "a link in a workspace is removed, never followed")
+	require.DirExists(t, inUse, "a workspace a container of this installation still has stays")
+	require.NoDirExists(t, orphan, "a directory without a run goes")
+	require.DirExists(t, foreign, "a name that is no run id is never touched")
+	require.FileExists(t, precious, "a link in place of a run's directory is removed itself")
+	require.NoDirExists(t, filepath.Dir(goneProject), "the caches of a project that no longer exists go")
+	require.DirExists(t, livingProject)
+	require.InDelta(t, 1, removed(t, application, model.RemovedWorkspace), 0)
+	require.InDelta(t, 2, removed(t, application, model.RemovedOrphan), 0)
+	require.InDelta(t, 1, removed(t, application, model.RemovedCache), 0)
+	require.Positive(t, gathered(t, application, "builder_housekeeping_removed_bytes_total", "kind", string(model.RemovedOrphan)))
+}
+
+func TestAPassDeletesRefsButPrunesNoObject(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, oldCommit := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+
+	pass(t, application)
+
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()))
+	require.True(t, refExists(t, application, projectID, "refs/bases/"+old.String()), "a base is never removed (B68)")
+	require.True(t, objectExists(t, application, projectID, oldCommit), "unreachable objects stay until W17b")
+	again, _ := pushedRun(t, application, "package old\n")
+	require.NotEqual(t, old, again, "a push that leans on the kept base lands and runs")
+}
+
+// Not parallel: git consolidates back to back for the whole test, which would starve the other
+// tests of the package of CPU and push them past their deadlines.
+func TestPushesAndRunsDuringAConsolidationLoseNothing(t *testing.T) {
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	pushedRun(t, application, "package seed\n")
+	ctx, stop := context.WithCancel(t.Context())
+	consolidations := atomic.Int64{}
+	var consolidating sync.WaitGroup
+	var failure atomic.Value
+	first := make(chan struct{})
+	consolidating.Go(func() {
+		for ctx.Err() == nil {
+			err := application.Execution.Remote.Consolidate(ctx, projectID)
+			if err != nil && ctx.Err() == nil {
+				failure.Store(err)
+			}
+			if consolidations.Add(1) == 1 {
+				close(first)
+			}
+		}
+	})
+	<-first
+	var commit string
+	for range 6 {
+		_, commit = pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n")
+	}
+	stop()
+	consolidating.Wait()
+	require.Nil(t, failure.Load(), "every consolidation succeeded")
+	require.Greater(t, consolidations.Load(), int64(1), "the pushes ran while git consolidated")
+	// A push's objects arrive as a pack, never as loose objects, which repack's prune-packed
+	// removal of an empty objects/<xx> directory would make fail to land.
+	loose := filepath.Join(application.Execution.Remote.Path(projectID), "objects", commit[:2], commit[2:])
+	require.NoFileExists(t, loose, "receive-pack keeps every push as a pack")
+	require.True(t, objectExists(t, application, projectID, commit))
+}
+
+func TestOneConsolidationOfARepositoryRunsAtATimeAcrossProcesses(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	lock, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(projectID), "builder-consolidation.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lock.Close() })
+	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "another process consolidates")
+
+	require.ErrorIs(t, application.Execution.Remote.Consolidate(t.Context(), projectID), model.ErrConflict, "never waited for")
+	name := "test.consolidation." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	require.NoError(t, application.Execution.Housekeeping.Consolidate(wideevent.NewContext(t.Context(), we), projectID), "a busy repository is left to the other")
+	we.Emit()
+	require.Equal(t, "busy", application.Events.Await(t, "name", name)["housekeeping"].(map[string]any)["consolidation"])
+}
+
+func TestAPassReportsItsMeasures(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package measured\n")
+	endedAgo(t, application, run, 10*24*time.Hour)
+	cache := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-build")
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "entry"), []byte("cached"), 0o600))
+
+	fields := pass(t, application)
+
+	for _, kind := range model.DataKinds() {
+		require.Positive(t, gathered(t, application, "builder_data_directory_bytes", "kind", string(kind)), kind)
+	}
+	age := gathered(t, application, "builder_housekeeping_oldest_retained_run_age_seconds", "", "")
+	require.InDelta(t, (10 * 24 * time.Hour).Seconds(), age, 120)
+	require.InDelta(t, 1, gathered(t, application, "builder_housekeeping_pass_duration_seconds", "result", "completed"), 0)
+	require.Positive(t, gathered(t, application, "builder_housekeeping_last_success_timestamp_seconds", "", ""))
+	require.NotNil(t, fields["data_directory"].(map[string]any)["bytes"])
+	problems, err := testutil.GatherAndLint(application.Execution.Metrics, "builder_housekeeping_removed_total", "builder_housekeeping_removed_bytes_total",
+		"builder_housekeeping_pass_duration_seconds", "builder_housekeeping_last_success_timestamp_seconds", "builder_housekeeping_oldest_retained_run_age_seconds",
+		"builder_data_directory_bytes")
+	require.NoError(t, err)
+	require.Empty(t, problems)
+}
+
+func TestAPassWaitsForTheReconciliation(t *testing.T) {
+	t.Parallel()
+	// Idle: the dispatcher never runs, so it never reconciles.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, application.Execution.Housekeeping.Pass(ctx), context.DeadlineExceeded, "no pass before the reconciliation (B66, B75)")
+}
+
+func TestLinksNeverLeadAPassOutOfItsDirectories(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	ended, _ := pushedRun(t, application, "package a\n")
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	outside := t.TempDir()
+	precious := filepath.Join(outside, "workspace", "precious")
+	require.NoError(t, os.MkdirAll(filepath.Dir(precious), 0o750))
+	require.NoError(t, os.WriteFile(precious, []byte("keep"), 0o600))
+	// The ended run's directory is a link to a directory outside that holds a "workspace".
+	require.NoError(t, os.RemoveAll(filepath.Join(runs, ended.String())))
+	require.NoError(t, os.Symlink(outside, filepath.Join(runs, ended.String())))
+
+	fields := pass(t, application)
+
+	require.FileExists(t, precious, "a link in place of a run's directory is removed itself, never followed")
+	_, err := os.Lstat(filepath.Join(runs, ended.String()))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, "completed", fields["housekeeping"].(map[string]any)["result"])
+}
+
+func TestALinkInPlaceOfTheRunsDirectoryIsNeverFollowed(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	outside := t.TempDir()
+	orphan := filepath.Join(outside, uuid.NewString(), "log")
+	require.NoError(t, os.MkdirAll(filepath.Dir(orphan), 0o750))
+	require.NoError(t, os.WriteFile(orphan, []byte("not ours"), 0o600))
+	require.NoError(t, os.RemoveAll(runs))
+	require.NoError(t, os.Symlink(outside, runs))
+
+	name := "test.housekeeping." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	err := application.Execution.Housekeeping.Pass(wideevent.NewContext(t.Context(), we))
+	we.Emit()
+
+	require.Error(t, err, "the pass reports what it could not do")
+	require.FileExists(t, orphan, "nothing behind the link is touched")
+	fields := application.Events.Await(t, "name", name)
+	require.Equal(t, "failed", fields["housekeeping"].(map[string]any)["result"])
+	require.Zero(t, gathered(t, application, "builder_housekeeping_last_success_timestamp_seconds", "", ""), "a failed pass is no success")
+}
+
+func TestADirectorySwappedForALinkWhileItIsRemovedIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	outside := t.TempDir()
+	precious := filepath.Join(outside, "precious")
+	require.NoError(t, os.WriteFile(precious, []byte("keep"), 0o600))
+	var data string
+	orphan := uuid.NewString()
+	swapped := atomic.Bool{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{BeforeOpen: func(name string) {
+		if name != orphan || swapped.Swap(true) {
+			return
+		}
+		// Between the inspection of the directory and its opening, a link takes its place.
+		directory := filepath.Join(data, "runs", orphan)
+		if err := os.Rename(directory, directory+".moved"); err != nil {
+			panic(err)
+		}
+		if err := os.Symlink(outside, directory); err != nil {
+			panic(err)
+		}
+	}})
+	data = application.Execution.DataDirectory
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "runs", orphan), 0o750))
+
+	name := "test.housekeeping." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	err := application.Execution.Housekeeping.Pass(wideevent.NewContext(t.Context(), we))
+	we.Emit()
+
+	require.True(t, swapped.Load())
+	require.FileExists(t, precious, "the link that took the directory's place leads nowhere")
+	require.Error(t, err, "the swap is reported")
+	fields := application.Events.Await(t, "name", name)
+	require.Equal(t, "partial", fields["housekeeping"].(map[string]any)["result"], "the rest of the pass did its work")
+}
+
+func TestARunWithRefHoldsItsCommitUntilItsFilesArePruned(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	pushed, commit := pushedRun(t, application, "package pinned\n")
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.True(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin is written at the request (B75)")
+
+	endedAgo(t, application, pushed, 31*24*time.Hour)
+	pass(t, application)
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+pushed.String()))
+	require.True(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin of the run with ref outlives its first run's refs")
+
+	endedAgo(t, application, run.ID, 31*24*time.Hour)
+	pass(t, application)
+	require.False(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin goes with its run's retention")
+}
+
+func TestAnAcceptAsksForAConsolidationOnceThePacksAreMany(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	repository := application.Execution.Remote.Path(projectID)
+	for index := range 33 {
+		object := gitInputOutput(t, repository, strings.Repeat("y", index+1), "hash-object", "-w", "--stdin")
+		gitInputOutput(t, repository, object+"\n", "pack-objects", "-q", filepath.Join(repository, "objects", "pack", "pack"))
+	}
+	pushedRun(t, application, "package many\n")
+	var waiting int
+	require.NoError(t, application.Pool.QueryRow(t.Context(),
+		"SELECT count(*) FROM govengers_jobs WHERE kind = 'housekeeping.consolidate' AND payload->>'projectId' = $1", projectID.String()).Scan(&waiting))
+	require.Equal(t, 1, waiting, "the accept asked for its repository's packs to be merged (B75)")
+
+	require.NoError(t, application.Execution.Housekeeping.Consolidate(t.Context(), projectID))
+	packs, err := application.Execution.Remote.PackCount(projectID)
+	require.NoError(t, err)
+	require.Less(t, packs, 10)
+}
+
+func gitInputOutput(t *testing.T, repository, input string, arguments ...string) string {
+	t.Helper()
+	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...)
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	command.Stdin = strings.NewReader(input)
+	output, err := command.Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(output))
+}
+
+// blockAccept makes the accept of the run fail: a ref below the name of its accepted ref; the
+// returned function lifts it.
+func blockAccept(t *testing.T, application *testapplication.Application, projectID, run uuid.UUID, commit string) func() {
+	t.Helper()
+	repository := application.Execution.Remote.Path(projectID)
+	blocker := "refs/accepted/" + run.String() + "/blocker"
+	require.True(t, gitSucceeds(t, repository, "update-ref", blocker, commit))
+	return func() { require.True(t, gitSucceeds(t, repository, "update-ref", "-d", blocker)) }
+}
+
+func TestAnAcceptThatHealsQueuesTheRunWithinSeconds(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, seed := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	unblock := blockAccept(t, application, projectID, requested.ID, seed)
+	healed := time.AfterFunc(1500*time.Millisecond, unblock)
+	defer healed.Stop()
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	began := time.Now()
+
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+
+	require.NoError(t, err, output)
+	run := awaitExecution(t, application, requested.ID)
+	require.Equal(t, model.VerdictGreen, run.Verdict, "the accept was tried again within the push's own recovery (B66, B68)")
+	require.Less(t, time.Since(began), 20*time.Second, "within seconds, not at the run's deadline")
+	require.True(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
+	require.False(t, refExists(t, application, projectID, requested.RefName), "the push left the advertisement")
+}
+
+func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second})
+	projectID, seed := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	blockAccept(t, application, projectID, requested.ID, seed)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "a run is queued only once its push is accepted (B66, B68)")
+
+	timer.fireAll()
+
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNotAccepted})
+	cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, cancelled.State, "never left waiting")
+	require.Equal(t, model.SummaryNotAccepted, cancelled.Summary)
+	require.False(t, refExists(t, application, projectID, requested.RefName), "its pushed ref is dropped")
+}
+
+func TestAPassRecordsTheEndsOfAnOlderHistoryBeforeItsRetention(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, _ := pushedRun(t, application, "package old\n")
+	// A run that ended before run_files and its triggers existed.
+	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - interval '40 days' WHERE id = $1", old)
+	require.NoError(t, err)
+	_, err = application.Pool.Exec(t.Context(), "DELETE FROM run_files WHERE run_id = $1", old)
+	require.NoError(t, err)
+
+	housekeeping := pass(t, application)["housekeeping"].(map[string]any)
+
+	require.InDelta(t, 1, housekeeping["backfilled"], 0, "the end is recorded from the run (B75)")
+	require.InDelta(t, 1, housekeeping["marked"], 0, "the retention starts once the record is complete")
+	pruned, err := application.Runs.ByID(t.Context(), old)
+	require.NoError(t, err)
+	require.NotNil(t, pruned.FilesPrunedAt)
+}
+
+// hookedRecord is the record with a hook between the announcement of a mark and its commit;
+// with failCommit a commit that fails after the announcement, with loseAnswer a commit whose
+// answer is lost, and with failReads reads of the runs' files that fail.
+type hookedRecord struct {
+	*repository.HousekeepingRepository
+	hook       func(runs []uuid.UUID)
+	failCommit bool
+	loseAnswer bool
+	failReads  atomic.Bool
+}
+
+func (r *hookedRecord) MarkPruned(ctx context.Context, retention time.Duration, maximum int, announce func(runs []uuid.UUID)) ([]model.PrunedRun, error) {
+	committing, cancel := context.WithCancel(ctx)
+	defer cancel()
+	marked, err := r.HousekeepingRepository.MarkPruned(committing, retention, maximum, func(runs []uuid.UUID) {
+		announce(runs)
+		if r.failCommit {
+			cancel() // the transaction's commit fails
+			return
+		}
+		if r.hook != nil {
+			r.hook(runs)
+		}
+	})
+	if r.loseAnswer && err == nil && len(marked) > 0 {
+		return nil, errors.New("the connection broke before the commit's answer")
+	}
+	return marked, err
+}
+
+func (r *hookedRecord) SettledMarks(ctx context.Context, runs []uuid.UUID, lockTimeout time.Duration) (map[uuid.UUID]bool, error) {
+	if r.failReads.Load() {
+		return nil, errors.New("the record cannot be read")
+	}
+	return r.HousekeepingRepository.SettledMarks(ctx, runs, lockTimeout)
+}
+
+// inFlightRecord is the record whose mark's transaction stays open on a connection of its own
+// after the announcement, while MarkPruned answers an error: a commit in flight past the client's
+// failure. commit lets it commit; committed is closed once it did.
+type inFlightRecord struct {
+	*repository.HousekeepingRepository
+	commit    chan struct{}
+	committed chan struct{}
+}
+
+func (r *inFlightRecord) MarkPruned(ctx context.Context, retention time.Duration, maximum int, announce func(runs []uuid.UUID)) ([]model.PrunedRun, error) {
+	announced := make(chan struct{})
+	go func() {
+		defer close(r.committed)
+		_, _ = r.HousekeepingRepository.MarkPruned(context.WithoutCancel(ctx), retention, maximum, func(runs []uuid.UUID) {
+			announce(runs)
+			close(announced)
+			<-r.commit // the transaction holds its update open until the test lets it commit
+		})
+	}()
+	<-announced
+	return nil, errors.New("the connection broke while the commit was in flight")
+}
+
+// hookedHousekeeping is a housekeeping service of the application on record.
+func hookedHousekeeping(t *testing.T, application *testapplication.Application, record service.HousekeepingRecord) *service.HousekeepingService {
+	t.Helper()
+	return hookedHousekeepingWaiting(t, application, record, 0)
+}
+
+// hookedHousekeepingWaiting is hookedHousekeeping whose settlement waits at most settleLockTimeout
+// for a mark still committing.
+func hookedHousekeepingWaiting(t *testing.T, application *testapplication.Application, record service.HousekeepingRecord, settleLockTimeout time.Duration) *service.HousekeepingService {
+	t.Helper()
+	execution := application.Execution
+	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
+		Record: record, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
+		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: 30 * 24 * time.Hour,
+		Registerer: prometheus.NewRegistry(), Namespace: "builder", SettleLockTimeout: settleLockTimeout,
+	})
+	require.NoError(t, err)
+	return housekeeping
+}
+
+func TestTheLogIsWithdrawnFromItsReadersBeforeTheMarkCommits(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	// A reader that followed before the announcement.
+	early, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { _ = early.Close() }()
+	hooked := false
+	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, hook: func(runs []uuid.UUID) {
+		hooked = true
+		require.Equal(t, []uuid.UUID{run}, runs)
+		require.False(t, early.AdmitEnd(), "the reader that came first sends no end frame from now on")
+		_, _, waitError := early.Wait(t.Context(), 1<<40)
+		require.ErrorIs(t, waitError, runlog.ErrPruned, "and is ended, to resume")
+		_, followError := application.Execution.LogService.Follow(t.Context(), run)
+		require.ErrorIs(t, followError, model.ErrFilesPruning, "a reader that comes between the announcement and the commit is held off")
+	}}
+
+	require.NoError(t, hookedHousekeeping(t, application, record).Pass(t.Context()))
+
+	require.True(t, hooked)
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned, "after the commit the record refuses it")
+}
+
+func TestAnAnnouncedPruneWhoseMarkFailsIsWithdrawn(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, failCommit: true}
+
+	early, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { _ = early.Close() }()
+
+	require.Error(t, hookedHousekeeping(t, application, record).Pass(t.Context()))
+
+	reader, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err, "the log is served again: the reader resumes and reads on")
+	require.True(t, reader.AdmitEnd())
+	require.NoError(t, reader.Close())
+}
+
+// lateAccept is the git remote whose accept takes the push's whole duration: the clock is past it
+// once the accept returns.
+type lateAccept struct {
+	*git.Repositories
+	late *atomic.Bool
+}
+
+func (r lateAccept) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
+	r.late.Store(true)
+	return r.Repositories.Accept(ctx, project, run, snapshot)
+}
+
+func TestAPushWhoseAcceptRanPastItsDurationIsNotQueued(t *testing.T) {
+	t.Parallel()
+	var late atomic.Bool
+	clock := func() time.Time {
+		if late.Load() {
+			return time.Now().Add(service.PushDuration + time.Minute)
+		}
+		return time.Now()
+	}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Now: clock, IntakeRemote: func(remote *git.Repositories) service.Remote { return lateAccept{Repositories: remote, late: &late} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+
+	require.NoError(t, err, output)
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, run.State, "the budget is checked again right before the queue (B66)")
+	require.Equal(t, model.SummaryNoPush, run.Summary)
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+requested.ID.String()), "the push is dropped")
+	require.False(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
+}
+
+func TestAMarkWhoseCommitAnswerIsLostIsSettledByTheRecord(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	early, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { _ = early.Close() }()
+	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, loseAnswer: true}
+
+	require.Error(t, hookedHousekeeping(t, application, record).Pass(t.Context()), "the pass reports the lost answer")
+
+	require.False(t, early.AdmitEnd(), "no verdict ever for a run whose mark committed")
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned, "the reader's retry gets the final refusal")
+	require.Empty(t, application.Execution.Logs.Pending(), "the record settled it")
+}
+
+func TestAnUnsettledPruneStaysClosedUntilTheRecordAnswers(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	record := &hookedRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, loseAnswer: true}
+	record.failReads.Store(true)
+	housekeeping := hookedHousekeeping(t, application, record)
+
+	require.Error(t, housekeeping.Pass(t.Context()))
+
+	require.Equal(t, []uuid.UUID{run}, application.Execution.Logs.Pending())
+	_, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruning, "held off: neither a verdict nor a final refusal while the outcome is open")
+
+	record.failReads.Store(false)
+	record.loseAnswer = false
+	require.NoError(t, housekeeping.Pass(t.Context()), "the next pass settles it")
+	require.Empty(t, application.Execution.Logs.Pending())
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned)
+}
+
+// answeredRun pushes the same tree as an earlier green run and waits until the record answers it
+// (B74); it answers the run.
+func answeredRun(t *testing.T, application *testapplication.Application, content string) *model.Run {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", content)
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	application.Events.AwaitFields(t, map[string]string{"run.id": requested.ID.String(), "answer.found": "true"})
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	return run
+}
+
+func TestASourceKeepsItsFilesWhileARunItAnsweredIsWithinTheRetention(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	source, _ := pushedRun(t, application, "package answered\n")
+	answered := answeredRun(t, application, "package answered\n")
+	require.Equal(t, source, *answered.AnsweredFrom)
+	endedAgo(t, application, source, 31*24*time.Hour)
+
+	pass(t, application)
+
+	kept, err := application.Runs.ByID(t.Context(), source)
+	require.NoError(t, err)
+	require.Nil(t, kept.FilesPrunedAt, "its answer's readers follow its log (B74)")
+	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - interval '31 days' WHERE id = $1", answered.ID)
+	require.NoError(t, err)
+	endedAgo(t, application, answered.ID, 31*24*time.Hour)
+
+	pass(t, application)
+
+	pruned, err := application.Runs.ByID(t.Context(), source)
+	require.NoError(t, err)
+	require.NotNil(t, pruned.FilesPrunedAt, "once its answers are past the retention too")
+}
+
+func TestARunWhoseFilesAreMarkedNeverAnswersAnother(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	source, _ := pushedRun(t, application, "package marked\n")
+	endedAgo(t, application, source, 31*24*time.Hour)
+	// Marked, its files not yet removed: the log is still on disk.
+	marked, err := application.Execution.HousekeepingRecords.MarkPruned(t.Context(), 30*24*time.Hour, 10, func([]uuid.UUID) {})
+	require.NoError(t, err)
+	require.Len(t, marked, 1)
+
+	again, _ := pushedRun(t, application, "package marked\n")
+
+	run, err := application.Runs.ByID(t.Context(), again)
+	require.NoError(t, err)
+	require.Nil(t, run.AnsweredFrom, "the answer holds its source's files and finds them taken: the run executes")
+}
+
+func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	record := &inFlightRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, commit: make(chan struct{}), committed: make(chan struct{})}
+	housekeeping := hookedHousekeepingWaiting(t, application, record, 200*time.Millisecond)
+	commit := sync.OnceFunc(func() { close(record.commit) })
+	t.Cleanup(func() {
+		commit() // a failed assertion must not leave the transaction open under the database's teardown
+		<-record.committed
+	})
+
+	// The client failed while the mark's transaction still holds its update: a plain read would
+	// see the run unmarked and serve its log again; the settlement waits, runs out and keeps it
+	// closed.
+	require.Error(t, housekeeping.Pass(t.Context()))
+	require.Equal(t, []uuid.UUID{run}, application.Execution.Logs.Pending(), "the outcome is open: admission stays closed")
+	_, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruning, "neither a verdict nor a final refusal while the commit is in flight")
+
+	commit()
+	<-record.committed
+	settling := hookedHousekeeping(t, application, application.Execution.HousekeepingRecords)
+	require.NoError(t, settling.Pass(t.Context()), "the next pass settles it")
+	require.Empty(t, application.Execution.Logs.Pending())
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned, "the mark landed: the log is closed for good")
+}
