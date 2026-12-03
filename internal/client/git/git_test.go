@@ -448,3 +448,31 @@ func randomText(t *testing.T, size int) string {
 	require.NoError(t, err)
 	return fmt.Sprintf("%x", random)
 }
+
+// A checkout holds exactly the blobs: no attribute of the tree or of any configuration
+// transforms them (B69), and a tree with a submodule is refused (B67).
+func TestACheckoutHoldsTheBlobsAsTheyAreAndNoSubmodule(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write(".gitattributes", "*.txt ident text eol=crlf filter=evil\n")
+	caller.write("a.txt", "$Id$\nline\n")
+	plain := caller.commit(caller.tree())
+	caller.git("update-index", "--add", "--cacheinfo", "160000,"+plain+",vendor/sub")
+	withSubmodule := caller.commit(caller.git("write-tree"))
+	caller.git("push", "--quiet", repositories.Path(project), plain+":refs/bases/plain", withSubmodule+":refs/bases/submodule")
+
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	_, err := repositories.Checkout(t.Context(), project, plain, workspace)
+	require.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(workspace, "a.txt")) //nolint:gosec // G304: the test's own workspace
+	require.NoError(t, err)
+	require.Equal(t, "$Id$\nline\n", string(content), "no ident, no filter, no end-of-line conversion")
+
+	other := filepath.Join(t.TempDir(), "other")
+	_, err = repositories.Checkout(t.Context(), project, withSubmodule, other)
+	require.ErrorIs(t, err, model.ErrSubmodules)
+	require.NoDirExists(t, other, "nothing is checked out")
+}

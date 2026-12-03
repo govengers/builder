@@ -16,6 +16,9 @@ var ErrCommitNotFound = errors.New("the commit is not in the project's repositor
 // run is errored.
 var ErrWorkspaceTooLarge = errors.New("the tree is larger than a workspace may be")
 
+// ErrSubmodules is a commit whose tree holds a submodule (B67, B69); the run is errored.
+var ErrSubmodules = errors.New("the tree holds a submodule, which a workspace does not take")
+
 // The failures of a sandbox before its command ran; both make a run `errored` (B63).
 var (
 	ErrImageMissing      = errors.New("the image is missing")

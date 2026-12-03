@@ -273,7 +273,13 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 		{directory: workspace, configuration: []string{"uploadpack.allowAnySHA1InWant=true"}, arguments: []string{
 			"fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", r.Path(project), commit,
 		}},
-		{directory: workspace, arguments: []string{"checkout", "--quiet", "--detach", commit}},
+		// No attribute-driven transformation (B69): attributes come from the empty tree, neither
+		// from the checkout's .gitattributes nor from any configuration, and no end-of-line
+		// conversion, so the workspace holds exactly the blobs the bound counted.
+		{
+			directory: workspace, configuration: []string{"core.autocrlf=false", "core.attributesFile=" + os.DevNull},
+			environment: []string{"GIT_ATTR_SOURCE=" + emptyTree}, arguments: []string{"checkout", "--quiet", "--detach", commit},
+		},
 	}
 	for _, step := range steps {
 		if _, err := r.git(ctx, step.directory, step); err != nil {
@@ -287,13 +293,17 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 	return string(bytes.TrimSpace(tree)), nil
 }
 
-// boundWorkspace refuses a commit whose files add up to more than MaximumWorkspaceBytes, or that
-// has more than MaximumWorkspaceFiles of them, before
+// boundWorkspace refuses a commit with a submodule anywhere (B67, B69; a run with ref was never
+// checked by the hook), and one whose files add up to more than MaximumWorkspaceBytes or that has
+// more than MaximumWorkspaceFiles of them, before
 // anything is written: the sizes come from the repository's index of the tree.
 func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, commit string) error {
 	sizes := &treeSizes{}
 	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"ls-tree", "-r", "-l", "-z", "--full-tree", commit}, stdout: sizes}); err != nil {
 		return fmt.Errorf("check out %s: %w", commit, err)
+	}
+	if sizes.gitlinks > 0 {
+		return fmt.Errorf("check out %s: %d submodule entries: %w", commit, sizes.gitlinks, model.ErrSubmodules)
 	}
 	if sizes.total > r.maximumWorkspace || sizes.files > r.maximumFiles {
 		return fmt.Errorf("check out %s: %d files of %d bytes, at most %d files of %d bytes: %w",
@@ -305,10 +315,17 @@ func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, co
 // treeSizes adds up the blob sizes of `git ls-tree -r -l -z` as it streams by, whatever the
 // tree's length: "<mode> <type> <id> <size>\t<path>\x00" per entry, "-" for a submodule.
 type treeSizes struct {
-	total   int64
-	files   int64
-	partial []byte
+	total    int64
+	files    int64
+	gitlinks int64
+	partial  []byte
 }
+
+// gitlinkMode is the mode of a submodule's entry in a tree.
+const gitlinkMode = "160000"
+
+// emptyTree is git's empty tree, the source of no attributes.
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 func (t *treeSizes) Write(data []byte) (int, error) {
 	t.partial = append(t.partial, data...)
@@ -320,6 +337,9 @@ func (t *treeSizes) Write(data []byte) (int, error) {
 		header, _, _ := bytes.Cut(t.partial[:end], []byte("\t"))
 		fields := bytes.Fields(header)
 		t.files++
+		if len(fields) > 0 && string(fields[0]) == gitlinkMode {
+			t.gitlinks++
+		}
 		if len(fields) == 4 {
 			if size, err := strconv.ParseInt(string(fields[3]), 10, 64); err == nil {
 				t.total += size
