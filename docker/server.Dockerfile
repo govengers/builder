@@ -31,6 +31,10 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 RUN apk add --no-cache git docker-cli
 COPY --from=build /out/server /server
+# uid 1000 has no home in the image and the root file system may be read-only (deploy/compose): git and the
+# Docker client keep what they write under /tmp, a tmpfs there. git reads no global configuration anyway: the
+# server runs it with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1.
+ENV HOME=/tmp DOCKER_CONFIG=/tmp/.docker
 USER 1000:1000
 # 8080 serves the API, 9090 the internal listener for /metrics (MET-001).
 EXPOSE 8080 9090
