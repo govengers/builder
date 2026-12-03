@@ -52,7 +52,7 @@ func newFakeRuntime() *fakeRuntime {
 		"network ls":        {stdout: "network-id\n"},
 		"network rm":        {},
 		"pull":              {},
-		"events":            {stdout: "create\ndie\n"},
+		"events":            {stdout: "create container-id\ndie container-id\n"},
 		"version":           {stdout: "29.0.0\n"},
 	}}
 }
@@ -254,19 +254,19 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 		},
 		{
 			name: "a child killed for memory", state: `{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "create\noom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
+			events: "create container-id\noom container-id\ndie container-id\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{
 			name: "a kill for memory of a command that exited 0", state: `{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "create\noom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory},
+			events: "create container-id\noom container-id\ndie container-id\n", expected: model.Termination{Kind: model.TerminationOutOfMemory},
 		},
 		{
 			name: "a kill for memory of a command over its timeout", state: `{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			timedOut: true, events: "create\noom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
+			timedOut: true, events: "create container-id\noom container-id\ndie container-id\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{
 			name: "events that end before the die", state: `{"Status":"exited","ExitCode":1,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "create\n", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
+			events: "create container-id\n", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
 		},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
 		{name: "removed underneath", inspect: missing, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
@@ -316,7 +316,7 @@ func runClassification(t *testing.T, testCase classification) {
 	runtime.set("start", start)
 	events := testCase.events
 	if events == "" && testCase.name != "events that end before the die" {
-		events = "create\ndie\n"
+		events = "create container-id\ndie container-id\n"
 	}
 	runtime.set("events", answer{stdout: events})
 	sandboxes := newSandboxes(t, runtime, timer)
@@ -434,7 +434,7 @@ func TestAnEventStreamCutMidLineStillCounts(t *testing.T) {
 	runtime := newFakeRuntime()
 	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`)})
 	runtime.set("events", answer{run: func(_ context.Context, invocation process.Invocation) {
-		for _, part := range []string{"cre", "ate\noo", "m\ndi", "e\n"} {
+		for _, part := range []string{"cre", "ate container-id\noo", "m container-id\ndi", "e container-id\n"} {
 			_, _ = io.WriteString(invocation.Stdout, part)
 		}
 	}})
@@ -447,9 +447,9 @@ func TestAnEventStreamCutMidLineStillCounts(t *testing.T) {
 func TestACreateWhoseEventNeverComesDidNotStart(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
-	runtime.set("events", answer{stdout: "oom\n"})
+	runtime.set("events", answer{stdout: "create an-earlier-container\noom container-id\n"})
 	_, err := newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), io.Discard)
-	require.ErrorIs(t, err, model.ErrSandboxNotStarted, "a stream that never showed the create covers nothing")
+	require.ErrorIs(t, err, model.ErrSandboxNotStarted, "a stream that never showed this container's create covers nothing")
 }
 
 func TestAnEmptyAnswerOfADaemonThatDoesNotAnswerIsAFailure(t *testing.T) {
@@ -461,4 +461,14 @@ func TestAnEmptyAnswerOfADaemonThatDoesNotAnswerIsAFailure(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, model.ErrImageMissing)
 	require.Empty(t, runtime.commandsStartingWith("pull"), "nothing is pulled for an image the daemon never denied")
+}
+
+func TestTheEventsOfAnEarlierContainerOfTheSameNameDoNotCount(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("events", answer{stdout: "create earlier\noom earlier\ndie earlier\ncreate container-id\ndie container-id\n"})
+	sandboxes := newSandboxes(t, runtime, nil)
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, model.TerminationExited, termination.Kind, "an oom of another container with that name is not this one's")
 }

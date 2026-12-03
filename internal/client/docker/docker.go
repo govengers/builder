@@ -99,6 +99,11 @@ func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (m
 	// that the stream covers the container's whole life, so no oom or die can be missed (B63).
 	events := s.watchEvents(ctx, name(job.Run))
 	output, err := s.docker(ctx, nil, s.createArguments(job, network, digest)...)
+	if err == nil {
+		// Only this container's events count: an earlier container of the same name replayed by
+		// --since has another id.
+		events.own(strings.TrimSpace(string(output)))
+	}
 	if err == nil && !events.waitCreated(eventsBound) {
 		events.close()
 		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: the runtime's events never showed its creation", job.Run, model.ErrSandboxNotStarted)
@@ -413,9 +418,11 @@ const eventsBound = 30 * time.Second
 type eventWatch struct {
 	mutex   sync.Mutex
 	partial string
+	id      string        // the container's id, once its create answered
+	early   []streamEvent // events before the id was known
+	created chan struct{}
 	oom     bool
 	died    bool
-	created chan struct{}
 	cancel  context.CancelFunc
 	ended   chan struct{}
 }
@@ -432,7 +439,7 @@ func (s *Sandboxes) watchEvents(ctx context.Context, container string) *eventWat
 		var diagnostics bytes.Buffer
 		_, err := s.options.Runner.Run(streaming, process.Invocation{Program: s.options.Program, Stdout: watch, Stderr: &diagnostics, Arguments: []string{
 			"events", "--since", since, "--filter", "type=container", "--filter", "container=" + container,
-			"--filter", "event=create", "--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}}",
+			"--filter", "event=create", "--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}} {{.Actor.ID}}",
 		}})
 		if err != nil && streaming.Err() == nil {
 			wideevent.FromContext(ctx).Err("sandbox.events_error", fmt.Errorf("%w: %s", err, strings.TrimSpace(diagnostics.String())))
@@ -441,30 +448,60 @@ func (s *Sandboxes) watchEvents(ctx context.Context, container string) *eventWat
 	return watch
 }
 
+// streamEvent is one line of the stream: what happened to which container.
+type streamEvent struct {
+	action string
+	id     string
+}
+
 // Write notes the events as the runtime streams them, whole lines only (a line may come in
-// parts), and ends the stream at the die.
+// parts); the container's own die ends the stream.
 func (e *eventWatch) Write(data []byte) (int, error) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	text := e.partial + string(data)
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(e.partial+string(data), "\n")
 	e.partial = lines[len(lines)-1]
 	for _, line := range lines[:len(lines)-1] {
-		switch strings.TrimSpace(line) {
-		case "create":
-			select {
-			case <-e.created:
-			default:
-				close(e.created)
-			}
-		case "oom":
-			e.oom = true
-		case "die":
-			e.died = true
-			e.cancel()
+		action, id, _ := strings.Cut(strings.TrimSpace(line), " ")
+		event := streamEvent{action: action, id: id}
+		if e.id == "" {
+			e.early = append(e.early, event)
+			continue
 		}
+		e.apply(event)
 	}
 	return len(data), nil
+}
+
+// own makes id the container whose events count and applies the ones that came before.
+func (e *eventWatch) own(id string) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.id = id
+	for _, event := range e.early {
+		e.apply(event)
+	}
+	e.early = nil
+}
+
+// apply notes an event of the owned container; the caller holds the mutex.
+func (e *eventWatch) apply(event streamEvent) {
+	if event.id != e.id {
+		return
+	}
+	switch event.action {
+	case "create":
+		select {
+		case <-e.created:
+		default:
+			close(e.created)
+		}
+	case "oom":
+		e.oom = true
+	case "die":
+		e.died = true
+		e.cancel()
+	}
 }
 
 // waitCreated waits within bound for the container's create event; false when it did not come.

@@ -330,11 +330,11 @@ func (r *runtime) events(name string) error {
 		case err != nil:
 		case !created:
 			created = true
-			fmt.Println("create")
+			fmt.Println("create " + name)
 			fallthrough
 		default:
 			if watched.State.Status == "exited" {
-				fmt.Println("die")
+				fmt.Println("die " + name)
 				return nil
 			}
 		}
