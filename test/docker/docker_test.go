@@ -104,7 +104,9 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 func TestAKillForMemoryIsReported(t *testing.T) {
 	t.Parallel()
 	sandboxes := newSandboxes(t, 16<<20)
-	termination, _, err := execute(t.Context(), t, sandboxes, job(t, time.Minute, "sh", "-c", `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`))
+	// The shell itself grows, with no child the kernel could kill in its place: a killed child
+	// let the shell exit on its own, which the runtime reports as exited.
+	termination, _, err := execute(t.Context(), t, sandboxes, job(t, time.Minute, "sh", "-c", `x=a; while :; do x="$x$x"; done`))
 	require.NoError(t, err)
 	require.Equal(t, model.TerminationOutOfMemory, termination.Kind)
 }
