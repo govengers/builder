@@ -96,7 +96,7 @@ function replace(next: Identity | null): void {
 }
 
 /** A 401 or 4401 left nobody: a full load of the sign-in page drops every state of the old identity. */
-function signedOut(): void {
+export function signedOut(): void {
   if (location.pathname === '/login') return
   location.assign(`/login?redirect=${encodeURIComponent(location.pathname + location.search)}`)
 }

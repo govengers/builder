@@ -8,6 +8,7 @@
 // run's state changes; the verdict is the run's, never read from a closed socket.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { RunState } from '@/api/types'
+import { signedOut } from '@/session'
 import { formatBytes } from '@/ui/format'
 import Button from '@/ui/Button/Button.vue'
 import Icon from '@/ui/Icon/Icon.vue'
@@ -48,6 +49,7 @@ function start(): void {
       schedule()
     },
     onStatus: (next) => (status.value = next),
+    onSignedOut: signedOut,
   })
   status.value = stream.status
 }
@@ -126,7 +128,7 @@ function download(): void {
 }
 
 const statusText = computed(() => ({
-  connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', missing: 'no log yet', refused: 'not allowed', ended: 'complete', closed: 'closed',
+  connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', missing: 'no log yet', refused: 'not allowed', signedOut: 'signed out', ended: 'complete', closed: 'closed',
 })[status.value])
 </script>
 

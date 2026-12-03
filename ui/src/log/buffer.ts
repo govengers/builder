@@ -1,18 +1,23 @@
-// The lines of a log as it arrives, in bounded memory however the log is shaped (B71: up to
-// 16 MiB). The bytes are decoded as UTF-8 across chunk boundaries and kept as text in blocks that
-// end on a line feed; a line is a start offset (4 bytes) and the index of the style in force at its
-// start (2 bytes), outside Vue's reactivity. Nothing is parsed into segments ahead: the view asks
-// for the lines in its window (`line`), which ansi.ts parses and bounds then. The raw bytes stay
-// for the download.
-import { parseLine, plain, sameStyle, styleAfter, type ParsedLine, type Style } from './ansi'
+// The lines of a log as it arrives, in bounded memory however the log is shaped or framed (B71:
+// up to 16 MiB, in frames of any size). The bytes go into one growing byte store, decoded as UTF-8
+// in batches (when the view reads, or past a mebibyte), never per frame; the text is kept in
+// blocks that end on a line feed, and a line is a start offset (4 bytes) and the index of the
+// style in force at its start (2 bytes), outside Vue's reactivity. Each block is scanned once, in
+// linear time (ansi.ts eachLine). Nothing is parsed into segments ahead: the view asks for the
+// lines in its window (`line`), which ansi.ts parses and bounds then. The raw bytes are the
+// download.
+import { eachLine, parseLine, plain, sameStyle, type ParsedLine, type Style } from './ansi'
 
 /** The distinct styles a log may start lines with; past it a line starts plain. */
 const maximumStyles = 4096
+/** Bytes received but not decoded yet, at most: past it they are decoded at once. */
+const decodeBatch = 1 << 20
 
 export class LogBuffer {
   private readonly decoder = new TextDecoder('utf-8')
-  private readonly chunks: Uint8Array[] = []
-  private bytes = 0
+  private bytes = new Uint8Array(64 << 10)
+  private received = 0
+  private decoded = 0
   /** Text that ends on a line feed (left out), one or more lines each. */
   private readonly blocks: string[] = []
   /** The first line of each block. */
@@ -27,36 +32,38 @@ export class LogBuffer {
   private pending = ''
   private style: Style = plain
 
-  /** Adds a chunk of the log. */
+  /** Adds a chunk of the log: copied into the byte store, decoded later. */
   append(chunk: Uint8Array): void {
-    this.chunks.push(chunk)
-    this.bytes += chunk.byteLength
-    const decoded = this.decoder.decode(chunk, { stream: true })
-    const lastFeed = decoded.lastIndexOf('\n')
+    if (this.received + chunk.byteLength > this.bytes.length) {
+      let capacity = this.bytes.length * 2
+      while (capacity < this.received + chunk.byteLength) capacity *= 2
+      const grown = new Uint8Array(capacity)
+      grown.set(this.bytes.subarray(0, this.received))
+      this.bytes = grown
+    }
+    this.bytes.set(chunk, this.received)
+    this.received += chunk.byteLength
+    if (this.received - this.decoded >= decodeBatch) this.sync()
+  }
+
+  /** Decodes what arrived since the last time and splits it into lines. */
+  private sync(): void {
+    if (this.decoded === this.received) return
+    const text = this.decoder.decode(this.bytes.subarray(this.decoded, this.received), { stream: true })
+    this.decoded = this.received
+    const lastFeed = text.lastIndexOf('\n')
     if (lastFeed === -1) {
-      this.pending += decoded // no line ends: the open line grows, nothing is scanned yet
+      this.pending += text
       return
     }
-    const block = this.pending + decoded.slice(0, lastFeed)
-    this.pending = decoded.slice(lastFeed + 1)
-    this.addBlock(block)
-  }
-
-  private addBlock(block: string): void {
+    const block = this.pending + text.slice(0, lastFeed)
+    this.pending = text.slice(lastFeed + 1)
     this.blocks.push(block)
     this.blockFirstLine.push(this.lines)
-    let start = 0
-    for (;;) {
-      const end = block.indexOf('\n', start)
-      const lineEnd = end === -1 ? block.length : end
-      this.addLine(start)
-      this.style = styleAfter(block, start, lineEnd, this.style)
-      if (end === -1) break
-      start = end + 1
-    }
+    this.style = eachLine(block, this.style, (start, style) => this.addLine(start, style))
   }
 
-  private addLine(start: number): void {
+  private addLine(start: number, style: Style): void {
     if (this.lines === this.starts.length) {
       const starts = new Uint32Array(this.starts.length * 2)
       starts.set(this.starts)
@@ -66,7 +73,7 @@ export class LogBuffer {
       this.styleIndexes = styleIndexes
     }
     this.starts[this.lines] = start
-    this.styleIndexes[this.lines] = this.styleIndex(this.style)
+    this.styleIndexes[this.lines] = this.styleIndex(style)
     this.lines++
   }
 
@@ -84,11 +91,13 @@ export class LogBuffer {
 
   /** Every line to show: the completed ones and the open one when it has text. */
   get count(): number {
+    this.sync()
     return this.lines + (this.pending.length > 0 ? 1 : 0)
   }
 
   /** The line at index, parsed and bounded (ansi.ts); the open line last. */
   line(index: number): ParsedLine {
+    this.sync()
     if (index >= this.lines) return parseLine(this.pending, this.style)
     const block = this.blockOf(index)
     const text = this.blocks[block]!
@@ -111,11 +120,11 @@ export class LogBuffer {
 
   /** The bytes appended so far. */
   get size(): number {
-    return this.bytes
+    return this.received
   }
 
   /** The raw log as received, for the download. */
   raw(): Blob {
-    return new Blob(this.chunks as BlobPart[], { type: 'text/plain' })
+    return new Blob([this.bytes.slice(0, this.received)], { type: 'text/plain' })
   }
 }

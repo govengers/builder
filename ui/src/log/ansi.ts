@@ -111,21 +111,32 @@ function sameColour(first: Colour | undefined, second: Colour | undefined): bool
   return 'rgb' in second && first.rgb[0] === second.rgb[0] && first.rgb[1] === second.rgb[1] && first.rgb[2] === second.rgb[2]
 }
 
-/** The style in force after the text from..to (a line or several), its SGR sequences applied. */
-export function styleAfter(text: string, from: number, to: number, style: Style): Style {
+/**
+ * Walks the lines of a block once, in linear time: calls line(start, style) with each line's
+ * start offset and the style in force at it, and answers the style after the block. Escape
+ * sequences are found with one forward search over the whole block, never one per line.
+ */
+export function eachLine(block: string, style: Style, line: (start: number, style: Style) => void): Style {
   let current = style
-  let lineEnd = from - 1
-  let index = text.indexOf(escape, from)
-  while (index !== -1 && index < to) {
-    if (index > lineEnd) {
-      lineEnd = text.indexOf('\n', index)
-      if (lineEnd === -1 || lineEnd > to) lineEnd = to
+  let start = 0
+  let nextEscape = block.indexOf(escape)
+  for (;;) {
+    const feed = block.indexOf('\n', start)
+    const end = feed === -1 ? block.length : feed
+    line(start, current)
+    while (nextEscape !== -1 && nextEscape < end) {
+      const sequence = sequenceAt(block, nextEscape, end)
+      if (sequence.select !== undefined) current = applySelect(current, sequence.select)
+      nextEscape = block.indexOf(escape, nextEscape + sequence.length)
     }
-    const sequence = sequenceAt(text, index, lineEnd)
-    if (sequence.select !== undefined) current = applySelect(current, sequence.select)
-    index = text.indexOf(escape, index + sequence.length)
+    if (feed === -1) return current
+    start = feed + 1
   }
-  return current
+}
+
+/** The style in force after the text, its SGR sequences applied. */
+export function styleAfter(text: string, style: Style): Style {
+  return eachLine(text, style, () => undefined)
 }
 
 /** Parses one line (no line feed in it) from the style in force at its start. */

@@ -5,7 +5,8 @@
 // bytes received, after a backoff; a closed socket never says anything about the verdict. A
 // socket that fails before it opened is asked once over plain HTTP why: a 404 means the run has
 // no log (yet), which the page shows until the run's state changes and it calls `retry()`; a
-// 401 or 403 is a refusal, which a reconnect would not change.
+// 403 is a refusal, which a reconnect would not change; a 4401 close or a 401 means the session
+// ended, so the stream stops and the page sends the user to sign in.
 // The browser authenticates the socket with the session cookie of its upgrade; nothing else.
 import type { RunState, Verdict } from '@/api/types'
 
@@ -18,7 +19,7 @@ export interface LogEnd {
   offset: number
 }
 
-export type LogStatus = 'connecting' | 'open' | 'reconnecting' | 'missing' | 'refused' | 'ended' | 'closed'
+export type LogStatus = 'connecting' | 'open' | 'reconnecting' | 'missing' | 'refused' | 'signedOut' | 'ended' | 'closed'
 
 /** What the stream needs of a WebSocket; the browser's, or a fake in tests. */
 export interface SocketLike {
@@ -38,6 +39,8 @@ export interface LogStreamOptions {
   /** Receives the closing frame, once. */
   onEnd: (end: LogEnd) => void
   onStatus?: (status: LogStatus) => void
+  /** The session ended (a 4401 close or a 401): the page sends the user to sign in. */
+  onSignedOut?: () => void
   /** The page's origin: `location` in the browser. */
   origin?: { protocol: string; host: string }
   /** Makes the socket: the browser's WebSocket by default. */
@@ -72,7 +75,7 @@ export class LogStream {
   private diagnosing = false
   private retryPending = false
   private state: LogStatus = 'connecting'
-  private readonly options: Required<Omit<LogStreamOptions, 'onStatus'>> & Pick<LogStreamOptions, 'onStatus'>
+  private readonly options: Required<Omit<LogStreamOptions, 'onStatus' | 'onSignedOut'>> & Pick<LogStreamOptions, 'onStatus' | 'onSignedOut'>
 
   constructor(options: LogStreamOptions) {
     this.options = {
@@ -105,7 +108,7 @@ export class LogStream {
    * there is never more than one attempt at a time. An open, ended or closed stream ignores it.
    */
   retry(): void {
-    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'open') return
+    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'signedOut' || this.state === 'open') return
     if (this.socket !== undefined || this.diagnosing) {
       this.retryPending = true
       return
@@ -151,11 +154,12 @@ export class LogStream {
       if (this.socket === socket) this.receive(event.data)
     }
     socket.onerror = () => undefined // the close event follows and decides
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (this.socket !== socket) return
       this.socket = undefined
       if (this.state === 'ended' || this.state === 'closed') return
-      if (opened) this.reconnect()
+      if (event.code === 4401) this.signedOut()
+      else if (opened) this.reconnect()
       else void this.diagnose()
     }
   }
@@ -188,7 +192,9 @@ export class LogStream {
       this.diagnosing = false
     }
     if (this.state === 'closed') return
-    if (status === 401 || status === 403) {
+    if (status === 401) {
+      this.signedOut()
+    } else if (status === 403) {
       this.setStatus('refused')
     } else if (this.retryPending) {
       this.attempts = 0
@@ -198,6 +204,12 @@ export class LogStream {
     } else {
       this.reconnect()
     }
+  }
+
+  /** The identity is gone: no reconnect would help; the page signs the user in again. */
+  private signedOut(): void {
+    this.setStatus('signedOut')
+    this.options.onSignedOut?.()
   }
 
   private reconnect(): void {

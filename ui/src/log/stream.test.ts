@@ -84,8 +84,31 @@ describe('log stream', () => {
     expect(stream.status).toBe('connecting')
   })
 
+  test('a 4401 close or a 401 is a signed-out session: no retry, the page is told', async () => {
+    const closed = harness()
+    let told = 0
+    const stream = new LogStream({
+      runID: 'run-3', origin: { protocol: 'http:', host: 'localhost' }, onBytes: () => undefined, onEnd: () => undefined, onSignedOut: () => told++,
+      connect: (url) => { const socket = new FakeSocket(url); closed.sockets.push(socket); return socket },
+      probe: async () => 401, delay: (milliseconds, run) => { closed.timers.push({ milliseconds, run }); return () => undefined },
+    })
+    const socket = closed.sockets[closed.sockets.length - 1]!
+    socket.open()
+    socket.onclose?.({ code: 4401 })
+    expect(stream.status).toBe('signedOut')
+    expect(told).toBe(1)
+    expect(closed.timers).toHaveLength(0)
+    stream.retry()
+    expect(closed.sockets).toHaveLength(2) // the harness's own and this stream's: no new attempt
+    const probed = harness(401)
+    probed.last().drop()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(probed.stream.status).toBe('signedOut')
+  })
+
   test('a refused socket stays refused; an unreachable one is retried', async () => {
-    const refused = harness(401)
+    const refused = harness(403)
     refused.last().drop()
     await Promise.resolve()
     await Promise.resolve()

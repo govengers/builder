@@ -84,11 +84,16 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
 
 No page polls (B43). The only timers redraw the ticking clocks and move the Live page's day at
-the next local midnight; neither fetches. Live pages through every open run; the day's figures
-cover the newest 100 ended runs and say so past that, until W7's rollups. The log stream makes one
+the next local midnight; neither fetches. Live loads at most the 1 000 oldest open runs (ten
+pages, each one of the engine's subscriptions, which are bounded per socket) and says "showing the
+1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
+and their totals), exact for any number. The day's figures cover the newest 100 ended runs and say
+so past that. W7's server-side rollups replace both cuts. The log stream makes one
 attempt at a time, reconnects after a drop with a backoff and resumes at the bytes it has; a
-route that answers 404 shows "no log yet" until the run's state changes. The log view keeps text
-and a few bytes per line, parses only the lines in view, shows at most 4096 characters of a line
+route that answers 404 shows "no log yet" until the run's state changes; a 4401 close or a 401
+means the session ended, and the page goes to sign-in. The log view keeps the
+bytes in one store, decodes them in batches whatever the framing, keeps text and a few bytes per
+line, scans each block once, parses only the lines in view, shows at most 4096 characters of a line
 and says what it cut; Download saves the raw log.
 
 A project's recipe is edited one argument per field, kept exactly (newlines, spaces, empty

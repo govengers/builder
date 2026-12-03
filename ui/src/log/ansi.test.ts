@@ -36,6 +36,11 @@ describe('ansi', () => {
     expect(segmentStyle(line.segments[1]!.style)).toEqual({ color: 'var(--log-ansi-1)' })
   })
 
+  test('a plain line just past the shown length says what it cut', () => {
+    expect(parseLine('p'.repeat(maximumLineCharacters + 1), plain).cut).toBe(1)
+    expect(parseLine('q'.repeat(65_536), plain).cut).toBe(65_536 - maximumLineCharacters)
+  })
+
   test('a cut line counts the characters after the last one shown', () => {
     const line = parseLine('x'.repeat(100_000), plain)
     expect(text(line)).toHaveLength(maximumLineCharacters)
@@ -61,7 +66,7 @@ describe('ansi', () => {
   test('the style carries over to the next line until reset, also across chunks', () => {
     const log = buffer('\u001b[32mone\ntwo\u001b[m\nthree\n', 3, 2)
     expect([0, 1, 2].map((index) => log.line(index).segments[0]!.style.foreground)).toEqual([{ index: 2 }, { index: 2 }, undefined])
-    expect(styleAfter('\u001b[31ma\u001b[1mb', 0, 13, plain)).toEqual({ foreground: { index: 1 }, bold: true })
+    expect(styleAfter('\u001b[31ma\u001b[1mb', plain)).toEqual({ foreground: { index: 1 }, bold: true })
   })
 })
 
@@ -101,6 +106,28 @@ describe('buffer', () => {
     expect(text(log.line((8 << 20) - 1))).toBe('x')
     // the raw bytes (16 MiB) and the text, 6 bytes per line besides: never a segment per line
     expect(grown).toBeLessThan(160 << 20)
+  })
+
+  test('16 MiB of short plain lines in one chunk scan in linear time', () => {
+    const log = new LogBuffer()
+    const started = performance.now()
+    log.append(encode('ab\n'.repeat((16 << 20) / 3)))
+    expect(log.count).toBe(Math.floor((16 << 20) / 3))
+    expect(performance.now() - started).toBeLessThan(3000)
+  })
+
+  test('a mebibyte in one-byte frames costs about its size', () => {
+    const frames = encode('\u001b[32mok\u001b[0m line\n'.repeat(61_681)).slice(0, 1 << 20)
+    Bun.gc(true)
+    const before = process.memoryUsage().heapUsed
+    const log = new LogBuffer()
+    const started = performance.now()
+    for (let index = 0; index < frames.byteLength; index++) log.append(frames.subarray(index, index + 1))
+    expect(log.count).toBeGreaterThan(61_000)
+    expect(performance.now() - started).toBeLessThan(3000)
+    Bun.gc(true)
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(16 << 20)
+    expect(log.size).toBe(1 << 20)
   })
 
   test('16 MiB of coloured test output parse in a few seconds', () => {

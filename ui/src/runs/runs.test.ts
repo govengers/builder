@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { RunItem } from '@/api/types'
-import { liveFigures } from './figures'
+import { dayFigures } from './figures'
 import { isOpen, shortID, statusLooks, statusOf } from './status'
 import { between, elapsed, formatClock, median, stageSpans, startOfDay, startOfNextDay, timeline, timeToVerdict } from './time'
 
@@ -109,17 +109,14 @@ describe('status', () => {
 })
 
 describe('figures', () => {
-  test('the tiles count open runs, the day by status, and the median time to verdict', () => {
-    const open = [run({ state: 'running', queuedAt: at(0), startedAt: at(1) }), run({ state: 'queued', queuedAt: at(10) }), run({})]
+  test('the day by status, the median time to verdict, the latest verdicts', () => {
     const ended = [
       run({ state: 'finished', verdict: 'green', finishedAt: at(10) }),
       run({ state: 'finished', verdict: 'red', finishedAt: at(30) }),
       run({ state: 'finished', verdict: 'green', finishedAt: at(20) }),
       run({ state: 'cancelled', cancelledAt: at(5) }),
     ]
-    const figures = liveFigures(open, ended, startOfDay(t0), t0 + 40_000)
-    expect([figures.running, figures.queued, figures.waiting]).toEqual([1, 1, 1])
-    expect(figures.longestQueued).toBe(30_000)
+    const figures = dayFigures(ended, startOfDay(t0), t0 + 40_000)
     expect(figures.medianToVerdict).toBe(20_000)
     expect(figures.finished).toBe(3)
     expect(figures.byStatus).toEqual({ green: 2, red: 1, errored: 0, cancelled: 1 })
@@ -128,9 +125,24 @@ describe('figures', () => {
     expect(figures.verdicts.map((verdict) => verdict.milliseconds)).toEqual([10_000, 20_000, 30_000])
   })
 
-  test('no runs: no median and no longest wait', () => {
-    const figures = liveFigures([], [], startOfDay(t0), t0)
-    expect(figures.medianToVerdict).toBeUndefined()
-    expect(figures.longestQueued).toBeUndefined()
+  test('the hours follow the calendar on the day the clocks spring forward', () => {
+    const zone = process.env['TZ']
+    process.env['TZ'] = 'Europe/Berlin'
+    try {
+      const day = startOfDay(Date.parse('2026-03-29T12:00:00+02:00'))
+      const ended = [run({ state: 'finished', verdict: 'green', createdAt: '2026-03-29T03:29:00+02:00', finishedAt: '2026-03-29T03:30:00+02:00' })]
+      const figures = dayFigures(ended, day, Date.parse('2026-03-29T23:59:00+02:00'))
+      expect(figures.endedPerHour).toHaveLength(23)
+      const bucket = figures.endedPerHour.findIndex((count) => count === 1)
+      expect(figures.hourLabels[bucket]).toBe('03:00 to 04:00')
+      expect(figures.hourLabels[1]).toBe('01:00 to 03:00')
+    } finally {
+      if (zone === undefined) delete process.env['TZ']
+      else process.env['TZ'] = zone
+    }
+  })
+
+  test('no runs: no median', () => {
+    expect(dayFigures([], startOfDay(t0), t0).medianToVerdict).toBeUndefined()
   })
 })
