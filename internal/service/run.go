@@ -17,22 +17,35 @@ import (
 )
 
 // RunService requests, reads and moves runs. A move is legal only as model.RunState.CanBecome
-// says; the executor reports the moves of a run through Queue, Start and Finish.
+// says; the executor reports the moves of a run through Queue, Start and Finish. It counts a
+// run's tree once and judges it by B71's bounds (B92).
 type RunService struct {
-	runs *repository.RunRepository
+	runs   *repository.RunRepository
+	trees  Trees
+	bounds model.TreeBounds
 }
 
-// RunServiceOptions are the dependencies of a RunService.
+// Trees counts the trees of the projects' repositories (internal/client/git, B92).
+type Trees interface {
+	Walk(ctx context.Context, project uuid.UUID, revision string) (model.TreeTotals, error)
+	ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	Difference(ctx context.Context, project uuid.UUID, base, tree string) (model.TreeTotals, error)
+}
+
+// RunServiceOptions are the dependencies of a RunService, all required: the bounds of a
+// workspace are B71's (WORKSPACE_MAXIMUM_FILES, WORKSPACE_MAXIMUM_MEBIBYTES).
 type RunServiceOptions struct {
-	RunRepository *repository.RunRepository // required
+	RunRepository *repository.RunRepository
+	Trees         Trees
+	TreeBounds    model.TreeBounds
 }
 
-// NewRunService fails without the RunRepository.
+// NewRunService fails without a dependency or with a bound below 1.
 func NewRunService(options *RunServiceOptions) (*RunService, error) {
-	if options == nil || options.RunRepository == nil {
-		return nil, errors.New("run service: RunRepository is required")
+	if options == nil || options.RunRepository == nil || options.Trees == nil || options.TreeBounds.MaximumFiles < 1 || options.TreeBounds.MaximumBytes < 1 {
+		return nil, errors.New("run service: RunRepository, Trees and positive TreeBounds are required")
 	}
-	return &RunService{runs: options.RunRepository}, nil
+	return &RunService{runs: options.RunRepository, trees: options.Trees, bounds: options.TreeBounds}, nil
 }
 
 // Fields are the fields a run read filters, sorts and searches by.
@@ -72,9 +85,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
-		return repository.NewRunParameters{
+		parameters := repository.NewRunParameters{
 			Recipe: recipe, Image: project.Image, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash, RequestedBy: caller.KeyID,
-		}, nil
+		}
+		if run.Ref != nil {
+			return parameters, s.countRef(ctx, project.ID, *run.Ref, &parameters)
+		}
+		return parameters, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, &model.ValidationError{Fields: map[string]string{"project": "an existing project"}}
@@ -84,6 +101,88 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	}
 	wideevent.FromContext(ctx).UUID("run.id", created.ID).String("run.state", string(created.State))
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
+}
+
+// countRef counts the tree of a run with ref at its request, by one walk (B92), inside the
+// request's transaction so the count lies between the run's request and its queuing (stage
+// intake). A tree over the bounds is refused in the same transaction, never offered. A commit the
+// repository lacks is left uncounted: the execution makes that run errored (B69).
+func (s *RunService) countRef(ctx context.Context, project uuid.UUID, commit string, parameters *repository.NewRunParameters) error {
+	totals, err := s.trees.Walk(ctx, project, commit)
+	if errors.Is(err, model.ErrCommitNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	recordTotals(ctx, totals, "walk")
+	parameters.TreeTotals = &totals
+	if refusal := s.bounds.Check(totals); refusal != nil {
+		parameters.Refusal = new(failureOutcome(refusal))
+	}
+	return nil
+}
+
+// CountPushed counts a pushed snapshot's tree (B92): from the totals of its parent base's tree
+// and the difference of the two trees when a run counted that tree, else by one walk.
+func (s *RunService) CountPushed(ctx context.Context, project uuid.UUID, snapshot model.Snapshot) (model.TreeTotals, error) {
+	parent, err := s.trees.ParentTree(ctx, project, snapshot.Commit)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	if parent != "" {
+		totals, found, err := s.countFromParent(ctx, project, parent, snapshot.Tree)
+		if err != nil || found {
+			return totals, err
+		}
+	}
+	totals, err := s.trees.Walk(ctx, project, snapshot.Tree)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	recordTotals(ctx, totals, "walk")
+	return totals, nil
+}
+
+// countFromParent counts tree from the totals a run stored for the parent's tree and the
+// difference of the two; false when no run counted the parent's tree.
+func (s *RunService) countFromParent(ctx context.Context, project uuid.UUID, parent, tree string) (model.TreeTotals, bool, error) {
+	parentTotals, found, err := s.runs.TreeTotals(ctx, project, parent)
+	if err != nil || !found {
+		return model.TreeTotals{}, false, err
+	}
+	difference, err := s.trees.Difference(ctx, project, parent, tree)
+	if err != nil {
+		return model.TreeTotals{}, false, err
+	}
+	totals := parentTotals.Plus(difference)
+	recordTotals(ctx, totals, "difference")
+	return totals, true, nil
+}
+
+// CheckTree answers nil for totals within B71's bounds and without submodules, else the error
+// that names why (B92).
+func (s *RunService) CheckTree(totals model.TreeTotals) error {
+	return s.bounds.Check(totals)
+}
+
+// Bound answers nil for a run whose tree is within the bounds. A run counted at intake is judged
+// by its totals; a run without them (from before W8c, or a ref the repository lacked at its
+// request) is walked once, the fallback of B92.
+func (s *RunService) Bound(ctx context.Context, run *model.Run) error {
+	if run.TreeTotals != nil {
+		return s.bounds.Check(*run.TreeTotals)
+	}
+	totals, err := s.trees.Walk(ctx, run.ProjectID, run.Commit)
+	if err != nil {
+		return err
+	}
+	recordTotals(ctx, totals, "walk")
+	return s.bounds.Check(totals)
+}
+
+func recordTotals(ctx context.Context, totals model.TreeTotals, method string) {
+	wideevent.FromContext(ctx).String("tree.count", method).Int64("tree.files", totals.Files).Int64("tree.bytes", totals.Bytes).Int64("tree.submodules", totals.Submodules)
 }
 
 // ByID answers one run, or model.ErrNotFound.
@@ -110,10 +209,31 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 }
 
 // Queue queues a waiting run whose snapshot arrived (B10, B11).
-func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "queueRun", func(current model.Run) (model.Run, error) {
-		return current.Queued(snapshot)
+func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "queueRun", queuedWith(snapshot, totals))
+}
+
+// QueueRefused queues a waiting run with its snapshot and the totals of its tree and, in the same
+// transaction, finishes it with the refusal's outcome: a tree over B71's bounds or with a
+// submodule is errored before it is offered (B92). A run that no longer waits is
+// model.ErrConflict.
+func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, refusal error) (*model.Run, error) {
+	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, totals), func(current model.Run) (model.Run, error) {
+		return current.Finished(failureOutcome(refusal))
 	})
+}
+
+// queuedWith is the move to queued with a snapshot and its tree's totals; a repeat of the same
+// snapshot keeps the run as it is (B66).
+func queuedWith(snapshot model.Snapshot, totals model.TreeTotals) func(current model.Run) (model.Run, error) {
+	return func(current model.Run) (model.Run, error) {
+		next, err := current.Queued(snapshot)
+		if err != nil || next.State == current.State {
+			return next, err
+		}
+		next.TreeTotals = &totals
+		return next, nil
+	}
 }
 
 // Start marks a queued run running: a sandbox of the image with that digest took it (B61). A

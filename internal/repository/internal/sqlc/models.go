@@ -64,4 +64,7 @@ type Run struct {
 	StartedAt      *time.Time
 	FinishedAt     *time.Time
 	CancelledAt    *time.Time
+	TreeFiles      *int64
+	TreeBytes      *int64
+	TreeSubmodules *int64
 }

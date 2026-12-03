@@ -50,16 +50,13 @@ const (
 const maximumBaseRefs = 50
 
 // Options configures the Repositories. Runner, Program and DataDirectory are required;
-// MaximumPackBytes bounds a pushed pack (receive.maxInputSize, B65), MaximumWorkspaceBytes the
-// files of a checkout and MaximumWorkspaceFiles their number: a small pack of highly
-// compressible blobs or deltas unpacks huge.
+// MaximumPackBytes bounds a pushed pack (receive.maxInputSize, B65). The bounds of a tree are the
+// run service's (B71, B92): this package counts, it does not judge.
 type Options struct {
-	Runner                process.Runner
-	Program               string
-	DataDirectory         string
-	MaximumPackBytes      int64
-	MaximumWorkspaceBytes int64
-	MaximumWorkspaceFiles int64
+	Runner           process.Runner
+	Program          string
+	DataDirectory    string
+	MaximumPackBytes int64
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -70,8 +67,6 @@ type Repositories struct {
 	repositories     string
 	hooks            string
 	maximumPackBytes int64
-	maximumWorkspace int64
-	maximumFiles     int64
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
@@ -79,12 +74,11 @@ type Repositories struct {
 
 // New checks the options; Prepare creates the directories.
 func New(options *Options) (*Repositories, error) {
-	if options == nil || options.Runner == nil || options.Program == "" || !filepath.IsAbs(options.DataDirectory) || options.MaximumPackBytes < 1 || options.MaximumWorkspaceBytes < 1 || options.MaximumWorkspaceFiles < 1 {
-		return nil, errors.New("git: Options needs the Runner, the Program, an absolute DataDirectory and positive maximums")
+	if options == nil || options.Runner == nil || options.Program == "" || !filepath.IsAbs(options.DataDirectory) || options.MaximumPackBytes < 1 {
+		return nil, errors.New("git: Options needs the Runner, the Program, an absolute DataDirectory and a positive MaximumPackBytes")
 	}
 	return &Repositories{
-		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes, maximumWorkspace: options.MaximumWorkspaceBytes,
-		maximumFiles: options.MaximumWorkspaceFiles,
+		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 	}, nil
 }
@@ -205,11 +199,12 @@ func BaseCommit(tree string) []byte {
 }
 
 // Accept moves an accepted push out of the advertisement into refs/accepted, where receive-pack
-// hides it, writes P(T) of its tree and makes it the run's base ref, keeping the newest
-// maximumBaseRefs (B68): run ids are UUIDv7, so their names sort by age. A base is never the
-// pushed commit, so no base chains to an older snapshot and every old snapshot can be pruned.
-// The refs move in one transaction; accepting twice is harmless.
-func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
+// hides it, and, when base is true, writes P(T) of its tree and makes it the run's base ref,
+// keeping the newest maximumBaseRefs (B68): run ids are UUIDv7, so their names sort by age. A
+// base is never the pushed commit, so no base chains to an older snapshot and every old snapshot
+// can be pruned. Only a tree counted within B71's bounds becomes a base (B92), so the caller
+// decides base after the count. The refs move in one transaction; accepting twice is harmless.
+func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
 	// The project's lock is a channel, so waiting for it ends with ctx (CON-003).
 	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
 	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
@@ -220,10 +215,6 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	}
 	defer func() { <-held }()
 	path := r.Path(project)
-	base, err := r.git(ctx, path, gitCall{arguments: []string{"hash-object", "-w", "-t", "commit", "--stdin"}, stdin: bytes.NewReader(BaseCommit(snapshot.Tree))})
-	if err != nil {
-		return err
-	}
 	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", runRefs + run.String(), baseRefs}})
 	if err != nil {
 		return err
@@ -232,7 +223,13 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	var commands strings.Builder
 	commands.WriteString("start\n")
 	fmt.Fprintf(&commands, "update %s%s %s\n", acceptedRefs, run, snapshot.Commit)
-	fmt.Fprintf(&commands, "update %s%s %s\n", baseRefs, run, bytes.TrimSpace(base))
+	if base {
+		commit, err := r.git(ctx, path, gitCall{arguments: []string{"hash-object", "-w", "-t", "commit", "--stdin"}, stdin: bytes.NewReader(BaseCommit(snapshot.Tree))})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&commands, "update %s%s %s\n", baseRefs, run, bytes.TrimSpace(commit))
+	}
 	var bases []string
 	for _, ref := range refs {
 		if ref == runRefs+run.String() {
@@ -242,7 +239,11 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		}
 	}
 	slices.Sort(bases)
-	for _, ref := range bases[:max(0, len(bases)-(maximumBaseRefs-1))] {
+	kept := maximumBaseRefs
+	if base {
+		kept-- // the run's own base is one of them
+	}
+	for _, ref := range bases[:max(0, len(bases)-kept)] {
 		fmt.Fprintf(&commands, "delete %s\n", ref)
 	}
 	commands.WriteString("prepare\ncommit\n")
@@ -270,9 +271,6 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 		}
 		return "", err
 	}
-	if err := r.boundWorkspace(ctx, project, commit); err != nil {
-		return "", err
-	}
 	steps := []gitCall{
 		{arguments: []string{"init", "--quiet", "--template=", workspace}},
 		{directory: workspace, configuration: []string{"uploadpack.allowAnySHA1InWant=true"}, arguments: []string{
@@ -296,62 +294,6 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 		return "", fmt.Errorf("check out %s: %w", commit, err)
 	}
 	return string(bytes.TrimSpace(tree)), nil
-}
-
-// boundWorkspace refuses a commit with a submodule anywhere (B67, B69; a run with ref was never
-// checked by the hook), and one whose files add up to more than MaximumWorkspaceBytes or that has
-// more than MaximumWorkspaceFiles of them, before
-// anything is written: the sizes come from the repository's index of the tree.
-func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, commit string) error {
-	sizes := &treeSizes{}
-	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"ls-tree", "-r", "-l", "-z", "--full-tree", commit}, stdout: sizes}); err != nil {
-		return fmt.Errorf("check out %s: %w", commit, err)
-	}
-	if sizes.gitlinks > 0 {
-		return fmt.Errorf("check out %s: %d submodule entries: %w", commit, sizes.gitlinks, model.ErrSubmodules)
-	}
-	if sizes.total > r.maximumWorkspace || sizes.files > r.maximumFiles {
-		return fmt.Errorf("check out %s: %d files of %d bytes, at most %d files of %d bytes: %w",
-			commit, sizes.files, sizes.total, r.maximumFiles, r.maximumWorkspace, model.ErrWorkspaceTooLarge)
-	}
-	return nil
-}
-
-// treeSizes adds up the blob sizes of `git ls-tree -r -l -z` as it streams by, whatever the
-// tree's length: "<mode> <type> <id> <size>\t<path>\x00" per entry, "-" for a submodule.
-type treeSizes struct {
-	total    int64
-	files    int64
-	gitlinks int64
-	partial  []byte
-}
-
-// gitlinkMode is the mode of a submodule's entry in a tree.
-const gitlinkMode = "160000"
-
-// emptyTree is git's empty tree, the source of no attributes.
-const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
-func (t *treeSizes) Write(data []byte) (int, error) {
-	t.partial = append(t.partial, data...)
-	for {
-		end := bytes.IndexByte(t.partial, 0)
-		if end < 0 {
-			return len(data), nil
-		}
-		header, _, _ := bytes.Cut(t.partial[:end], []byte("\t"))
-		fields := bytes.Fields(header)
-		t.files++
-		if len(fields) > 0 && string(fields[0]) == gitlinkMode {
-			t.gitlinks++
-		}
-		if len(fields) == 4 {
-			if size, err := strconv.ParseInt(string(fields[3]), 10, 64); err == nil {
-				t.total += size
-			}
-		}
-		t.partial = t.partial[end+1:]
-	}
 }
 
 // gitCall is one git process.

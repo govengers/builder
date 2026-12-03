@@ -18,7 +18,6 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
-	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -217,16 +216,17 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
+	TreeBounds model.TreeBounds
 }
 
-func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *Execution {
+// newExecution wires the execution on its data directory and git remote, which execution holds
+// already: the run service counts trees in that remote (B92).
+func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
+	execution.Sandboxes = &Sandboxes{}
 	metrics := telemetry.NewRegistry()
 	var err error
-	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
-	require.NoError(t, err)
-	require.NoError(t, execution.Remote.Prepare())
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{

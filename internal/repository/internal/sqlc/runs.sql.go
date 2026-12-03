@@ -13,7 +13,7 @@ import (
 )
 
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.id = $1
 `
@@ -49,6 +49,9 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.StartedAt,
 		&i.Run.FinishedAt,
 		&i.Run.CancelledAt,
+		&i.Run.TreeFiles,
+		&i.Run.TreeBytes,
+		&i.Run.TreeSubmodules,
 		&i.Project,
 	)
 	return i, err
@@ -65,10 +68,39 @@ func (q *Queries) GetRunPushTokenHash(ctx context.Context, id uuid.UUID) ([]byte
 	return push_token_hash, err
 }
 
+const getTreeTotals = `-- name: GetTreeTotals :one
+SELECT tree_files::bigint AS files, tree_bytes::bigint AS bytes, tree_submodules::bigint AS submodules
+FROM runs
+WHERE project_id = $1 AND tree_hash = $2 AND tree_files IS NOT NULL
+LIMIT 1
+`
+
+type GetTreeTotalsParams struct {
+	ProjectID uuid.UUID
+	TreeHash  *string
+}
+
+type GetTreeTotalsRow struct {
+	Files      int64
+	Bytes      int64
+	Submodules int64
+}
+
+// The totals of a tree of the project, from any run that counted it (design B92): equal trees
+// have equal totals, so the run of a base that is pruned or forgotten is not needed.
+func (q *Queries) GetTreeTotals(ctx context.Context, arg GetTreeTotalsParams) (GetTreeTotalsRow, error) {
+	row := q.db.QueryRow(ctx, getTreeTotals, arg.ProjectID, arg.TreeHash)
+	var i GetTreeTotalsRow
+	err := row.Scan(&i.Files, &i.Bytes, &i.Submodules)
+	return i, err
+}
+
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at)
+INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at,
+                  tree_files, tree_bytes, tree_submodules)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-        CASE WHEN $7::text = 'queued' THEN now() END)
+        CASE WHEN $7::text = 'queued' THEN clock_timestamp() END,
+        $11, $12, $13)
 RETURNING id
 `
 
@@ -83,8 +115,14 @@ type InsertRunParams struct {
 	CommitHash     *string
 	PushTokenHash  []byte
 	RequestedBy    uuid.UUID
+	TreeFiles      *int64
+	TreeBytes      *int64
+	TreeSubmodules *int64
 }
 
+// A run with a ref is queued at its request, after its tree was counted (design B92): its
+// queued_at is the clock's at the insert, so the count's time lies between created_at, the
+// transaction's start, and queued_at.
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, insertRun,
 		arg.ProjectID,
@@ -97,6 +135,9 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 		arg.CommitHash,
 		arg.PushTokenHash,
 		arg.RequestedBy,
+		arg.TreeFiles,
+		arg.TreeBytes,
+		arg.TreeSubmodules,
 	)
 	var id uuid.UUID
 	err := row.Scan(&id)
@@ -104,7 +145,7 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 }
 
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.id = ANY($1::uuid[])
 `
@@ -146,6 +187,9 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.StartedAt,
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -159,7 +203,7 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 }
 
 const listRunsInStates = `-- name: ListRunsInStates :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
@@ -217,6 +261,9 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.Run.StartedAt,
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -233,24 +280,28 @@ const moveRun = `-- name: MoveRun :execrows
 UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
     exit_code = $5, summary = $6, cancelled_by = $7, image_digest = $8,
+    tree_files = $9, tree_bytes = $10, tree_submodules = $11,
     queued_at = CASE WHEN $1::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN $1::text = 'running' THEN now() ELSE started_at END,
     finished_at = CASE WHEN $1::text = 'finished' THEN now() ELSE finished_at END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN now() ELSE cancelled_at END
-WHERE id = $9 AND state = $10
+WHERE id = $12 AND state = $13
 `
 
 type MoveRunParams struct {
-	State         string
-	Verdict       *string
-	CommitHash    *string
-	TreeHash      *string
-	ExitCode      *int32
-	Summary       string
-	CancelledBy   *uuid.UUID
-	ImageDigest   *string
-	ID            uuid.UUID
-	ExpectedState string
+	State          string
+	Verdict        *string
+	CommitHash     *string
+	TreeHash       *string
+	ExitCode       *int32
+	Summary        string
+	CancelledBy    *uuid.UUID
+	ImageDigest    *string
+	TreeFiles      *int64
+	TreeBytes      *int64
+	TreeSubmodules *int64
+	ID             uuid.UUID
+	ExpectedState  string
 }
 
 // One guarded statement per transition (design B62): it writes only while the run is still in
@@ -266,6 +317,9 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.Summary,
 		arg.CancelledBy,
 		arg.ImageDigest,
+		arg.TreeFiles,
+		arg.TreeBytes,
+		arg.TreeSubmodules,
 		arg.ID,
 		arg.ExpectedState,
 	)

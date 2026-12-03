@@ -41,7 +41,7 @@ type remote struct {
 
 func newRepositories(t *testing.T) *git.Repositories {
 	t.Helper()
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20, MaximumWorkspaceFiles: 10000})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
 	return repositories
@@ -179,8 +179,8 @@ func TestAPushOfARunIsTakenReadAndAccepted(t *testing.T) {
 	require.Equal(t, commit, snapshot.Commit)
 	require.Equal(t, caller.git("rev-parse", commit+"^{tree}"), snapshot.Tree)
 
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot))
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot), "accepting twice is harmless")
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot, true))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot, true), "accepting twice is harmless")
 	again, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
 	require.NoError(t, err)
 	require.Equal(t, snapshot, again, "the accepted ref still names the pushed commit")
@@ -237,7 +237,7 @@ func TestTheHookRefusesEveryPushButTheCreationOfTheRunsRef(t *testing.T) {
 	output, err = caller.push(served.url(), ":"+runRef)
 	require.Error(t, err, "a delete is refused: %s", output)
 
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: caller.git("rev-parse", commit+"^{tree}")}))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: caller.git("rev-parse", commit+"^{tree}")}, true))
 	output, err = caller.push(served.url(), second+":"+runRef)
 	require.Error(t, err, "an accepted run takes no second push")
 	require.Contains(t, output, "pushed already")
@@ -331,7 +331,7 @@ func TestBaseRefsKeepTheNewestFiftyTreesWithoutChains(t *testing.T) {
 		runs = append(runs, served.run)
 		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
 		require.NoError(t, err, output)
-		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: pushed, Tree: tree}))
+		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: pushed, Tree: tree}, true))
 		parent = caller.commit(tree) // P(T), the base the server now advertises
 	}
 	advertised := served.advertisement(t)
@@ -359,7 +359,7 @@ func TestAOneFileChangeOnABaseSendsASmallPack(t *testing.T) {
 	served.run = uuid.Must(uuid.NewV7())
 	output, err := caller.push(served.url(), first+":refs/runs/"+served.run.String())
 	require.NoError(t, err, output)
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: first, Tree: firstTree}))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: first, Tree: firstTree}, true))
 	full := served.received.Load()
 	require.Greater(t, full, int64(300<<10), "the first push sends the whole tree")
 
@@ -406,40 +406,58 @@ func TestCheckoutIsAStandaloneShallowRepository(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrCommitNotFound)
 }
 
-func TestACheckoutLargerThanTheBoundIsRefusedBeforeItIsWritten(t *testing.T) {
+func TestWalkCountsEveryEntryOfATree(t *testing.T) {
 	t.Parallel()
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1000, MaximumWorkspaceFiles: 3})
-	require.NoError(t, err)
-	require.NoError(t, repositories.Prepare())
+	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	caller := newCheckout(t)
 	caller.write("small.txt", strings.Repeat("s", 600))
-	small := caller.commit(caller.tree())
-	caller.write("large.txt", strings.Repeat("l", 600))
-	large := caller.commit(caller.tree())
-	caller.git("push", "--quiet", repositories.Path(project), small+":refs/bases/small", large+":refs/bases/large")
-
 	caller.write("a/1", "1")
-	caller.write("a/2", "2")
-	many := caller.commit(caller.tree())
-	caller.git("push", "--quiet", repositories.Path(project), many+":refs/bases/many")
-	_, err = repositories.Checkout(t.Context(), project, many, filepath.Join(t.TempDir(), "many"))
-	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "four files over a bound of three")
+	require.NoError(t, os.Symlink("small.txt", filepath.Join(caller.directory, "link")))
+	plain := caller.commit(caller.tree())
+	caller.git("update-index", "--add", "--cacheinfo", "160000,"+plain+",vendor/sub")
+	withSubmodule := caller.commit(caller.git("write-tree"))
+	caller.git("push", "--quiet", repositories.Path(project), plain+":refs/bases/plain", withSubmodule+":refs/bases/submodule")
 
-	_, err = repositories.Checkout(t.Context(), project, small, filepath.Join(t.TempDir(), "small"))
+	totals, err := repositories.Walk(t.Context(), project, plain)
 	require.NoError(t, err)
-	workspace := filepath.Join(t.TempDir(), "large")
-	_, err = repositories.Checkout(t.Context(), project, large, workspace)
-	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "1200 bytes of files over a bound of 1000")
-	require.NoDirExists(t, workspace)
+	require.Equal(t, model.TreeTotals{Files: 3, Bytes: 600 + 1 + int64(len("small.txt"))}, totals, "a symlink is a file of its target's name")
+	totals, err = repositories.Walk(t.Context(), project, withSubmodule)
+	require.NoError(t, err)
+	require.Equal(t, model.TreeTotals{Files: 4, Bytes: 600 + 1 + int64(len("small.txt")), Submodules: 1}, totals, "a submodule entry is a file without bytes")
+
+	_, err = repositories.Walk(t.Context(), project, strings.Repeat("b", 40))
+	require.ErrorIs(t, err, model.ErrCommitNotFound)
+}
+
+func TestAcceptWithoutABaseWritesNone(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	commit := caller.snapshot()
+	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	snapshot, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
+	require.NoError(t, err)
+
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot, false))
+
+	again, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
+	require.NoError(t, err)
+	require.Equal(t, snapshot, again, "accepted: the snapshot stays readable")
+	advertised := served.advertisement(t)
+	require.NotContains(t, advertised, "refs/bases/", "a tree over the bounds never becomes a base (B92)")
+	require.NotContains(t, advertised, "refs/runs/")
 }
 
 func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := git.New(nil)
 	require.Error(t, err)
-	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1, MaximumWorkspaceBytes: 1, MaximumWorkspaceFiles: 1})
+	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1})
 	require.Error(t, err)
 }
 
@@ -452,7 +470,7 @@ func randomText(t *testing.T, size int) string {
 }
 
 // A checkout holds exactly the blobs: no attribute of the tree or of any configuration
-// transforms them (B69), and a tree with a submodule is refused (B67).
+// transforms them (B69), and a tree with a submodule shows in its totals (B67, B92).
 func TestACheckoutHoldsTheBlobsAsTheyAreAndNoSubmodule(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
@@ -473,10 +491,9 @@ func TestACheckoutHoldsTheBlobsAsTheyAreAndNoSubmodule(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "$Id$\nline\n", string(content), "no ident, no filter, no end-of-line conversion")
 
-	other := filepath.Join(t.TempDir(), "other")
-	_, err = repositories.Checkout(t.Context(), project, withSubmodule, other)
-	require.ErrorIs(t, err, model.ErrSubmodules)
-	require.NoDirExists(t, other, "nothing is checked out")
+	totals, err := repositories.Walk(t.Context(), project, withSubmodule)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), totals.Submodules, "counted at intake, refused before any checkout (B92)")
 }
 
 // recordingRunner runs git and keeps the environment of every call.
@@ -497,7 +514,7 @@ func (r *recordingRunner) Run(ctx context.Context, invocation process.Invocation
 func TestEveryGitProcessIgnoresTheSystemsAttributes(t *testing.T) {
 	t.Parallel()
 	runner := &recordingRunner{}
-	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 100})
+	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
@@ -530,10 +547,10 @@ func TestAcceptStopsWaitingForTheProjectWithItsContext(t *testing.T) {
 	waiting, cancel := context.WithCancel(t.Context())
 	accepted := make(chan error, 1)
 	go func() {
-		accepted <- served.repositories.Accept(waiting, served.project, served.run, model.Snapshot{Commit: commit, Tree: tree})
+		accepted <- served.repositories.Accept(waiting, served.project, served.run, model.Snapshot{Commit: commit, Tree: tree}, true)
 	}()
 	cancel()
 	require.ErrorIs(t, <-accepted, context.Canceled, "an Accept waiting for the held project gives up with its context")
 	release()
-	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: tree}), "the released lock is taken")
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: tree}, true), "the released lock is taken")
 }

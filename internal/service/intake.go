@@ -23,7 +23,7 @@ type Remote interface {
 	Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
-	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error
+	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 }
@@ -378,9 +378,13 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 	return err == nil, err
 }
 
-// take reads the run's snapshot from the repository, never from the caller (B12), queues the
-// run, then moves the snapshot out of the advertisement and makes P(T) of its tree a base;
-// model.ErrNotFound when no push created the run's ref. A push of a client (Began set) that began
+// take reads the run's snapshot from the repository, never from the caller (B12), counts its
+// tree (B92), queues the run with the totals, then moves the snapshot out of the advertisement
+// and makes P(T) of its tree a base; model.ErrNotFound when no push created the run's ref. A tree
+// over B71's bounds or with a submodule is queued and finished errored in one transaction, never
+// offered, and never becomes a base: its snapshot only moves to refs/accepted. The base is written
+// after the count and the queuing, so a server that stops between them leaves a run without a
+// base, never a base without a count. A push of a client (Began set) that began
 // after its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its
 // ref is dropped and model.ErrConflict answered. A run that no longer waits (cancelled
 // while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
@@ -399,12 +403,40 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 		return nil, errors.Join(fmt.Errorf("the push of run %s completed after its deadline: %w", push.Run, model.ErrConflict),
 			s.remote.Discard(ctx, push.Project, push.Run))
 	}
-	queued, err := s.runs.Queue(ctx, push.Run, snapshot)
+	totals, err := s.totals(ctx, push, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if refusal := s.runs.CheckTree(totals); refusal != nil {
+		refused, err := s.runs.QueueRefused(ctx, push.Run, snapshot, totals, refusal)
+		if errors.Is(err, model.ErrConflict) {
+			return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
+		}
+		if err != nil {
+			return nil, err
+		}
+		wideevent.FromContext(ctx).String("tree.refused", refusal.Error())
+		return refused, s.remote.Accept(ctx, push.Project, push.Run, snapshot, false)
+	}
+	queued, err := s.runs.Queue(ctx, push.Run, snapshot, totals)
 	if errors.Is(err, model.ErrConflict) {
 		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
 	}
 	if err != nil {
 		return nil, err
 	}
-	return queued, s.remote.Accept(ctx, push.Project, push.Run, snapshot)
+	return queued, s.remote.Accept(ctx, push.Project, push.Run, snapshot, true)
+}
+
+// totals are the totals of the snapshot's tree: those the run carries when an earlier take of
+// the same push queued it already (a retried accept, B66), else counted now (B92).
+func (s *IntakeService) totals(ctx context.Context, push Push, snapshot model.Snapshot) (model.TreeTotals, error) {
+	current, err := s.runs.ByID(ctx, push.Run)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	if current.TreeTotals != nil && current.Tree == snapshot.Tree {
+		return *current.TreeTotals, nil
+	}
+	return s.runs.CountPushed(ctx, push.Project, snapshot)
 }

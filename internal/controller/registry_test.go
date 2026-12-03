@@ -177,7 +177,7 @@ func TestRunsAreLive(t *testing.T) {
 	require.NoError(t, snapshot.Err)
 	require.Equal(t, api.RunStateWaiting, snapshot.Data.State)
 
-	_, err = application.Runs.Queue(ctx, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash})
+	_, err = application.Runs.Queue(ctx, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{})
 	require.NoError(t, err)
 	queued := <-pushes
 	require.NoError(t, queued.Err)

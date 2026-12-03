@@ -128,3 +128,32 @@ func TestARunningRunIsCancelledAndAMissingImageIsErrored(t *testing.T) {
 	_, frame = server.follow(t, missing.ID.String())
 	require.Equal(t, "errored", *frame.Verdict, "a missing image is the infrastructure's, never red")
 }
+
+// A tree over B71's bounds is counted at intake and errored before it is offered (B92): its
+// log stream ends at once with the verdict, and its run never reached a sandbox.
+func TestATreeOverTheBoundsIsErroredAtIntake(t *testing.T) {
+	t.Parallel()
+	server := start(t, "WORKSPACE_MAXIMUM_FILES=2")
+	admin := server.client(t, adminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+		recipe("green", 60, "true"),
+	}}, nil)
+	require.NoError(t, err)
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "green"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	for _, name := range []string{"go.mod", "a.go", "b.go"} {
+		caller.Write(name, "x")
+	}
+	output, err := caller.Push(server.serverURL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+
+	log, frame := server.follow(t, requested.ID.String())
+
+	require.Empty(t, log)
+	require.Equal(t, "errored", *frame.Verdict)
+	refused, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.Equal(t, "the tree is larger than a workspace may be: 3 files of 3 bytes, at most 2 files of 2147483648 bytes", refused.Summary)
+	require.Nil(t, refused.StartedAt, "never offered to a sandbox")
+}

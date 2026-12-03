@@ -41,6 +41,7 @@ import (
 	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -298,7 +299,13 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	businessServices, err := newServices(options.Pool, livewireStores.audit)
+	// The clients before the services that use them (LAY-002): the run service counts trees in
+	// the git repositories (B92).
+	reached, err := newClients(options.Execution, options.Emitter)
+	if err != nil {
+		return nil, err
+	}
+	businessServices, err := newServices(options.Pool, livewireStores.audit, reached.remote, options.Execution.treeBounds())
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +317,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	executing, err := newExecution(options, businessServices, feedErrors)
+	executing, err := newExecution(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +359,7 @@ func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) 
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(pool *pgxpool.Pool, auditor repository.Auditor) (*services, error) {
+func newServices(pool *pgxpool.Pool, auditor repository.Auditor, trees service.Trees, bounds model.TreeBounds) (*services, error) {
 	var failures [3]error
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
@@ -363,7 +370,7 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor) (*services, err
 	created := services{runRecords: runRepository, projectRecords: projectRepository}
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, Trees: trees, TreeBounds: bounds})
 	return &created, errors.Join(failures[:]...)
 }
 

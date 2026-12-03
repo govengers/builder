@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
@@ -42,6 +43,11 @@ func (c executionConfiguration) validate() error {
 	return nil
 }
 
+// treeBounds are B71's bounds of a workspace, which the run service applies at intake (B92).
+func (c executionConfiguration) treeBounds() model.TreeBounds {
+	return model.TreeBounds{MaximumFiles: int64(c.workspaceMaximumFiles), MaximumBytes: int64(c.workspaceMaximumMebibytes) * mebibyte}
+}
+
 // newClients builds the git repositories, with their hook directory written before anything
 // serves, the container runtime's client and the run logs.
 func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clients, error) {
@@ -49,7 +55,6 @@ func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clie
 	var err error
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
-		MaximumWorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, MaximumWorkspaceFiles: int64(values.workspaceMaximumFiles),
 	})
 	if err != nil {
 		return nil, err
@@ -170,14 +175,10 @@ type execution struct {
 	dispatcher *service.Dispatcher
 }
 
-// newExecution wires the clients, the services that take a push, execute a run and dispatch
+// newExecution wires, on the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution
-	reached, err := newClients(values, options.Emitter)
-	if err != nil {
-		return nil, err
-	}
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
 	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords,

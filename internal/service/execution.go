@@ -236,6 +236,10 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	if err := removeTree(workspace); err != nil {
 		return model.Termination{}, err
 	}
+	// The tree was counted at intake (B92): only a run without totals is walked here.
+	if err := s.runs.Bound(ctx, run); err != nil {
+		return model.Termination{}, err
+	}
 	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
 		return model.Termination{}, err
 	}
@@ -289,7 +293,7 @@ func failureOutcome(err error) model.Outcome {
 	case errors.Is(err, model.ErrSubmodules):
 		return model.Errored(model.ErrSubmodules.Error())
 	case errors.Is(err, model.ErrWorkspaceTooLarge):
-		return model.Errored(model.ErrWorkspaceTooLarge.Error() + ": " + err.Error())
+		return model.Errored(err.Error()) // model.TreeBounds.Check names the sentinel first, then the counts
 	case errors.Is(err, model.ErrImageMissing):
 		return model.Errored("the image is missing: " + err.Error())
 	case errors.Is(err, model.ErrSandboxNotStarted):
