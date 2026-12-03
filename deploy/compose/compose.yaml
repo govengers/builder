@@ -85,8 +85,13 @@ services:
     volumes:
       # The same path inside and outside: the server hands host paths of workspaces and caches to the
       # sandboxes it starts (B70), so the two must agree.
-      - ${DATA_DIRECTORY:-/var/lib/builder}:${DATA_DIRECTORY:-/var/lib/builder}
-      - /var/run/docker.sock:/var/run/docker.sock
+      # The long syntax: a path with a colon would break the short one.
+      - type: bind
+        source: ${DATA_DIRECTORY:-/var/lib/builder}
+        target: ${DATA_DIRECTORY:-/var/lib/builder}
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
     mem_limit: ${BUILDER_MEMORY:-1g}
     healthcheck:
       # `server probe` asks /api/ready from inside the container; it needs no shell or curl in the image.

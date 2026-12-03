@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 )
 
 // The files a deployment reads the server's settings from, relative to this package.
@@ -156,47 +157,68 @@ func documentedSettings(t *testing.T) map[string]setting {
 	return documented
 }
 
-// composeEnvironment reads the server service's environment of compose.yaml: each name with its
-// value as written.
+// composeService is what the checks read of a service in compose.yaml.
+type composeService struct {
+	Environment map[string]string `yaml:"environment"`
+	Volumes     []yaml.Node       `yaml:"volumes"` // short (a string) or long (a mapping) syntax
+}
+
+type composeVolume struct {
+	Type   string `yaml:"type"`
+	Source string `yaml:"source"`
+	Target string `yaml:"target"`
+}
+
+// readCompose parses compose.yaml: its services, and the document's tree for the interpolations.
+func readCompose(t *testing.T) (map[string]composeService, *yaml.Node) {
+	t.Helper()
+	content, err := os.ReadFile(composeFile)
+	require.NoError(t, err)
+	var document struct {
+		Services map[string]composeService `yaml:"services"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &document))
+	var tree yaml.Node
+	require.NoError(t, yaml.Unmarshal(content, &tree))
+	return document.Services, &tree
+}
+
+// composeEnvironment is services.server.environment of compose.yaml: each name with its value.
 func composeEnvironment(t *testing.T) map[string]string {
 	t.Helper()
-	environment := map[string]string{}
-	inServer, inEnvironment := false, false
-	entry := regexp.MustCompile(`^      ([A-Z][A-Z0-9_]*): ?(.*)$`)
-	for _, line := range lines(t, composeFile) {
-		switch {
-		case strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") && strings.HasSuffix(line, ":"):
-			inServer, inEnvironment = line == "  server:", false
-		case inServer && line == "    environment:":
-			inEnvironment = true
-		case inEnvironment && strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "     ") && !strings.HasPrefix(line, "    #"):
-			inEnvironment = false
-		case inEnvironment:
-			if match := entry.FindStringSubmatch(line); match != nil {
-				environment[match[1]] = strings.Trim(match[2], `"`)
-			}
-		}
-	}
-	require.NotEmpty(t, environment, "no environment of the server service in %s", composeFile)
-	return environment
+	services, _ := readCompose(t)
+	server, ok := services["server"]
+	require.True(t, ok, "no service server in %s", composeFile)
+	require.NotEmpty(t, server.Environment, "no environment of the service server in %s", composeFile)
+	return server.Environment
 }
 
 // interpolation is a variable compose reads, with its default if written ${NAME:-default}.
 var interpolation = regexp.MustCompile(`\$\{([A-Z][A-Z0-9_]*)(:-([^}]*))?`)
 
-// composeVariables reads every ${NAME...} of compose.yaml with the defaults written for it.
+// composeVariables reads every ${NAME...} in the values of compose.yaml (comments are not read)
+// with the defaults written for it.
 func composeVariables(t *testing.T) map[string][]string {
 	t.Helper()
+	_, tree := readCompose(t)
 	variables := map[string][]string{}
-	for _, line := range lines(t, composeFile) {
-		for _, match := range interpolation.FindAllStringSubmatch(line, -1) {
-			if match[2] != "" {
-				variables[match[1]] = append(variables[match[1]], match[3])
-			} else if _, seen := variables[match[1]]; !seen {
-				variables[match[1]] = nil
+	var walk func(node *yaml.Node)
+	walk = func(node *yaml.Node) {
+		if node.Kind == yaml.ScalarNode {
+			for _, match := range interpolation.FindAllStringSubmatch(node.Value, -1) {
+				if match[2] != "" {
+					variables[match[1]] = append(variables[match[1]], match[3])
+				} else if _, seen := variables[match[1]]; !seen {
+					variables[match[1]] = nil
+				}
 			}
 		}
+		for _, child := range node.Content {
+			walk(child)
+		}
 	}
+	walk(tree)
+	require.NotEmpty(t, variables, "no variables read by %s", composeFile)
 	return variables
 }
 
@@ -262,4 +284,23 @@ func TestTheEnvironmentExampleHoldsWhatComposeReadsWithItsDefaults(t *testing.T)
 			require.Equal(t, defaultValue, example[name], ".env.example's %s against compose.yaml's ${%s:-...}", name, name)
 		}
 	}
+}
+
+func TestTheDataDirectoryIsMountedAtTheSamePath(t *testing.T) {
+	t.Parallel()
+	services, _ := readCompose(t)
+	dataDirectory := composeEnvironment(t)["DATA_DIRECTORY"]
+	for _, node := range services["server"].Volumes {
+		var volume composeVolume
+		if node.Kind != yaml.MappingNode {
+			continue // the short syntax: no data directory, whose path may hold a colon
+		}
+		require.NoError(t, node.Decode(&volume))
+		if volume.Target == dataDirectory {
+			require.Equal(t, "bind", volume.Type)
+			require.Equal(t, dataDirectory, volume.Source, "the server hands host paths to the Docker daemon (B70)")
+			return
+		}
+	}
+	require.Fail(t, "the server does not mount DATA_DIRECTORY", "target %s", dataDirectory)
 }
