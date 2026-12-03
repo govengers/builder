@@ -639,7 +639,7 @@ func runsListQuery() []parameter {
 	return []parameter{
 		{flag: "filter", wire: "filter", kind: kindDocument, usage: "an inline filter document (JSON, D12)"},
 		{flag: "filter-id", wire: "filterId", kind: kindString, usage: "the id of a stored filter (D13)"},
-		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, state, verdict, createdAt, finishedAt)"},
+		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt)"},
 		{flag: "limit", wire: "limit", kind: kindInteger, usage: "the page size, clamped to the maximum (D14)"},
 		{flag: "offset", wire: "offset", kind: kindInteger, usage: "the rows to skip"},
 		{flag: "after", wire: "after", kind: kindString, usage: "the next of the previous page (cursor mode, D38)"},

@@ -245,6 +245,15 @@ type RunsFilter struct {
 	Search string                  `json:"search,omitempty"`
 }
 
+// RunsKind is a value of the enum field kind.
+type RunsKind string
+
+// The values of RunsKind.
+const (
+	RunsKindCheck RunsKind = "check"
+	RunsKindFull  RunsKind = "full"
+)
+
 // RunsState is a value of the enum field state.
 type RunsState string
 
@@ -278,6 +287,8 @@ const (
 	RunsSortProjectDescending    RunsSortTerm = "-project"
 	RunsSortRecipe               RunsSortTerm = "recipe"
 	RunsSortRecipeDescending     RunsSortTerm = "-recipe"
+	RunsSortKind                 RunsSortTerm = "kind"
+	RunsSortKindDescending       RunsSortTerm = "-kind"
 	RunsSortState                RunsSortTerm = "state"
 	RunsSortStateDescending      RunsSortTerm = "-state"
 	RunsSortVerdict              RunsSortTerm = "verdict"
@@ -296,6 +307,7 @@ const (
 	RunsDistinctID          RunsDistinctField = "id"
 	RunsDistinctProject     RunsDistinctField = "project"
 	RunsDistinctRecipe      RunsDistinctField = "recipe"
+	RunsDistinctKind        RunsDistinctField = "kind"
 	RunsDistinctState       RunsDistinctField = "state"
 	RunsDistinctVerdict     RunsDistinctField = "verdict"
 	RunsDistinctCommit      RunsDistinctField = "commit"
@@ -397,6 +409,31 @@ func RunsRecipeNotIn(values ...string) client.Node[RunsField] {
 // RunsRecipeIsNull is the condition recipe isNull.
 func RunsRecipeIsNull(value bool) client.Node[RunsField] {
 	return client.Condition(RunsField("recipe"), query.OperatorIsNull, value)
+}
+
+// RunsKindEqual is the condition kind eq.
+func RunsKindEqual(value RunsKind) client.Node[RunsField] {
+	return client.Condition(RunsField("kind"), query.OperatorEqual, value)
+}
+
+// RunsKindNotEqual is the condition kind ne.
+func RunsKindNotEqual(value RunsKind) client.Node[RunsField] {
+	return client.Condition(RunsField("kind"), query.OperatorNotEqual, value)
+}
+
+// RunsKindIn is the condition kind in.
+func RunsKindIn(values ...RunsKind) client.Node[RunsField] {
+	return client.Condition(RunsField("kind"), query.OperatorIn, values)
+}
+
+// RunsKindNotIn is the condition kind notIn.
+func RunsKindNotIn(values ...RunsKind) client.Node[RunsField] {
+	return client.Condition(RunsField("kind"), query.OperatorNotIn, values)
+}
+
+// RunsKindIsNull is the condition kind isNull.
+func RunsKindIsNull(value bool) client.Node[RunsField] {
+	return client.Condition(RunsField("kind"), query.OperatorIsNull, value)
 }
 
 // RunsStateEqual is the condition state eq.
