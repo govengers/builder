@@ -611,3 +611,37 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	stop()
 	require.NoError(t, <-stopped)
 }
+
+// A reconciliation that fails while a retry of the dispatcher's is pending ends Run with its
+// error at once: the retry runs on Run's context, which ends first (LAY-003).
+func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	broken, pool := testapplication.NewRepositories(t, postgres)
+	pool.Close() // the record is down: every read fails
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	require.NoError(t, err)
+	leftover := uuid.New()
+	application.Execution.Sandboxes.LeaveBehind(leftover, errors.New("the runtime refused"))
+	// The leftover's next removal comes at once and succeeds; its read of the run then retries
+	// against the record that is down.
+	fireAtOnce := func(_ time.Duration, work func()) func() bool {
+		application.Execution.Sandboxes.LeaveBehind(leftover, nil)
+		go work()
+		return func() bool { return false }
+	}
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: fireAtOnce,
+	})
+	require.NoError(t, err)
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(t.Context()) }()
+	select {
+	case err := <-stopped:
+		require.Error(t, err, "the failed reconciliation is Run's error")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run waits on a retry instead of returning")
+	}
+}

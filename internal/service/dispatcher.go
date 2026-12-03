@@ -132,10 +132,16 @@ func registerSchedulerGauges(registerer prometheus.Registerer, namespace string,
 
 // Run reconciles, then follows the change feed until ctx ends; it waits for the executions it
 // started, which end with ctx, before it returns. Run it once.
-func (d *Dispatcher) Run(ctx context.Context) error {
-	defer d.stop()
+func (d *Dispatcher) Run(parent context.Context) error {
+	// Every goroutine the Dispatcher owns runs on ctx, which ends before Run waits for them, on
+	// every way out of Run: a failed reconciliation must not wait on a retry that runs on.
+	ctx, cancel := context.WithCancel(parent)
+	defer func() {
+		cancel()
+		d.stop()
+	}()
 	if err := d.reconcile(ctx); err != nil {
-		if ctx.Err() != nil {
+		if parent.Err() != nil {
 			return nil // the server stopped while it reconciled; the next start reconciles again
 		}
 		return err
@@ -154,7 +160,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	stopHandling()
 	<-handled
 	<-executed
-	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+	if errors.Is(err, context.Canceled) && parent.Err() != nil {
 		return nil
 	}
 	return err
