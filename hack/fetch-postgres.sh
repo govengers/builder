@@ -101,6 +101,8 @@ fetch() {
     mv "$work/archive.txz" "$staged"
     mv "$staged" "$archive"
     staged=""
+    # readable for every user: a cache of it may be handed to another user (the sandbox image's build)
+    chmod 0644 "$archive"
     echo "PostgreSQL $version ($platform) is fetched and verified"
 }
 
@@ -126,11 +128,18 @@ check() {
 
 # seed_from copies the pinned archive from a directory that holds it into the launcher's cache, when the
 # cache lacks it; fetch then verifies it as any cached archive.
+# An archive this user cannot read (another user's cache) is passed over: then the jar is downloaded.
 seed_from() {
-    local directory="$1"
-    if [ -n "$directory" ] && [ ! -f "$archive" ] && [ -f "$directory/$(basename "$archive")" ]; then
+    local directory="$1" seed
+    [ -n "$directory" ] && [ ! -f "$archive" ] || return 0
+    seed="$directory/$(basename "$archive")"
+    if [ -f "$seed" ] && [ ! -r "$seed" ]; then
+        echo "fetch-postgres: $seed is not readable for this user; downloading instead" >&2
+        return 0
+    fi
+    if [ -f "$seed" ]; then
         mkdir -p "$cache"
-        cp "$directory/$(basename "$archive")" "$archive"
+        cp "$seed" "$archive"
         echo "PostgreSQL $version ($platform) taken from $directory"
     fi
 }

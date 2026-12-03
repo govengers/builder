@@ -80,6 +80,9 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/postgres-home
         run: hack/fetch-postgres.sh
+      # The build reads it as uid 1000, not as the runner's user, and a cache keeps the files' modes.
+      - name: The archive readable for the build
+        run: chmod -R a+rX "$RUNNER_TEMP/postgres-home/.embedded-postgres-go"
       - name: Build the sandbox image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
