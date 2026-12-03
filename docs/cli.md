@@ -1,0 +1,165 @@
+# builder CLI
+
+`builder` asks a builder server whether a tree is green. This page is the whole reference: a
+person or a coding agent can use the CLI from it alone.
+
+```sh
+export BUILDER_URL=https://builder.example.com
+export BUILDER_API_KEY=...            # never in a repository file
+builder run check                      # snapshot, push, follow; exit code = verdict
+builder run check --json               # the same as JSON events, one per line
+```
+
+## Exit codes
+
+Every verb exits with one of these (design B63):
+
+| Code | Meaning |
+|------|---------|
+| 0 | green: the recipe exited 0 (for `run` and `log`); success (for the other verbs) |
+| 1 | red: the recipe failed or ran into its timeout; a statement about the tree |
+| 2 | errored: the infrastructure failed (image, sandbox, memory, a lost host, a server restart); never a statement about the tree, run it again |
+| 3 | cancelled: the run was cancelled, by `builder cancel`, `--cancel-on-interrupt`, an interrupt before the push ended, or the server ("no push received") |
+| 4 | the CLI could not do its work: usage, configuration, network, authentication, a failed snapshot or push, or an interrupt that left the run going |
+
+The verdict is read only from the server's end frame, never guessed from a closed connection.
+
+## Configuration
+
+Each setting comes from the first of these that has it:
+
+1. a flag: `--url`, `--api-key`, `--project`
+2. the environment: `BUILDER_URL`, `BUILDER_API_KEY`, `BUILDER_PROJECT`
+3. `.builder.toml` in the repository: the nearest one from the working directory up to the
+   repository's root (the directory with `.git`); keys `url` and `project`. It is committed, so it
+   must not hold `api_key`: the CLI refuses a file that does.
+4. the user's file `$XDG_CONFIG_HOME/builder/config.toml`, by default
+   `~/.config/builder/config.toml`; keys `url`, `api_key`, `project`
+
+```toml
+# .builder.toml, committed
+project = "builder"
+```
+
+```toml
+# ~/.config/builder/config.toml, private
+url = "https://builder.example.com"
+api_key = "..."
+```
+
+Unknown keys in either file are an error. Prefer `BUILDER_API_KEY` or the user's file over
+`--api-key`: a flag is visible in the process list.
+
+## Flags of every verb
+
+| Flag | Meaning |
+|------|---------|
+| `--url <url>` | the server's base URL, `http` or `https` |
+| `--api-key <key>` | the API key |
+| `--project <name>` | the project (`run`, `runs`) |
+| `--json` | write JSON events to standard output instead of text (see below) |
+
+Flags may stand before or after the verb's argument: `builder run check --json`.
+
+## Verbs
+
+### `builder run <recipe>`
+
+Judges the working tree with the project's recipe `<recipe>`:
+
+1. snapshots the working tree into a commit (design B11, B67) while it requests the run;
+2. pushes the commit to the server's git remote as `refs/runs/<run id>`;
+3. follows the log live to the verdict and exits with its code.
+
+The snapshot holds what `git add -A` would stage from the repository's root: tracked and
+untracked files, deletions, never ignored files. It is built with an index of its own, so `HEAD`,
+the index and the working tree stay untouched. It is a commit without history (fixed author and
+time), so equal trees give equal commits. Refused: a tree with a submodule or an embedded git
+repository. Files kept by an LFS filter arrive as their pointers. The push ignores the caller's
+git configuration (credential helpers, `url.*.insteadOf`, hooks) and keeps the push token out of
+the process list, the configuration files and every output.
+
+| Flag | Meaning |
+|------|---------|
+| `--ref <commit>` | judge this commit instead of the working tree: a revision of the repository in the working directory (`HEAD`, a branch, a short id) or a full commit id. It must be on the project's origin; nothing is snapshot or pushed. |
+| `--no-follow` | stop after the push (exit 0) and print how to follow the run |
+| `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
+
+If the snapshot or the push fails, the CLI cancels the run it requested and exits 4. Ctrl-C while
+following stops following, prints `builder log <run id>` to re-attach, and exits 4; the run goes
+on. Ctrl-C before the push ended cancels the run (exit 3): it could never start.
+
+Text output: progress lines and the summary go to standard error, the log to standard output, so
+`builder run check > log.txt` keeps the log alone. The summary line:
+
+```
+red  exit 1  run 0195f2a4-...  snapshot 41ms  push 180ms  queue 220ms  run 1m12.4s  total 1m13s  exit status 1
+```
+
+### `builder log <run id>`
+
+Follows a run's log from its start to its verdict and exits with the verdict's code; works for a
+running and for an ended run. `--offset <bytes>` starts later in the log. Ctrl-C stops (exit 4).
+
+### `builder runs`
+
+Lists the newest runs (at most 50), of `--project` when given or configured. `--state <state>`
+keeps one state: `waiting`, `queued`, `running`, `finished`, `cancelled`. One line per run:
+id, state, verdict (`-` while there is none), project, recipe, request time.
+
+### `builder cancel <run id>`
+
+Cancels a run that is `waiting`, `queued` or `running`. A finished run cannot be cancelled
+(exit 4).
+
+### `builder version`
+
+Prints the CLI's version.
+
+## JSON events
+
+With `--json` every line on standard output is one JSON object; `event` says which. Nothing else
+is written to standard output. Only a command line the CLI cannot parse is reported as text on
+standard error (exit 4), since the CLI cannot know yet that `--json` was meant.
+
+| `event` | Fields | When |
+|---------|--------|------|
+| `snapshot` | `commit`, `tree`, `durationMs` | the snapshot exists |
+| `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
+| `pushed` | `run`, `ref`, `durationMs` | the snapshot reached the server |
+| `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts |
+| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown} | the run ended |
+| `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
+| `cancelled` | `run`, `state` | the CLI cancelled the run |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt` (absent when empty) | one per run of `runs` |
+| `version` | `version` | `version` |
+| `error` | `message`, `exit` (4) | the CLI could not do its work |
+
+A run, as an agent reads it:
+
+```json
+{"event":"snapshot","commit":"9f1c...","tree":"4ab2...","durationMs":38}
+{"event":"requested","run":"0195f2a4-...","project":"builder","recipe":"check","state":"waiting"}
+{"event":"pushed","run":"0195f2a4-...","ref":"refs/runs/0195f2a4-...","durationMs":170}
+{"event":"log","run":"0195f2a4-...","text":"ok  github.com/govengers/builder/internal/cli  1.5s"}
+{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500}}
+```
+
+Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke
+something, `errored` means try again.
+
+## Talking to the server
+
+What the CLI sends, for the server's side (design "API of M1", B64, B72):
+
+- API: `Authorization: Bearer <API key>` on `POST /api/v1/runs` (body `project`, `recipe`,
+  optional `ref`), `GET /api/v1/runs/{id}`, `POST /api/v1/runs/{id}/cancel` and
+  `GET /api/v1/runs?filter=...&limit=50`; mutations carry an `Idempotency-Key`.
+- Git: `<url>/git/<project>.git`, HTTP basic authentication with the run id as the user and the
+  push token as the password, one ref `refs/runs/<run id>` created.
+- Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
+  bytes, a text frame `{"type":"end",...}` ends it. A connection silent for 75 s (no data, no
+  ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.
+
+The generated API commands (every route of the API, as JSON) are a separate tree once the
+generated client exists; see the pull request that adds it.
