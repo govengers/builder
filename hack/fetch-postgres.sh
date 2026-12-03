@@ -10,6 +10,11 @@
 #
 # Bound: the whole script runs under one deadline of 600 s (10 s more to end). curl retries only what it
 # classes as transient (timeouts, 408, 429, 5xx), each try within 120 s.
+#
+# Limits: when the lock and the launcher disagree, the launcher downloads and runs its own version, unverified,
+# before `check` fails the job: such a run is always red and publishes nothing; a fetch-only mode of the
+# launcher would remove it (docs/dependencies.md). On a persistent HOME the tree the launcher unpacked from a
+# matching archive is not hashed again.
 set -euo pipefail
 
 deadline_seconds=600
@@ -66,8 +71,13 @@ fetch() {
         echo "fetch-postgres: the cached archive differs from hack/postgres.lock; fetching it again" >&2
         remove_version
     fi
+    # the cache directory first: a HOME that cannot take it fails before anything is downloaded
+    mkdir -p "$cache"
     work="$(mktemp -d)"
-    trap 'rm -rf "$work"' EXIT INT TERM
+    staged=""
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     local artifact="embedded-postgres-binaries-$platform"
     curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 --retry 5 \
         --output "$work/archive.jar" "$maven/$artifact/$version/$artifact-$version.jar"
@@ -78,10 +88,11 @@ fetch() {
     if [ "$(sha256 "$work/archive.txz")" != "$expected_archive" ]; then
         reject "the archive in the jar does not match hack/postgres.lock"
     fi
-    mkdir -p "$cache"
     # into the cache's file system first, then renamed: the launcher never sees a partial archive
-    mv "$work/archive.txz" "$archive.partial"
-    mv "$archive.partial" "$archive"
+    staged="$(mktemp "$archive.XXXXXX")"
+    mv "$work/archive.txz" "$staged"
+    mv "$staged" "$archive"
+    staged=""
     echo "PostgreSQL $version ($platform) is fetched and verified"
 }
 
@@ -105,6 +116,14 @@ check() {
     echo "PostgreSQL $version ($platform) is the one the launcher uses"
 }
 
+# cleanup removes the download directory and an archive staged beside the cache's but not yet renamed
+cleanup() {
+    rm -rf "$work"
+    if [ -n "$staged" ]; then
+        rm -f "$staged"
+    fi
+}
+
 # reject fails at once, a mismatch is not transient, and leaves nothing of this version behind
 reject() {
     echo "fetch-postgres: $1" >&2
@@ -116,7 +135,7 @@ reject() {
 # it; the paths are computed under the cache directory and printed before they go
 remove_version() {
     local path
-    for path in "$archive" "$archive.partial" "$cache/postgrestest/postgres-$version"; do
+    for path in "$archive" "$cache/postgrestest/postgres-$version"; do
         if [ -e "$path" ]; then
             echo "fetch-postgres: removing $path" >&2
             rm -rf -- "$path"
