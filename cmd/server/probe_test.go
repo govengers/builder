@@ -11,12 +11,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// configure sets the environment the server's configuration requires, as in its container, with
-// LISTEN_ADDRESS at listenAddress.
+// configure sets every input of the server's configuration (CFG-005), as in its container, with
+// LISTEN_ADDRESS at listenAddress: nothing comes from the shell that runs the tests.
 func configure(t *testing.T, listenAddress string) {
 	t.Helper()
-	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
-	t.Setenv("LISTEN_ADDRESS", listenAddress)
+	for name, value := range map[string]string{
+		"DATABASE_URL":                 "postgres://builder@db.example.com/builder",
+		"DATABASE_MAXIMUM_CONNECTIONS": "20",
+		"LISTEN_ADDRESS":               listenAddress,
+		"METRICS_ADDRESS":              ":9090",
+		"BOOTSTRAP_ADMIN_KEY":          "",
+		"ALLOWED_ORIGINS":              "",
+		"DEVELOPMENT_LOGS":             "false",
+		"READINESS_DELAY_SECONDS":      "5",
+	} {
+		t.Setenv(name, value)
+	}
 }
 
 // readiness serves /api/ready with handler on a loopback port and points LISTEN_ADDRESS at it.
@@ -111,12 +121,12 @@ func TestOnlyNoArgumentOrProbeIsAValidCommandLine(t *testing.T) {
 func TestTheReadinessURLIsOnLoopbackForEveryInterface(t *testing.T) {
 	t.Parallel()
 	for listenAddress, want := range map[string]string{ // listen address: readiness URL
-		":8080":          "http://127.0.0.1:8080/api/ready",
-		"0.0.0.0:8080":   "http://127.0.0.1:8080/api/ready",
-		"[::]:8080":      "http://127.0.0.1:8080/api/ready",
-		"[::1]:8080":     "http://[::1]:8080/api/ready",
-		"10.0.0.7:8080":  "http://10.0.0.7:8080/api/ready",
-		"localhost:9000": "http://localhost:9000/api/ready",
+		":8080":                "http://127.0.0.1:8080/api/ready",
+		"0.0.0.0:8080":         "http://127.0.0.1:8080/api/ready",
+		"[::]:8080":            "http://127.0.0.1:8080/api/ready",
+		"[::1]:8080":           "http://[::1]:8080/api/ready",
+		"192.0.2.7:8080":       "http://192.0.2.7:8080/api/ready",
+		"api.example.com:9000": "http://api.example.com:9000/api/ready",
 	} {
 		url, err := readinessURL(listenAddress)
 		require.NoError(t, err, listenAddress)
