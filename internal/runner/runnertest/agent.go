@@ -75,6 +75,13 @@ func (a *Agent) SendFrame(frame protocol.Frame) {
 	require.NoError(a.t, protocol.WriteFrame(a.connection, frame))
 }
 
+// SendBytes writes raw bytes, a frame no encoder would produce.
+func (a *Agent) SendBytes(wire []byte) {
+	a.t.Helper()
+	_, err := a.connection.Write(wire)
+	require.NoError(a.t, err)
+}
+
 // Receive reads the runner's next message.
 func (a *Agent) Receive() protocol.Message {
 	a.t.Helper()
@@ -140,4 +147,12 @@ const (
 	FaultSignalsScript = `(for number in 4 5 7 8 11 16 31; do sh -c "kill -$number \$\$"; printf '%s ' $?; done) 2>/dev/null; echo; ` +
 		`for number in 4 5 7 8 11 16 31; do sh -c "trap 'echo caught $number' $number; kill -$number \$\$"; done`
 	FaultSignalsOutput = "132 133 135 136 139 144 159 \ncaught 4\ncaught 5\ncaught 7\ncaught 8\ncaught 11\ncaught 16\ncaught 31\n"
+)
+
+// DescriptorsScript lists the descriptors of the job's shell, a process just exec'd by the
+// runner that opened nothing of its own (ls runs as its child): exactly its standard input,
+// output and error, DescriptorsOutput, prove the runner leaks none of its own.
+const (
+	DescriptorsScript = `ls /proc/$$/fd`
+	DescriptorsOutput = "0\n1\n2\n"
 )

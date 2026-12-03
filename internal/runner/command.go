@@ -123,22 +123,46 @@ type reaped struct {
 	commandStatus syscall.WaitStatus
 }
 
+// waitFunction is wait4(-1, WNOHANG) as reapAll uses it; tests give it a sequence.
+type waitFunction func() (pid int, status syscall.WaitStatus, err error)
+
+func waitForAnyChild() (int, syscall.WaitStatus, error) {
+	var status syscall.WaitStatus
+	pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+	return pid, status, err
+}
+
 // reapAll collects every child that has ended, the job's orphans included, and reports the
-// command's status when the command is among them.
-func reapAll(commandPID int) reaped {
+// command's status when the command is among them. The command's status is taken once, at its
+// own end: a later process of the job may be given the same pid and end within the same call. A
+// child reported stopped is the job's own tracee of the runner (PTRACE_TRACEME), never an end: it
+// is detached and keeps its stop signal, so it stays stopped like any stopped command (B87).
+func reapAll(commandPID int, wait waitFunction) reaped {
 	var result reaped
 	for {
-		var status syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+		pid, status, err := wait()
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if err != nil || pid <= 0 {
 			return result
 		}
+		if status.Stopped() {
+			detach(pid, status.StopSignal())
+			continue
+		}
+		if !status.Exited() && !status.Signaled() {
+			continue
+		}
 		result.count++
-		if pid == commandPID {
+		if pid == commandPID && !result.commandEnded {
 			result.commandEnded, result.commandStatus = true, status
 		}
 	}
+}
+
+// detach ends the trace a child put itself under and hands it its stop signal back. Only the
+// thread that started the job may detach it, so the loop stays on its thread (eventLoop.run).
+func detach(pid int, signal syscall.Signal) {
+	_, _, _ = syscall.RawSyscall6(syscall.SYS_PTRACE, syscall.PTRACE_DETACH, uintptr(pid), 0, uintptr(signal), 0, 0) // ESRCH: it ended meanwhile, its end comes next
 }

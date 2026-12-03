@@ -35,9 +35,15 @@ const (
 	variableSocket = "BUILDER_RUNNER_TEST_SOCKET"
 	variableDrain  = "BUILDER_RUNNER_TEST_DRAIN"
 	variableSpare  = "BUILDER_RUNNER_TEST_SPARE"
+	variableWrite  = "BUILDER_RUNNER_TEST_WRITE"
+	// variableJob makes this test binary one of the jobs below instead of a runner or the tests.
+	variableJob = "BUILDER_RUNNER_TEST_JOB"
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(variableJob) == "traceme" {
+		os.Exit(runnertest.TraceMeAndStop())
+	}
 	if socket := os.Getenv(variableSocket); socket != "" {
 		os.Exit(runAsRunner(socket))
 	}
@@ -61,6 +67,7 @@ func runAsRunner(socket string) int {
 		return 2
 	}
 	drain, _ := strconv.Atoi(os.Getenv(variableDrain))
+	write, _ := strconv.Atoi(os.Getenv(variableWrite))
 	workspace, _ := os.Getwd()
 	sandboxRunner, err := runner.New(&runner.Options{
 		Connection:  connection,
@@ -68,6 +75,7 @@ func runAsRunner(socket string) int {
 		Environment: append(os.Environ(), "CONTAINER=fixed", "SHARED=container"),
 		Others:      descendantKiller{root: os.Getpid(), spared: os.Getenv(variableSpare)},
 		DrainBound:  time.Duration(drain) * time.Millisecond,
+		WriteBound:  time.Duration(write) * time.Millisecond,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "new:", err)
@@ -149,6 +157,7 @@ type testAgent struct {
 
 type runnerSettings struct {
 	drain  time.Duration
+	write  time.Duration
 	spared string
 }
 
@@ -162,7 +171,7 @@ func startRunner(t *testing.T, settings runnerSettings) *testAgent {
 	process := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary, started again as the runner
 	process.Dir = directory
 	// GORACE: a binary built with -race sleeps 1 s before it exits unless told otherwise
-	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared)
+	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared, variableWrite+"="+strconv.Itoa(int(settings.write/time.Millisecond)))
 	process.Stderr = os.Stderr
 	require.NoError(t, process.Start())
 	exited := make(chan error, 1)
@@ -420,4 +429,88 @@ func queueSignal(pid, thread, number int, code int32) error {
 		return errno
 	}
 	return nil
+}
+
+// testJob is this test binary started as the job named.
+func testJob(name string) protocol.Job {
+	return protocol.Job{Command: []string{os.Args[0]}, Environment: []string{variableJob + "=" + name}}
+}
+
+func TestTheCommandInheritsOnlyItsStandardDescriptors(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	_, output, exited := agent.Run(runnertest.Shell(runnertest.DescriptorsScript))
+	require.Equal(t, 0, exited.Status, output)
+	require.Equal(t, runnertest.DescriptorsOutput, output)
+}
+
+// A command that makes itself the runner's tracee and stops is not ended: the runner detaches it
+// and it stays stopped until it is continued, or until `stop`, which continues it after SIGTERM.
+func TestACommandThatTracesItselfAndStopsIsNotAnEnd(t *testing.T) {
+	t.Parallel()
+	continued := startRunner(t, runnerSettings{})
+	continued.Send(testJob("traceme"))
+	started := runnertest.Expect[protocol.Started](continued.Agent)
+	requireStopped(t, started.PID)
+	continued.Probe(1) // the loop goes on while the command is stopped
+	require.NoError(t, syscall.Kill(started.PID, syscall.SIGCONT))
+	output, exited := continued.Collect()
+	require.Equal(t, "continued\n", output)
+	require.Equal(t, 3, exited.Status)
+
+	stopped := startRunner(t, runnerSettings{})
+	stopped.Send(testJob("traceme"))
+	started = runnertest.Expect[protocol.Started](stopped.Agent)
+	requireStopped(t, started.PID)
+	stopped.Send(protocol.Stop{GraceSeconds: 30})
+	_, exited = stopped.Collect()
+	require.Equal(t, 15, exited.Signal)
+}
+
+// requireStopped waits until the process is in a group stop (T), no longer in a trace stop (t).
+func requireStopped(t *testing.T, pid int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			return false
+		}
+		fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+		return len(fields) > 0 && fields[0] == "T"
+	}, 20*time.Second, 5*time.Millisecond)
+}
+
+// An agent that stops reading is a lost connection: the runner ends the job and exits 1 within
+// its bounds, whatever is still to be written.
+func TestAStalledAgentIsALostConnection(t *testing.T) {
+	t.Parallel()
+	for _, script := range []string{
+		`exec head -c 100000000 /dev/zero`,        // the command still runs
+		`(head -c 100000000 /dev/zero &); exit 0`, // the command has ended, a descendant writes
+	} {
+		agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, write: 300 * time.Millisecond})
+		agent.Send(runnertest.Shell(script))
+		begun := time.Now()
+		require.Equal(t, 1, agent.waitForExit(), script)
+		require.Less(t, time.Since(begun), 5*time.Second, script)
+		require.Empty(t, descendants(agent.process.Process.Pid), script)
+	}
+}
+
+func TestAFrameThatBreaksTheProtocolAfterExitedIsStillAFault(t *testing.T) {
+	t.Parallel()
+	for name, frame := range map[string][]byte{
+		"unknown type":   {0x7f, 0, 0, 0, 0},
+		"malformed JSON": append([]byte{byte(protocol.TypeProbe), 0, 0, 0, 1}, '{'),
+		"over the bound": {byte(protocol.TypeProbe), 0x7f, 0, 0, 0},
+	} {
+		agent := startRunner(t, runnerSettings{})
+		agent.Run(runnertest.Shell(`true`))
+		agent.SendBytes(frame)
+		require.Equal(t, 1, agent.waitForExit(), name)
+	}
+	closed := startRunner(t, runnerSettings{})
+	closed.Run(runnertest.Shell(`true`))
+	closed.Close()
+	require.Equal(t, 0, closed.waitForExit(), "a close after exited is the end of the runner's work")
 }

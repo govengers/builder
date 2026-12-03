@@ -11,7 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"os"
 	"os/signal"
 	"sync"
@@ -28,8 +28,12 @@ const (
 	WorkspaceDirectory = "/workspace"
 )
 
-// defaultDrainBound is B87's bound on the kill, the reaping and the drain after the command's end.
-const defaultDrainBound = 5 * time.Second
+// defaultDrainBound is B87's bound on the kill, the reaping and the drain after the command's end;
+// defaultWriteBound bounds every write to the agent, whose stalled reader is a lost connection.
+const (
+	defaultDrainBound = 5 * time.Second
+	defaultWriteBound = 5 * time.Second
+)
 
 // Others ends every process of the sandbox but the runner.
 type Others interface {
@@ -39,17 +43,22 @@ type Others interface {
 
 // Options configure the runner.
 type Options struct {
-	Connection  io.ReadWriteCloser // the agent's connection, dialled; the runner closes it
-	Directory   string             // the command's working directory
-	Environment []string           // the container's fixed environment (B90), the job's is added
-	Others      Others             // production: NamespaceKiller
-	DrainBound  time.Duration      // default 5 s (B87)
+	Connection  net.Conn      // the agent's connection, dialled; the runner closes it
+	Directory   string        // the command's working directory
+	Environment []string      // the container's fixed environment (B90), the job's is added
+	Others      Others        // production: NamespaceKiller
+	DrainBound  time.Duration // default 5 s (B87)
+	WriteBound  time.Duration // default 5 s
 }
 
 // Runner takes one job and outlives its command until the agent releases it.
 type Runner struct {
 	options   Options
 	writeLock sync.Mutex // frames of the main loop and of the output pump never interleave
+	// deadlineLock orders the write deadline the next frame sets against the drain's cut-off,
+	// so no output frame ever gets a deadline past it.
+	deadlineLock sync.Mutex
+	outputCutoff time.Time // zero until the drain's bound is known
 }
 
 // New checks the options.
@@ -62,8 +71,11 @@ func New(options *Options) (*Runner, error) {
 	if resolved.DrainBound == 0 {
 		resolved.DrainBound = defaultDrainBound
 	}
-	if resolved.DrainBound < 0 {
-		return nil, fmt.Errorf("runner: DrainBound %s is negative", resolved.DrainBound)
+	if resolved.WriteBound == 0 {
+		resolved.WriteBound = defaultWriteBound
+	}
+	if resolved.DrainBound < 0 || resolved.WriteBound < 0 {
+		return nil, fmt.Errorf("runner: DrainBound %s or WriteBound %s is negative", resolved.DrainBound, resolved.WriteBound)
 	}
 	return &Runner{options: resolved}, nil
 }
@@ -134,16 +146,47 @@ func (r *Runner) readFrames(frames chan<- received, stopped <-chan struct{}) {
 	}
 }
 
-// send writes one message to the agent.
+// send writes one message of the loop to the agent within the write bound.
 func (r *Runner) send(message protocol.Message) error {
+	return r.write(message, false)
+}
+
+// sendOutput writes one piece of output within the write bound and never past the drain's cut-off.
+func (r *Runner) sendOutput(output protocol.Output) error {
+	return r.write(output, true)
+}
+
+func (r *Runner) write(message protocol.Message, isOutput bool) error {
 	frame, err := protocol.Encode(message)
 	if err != nil {
 		return err
 	}
 	r.writeLock.Lock()
 	defer r.writeLock.Unlock()
+	if err := r.setWriteDeadline(isOutput); err != nil {
+		return fmt.Errorf("%w: %w", errConnectionEnded, err)
+	}
 	if err := protocol.WriteFrame(r.options.Connection, frame); err != nil {
 		return fmt.Errorf("%w: %w", errConnectionEnded, err)
 	}
 	return nil
+}
+
+func (r *Runner) setWriteDeadline(isOutput bool) error {
+	r.deadlineLock.Lock()
+	defer r.deadlineLock.Unlock()
+	deadline := time.Now().Add(r.options.WriteBound)
+	if isOutput && !r.outputCutoff.IsZero() && r.outputCutoff.Before(deadline) {
+		deadline = r.outputCutoff
+	}
+	return r.options.Connection.SetWriteDeadline(deadline)
+}
+
+// cutOutputAt ends every output write at the drain's bound, a pending one included: a write
+// deadline applies to writes already waiting.
+func (r *Runner) cutOutputAt(cutoff time.Time) error {
+	r.deadlineLock.Lock()
+	defer r.deadlineLock.Unlock()
+	r.outputCutoff = cutoff
+	return r.options.Connection.SetWriteDeadline(cutoff)
 }

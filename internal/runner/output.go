@@ -11,8 +11,8 @@ import (
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
-// outputChunk bounds one `output` frame; a pipe holds 64 KiB, so one read rarely brings more.
-const outputChunk = 64 << 10
+// outputChunk is one read of the pipe, at most one `output` frame (B87).
+const outputChunk = protocol.MaximumOutput
 
 // pumpResult is how the drain ended: cut at its deadline with a writer left, or the connection
 // broke under it.
@@ -42,7 +42,7 @@ func (r *Runner) pump(output *os.File) pumpResult {
 	for {
 		count, readErr := output.Read(buffer)
 		if count > 0 {
-			if err := r.send(protocol.Output(append([]byte(nil), buffer[:count]...))); err != nil {
+			if err := r.sendOutput(protocol.Output(append([]byte(nil), buffer[:count]...))); err != nil {
 				return pumpResult{err: err}
 			}
 		}
