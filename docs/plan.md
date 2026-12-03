@@ -13,8 +13,8 @@ merged. `Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
 | W3 | The `builder` CLI: configuration, `run` with the snapshot (B11), `runs`, `log`, `cancel`, exit codes (B14). | open |
 | W4 | Deployment example with compose (`deploy/compose`), the sandbox image for Go and Bun projects (`docker/sandbox.Dockerfile`), `docs/deployment.md`. | in review |
 
-Done when: `builder run check` in a checkout of this repository runs `just check` on a deployed
-instance and exits with the verdict.
+Done when: `builder run check` in a checkout of this repository runs `just check-sandbox` (design B73) on a
+deployed instance and exits with the verdict.
 
 ## M2: answered from the record, and visible
 
