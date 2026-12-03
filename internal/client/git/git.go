@@ -84,11 +84,6 @@ type Repositories struct {
 	maximumWorkspace int64
 	maximumFiles     int64
 	maximumBases     int
-	// collections are the running collections of the projects and the pins that hold them off
-	// (B75).
-	collections collections
-	// refWriters are the git processes of each project that may take packed-refs.lock (B75).
-	refWriters sync.Map // uuid.UUID -> *sync.RWMutex
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
@@ -102,7 +97,6 @@ func New(options *Options) (*Repositories, error) {
 	return &Repositories{
 		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes, maximumWorkspace: options.MaximumWorkspaceBytes,
 		maximumFiles: options.MaximumWorkspaceFiles, maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs),
-		collections:  collections{projects: map[uuid.UUID]*collection{}},
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 	}, nil
 }
@@ -168,7 +162,6 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
-	defer r.writingRefs(project)()
 	_, err := r.git(ctx, "", gitCall{
 		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
@@ -249,7 +242,6 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		return fmt.Errorf("accept the push of run %s: wait for the project's repository: %w", run, ctx.Err())
 	}
 	defer func() { <-held }()
-	defer r.writingRefs(project)()
 	path := r.Path(project)
 	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), baseRefs}})
 	if err != nil {
@@ -306,11 +298,12 @@ func (r *Repositories) writeBase(ctx context.Context, path, tree string) (string
 	return "", errors.Join(failures...)
 }
 
-// Discard drops a push that is not taken (its run no longer waits): the ref of refs/runs, if
-// any; an accepted one stays.
+// Discard drops a push that is not taken (its run no longer waits): the run's pushed ref, its
+// accepted ref and its base, whichever exist. A run that was never queued gets no base (B65,
+// B68); a base the accept retired stays retired.
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
-	defer r.writingRefs(project)()
-	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", runRefs + run.String()}})
+	commands := fmt.Sprintf("start\ndelete %s%s\ndelete %s%s\ndelete %s%s\nprepare\ncommit\n", runRefs, run, acceptedRefs, run, baseRefs, run)
+	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands)})
 	return err
 }
 

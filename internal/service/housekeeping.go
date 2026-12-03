@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -25,7 +26,8 @@ type HousekeepingRecord interface {
 	RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error)
 	ExistingProjects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error)
 	OldestRetainedAge(ctx context.Context) (time.Duration, bool, error)
-	RunTree(ctx context.Context, id uuid.UUID) (string, error)
+	MissingRunFiles(ctx context.Context) (bool, error)
+	BackfillRunFiles(ctx context.Context, after uuid.UUID, maximum int) (uuid.UUID, int, error)
 	RequestPass(ctx context.Context) (uuid.UUID, error)
 }
 
@@ -35,10 +37,6 @@ type HousekeepingRemote interface {
 	RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error)
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
-	Collect(ctx context.Context, project uuid.UUID, expire time.Time) (int64, error)
-	BrokenRefs(ctx context.Context, project uuid.UUID) ([]model.BrokenRef, error)
-	RewriteBase(ctx context.Context, project uuid.UUID, broken model.BrokenRef, tree string) error
-	DropRef(ctx context.Context, project uuid.UUID, broken model.BrokenRef) error
 	Consolidate(ctx context.Context, project uuid.UUID) error
 }
 
@@ -51,12 +49,14 @@ const (
 	// leave measureReserve of it.
 	passLimit      = 30 * time.Minute
 	measureReserve = 2 * time.Minute
-	// collectTimeout bounds one repository's git gc.
-	collectTimeout = 10 * time.Minute
+	// consolidationTimeout bounds one repository's consolidation.
+	consolidationTimeout = 10 * time.Minute
+	// backfillBatch is how many runs one statement of the backfill of run_files reads.
+	backfillBatch = 1000
 	// recordBatch is how many ids one read of the record names.
 	recordBatch = 1000
 	// RetiredBaseLife is how long a retired base ref stays (B68, B75): longer than any push that
-	// may lean on it lives (PushDuration, B66), with a margin; git's prune grace adds to it.
+	// may lean on it lives (PushDuration, B66), with a margin.
 	RetiredBaseLife = 2 * time.Hour
 )
 
@@ -71,8 +71,8 @@ const (
 
 // HousekeepingService keeps the data directory bounded (B75): it takes the files and run refs
 // of runs that ended longer ago than the retention, removes what nothing in the record owns,
-// expires retired base refs, and has git pack and prune each project's repository. The record's
-// rows stay.
+// expires retired base refs and consolidates a repository's packs when an accept asks. It prunes
+// no git object (W17b). The record's rows stay.
 type HousekeepingService struct {
 	record     HousekeepingRecord
 	remote     HousekeepingRemote
@@ -82,18 +82,16 @@ type HousekeepingService struct {
 	reconciled func(ctx context.Context) error
 	data       string
 	retention  time.Duration
-	grace      time.Duration
 	now        func() time.Time
 	remover    remover
 	metrics    *housekeepingMetrics
 }
 
 // HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now
-// and BeforeOpen is required: DataDirectory is absolute, Retention and PruneGrace are positive,
-// Reconciled is the dispatcher's AwaitReconciled (a pass waits for it, B66). Now is the clock of
-// the prune grace and of retired base refs, BeforeOpen a test's seam between the inspection and
-// the opening of a directory it removes; nil for the real ones. The retention is the database's
-// clock (B75).
+// and BeforeOpen is required: DataDirectory is absolute, Retention is positive, Reconciled is the
+// dispatcher's AwaitReconciled (a pass waits for it, B66). Now is the clock of retired base refs
+// and of orphan refs, BeforeOpen a test's seam between the inspection and the opening of a
+// directory it removes; nil for the real ones. The retention is the database's clock (B75).
 type HousekeepingServiceOptions struct {
 	Record           HousekeepingRecord
 	Remote           HousekeepingRemote
@@ -103,7 +101,6 @@ type HousekeepingServiceOptions struct {
 	Reconciled       func(ctx context.Context) error
 	DataDirectory    string
 	Retention        time.Duration
-	PruneGrace       time.Duration
 	Registerer       prometheus.Registerer
 	Namespace        string
 	Now              func() time.Time
@@ -113,13 +110,13 @@ type HousekeepingServiceOptions struct {
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
 func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingService, error) {
 	if options == nil || options.Record == nil || options.Remote == nil || options.Sandboxes == nil || options.ExecutionService == nil || options.Logs == nil ||
-		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.PruneGrace <= 0 || options.Registerer == nil {
+		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil {
 		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes, ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
-			"a positive Retention and PruneGrace and the Registerer are required")
+			"a positive Retention and the Registerer are required")
 	}
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
-		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, grace: options.PruneGrace, now: options.Now,
+		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now,
 		remover: remover{beforeOpen: options.BeforeOpen},
 	}
 	if service.now == nil {
@@ -158,45 +155,81 @@ func (s *HousekeepingService) Pass(ctx context.Context) error {
 	err := s.run(stepping, report)
 	stopStepping()
 	report.failures = append(report.failures, s.measure(bounded, report))
-	result := passCompleted
-	failure := errors.Join(report.failures...)
-	switch {
-	case ctx.Err() != nil:
-		result, err = passStopped, ctx.Err()
-	case errors.Is(err, context.DeadlineExceeded):
-		result, err = passLimited, nil
-	case err != nil:
-		result = passFailed
-	case failure != nil:
-		result, err = passPartial, failure
-	}
+	result, err := classify(ctx, err, errors.Join(report.failures...))
 	duration := s.now().Sub(started)
 	s.metrics.observe(report, result, duration)
 	report.record(we, result, duration)
-	if failure != nil {
-		we.Err("housekeeping.error", failure)
+	if err != nil {
+		we.Err("housekeeping.error", err)
 	}
 	return err
 }
 
-// run runs the steps in order: mark, then remove what the marks and the record say, then the
-// refs and git, then the caches.
+// classify answers a pass's result and the error the job gets from how its steps ended (stepping)
+// and the failures of its parts: a pass that reached its limit without a failure is a success,
+// one with failures is partial whatever ended it, so the job tries again.
+func classify(ctx context.Context, stepping, failures error) (string, error) {
+	switch {
+	case ctx.Err() != nil:
+		return passStopped, ctx.Err()
+	case stepping != nil && !errors.Is(stepping, context.DeadlineExceeded):
+		return passFailed, errors.Join(stepping, failures)
+	case failures != nil:
+		return passPartial, failures
+	case stepping != nil:
+		return passLimited, nil //nolint:nilerr // the pass's own limit is no failure: the next pass continues
+	default:
+		return passCompleted, nil
+	}
+}
+
+// run runs the steps in order: complete the record of the runs' ends, mark, then remove what the
+// marks and the record say, then the refs, then the caches.
 func (s *HousekeepingService) run(ctx context.Context, report *passReport) error {
 	data, err := os.OpenRoot(s.data)
 	if err != nil {
 		return fmt.Errorf("open the data directory: %w", err)
 	}
 	defer func() { _ = data.Close() }() // a directory handle
-	if err := s.markPruned(ctx, report); err != nil {
+	complete, err := s.backfill(ctx, report)
+	if err != nil {
 		return err
+	}
+	if complete {
+		if err := s.markPruned(ctx, report); err != nil {
+			return err
+		}
 	}
 	if err := s.sweepRuns(ctx, data, report); err != nil {
 		return err
 	}
-	if err := s.collect(ctx, report); err != nil {
+	if err := s.deleteRefs(ctx, report); err != nil {
 		return err
 	}
 	return s.sweepCaches(ctx, data, report)
+}
+
+// backfill records the ends of the runs that ended before run_files existed, in bounded
+// statements, and says whether the record is complete: the retention starts only then, or a run
+// without its row would never be pruned and the oldest retained age would be wrong (B75). Once
+// complete, a pass pays one check for it.
+func (s *HousekeepingService) backfill(ctx context.Context, report *passReport) (bool, error) {
+	missing, err := s.record.MissingRunFiles(ctx)
+	if err != nil || !missing {
+		return !missing, err
+	}
+	var after uuid.UUID
+	for {
+		last, inserted, err := s.record.BackfillRunFiles(ctx, after, backfillBatch)
+		if err != nil {
+			return false, err
+		}
+		report.backfilled += inserted
+		if last == uuid.Nil {
+			return true, nil
+		}
+		after = last
+	}
 }
 
 // markPruned marks the runs that ended longer ago than the retention, in batches, before
@@ -234,7 +267,7 @@ const (
 // of this installation may be in use; while the runtime cannot be asked, every run may. A link
 // or a file in place of a run's directory is never the server's and goes itself.
 func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, report *passReport) error {
-	runs, _, err := s.remover.openDirectory(data, runsDirectory)
+	runs, _, err := s.remover.openDirectory(data, runsDirectory, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -242,7 +275,7 @@ func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, repo
 		return err
 	}
 	defer func() { _ = runs.Close() }() // a directory handle
-	ids, err := directoryIDs(runs)
+	ids, err := directoryIDs(ctx, runs)
 	if err != nil {
 		return err
 	}
@@ -274,7 +307,7 @@ type runSweep struct {
 // sweepRun decides and removes the directory of one run.
 func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id uuid.UUID) {
 	name, report := id.String(), sweep.report
-	directory, _, err := s.remover.openDirectory(sweep.runs, name)
+	directory, inspected, err := s.remover.openDirectory(sweep.runs, name, true)
 	switch {
 	case errors.Is(err, errNotADirectory):
 		report.remove(ctx, s.remover, sweep.runs, name, model.RemovedOrphan)
@@ -294,7 +327,10 @@ func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id 
 	switch action {
 	case model.RemoveDirectory:
 		s.logs.Prune(id)
-		report.remove(ctx, s.remover, sweep.runs, name, kind)
+		// The directory decided on is the one removed: through its handle, and its name only
+		// while it still is that directory.
+		removed, err := s.remover.removeOpened(ctx, sweep.runs, name, directory, inspected)
+		report.count(kind, removed, err, name)
 	case model.RemoveWorkspaceOnly:
 		report.remove(ctx, s.remover, directory, workspaceDirectory, kind)
 	case model.KeepDirectory:
@@ -323,11 +359,9 @@ func (s *HousekeepingService) runsInUse(ctx context.Context, report *passReport)
 	return inUse
 }
 
-// collect deletes, in every project's repository, the run refs that model.RefAction lets go and
-// the retired base refs older than RetiredBaseLife, then has git pack and prune it with the grace
-// period (B75). The repositories collected longest ago come first. A repository another process
-// collects, or in which a pin is being written, is left for the next pass.
-func (s *HousekeepingService) collect(ctx context.Context, report *passReport) error {
+// deleteRefs deletes, in every project's repository, the run refs that model.RefAction lets go
+// and the retired base refs older than RetiredBaseLife (B75). No object is pruned (W17b).
+func (s *HousekeepingService) deleteRefs(ctx context.Context, report *passReport) error {
 	projects, err := s.remote.Projects()
 	if err != nil {
 		return err
@@ -336,43 +370,19 @@ func (s *HousekeepingService) collect(ctx context.Context, report *passReport) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.deleteRefs(ctx, project, report); err != nil {
+		if err := s.deleteProjectRefs(ctx, project, report); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			report.failures = append(report.failures, fmt.Errorf("refs of project %s: %w", project, err))
-			continue
-		}
-		collecting, cancel := context.WithTimeout(ctx, collectTimeout)
-		freed, err := s.remote.Collect(collecting, project, s.now().Add(-s.grace))
-		cancel()
-		// A repack that read the objects' times before an accept wrote a base it already held drops
-		// that base: it is written again at once, or the ref goes, so the next collection runs.
-		if repairError := s.repairRefs(ctx, project, report); repairError != nil {
-			report.failures = append(report.failures, fmt.Errorf("refs of project %s: %w", project, repairError))
-		}
-		switch {
-		case errors.Is(err, model.ErrInterrupted):
-			report.busy++
-			report.interrupted++
-		case errors.Is(err, model.ErrConflict):
-			report.busy++
-		case err != nil:
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			report.failures = append(report.failures, fmt.Errorf("collect project %s: %w", project, err))
-		default:
-			report.collected++
-			report.bytes[model.RemovedRef] += freed
 		}
 	}
 	return nil
 }
 
-// deleteRefs deletes the run refs of the project's repository that model.RefAction lets go, and
-// the retired base refs no push can lean on any more.
-func (s *HousekeepingService) deleteRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
+// deleteProjectRefs deletes the run refs of the project's repository that model.RefAction lets
+// go, and the retired base refs no push can lean on any more.
+func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
 	runs, err := s.remote.RunRefs(ctx, project)
 	if err != nil {
 		return err
@@ -403,67 +413,18 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, project uuid.UUID,
 	}
 	retired, err := s.remote.ExpireRetired(ctx, project, s.now().Add(-RetiredBaseLife))
 	report.counts[model.RemovedRef] += retired
-	if err != nil {
-		return err
-	}
-	// A repository with a ref that names a missing object cannot be collected.
-	return s.repairRefs(ctx, project, report)
-}
-
-// repairRefs mends the base, retired base and pin refs whose objects are missing: a base is
-// written again from its run's tree (P(T) is the tree's alone, B67), a ref that cannot be mended
-// goes (a pin's run is errored when it checks its commit out, B69).
-func (s *HousekeepingService) repairRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
-	broken, err := s.remote.BrokenRefs(ctx, project)
-	if err != nil {
-		return err
-	}
-	for _, ref := range broken {
-		mended, err := s.rewriteBase(ctx, project, ref)
-		if err != nil {
-			return err
-		}
-		if mended {
-			report.repaired++
-			continue
-		}
-		if err := s.remote.DropRef(ctx, project, ref); err != nil {
-			return err
-		}
-		report.counts[model.RemovedRef]++
-		report.dropped++
-	}
-	return nil
-}
-
-// rewriteBase writes a broken base's P(T) again from its run's tree, and says whether it did.
-func (s *HousekeepingService) rewriteBase(ctx context.Context, project uuid.UUID, ref model.BrokenRef) (bool, error) {
-	if !ref.Base || ref.Run == uuid.Nil {
-		return false, nil
-	}
-	tree, err := s.record.RunTree(ctx, ref.Run)
-	if errors.Is(err, model.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	err = s.remote.RewriteBase(ctx, project, ref, tree)
-	if errors.Is(err, model.ErrNotFound) {
-		return false, nil
-	}
-	return err == nil, err
+	return err
 }
 
 // Consolidate merges the packs of the project's repository (B75), a unit of work of the
-// housekeeping queue; a repository a collection or another consolidation holds is left to it.
+// housekeeping queue; a repository another consolidation holds is left to it.
 func (s *HousekeepingService) Consolidate(ctx context.Context, project uuid.UUID) error {
 	we := wideevent.FromContext(ctx)
 	we.UUID("project.id", project)
 	if err := s.reconciled(ctx); err != nil {
 		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
 	}
-	consolidating, cancel := context.WithTimeout(ctx, collectTimeout)
+	consolidating, cancel := context.WithTimeout(ctx, consolidationTimeout)
 	defer cancel()
 	err := s.remote.Consolidate(consolidating, project)
 	if errors.Is(err, model.ErrConflict) {
@@ -479,7 +440,7 @@ func (s *HousekeepingService) Consolidate(ctx context.Context, project uuid.UUID
 
 // sweepCaches removes the cache directories of projects the record does not hold.
 func (s *HousekeepingService) sweepCaches(ctx context.Context, data *os.Root, report *passReport) error {
-	caches, _, err := s.remover.openDirectory(data, cachesDirectory)
+	caches, _, err := s.remover.openDirectory(data, cachesDirectory, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -487,7 +448,7 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, data *os.Root, re
 		return err
 	}
 	defer func() { _ = caches.Close() }() // a directory handle
-	ids, err := directoryIDs(caches)
+	ids, err := directoryIDs(ctx, caches)
 	if err != nil {
 		return err
 	}
@@ -515,7 +476,7 @@ func (s *HousekeepingService) measure(ctx context.Context, report *passReport) e
 	defer func() { _ = data.Close() }() // a directory handle
 	var failures []error
 	for kind, name := range map[model.DataKind]string{model.DataGit: repositoryDirectory, model.DataRuns: runsDirectory, model.DataCache: cachesDirectory} {
-		measured, err := size(ctx, data, name)
+		measured, err := s.remover.size(ctx, data, name)
 		if err != nil {
 			failures = append(failures, err)
 			continue
@@ -532,20 +493,30 @@ func (s *HousekeepingService) measure(ctx context.Context, report *passReport) e
 }
 
 // directoryIDs answers the entries of directory whose names are run or project ids, as the
-// server writes them; anything else is never touched.
-func directoryIDs(directory *os.Root) ([]uuid.UUID, error) {
+// server writes them, in id order; anything else is never touched. It reads the directory a
+// bounded batch at a time and stops when ctx ends.
+func directoryIDs(ctx context.Context, directory *os.Root) ([]uuid.UUID, error) {
 	listing, err := directory.Open(".")
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
 	}
-	names, err := listing.Readdirnames(-1)
-	if err = errors.Join(err, listing.Close()); err != nil {
-		return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
-	}
+	defer func() { _ = listing.Close() }() // a directory handle
 	var ids []uuid.UUID
-	for _, name := range names {
-		if id, err := uuid.Parse(name); err == nil && id.String() == name {
-			ids = append(ids, id)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		names, err := listing.Readdirnames(readBatch)
+		for _, name := range names {
+			if id, parseError := uuid.Parse(name); parseError == nil && id.String() == name {
+				ids = append(ids, id)
+			}
+		}
+		if errors.Is(err, io.EOF) || len(names) == 0 {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
 		}
 	}
 	slices.SortFunc(ids, func(left, right uuid.UUID) int { return slices.Compare(left[:], right[:]) })
@@ -558,11 +529,7 @@ type passReport struct {
 	bytes       map[model.RemovedKind]int64
 	sizes       map[model.DataKind]int64
 	marked      int
-	collected   int
-	busy        int
-	repaired    int
-	dropped     int
-	interrupted int
+	backfilled  int
 	oldestAge   time.Duration
 	oldestFound bool
 	oldestKnown bool
@@ -577,9 +544,14 @@ func newPassReport() *passReport {
 // goes on.
 func (r *passReport) remove(ctx context.Context, removing remover, parent *os.Root, name string, kind model.RemovedKind) {
 	removed, err := removing.remove(ctx, parent, name)
+	r.count(kind, removed, err, name)
+}
+
+// count records a removal of kind that freed removed bytes, or its failure.
+func (r *passReport) count(kind model.RemovedKind, removed int64, err error, name string) {
 	r.bytes[kind] += removed
 	if err != nil {
-		r.failures = append(r.failures, fmt.Errorf("remove %s of %s: %w", name, parent.Name(), err))
+		r.failures = append(r.failures, fmt.Errorf("remove %s: %w", name, err))
 		return
 	}
 	r.counts[kind]++
@@ -588,8 +560,7 @@ func (r *passReport) remove(ctx context.Context, removing remover, parent *os.Ro
 // record writes the pass onto its wide event.
 func (r *passReport) record(we *wideevent.Event, result string, duration time.Duration) {
 	we.String("housekeeping.result", result).Duration("housekeeping.duration", duration).
-		Int("housekeeping.marked", r.marked).Int("housekeeping.collected", r.collected).Int("housekeeping.collections_busy", r.busy).Int("housekeeping.collections_interrupted", r.interrupted).
-		Int("housekeeping.refs_repaired", r.repaired).Int("housekeeping.refs_dropped", r.dropped)
+		Int("housekeeping.marked", r.marked).Int("housekeeping.backfilled", r.backfilled)
 	for _, kind := range model.RemovedKinds() {
 		we.Int("housekeeping.removed."+string(kind), r.counts[kind]).Int64("housekeeping.removed_bytes."+string(kind), r.bytes[kind])
 	}
@@ -608,8 +579,6 @@ type housekeepingMetrics struct {
 	duration    *prometheus.HistogramVec
 	lastSuccess prometheus.Gauge
 	dataSize    *prometheus.GaugeVec
-	interrupted prometheus.Counter
-	skipped     prometheus.Gauge
 	mutex       sync.Mutex
 	// oldestAge is the database's age of the oldest retained run when it was read, read at
 	// oldestRead by the monotonic clock: the gauge adds the time since (B75: the database's
@@ -627,7 +596,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		}, []string{"kind"}),
 		removedSize: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "removed_bytes_total",
-			Help: "Bytes housekeeping freed, by kind; ref is what git's collection freed.",
+			Help: "Bytes housekeeping freed, by kind; a ref frees none until W17b prunes objects.",
 		}, []string{"kind"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "pass_duration_seconds",
@@ -637,14 +606,6 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		lastSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "last_success_timestamp_seconds",
 			Help: "When the last housekeeping pass completed or reached its bound without a failure, as a Unix time; 0 before the first.",
-		}),
-		interrupted: prometheus.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace, Subsystem: "housekeeping", Name: "collections_interrupted_total",
-			Help: "Collections a pin of a run with ref stopped (B75).",
-		}),
-		skipped: prometheus.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace, Subsystem: "housekeeping", Name: "repositories_skipped",
-			Help: "Repositories the last pass could not collect: another collection held them, or a pin stopped theirs.",
 		}),
 		dataSize: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "data_directory", Name: "bytes",
@@ -662,7 +623,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		Namespace: namespace, Subsystem: "housekeeping", Name: "oldest_retained_run_age_seconds",
 		Help: "Age of the end of the oldest run whose files are kept, by the database's clock at the last pass plus the time since; 0 without one.",
 	}, metrics.oldestRetainedAge)
-	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, metrics.interrupted, metrics.skipped, oldest} {
+	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, oldest} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("housekeeping service: register metrics: %w", err)
 		}
@@ -676,8 +637,6 @@ func (m *housekeepingMetrics) observe(report *passReport, result string, duratio
 	if result == passCompleted || result == passLimited {
 		m.lastSuccess.SetToCurrentTime()
 	}
-	m.interrupted.Add(float64(report.interrupted))
-	m.skipped.Set(float64(report.busy))
 	for kind, count := range report.counts {
 		m.removed.WithLabelValues(string(kind)).Add(float64(count))
 	}

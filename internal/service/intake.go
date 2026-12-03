@@ -413,6 +413,12 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 		return nil, errors.Join(fmt.Errorf("the push of run %s completed after its deadline: %w", push.Run, model.ErrConflict),
 			s.remote.Discard(ctx, push.Project, push.Run))
 	}
+	// The accept comes first (B66, B68): P(T) and the base ref exist before the run is queued. A
+	// failed accept leaves the run waiting with its pushed ref, which B66's recovery takes again
+	// by the run's deadline; an accept done already changes nothing then.
+	if err := s.remote.Accept(ctx, push.Project, push.Run, snapshot); err != nil {
+		return nil, err
+	}
 	queued, err := s.runs.Queue(ctx, push.Run, snapshot)
 	if errors.Is(err, model.ErrConflict) {
 		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
@@ -420,21 +426,8 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err != nil {
 		return nil, err
 	}
-	return queued, s.accept(ctx, push.Project, push.Run, snapshot)
-}
-
-// accept moves the queued run's push out of the advertisement and makes its base (B68), tried
-// again with backoff until it succeeds or ctx ends: the run is queued already, and its accept is
-// idempotent (B66). What a stopping server did not finish, its next start does (Reaccept).
-func (s *IntakeService) accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
-	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, project, run, snapshot) }, func(error) bool { return false })
-	if attempts > 1 {
-		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
-	}
-	if err == nil {
-		s.consolidateIfNeeded(ctx, project)
-	}
-	return err
+	s.consolidateIfNeeded(ctx, push.Project)
+	return queued, nil
 }
 
 // consolidateIfNeeded asks for the repository's packs to be merged once they are more than

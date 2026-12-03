@@ -10,9 +10,3 @@ func (r *Repositories) HoldProject(project uuid.UUID) func() {
 	held <- struct{}{}
 	return func() { <-held }
 }
-
-// HoldRefWriter registers a git process of the project that may hold packed-refs.lock, as a
-// push or an accept does; the returned function ends it.
-func (r *Repositories) HoldRefWriter(project uuid.UUID) func() {
-	return r.writingRefs(project)
-}

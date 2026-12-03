@@ -31,7 +31,6 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
-| `GIT_PRUNE_GRACE_HOURS` | `24` | Hours an object no ref reaches stays in a project's repository before `git gc` prunes it (B75), 1 to 720: what a push or a checkout in flight still needs is never younger than this. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75). A pass also runs after every start, once the reconciliation is done. |
 
 ## Endpoints
@@ -81,16 +80,20 @@ file system, so put the data directory on a volume of its own, where a full disk
 
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
-and its ref `refs/accepted/<run id>`, the directories under `runs/` that no run owns, the workspaces ended runs left,
-and the caches of projects that no longer exist; then `git gc` packs each project's repository and prunes the
-objects no ref reaches that are older than `GIT_PRUNE_GRACE_HOURS`. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds its commit until its own files go. The run's record stays and says it with
-`filesPrunedAt`; `builder log` of such a run says the log was pruned and exits 4. An admin starts a pass with
-`builder api run-housekeeping`; a worker takes it within a minute. One pass runs at most 30 minutes and marks at
-most 10 000 runs; the next pass continues. The metrics `builder_housekeeping_*` and `builder_data_directory_bytes`
-say what it removed and what is left.
+and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, and the caches of
+projects that no longer exist. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
+run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
+within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push
+lands as a pack; once a repository holds more than 32, a consolidation (`git repack --geometric=2`) merges them. The
+metrics `builder_housekeeping_*` and `builder_data_directory_bytes` say what it removed and what is left.
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the 50 base refs and their
-snapshots (bounded), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
+Housekeeping prunes no git object yet: a pruned run's commit, trees and blobs stay in its project's repository until
+the object collection of W17b. A repository grows by what its runs change, as a snapshot on a base is sent as the
+difference to it; watch `builder_data_directory_bytes{kind="git"}`.
+
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the git objects of the
+projects' repositories (until W17b), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot

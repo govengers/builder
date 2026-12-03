@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -79,7 +78,7 @@ func writeFIFO(t *testing.T, path string) {
 	require.NoError(t, errors.Join(err, pipe.Close()))
 }
 
-func TestAPushThatLeansOnABaseRetiredAndCollectedMeanwhileLandsWhole(t *testing.T) {
+func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testing.T) {
 	t.Parallel()
 	data := t.TempDir()
 	repositories, err := git.New(&git.Options{
@@ -122,9 +121,8 @@ func TestAPushThatLeansOnABaseRetiredAndCollectedMeanwhileLandsWhole(t *testing.
 	}()
 	readFIFO(t, held)
 
-	// Another run's accept retires the base the push leans on; the base's objects are older than
-	// the grace, the push's quarantine is not (a push lives at most 30 minutes, the grace at least
-	// an hour), and git collects.
+	// Another run's accept retires the base the push leans on, and the repository's packs are
+	// consolidated meanwhile.
 	evicting := uuid.Must(uuid.NewV7())
 	other := newCheckout(t)
 	other.write("z.go", "package z\n")
@@ -133,9 +131,7 @@ func TestAPushThatLeansOnABaseRetiredAndCollectedMeanwhileLandsWhole(t *testing.
 	require.NoError(t, err, output)
 	require.NoError(t, repositories.Accept(t.Context(), project, evicting, model.Snapshot{Commit: other.commit(otherTree), Tree: otherTree}))
 	require.NotContains(t, advertised(t, repositories, project), "refs/bases/"+first.String(), "the base left the advertisement")
-	ageObjects(t, repositories.Path(project), 48*time.Hour)
-	_, err = repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
-	require.NoError(t, err)
+	require.NoError(t, repositories.Consolidate(t.Context(), project))
 
 	writeFIFO(t, release)
 	err = <-pushed
@@ -145,28 +141,6 @@ func TestAPushThatLeansOnABaseRetiredAndCollectedMeanwhileLandsWhole(t *testing.
 	fsck.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	report, err := fsck.CombinedOutput()
 	require.NoError(t, err, "every object the pushed commit reaches is there: %s", report)
-}
-
-// ageObjects makes every object file of the repository older by age, the quarantine of a push
-// in flight excepted.
-func ageObjects(t *testing.T, repository string, age time.Duration) {
-	t.Helper()
-	old := time.Now().Add(-age)
-	objects, err := os.OpenRoot(filepath.Join(repository, "objects"))
-	require.NoError(t, err)
-	defer func() { _ = objects.Close() }()
-	require.NoError(t, fs.WalkDir(objects.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() && strings.HasPrefix(entry.Name(), "tmp_objdir-incoming") {
-			return filepath.SkipDir
-		}
-		if entry.Type().IsRegular() {
-			return objects.Chtimes(path, old, old)
-		}
-		return nil
-	}))
 }
 
 func advertised(t *testing.T, repositories *git.Repositories, project uuid.UUID) string {
@@ -220,17 +194,17 @@ func gitOutput(t *testing.T, repository string, arguments ...string) string {
 	return strings.TrimSpace(string(output))
 }
 
-// hangingGit is git, except that gc starts a child that holds gc's output open and never ends,
-// as a repack that hangs would, and says so through started.
+// hangingGit is git, except that repack starts a child that holds repack's output open and never
+// ends, as a pack-objects that hangs would, and says so through started.
 func hangingGit(t *testing.T, started string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
-	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = gc ]; then\n        sleep 600 &\n        echo started > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
+	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = repack ]; then\n        sleep 600 &\n        echo started > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
 	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
 	return program
 }
 
-func TestACollectionThatHangsIsKilledWithItsChildren(t *testing.T) {
+func TestAConsolidationThatHangsIsKilledWithItsChildren(t *testing.T) {
 	t.Parallel()
 	started := fifo(t, "started")
 	repositories, err := git.New(&git.Options{
@@ -243,93 +217,50 @@ func TestACollectionThatHangsIsKilledWithItsChildren(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	collected := make(chan error, 1)
 	go func() {
-		_, err := repositories.Collect(ctx, project, time.Now())
-		collected <- err
+		collected <- repositories.Consolidate(ctx, project)
 	}()
 	readFIFO(t, started)
 	stopped := time.Now()
 	cancel()
 	require.ErrorIs(t, <-collected, context.Canceled)
-	// Collect returns only after gc was reaped and every process holding its output had gone, and
-	// releases its lock after that: the child is dead before another collection can start.
-	require.Less(t, time.Since(stopped), 3*time.Second, "gc's child died with its group: nothing held its output open for the 5 s wait")
+	// Consolidate returns only after repack was reaped and every process holding its output had
+	// gone, and releases its lock after that: the child is dead before another one can start.
+	require.Less(t, time.Since(stopped), 3*time.Second, "repack's child died with its group: nothing held its output open for the 5 s wait")
 }
 
-func TestAPinStopsACollectionOnlyForACommitNoKeptRefNames(t *testing.T) {
-	t.Parallel()
-	started := fifo(t, "started")
-	repositories, err := git.New(&git.Options{
-		Runner: process.Exec{}, Program: hangingGit(t, started), DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 10,
-	})
-	require.NoError(t, err)
-	require.NoError(t, repositories.Prepare())
-	project := uuid.Must(uuid.NewV7())
-	require.NoError(t, repositories.Ensure(t.Context(), project))
-	caller := newCheckout(t)
-	caller.write("main.go", "package main\n")
-	based := caller.snapshot()
-	caller.write("main.go", "package main // loose\n")
-	loose := caller.snapshot()
-	caller.git("push", "--quiet", repositories.Path(project), based+":refs/bases/seed", loose+":refs/other/loose")
-
-	// A base names the commit: the collection runs on, the pin is held off nothing.
-	ctx, cancel := context.WithCancel(t.Context())
-	collected := make(chan error, 1)
-	go func() {
-		_, err := repositories.Collect(ctx, project, time.Now())
-		collected <- err
-	}()
-	readFIFO(t, started)
-	basedRun := uuid.Must(uuid.NewV7())
-	require.NoError(t, repositories.Pin(t.Context(), project, basedRun, based))
-	cancel()
-	err = <-collected
-	require.ErrorIs(t, err, context.Canceled, "the collection ran on until its own end")
-	require.NotErrorIs(t, err, model.ErrInterrupted)
-
-	// No kept ref names the commit: the pin stops the collection first.
-	go func() {
-		_, err := repositories.Collect(t.Context(), project, time.Now())
-		collected <- err
-	}()
-	readFIFO(t, started)
-	run := uuid.Must(uuid.NewV7())
-	require.NoError(t, repositories.Pin(t.Context(), project, run, loose))
-	err = <-collected
-	require.ErrorIs(t, err, model.ErrInterrupted, "the pin stopped the collection")
-	require.ErrorIs(t, err, model.ErrConflict)
-	require.Equal(t, loose, gitOutput(t, repositories.Path(project), "rev-parse", "refs/pins/"+run.String()))
-	require.NotContains(t, advertised(t, repositories, project), "refs/pins/", "a pin is hidden")
-	require.ErrorIs(t, repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), strings.Repeat("e", 40)), model.ErrCommitNotFound)
-	runs, err := repositories.RunRefs(t.Context(), project)
-	require.NoError(t, err)
-	require.ElementsMatch(t, []uuid.UUID{basedRun, run}, runs)
-	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, runs))
-	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
-}
-
-func TestAStalePackedRefsLockGoesOnlyWhenNoRefWriterRuns(t *testing.T) {
+func TestAPinHoldsACommitHiddenAndTellsAMissingCommitFromAFailure(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
-	stale := filepath.Join(repositories.Path(project), "packed-refs.lock")
-	require.NoError(t, os.WriteFile(stale, nil, 0o600))
-	_, err := repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
-	require.NoError(t, err)
-	require.FileExists(t, stale, "a young lock may be held by a git process this server does not know")
-	old := time.Now().Add(-time.Hour)
-	require.NoError(t, os.Chtimes(stale, old, old))
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	commit := caller.snapshot()
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/other/loose")
 
-	release := repositories.HoldRefWriter(project)
-	_, err = repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
-	require.NoError(t, err)
-	require.FileExists(t, stale, "a push in flight may hold the lock: it stays")
-	release()
+	run := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
+	require.Equal(t, commit, gitOutput(t, repositories.Path(project), "rev-parse", "refs/pins/"+run.String()))
+	require.NotContains(t, advertised(t, repositories, project), "refs/pins/", "a pin is hidden")
+	require.ErrorIs(t, repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), strings.Repeat("e", 40)), model.ErrCommitNotFound,
+		"git confirms the commit is not there")
+	tree := gitOutput(t, repositories.Path(project), "rev-parse", commit+"^{tree}")
+	treePin := uuid.Must(uuid.NewV7())
+	require.ErrorIs(t, repositories.Pin(t.Context(), project, treePin, tree), model.ErrCommitNotFound, "a tree is no commit")
+	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"+treePin.String()))
 
-	_, err = repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
+	objects := filepath.Join(repositories.Path(project), "objects")
+	require.NoError(t, os.Chmod(objects, 0o000))
+	err := repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), commit)
+	require.NoError(t, os.Chmod(objects, 0o750)) //nolint:gosec // G302: the repository's own directory
+	require.Error(t, err)
+	require.NotErrorIs(t, err, model.ErrCommitNotFound, "a repository git cannot read is the infrastructure's failure, not a missing commit")
+
+	runs, err := repositories.RunRefs(t.Context(), project)
 	require.NoError(t, err)
-	require.NoFileExists(t, stale, "with no ref writer running, the lock a killed process left goes")
+	require.Equal(t, []uuid.UUID{run}, runs)
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, runs))
+	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
 }
 
 func TestAConsolidationMergesThePacksAndPrunesNothing(t *testing.T) {

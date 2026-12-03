@@ -197,7 +197,6 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
-		config.Int("GIT_PRUNE_GRACE_HOURS").Default(24).Into(&values.housekeeping.pruneGraceHours),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
 	}, options)
 	if err != nil {

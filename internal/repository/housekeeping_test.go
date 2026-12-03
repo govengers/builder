@@ -136,3 +136,36 @@ func ids(runs []model.PrunedRun) []uuid.UUID {
 	}
 	return found
 }
+
+func TestTheEndsOfAnOlderHistoryAreBackfilledInBoundedResumableSteps(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	_, err := repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+	require.NoError(t, err)
+	first := runOf(ctx, t, repositories, commitHash, model.RunStateFinished)
+	second := runOf(ctx, t, repositories, commitHash, model.RunStateCancelled)
+	runOf(ctx, t, repositories, commitHash, model.RunStateQueued)
+	// Runs that ended before run_files and its triggers existed.
+	_, err = pool.Exec(t.Context(), `DELETE FROM run_files WHERE run_id = ANY($1)`, []uuid.UUID{first, second})
+	require.NoError(t, err)
+	missing, err := repositories.Housekeeping.MissingRunFiles(t.Context())
+	require.NoError(t, err)
+	require.True(t, missing)
+
+	last, recorded, err := repositories.Housekeeping.BackfillRunFiles(t.Context(), uuid.Nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, first, last, "one bounded step, resumable after the last id it read")
+	require.Equal(t, 1, recorded)
+	last, recorded, err = repositories.Housekeeping.BackfillRunFiles(t.Context(), last, 1)
+	require.NoError(t, err)
+	require.Equal(t, second, last)
+	require.Equal(t, 1, recorded)
+	last, recorded, err = repositories.Housekeeping.BackfillRunFiles(t.Context(), last, 1)
+	require.NoError(t, err)
+	require.Equal(t, uuid.Nil, last, "none is left")
+	require.Zero(t, recorded)
+	missing, err = repositories.Housekeeping.MissingRunFiles(t.Context())
+	require.NoError(t, err)
+	require.False(t, missing)
+}

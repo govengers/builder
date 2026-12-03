@@ -70,3 +70,12 @@ func TestAProgramInAGroupOfItsOwnLeavesNoChildBehind(t *testing.T) {
 	require.ErrorIs(t, <-ended, context.Canceled)
 	require.Less(t, time.Since(began), 3*time.Second, "the child died with its group, so nothing held the output open")
 }
+
+func TestAChildThatOutlivesItsLeaderIsKilledWithTheGroup(t *testing.T) {
+	t.Parallel()
+	began := time.Now()
+	// The leader exits at once and well; its child holds the output open and would sleep on.
+	_, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", "sleep 60 & exit 0"}, OwnGroup: true})
+	require.NoError(t, err)
+	require.Less(t, time.Since(began), 3*time.Second, "the child died with the group on the leader's exit, not after the 5 s wait")
+}

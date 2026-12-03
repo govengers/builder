@@ -224,10 +224,9 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
-	// Retention and PruneGrace are housekeeping's (B75), 30 days and 24 hours when zero;
+	// Retention is housekeeping's (B75), 30 days when zero;
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
-	PruneGrace      time.Duration
 	HousekeepingNow func() time.Time
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
@@ -291,16 +290,13 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout})
 	require.NoError(t, err)
-	retention, grace := options.Retention, options.PruneGrace
+	retention := options.Retention
 	if retention == 0 {
 		retention = 30 * 24 * time.Hour
 	}
-	if grace == 0 {
-		grace = 24 * time.Hour
-	}
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
-		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention, PruneGrace: grace,
+		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
 		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
 	})
 	require.NoError(t, err)

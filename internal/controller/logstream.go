@@ -229,6 +229,13 @@ func (c *LogController) end(ctx context.Context, connection *websocket.Conn, rea
 		c.close(connection, websocket.CloseInternalServerErr, "the run could not be read")
 		return err
 	}
+	// The end frame is admitted against the prune (B75): a run marked in the record, or whose
+	// followers housekeeping ended, gets 1008, never a verdict; a prune after the admission comes
+	// after the end frame, which every byte of the log preceded.
+	if run.FilesPrunedAt != nil || !reader.AdmitEnd() {
+		c.close(connection, websocket.ClosePolicyViolation, logPruned)
+		return nil
+	}
 	frame := endFrame{Type: "end", State: string(run.State), ExitCode: run.ExitCode, Offset: offset}
 	if run.Verdict != "" {
 		frame.Verdict = new(string(run.Verdict))

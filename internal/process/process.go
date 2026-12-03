@@ -72,13 +72,15 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
+	var group *Group
 	if invocation.OwnGroup {
-		startsGroup(command)
+		group = &Group{}
+		group.Starts(command)
 	}
 	stdout := &limitedBuffer{limit: maximumCaptured}
 	stderr := &limitedBuffer{limit: maximumCaptured}
 	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)
-	err := command.Run()
+	err := run(command, group)
 	result := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
@@ -127,4 +129,29 @@ func (b *limitedBuffer) Write(data []byte) (int, error) {
 		b.Buffer.Write(data[:min(room, len(data))])
 	}
 	return len(data), nil
+}
+
+// run runs command, in its group when it has one.
+func run(command *exec.Cmd, group *Group) error {
+	if group == nil {
+		return command.Run()
+	}
+	return RunInGroup(command, group)
+}
+
+// RunInGroup runs command and kills what is left of its group when the leader has exited: a
+// child that outlived it is an orphan nobody else stops. The group gets that kill while the leader
+// is an unreaped zombie, so its id cannot have been reused; after the reap no kill goes out. So
+// the group is killed and drained on every way out, a cancel, an exit, a failed watch.
+func RunInGroup(command *exec.Cmd, group *Group) error {
+	if err := command.Start(); err != nil {
+		return err
+	}
+	group.Started(command)
+	watchError := group.AwaitExit()
+	err := command.Wait()
+	if watchError != nil {
+		return fmt.Errorf("watch the exit of %s: %w", command.Path, watchError)
+	}
+	return err
 }

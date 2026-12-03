@@ -145,6 +145,15 @@ func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete
 	}
 }
 
+// AdmitEnd says whether the follower may send the log's end: not once housekeeping took the log
+// (B75). It is decided under the lock Prune takes, so a prune comes either before it, and the
+// end is refused, or after it.
+func (f *Follower) AdmitEnd() bool {
+	f.logs.mutex.Lock()
+	defer f.logs.mutex.Unlock()
+	return !f.logs.entries[f.run].pruned
+}
+
 // Pruned says whether housekeeping took the log (B75).
 func (f *Follower) Pruned() bool {
 	f.logs.mutex.Lock()

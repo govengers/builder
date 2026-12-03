@@ -152,16 +152,30 @@ func (r *HousekeepingRepository) RequestPass(ctx context.Context) (uuid.UUID, er
 	return id, nil
 }
 
-// RunTree answers the tree of a run; model.ErrNotFound for an unknown run or one without a tree.
-func (r *HousekeepingRepository) RunTree(ctx context.Context, id uuid.UUID) (string, error) {
-	tree, err := sqlc.New(r.transactions.database(ctx)).GetRunTree(ctx, id)
+// MissingRunFiles says whether a run ended without its row in run_files: one that ended before
+// the table and its triggers existed (B75).
+func (r *HousekeepingRepository) MissingRunFiles(ctx context.Context) (bool, error) {
+	missing, err := sqlc.New(r.transactions.database(ctx)).AnyRunFilesMissing(ctx)
 	if err != nil {
-		return "", fmt.Errorf("the tree of run %s: %w", id, mapError(err))
+		return false, fmt.Errorf("look for runs without their end: %w", mapError(err))
 	}
-	if tree == nil {
-		return "", fmt.Errorf("the tree of run %s: %w", id, model.ErrNotFound)
+	return missing, nil
+}
+
+// BackfillRunFiles records the ends of at most maximum ended runs after the run id after, in id
+// order, and answers the last id it read, uuid.Nil once none is left, and how many it recorded.
+// Each call is a statement of its own: the backfill is bounded and resumable.
+func (r *HousekeepingRepository) BackfillRunFiles(ctx context.Context, after uuid.UUID, maximum int) (uuid.UUID, int, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).BackfillRunFiles(ctx, sqlc.BackfillRunFilesParams{
+		AfterID: after, Maximum: int32(maximum), //nolint:gosec // G115: a batch is small
+	})
+	if err != nil {
+		return uuid.Nil, 0, fmt.Errorf("record the ends of runs after %s: %w", after, mapError(err))
 	}
-	return *tree, nil
+	if row.Scanned < int64(maximum) {
+		return uuid.Nil, int(row.Inserted), nil
+	}
+	return row.LastID, int(row.Inserted), nil
 }
 
 // RequestConsolidation enqueues the consolidation of the project's repository; one that waits

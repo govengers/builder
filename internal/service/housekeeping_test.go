@@ -30,8 +30,6 @@ type housekeepingClock struct {
 
 func (c *housekeepingClock) now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
 
-func (c *housekeepingClock) advance(by time.Duration) { c.offset.Add(int64(by)) }
-
 // newHousekeeping is a test application whose housekeeping runs on clock, with the project
 // builder and its repository.
 func newHousekeeping(t *testing.T, clock *housekeepingClock, options testapplication.ExecutionOptions) (*testapplication.Application, uuid.UUID) {
@@ -282,47 +280,40 @@ func TestOrphansAndLeftoversGoWithoutFollowingALink(t *testing.T) {
 	require.Positive(t, gathered(t, application, "builder_housekeeping_removed_bytes_total", "kind", string(model.RemovedOrphan)))
 }
 
-func TestGitCollectsThePrunedRunsObjectsAfterTheGraceAndKeepsTheBases(t *testing.T) {
+func TestAPassDeletesRefsButPrunesNoObject(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
 	old, oldCommit := pushedRun(t, application, "package old\n")
-	repository := application.Execution.Remote.Path(projectID)
-	oldTree := gitOutput(t, repository, "rev-parse", oldCommit+"^{tree}")
 	endedAgo(t, application, old, 31*24*time.Hour)
 
 	pass(t, application)
-	require.True(t, objectExists(t, application, projectID, oldCommit), "within the grace an unreferenced object stays")
 
-	clock.advance(25 * time.Hour)
-	pass(t, application)
-	require.False(t, objectExists(t, application, projectID, oldCommit), "after the grace the pruned run's commit is gone")
-	require.True(t, objectExists(t, application, projectID, oldTree), "the tree of a kept base survives")
-	require.True(t, refExists(t, application, projectID, "refs/bases/"+old.String()))
-
-	// A push that leans on the kept base still lands and runs.
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()))
+	require.True(t, refExists(t, application, projectID, "refs/bases/"+old.String()), "a base is never removed (B68)")
+	require.True(t, objectExists(t, application, projectID, oldCommit), "unreachable objects stay until W17b")
 	again, _ := pushedRun(t, application, "package old\n")
-	require.NotEqual(t, old, again)
+	require.NotEqual(t, old, again, "a push that leans on the kept base lands and runs")
 }
 
-// Not parallel: git collects back to back for the whole test, which would starve the other
+// Not parallel: git consolidates back to back for the whole test, which would starve the other
 // tests of the package of CPU and push them past their deadlines.
-func TestPushesAndRunsDuringACollectionLoseNothing(t *testing.T) {
+func TestPushesAndRunsDuringAConsolidationLoseNothing(t *testing.T) {
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
 	pushedRun(t, application, "package seed\n")
 	ctx, stop := context.WithCancel(t.Context())
-	collections := atomic.Int64{}
-	var collecting sync.WaitGroup
+	consolidations := atomic.Int64{}
+	var consolidating sync.WaitGroup
 	var failure atomic.Value
 	first := make(chan struct{})
-	collecting.Go(func() {
+	consolidating.Go(func() {
 		for ctx.Err() == nil {
-			_, err := application.Execution.Remote.Collect(ctx, projectID, time.Now().Add(-24*time.Hour))
+			err := application.Execution.Remote.Consolidate(ctx, projectID)
 			if err != nil && ctx.Err() == nil {
 				failure.Store(err)
 			}
-			if collections.Add(1) == 1 {
+			if consolidations.Add(1) == 1 {
 				close(first)
 			}
 		}
@@ -333,31 +324,31 @@ func TestPushesAndRunsDuringACollectionLoseNothing(t *testing.T) {
 		_, commit = pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n")
 	}
 	stop()
-	collecting.Wait()
-	require.Nil(t, failure.Load(), "every collection succeeded")
-	require.Greater(t, collections.Load(), int64(1), "the pushes ran while git collected")
-	// The mechanism, deterministically: a push's objects arrive as a pack, never as loose objects,
-	// which a prune's removal of an empty objects/<xx> directory would make fail to land.
+	consolidating.Wait()
+	require.Nil(t, failure.Load(), "every consolidation succeeded")
+	require.Greater(t, consolidations.Load(), int64(1), "the pushes ran while git consolidated")
+	// A push's objects arrive as a pack, never as loose objects, which repack's prune-packed
+	// removal of an empty objects/<xx> directory would make fail to land.
 	loose := filepath.Join(application.Execution.Remote.Path(projectID), "objects", commit[:2], commit[2:])
 	require.NoFileExists(t, loose, "receive-pack keeps every push as a pack")
 	require.True(t, objectExists(t, application, projectID, commit))
 }
 
-func TestOneCollectionOfARepositoryRunsAtATimeAcrossProcesses(t *testing.T) {
+func TestOneConsolidationOfARepositoryRunsAtATimeAcrossProcesses(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
-	lock, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(projectID), "builder-gc.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(projectID), "builder-consolidation.lock"), os.O_RDWR|os.O_CREATE, 0o600)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lock.Close() })
-	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "another process collects")
+	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "another process consolidates")
 
-	_, err = application.Execution.Remote.Collect(t.Context(), projectID, time.Now().Add(-24*time.Hour))
-	require.ErrorIs(t, err, model.ErrConflict, "never waited for")
-	fields := pass(t, application)
-	require.InDelta(t, 1, fields["housekeeping"].(map[string]any)["collections_busy"], 0)
-	require.InDelta(t, 1, gathered(t, application, "builder_housekeeping_repositories_skipped", "", ""), 0, "the alert reads it")
-	require.Equal(t, "completed", fields["housekeeping"].(map[string]any)["result"])
+	require.ErrorIs(t, application.Execution.Remote.Consolidate(t.Context(), projectID), model.ErrConflict, "never waited for")
+	name := "test.consolidation." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	require.NoError(t, application.Execution.Housekeeping.Consolidate(wideevent.NewContext(t.Context(), we), projectID), "a busy repository is left to the other")
+	we.Emit()
+	require.Equal(t, "busy", application.Events.Await(t, "name", name)["housekeeping"].(map[string]any)["consolidation"])
 }
 
 func TestAPassReportsItsMeasures(t *testing.T) {
@@ -381,7 +372,7 @@ func TestAPassReportsItsMeasures(t *testing.T) {
 	require.NotNil(t, fields["data_directory"].(map[string]any)["bytes"])
 	problems, err := testutil.GatherAndLint(application.Execution.Metrics, "builder_housekeeping_removed_total", "builder_housekeeping_removed_bytes_total",
 		"builder_housekeeping_pass_duration_seconds", "builder_housekeeping_last_success_timestamp_seconds", "builder_housekeeping_oldest_retained_run_age_seconds",
-		"builder_data_directory_bytes", "builder_housekeeping_collections_interrupted_total", "builder_housekeeping_repositories_skipped")
+		"builder_data_directory_bytes")
 	require.NoError(t, err)
 	require.Empty(t, problems)
 }
@@ -393,16 +384,6 @@ func TestAPassWaitsForTheReconciliation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	require.ErrorIs(t, application.Execution.Housekeeping.Pass(ctx), context.DeadlineExceeded, "no pass before the reconciliation (B66, B75)")
-}
-
-// gitOutput runs git in the repository and answers its trimmed output.
-func gitOutput(t *testing.T, repository string, arguments ...string) string {
-	t.Helper()
-	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...)
-	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
-	output, err := command.Output()
-	require.NoError(t, err)
-	return strings.TrimSpace(string(output))
 }
 
 func TestLinksNeverLeadAPassOutOfItsDirectories(t *testing.T) {
@@ -500,41 +481,11 @@ func TestARunWithRefHoldsItsCommitUntilItsFilesArePruned(t *testing.T) {
 	endedAgo(t, application, pushed, 31*24*time.Hour)
 	pass(t, application)
 	require.False(t, refExists(t, application, projectID, "refs/accepted/"+pushed.String()))
-	clock.advance(25 * time.Hour)
-	pass(t, application)
-	require.True(t, objectExists(t, application, projectID, commit), "the pin of the run with ref holds the commit after its first run's refs went")
+	require.True(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin of the run with ref outlives its first run's refs")
 
 	endedAgo(t, application, run.ID, 31*24*time.Hour)
 	pass(t, application)
 	require.False(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin goes with its run's retention")
-}
-
-func TestABaseWhoseObjectWentIsWrittenAgainAndABrokenPinGoes(t *testing.T) {
-	t.Parallel()
-	clock := &housekeepingClock{}
-	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
-	run, _ := pushedRun(t, application, "package based\n")
-	repository := application.Execution.Remote.Path(projectID)
-	base := gitOutput(t, repository, "rev-parse", "refs/bases/"+run.String())
-	// A repack that read the objects' times before an accept wrote this base again dropped it.
-	require.NoError(t, os.Remove(filepath.Join(repository, "objects", base[:2], base[2:])))
-	require.False(t, objectExists(t, application, projectID, base))
-	pinned := uuid.Must(uuid.NewV7())
-	lost := gitInputOutput(t, repository, "tree "+gitOutput(t, repository, "rev-parse", "refs/accepted/"+run.String()+"^{tree}")+
-		"\nauthor a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nlost\n", "hash-object", "-w", "-t", "commit", "--stdin")
-	require.True(t, gitSucceeds(t, repository, "update-ref", "refs/pins/"+pinned.String(), lost))
-	require.NoError(t, os.Remove(filepath.Join(repository, "objects", lost[:2], lost[2:])))
-
-	fields := pass(t, application)
-
-	require.True(t, objectExists(t, application, projectID, base), "P(T) is written again from the run's tree (B67, B75)")
-	require.Equal(t, base, gitOutput(t, repository, "rev-parse", "refs/bases/"+run.String()))
-	housekeeping := fields["housekeeping"].(map[string]any)
-	require.InDelta(t, 1, housekeeping["refs_repaired"], 0)
-	require.InDelta(t, 1, housekeeping["refs_dropped"], 0, "a pin whose commit is gone cannot be mended and goes")
-	require.False(t, refExists(t, application, projectID, "refs/pins/"+pinned.String()))
-	require.InDelta(t, 1, housekeeping["collected"], 0, "the repository could be collected")
-	require.Equal(t, "completed", housekeeping["result"])
 }
 
 func TestAnAcceptAsksForAConsolidationOnceThePacksAreMany(t *testing.T) {
@@ -566,4 +517,55 @@ func gitInputOutput(t *testing.T, repository, input string, arguments ...string)
 	output, err := command.Output()
 	require.NoError(t, err)
 	return strings.TrimSpace(string(output))
+}
+
+func TestAFailedAcceptLeavesTheRunWaitingForItsRecovery(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, seed := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	// A ref below the name of the accepted ref makes the accept fail.
+	blocker := "refs/accepted/" + requested.ID.String() + "/blocker"
+	require.True(t, gitSucceeds(t, application.Execution.Remote.Path(projectID), "update-ref", blocker, seed))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "a run is queued only once its push is accepted (B66, B68)")
+	require.True(t, refExists(t, application, projectID, requested.RefName), "its pushed ref waits for the recovery")
+	require.False(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
+
+	require.True(t, gitSucceeds(t, application.Execution.Remote.Path(projectID), "update-ref", "-d", blocker))
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *waiting)
+	require.NoError(t, err)
+	require.True(t, taken, "B66's recovery takes it")
+	queued, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+	require.True(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
+	require.False(t, refExists(t, application, projectID, requested.RefName), "the push left the advertisement")
+}
+
+func TestAPassRecordsTheEndsOfAnOlderHistoryBeforeItsRetention(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, _ := pushedRun(t, application, "package old\n")
+	// A run that ended before run_files and its triggers existed.
+	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - interval '40 days' WHERE id = $1", old)
+	require.NoError(t, err)
+	_, err = application.Pool.Exec(t.Context(), "DELETE FROM run_files WHERE run_id = $1", old)
+	require.NoError(t, err)
+
+	housekeeping := pass(t, application)["housekeeping"].(map[string]any)
+
+	require.InDelta(t, 1, housekeeping["backfilled"], 0, "the end is recorded from the run (B75)")
+	require.InDelta(t, 1, housekeeping["marked"], 0, "the retention starts once the record is complete")
+	pruned, err := application.Runs.ByID(t.Context(), old)
+	require.NoError(t, err)
+	require.NotNil(t, pruned.FilesPrunedAt)
 }

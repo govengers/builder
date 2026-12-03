@@ -34,6 +34,6 @@ CREATE TRIGGER runs_inserted_ended AFTER INSERT ON runs FOR EACH ROW
     WHEN (NEW.state IN ('finished', 'cancelled'))
     EXECUTE FUNCTION builder_run_ended();
 
--- The runs that ended before this migration.
-INSERT INTO run_files (run_id, ended_at)
-SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE state IN ('finished', 'cancelled');
+-- The runs that ended before these triggers get their rows from housekeeping, in bounded batches
+-- before its first retention (B75): a backfill here would hold the trigger's lock on runs for as
+-- long as the history takes.

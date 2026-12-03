@@ -217,3 +217,15 @@ func TestAPruneEndsTheFollowersOfALogAndTurnsNewOnesAway(t *testing.T) {
 	require.NoError(t, follower.Close())
 	logs.Prune(uuid.New()) // a log without followers: nothing to end
 }
+
+func TestTheEndOfALogIsAdmittedOnlyBeforeItsPrune(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 0, 0)
+	run := uuid.New()
+	follower, err := logs.Follow(run)
+	require.NoError(t, err)
+	defer func() { _ = follower.Close() }()
+	require.True(t, follower.AdmitEnd())
+	logs.Prune(run)
+	require.False(t, follower.AdmitEnd(), "after the prune the follower gets 1008, never the end frame")
+}

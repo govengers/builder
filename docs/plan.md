@@ -23,7 +23,8 @@ deployed instance and exits with the verdict.
 | W5 | Verdict by tree (B3): a run whose tree, recipe and image were green is answered without a sandbox. Trust computation and the origin mirror (B12). | open |
 | W6 | The UI: shell, login by API key, the Live page from `docs/mockups/live.html` on live subscriptions (B43), the Run page with the live log. | open |
 | W7 | Fact records and stage times of a run (B8, B41), Prometheus metrics, the rollups Live reads. | open |
-| W17 | Housekeeping on a schedule: prune `refs/accepted/*` and unreferenced objects (`git gc`), old run logs and leftover workspaces; the limits it keeps are configuration. Design B75; what still grows: `docs/deployment.md`. | in review |
+| W17 | Housekeeping on a schedule: prune `refs/accepted/*`, old run logs and leftover workspaces, consolidate packs; the limits it keeps are configuration. Design B75; what still grows: `docs/deployment.md`. | in review |
+| W17b | Object collection in exclusive windows: unreachable objects pruned only while no push, accept or workspace fetch of the repository is in flight. Contract first. | open |
 
 ## M3: agent, pool, cache
 

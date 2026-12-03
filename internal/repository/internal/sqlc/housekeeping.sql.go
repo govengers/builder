@@ -12,6 +12,56 @@ import (
 	"github.com/google/uuid"
 )
 
+const anyRunFilesMissing = `-- name: AnyRunFilesMissing :one
+SELECT EXISTS (
+    SELECT FROM runs WHERE state IN ('finished', 'cancelled') AND NOT EXISTS (SELECT FROM run_files WHERE run_files.run_id = runs.id)
+) AS missing
+`
+
+// Whether a run ended without its row in run_files (B75).
+func (q *Queries) AnyRunFilesMissing(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, anyRunFilesMissing)
+	var missing bool
+	err := row.Scan(&missing)
+	return missing, err
+}
+
+const backfillRunFiles = `-- name: BackfillRunFiles :one
+WITH batch AS (
+    SELECT id, coalesce(finished_at, cancelled_at) AS ended_at FROM runs
+    WHERE id > $1::uuid AND state IN ('finished', 'cancelled')
+    ORDER BY id
+    LIMIT $2
+), inserted AS (
+    INSERT INTO run_files (run_id, ended_at) SELECT id, ended_at FROM batch
+    ON CONFLICT (run_id) DO NOTHING
+    RETURNING run_id
+)
+SELECT coalesce((SELECT id FROM batch ORDER BY id DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')::uuid AS last_id,
+       (SELECT count(*) FROM batch) AS scanned,
+       (SELECT count(*) FROM inserted) AS inserted
+`
+
+type BackfillRunFilesParams struct {
+	AfterID uuid.UUID
+	Maximum int32
+}
+
+type BackfillRunFilesRow struct {
+	LastID   uuid.UUID
+	Scanned  int64
+	Inserted int64
+}
+
+// Records the ends of the next ended runs after after_id in id order; answers the last id read
+// and how many it read and recorded (B75).
+func (q *Queries) BackfillRunFiles(ctx context.Context, arg BackfillRunFilesParams) (BackfillRunFilesRow, error) {
+	row := q.db.QueryRow(ctx, backfillRunFiles, arg.AfterID, arg.Maximum)
+	var i BackfillRunFilesRow
+	err := row.Scan(&i.LastID, &i.Scanned, &i.Inserted)
+	return i, err
+}
+
 const getOldestRetainedRunAge = `-- name: GetOldestRetainedRunAge :one
 SELECT extract(epoch FROM now() - ended_at)::float8 AS age_seconds FROM run_files
 WHERE pruned_at IS NULL
@@ -26,18 +76,6 @@ func (q *Queries) GetOldestRetainedRunAge(ctx context.Context) (float64, error) 
 	var age_seconds float64
 	err := row.Scan(&age_seconds)
 	return age_seconds, err
-}
-
-const getRunTree = `-- name: GetRunTree :one
-SELECT tree_hash FROM runs WHERE id = $1
-`
-
-// The tree of a run, from which housekeeping writes a base again (B75).
-func (q *Queries) GetRunTree(ctx context.Context, id uuid.UUID) (*string, error) {
-	row := q.db.QueryRow(ctx, getRunTree, id)
-	var tree_hash *string
-	err := row.Scan(&tree_hash)
-	return tree_hash, err
 }
 
 const listProjectIDs = `-- name: ListProjectIDs :many

@@ -1,7 +1,6 @@
 package model
 
 import (
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,7 +16,7 @@ const (
 	RemovedLog RemovedKind = "log"
 	// RemovedWorkspace is a workspace an ended run left behind.
 	RemovedWorkspace RemovedKind = "workspace"
-	// RemovedRef is an accepted or pushed ref of a pruned run, and what git collected after it.
+	// RemovedRef is an accepted, pushed or pin ref of a pruned run, or a retired base ref.
 	RemovedRef RemovedKind = "ref"
 	// RemovedOrphan is a directory under runs/ without a run, or a ref of no run.
 	RemovedOrphan RemovedKind = "orphan"
@@ -123,20 +122,6 @@ func RefAction(run uuid.UUID, record *RunFiles, now time.Time) (bool, RemovedKin
 		return false, ""
 	}
 }
-
-// BrokenRef is a base, retired base or pin ref whose object the project's repository lacks
-// (B75).
-type BrokenRef struct {
-	Name   string
-	Object string
-	Run    uuid.UUID
-	// Base: a base or retired base, whose P(T) can be written again from the run's tree; else a
-	// pin, which names a commit nobody can write again.
-	Base bool
-}
-
-// ErrInterrupted is a collection a pin stopped (B75): it is also model.ErrConflict.
-var ErrInterrupted = errors.New("interrupted by a pin")
 
 // QueueHousekeeping is the job queue of the housekeeping passes: a queue of its own, so a long
 // pass never delays livewire's maintenance.

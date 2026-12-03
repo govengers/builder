@@ -37,6 +37,25 @@ WHERE pruned_at IS NULL
 ORDER BY ended_at
 LIMIT 1;
 
--- name: GetRunTree :one
--- The tree of a run, from which housekeeping writes a base again (B75).
-SELECT tree_hash FROM runs WHERE id = @id;
+-- name: AnyRunFilesMissing :one
+-- Whether a run ended without its row in run_files (B75).
+SELECT EXISTS (
+    SELECT FROM runs WHERE state IN ('finished', 'cancelled') AND NOT EXISTS (SELECT FROM run_files WHERE run_files.run_id = runs.id)
+) AS missing;
+
+-- name: BackfillRunFiles :one
+-- Records the ends of the next ended runs after after_id in id order; answers the last id read
+-- and how many it read and recorded (B75).
+WITH batch AS (
+    SELECT id, coalesce(finished_at, cancelled_at) AS ended_at FROM runs
+    WHERE id > @after_id::uuid AND state IN ('finished', 'cancelled')
+    ORDER BY id
+    LIMIT @maximum
+), inserted AS (
+    INSERT INTO run_files (run_id, ended_at) SELECT id, ended_at FROM batch
+    ON CONFLICT (run_id) DO NOTHING
+    RETURNING run_id
+)
+SELECT coalesce((SELECT id FROM batch ORDER BY id DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')::uuid AS last_id,
+       (SELECT count(*) FROM batch) AS scanned,
+       (SELECT count(*) FROM inserted) AS inserted;
