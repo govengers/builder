@@ -18,15 +18,21 @@ const awaitDeadline = 10 * time.Second
 // work recorded (LOG-014).
 type Events struct {
 	mutex   sync.Mutex
-	events  []map[string]any
+	events  []emitted
 	emitted chan struct{} // closed and replaced by every Emit
+}
+
+// emitted is an event's fields and when it was emitted.
+type emitted struct {
+	at     time.Time
+	fields map[string]any
 }
 
 // Emit keeps the event's fields and wakes every Await.
 func (e *Events) Emit(we *wideevent.Event) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	e.events = append(e.events, we.FieldsMap())
+	e.events = append(e.events, emitted{at: time.Now(), fields: we.FieldsMap()})
 	if e.emitted != nil {
 		close(e.emitted)
 		e.emitted = nil
@@ -37,46 +43,43 @@ func (e *Events) Emit(we *wideevent.Event) {
 func (e *Events) Matching(key string, value any) []map[string]any {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	return e.matching(key, value)
+	var matching []map[string]any
+	for _, event := range e.events {
+		if field(event.fields, key) == value {
+			matching = append(matching, event.fields)
+		}
+	}
+	return matching
 }
 
 // Await waits until an event whose field key holds value was emitted, pushed by Emit, never
 // polled; it fails the test when none came within awaitDeadline.
 func (e *Events) Await(t *testing.T, key string, value any) map[string]any {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
-	defer cancel()
-	for {
-		e.mutex.Lock()
-		if found := e.matching(key, value); len(found) > 0 {
-			e.mutex.Unlock()
-			return found[0]
-		}
-		if e.emitted == nil {
-			e.emitted = make(chan struct{})
-		}
-		emitted := e.emitted
-		e.mutex.Unlock()
-		select {
-		case <-emitted:
-		case <-ctx.Done():
-			t.Fatalf("no event with %s %v", key, value)
-		}
-	}
+	return e.await(t, fmt.Sprintf("%s %v", key, value), func(fields map[string]any) bool { return field(fields, key) == value })
 }
 
 // AwaitFields waits until an event whose fields hold every value, compared as text, was
 // emitted, as Await does.
 func (e *Events) AwaitFields(t *testing.T, values map[string]string) map[string]any {
 	t.Helper()
+	return e.await(t, fmt.Sprint(values), func(fields map[string]any) bool { return holds(fields, values) })
+}
+
+// await waits for the first event that matches. When none came within awaitDeadline it fails the
+// test with every event that did come and when, relative to the await's start: whether a run was
+// changed, started or executed late tells a slow runner from a lost dispatch.
+func (e *Events) await(t *testing.T, wanted string, matches func(fields map[string]any) bool) map[string]any {
+	t.Helper()
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
 	defer cancel()
 	for {
 		e.mutex.Lock()
-		for _, fields := range e.events {
-			if holds(fields, values) {
+		for _, event := range e.events {
+			if matches(event.fields) {
 				e.mutex.Unlock()
-				return fields
+				return event.fields
 			}
 		}
 		if e.emitted == nil {
@@ -87,9 +90,20 @@ func (e *Events) AwaitFields(t *testing.T, values map[string]string) map[string]
 		select {
 		case <-emitted:
 		case <-ctx.Done():
-			t.Fatalf("no event with %v", values)
+			t.Fatalf("no event with %s within %s; the events that came:\n%s", wanted, awaitDeadline, e.report(started))
 		}
 	}
+}
+
+// report lists every event kept, one per line, with its time relative to since.
+func (e *Events) report(since time.Time) string {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	var lines strings.Builder
+	for _, event := range e.events {
+		fmt.Fprintf(&lines, "%+.3fs %v\n", event.at.Sub(since).Seconds(), event.fields)
+	}
+	return lines.String()
 }
 
 func holds(fields map[string]any, values map[string]string) bool {
@@ -100,16 +114,6 @@ func holds(fields map[string]any, values map[string]string) bool {
 		}
 	}
 	return true
-}
-
-func (e *Events) matching(key string, value any) []map[string]any {
-	var matching []map[string]any
-	for _, fields := range e.events {
-		if field(fields, key) == value {
-			matching = append(matching, fields)
-		}
-	}
-	return matching
 }
 
 // field is the value at a dotted key of an event's nested fields ("project.name"), nil when
