@@ -190,3 +190,10 @@ func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Out
 		return finished, err
 	})
 }
+
+// RecordCancelledStages writes the stages a cancelled run's execution passed before it stopped
+// (B8); a run that is not cancelled is left alone (B62).
+func (s *RunService) RecordCancelledStages(ctx context.Context, id uuid.UUID, stages model.Stages) error {
+	_, err := s.runs.RecordCancelledStages(ctx, id, stages)
+	return err
+}

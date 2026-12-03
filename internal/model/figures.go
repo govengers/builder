@@ -17,6 +17,7 @@ type RunFigures struct {
 	QueueWaitMedian           *time.Duration // of the runs that got their slot in the last hour
 	Saved                     time.Duration  // by runs answered from the record today (B3; none until it exists)
 	SlotsInUse, SlotsTotal    int
+	Rebuilding                bool   // the figures are being rebuilt from the record and may lag it
 	Day                       string // today, YYYY-MM-DD in the figures' time zone
 	TimeZone                  string
 }
@@ -27,7 +28,14 @@ func Percentile(durations []time.Duration, share float64) *time.Duration {
 	if len(durations) == 0 {
 		return nil
 	}
-	sorted := slices.Sorted(slices.Values(durations))
+	return PercentileOfSorted(slices.Sorted(slices.Values(durations)), share)
+}
+
+// PercentileOfSorted is Percentile of durations sorted already, in constant time.
+func PercentileOfSorted(sorted []time.Duration, share float64) *time.Duration {
+	if len(sorted) == 0 {
+		return nil
+	}
 	rank := int(math.Ceil(share*float64(len(sorted)))) - 1 // the nearest rank, counted from 1
 	return new(sorted[min(max(rank, 0), len(sorted)-1)])
 }

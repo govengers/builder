@@ -16,6 +16,7 @@ scope and renders what each push carries; it computes nothing itself and polls n
 | `savedSeconds` | time saved today by runs answered from the record (design B3); 0 until that package lands |
 | `slotsInUse`, `slotsTotal` | the server's slots (`RUNS_AT_ONCE`) |
 | `day`, `timeZone` | the day "today" means, in the server's `TIME_ZONE` |
+| `rebuilding` | the server rebuilds the figures from the record (at its start, after a lost connection); show them as possibly behind |
 
 `useLive(live.runFigures, {})` (or `{ project }`) from the generated client (`ui/src/api`) is the whole wiring.
 Each push is one consistent snapshot: a run in transition is never counted twice. The figures change with

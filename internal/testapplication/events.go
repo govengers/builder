@@ -65,6 +65,31 @@ func (e *Events) Await(t *testing.T, key string, value any) map[string]any {
 	}
 }
 
+// AwaitCount waits until count events whose field key holds value were emitted, as Await does,
+// and answers them.
+func (e *Events) AwaitCount(t *testing.T, key string, value any, count int) []map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
+	defer cancel()
+	for {
+		e.mutex.Lock()
+		if found := e.matching(key, value); len(found) >= count {
+			e.mutex.Unlock()
+			return found
+		}
+		if e.emitted == nil {
+			e.emitted = make(chan struct{})
+		}
+		emitted := e.emitted
+		e.mutex.Unlock()
+		select {
+		case <-emitted:
+		case <-ctx.Done():
+			t.Fatalf("fewer than %d events with %s %v", count, key, value)
+		}
+	}
+}
+
 // AwaitFields waits until an event whose fields hold every value, compared as text, was
 // emitted, as Await does.
 func (e *Events) AwaitFields(t *testing.T, values map[string]string) map[string]any {

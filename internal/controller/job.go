@@ -77,7 +77,7 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 			return err
 		})),
 		jobs.Handle(worker, auditMaintainKind, maintenance(c.audit.Maintain)),
-		jobs.Handle(worker, factsMaintainKind, maintenance(c.facts.Maintain)),
+		jobs.Handle(worker, factsMaintainKind, maintenance(c.facts.Housekeep)),
 	)
 }
 

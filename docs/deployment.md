@@ -49,14 +49,14 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
-| `runs_finished_total` | `project`, `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`); `project` is bounded by the projects an admin created |
+| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
 | `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `record`), and `verdict`: from its request to its verdict |
 | `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
 | `runs_log_bytes` | | a finished run's log size |
 | `runs_executing`, `runs_waiting_for_slot`, `runs_slots` | | slots in use, queued runs without a slot (the queue depth), and `RUNS_AT_ONCE` |
 | `git_pushes_total` | `outcome` | pushes by outcome: `accepted`, `refused`, `late`, `failed` |
 | `git_push_bytes` | | the bytes of an accepted push |
-| `sandbox_failures_total` | `class` | runs errored by the infrastructure: `image_missing`, `not_started`, `out_of_memory`, `lost`, `commit_not_found`, `submodules`, `workspace_too_large`, `infrastructure` |
+| `sandbox_failures_total` | `class` | runs that ended errored, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 
 ## Fact records
@@ -65,8 +65,11 @@ Every finished run gets one row in `run_facts` (design B41) after its verdict is
 caller key, verdict, whether it was answered from the record, image digest and server version, and the
 milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
 finished; the server creates today's partition and the next seven days' at its start and daily, and drops the days
-past `FACT_RETENTION_DAYS`. A fact a stopped server did not write is written by the next start's catch-up (it
-looks back two days). Query it from a read-only role; nothing in builder reads it back.
+past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
+The facts are written by a writer of their own, never on the dispatcher's way; a fact it could not write (a failed
+batch, a stopped server, a lost change) is written by the catch-up, which looks for every finished run within the
+retention without one, at the start, after every reconnect to the database's change feed and daily. Query the
+table from a read-only role; nothing in builder reads it back.
 
 ## What the server's container needs
 

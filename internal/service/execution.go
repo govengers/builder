@@ -80,14 +80,14 @@ type executionMetrics struct {
 // up to a recipe of an hour.
 var durationBuckets = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60, 120, 300, 600, 1200, 3600}
 
-// The label set of the runs by project is bounded by the projects an admin created, a few dozen,
-// not by the runs (MET-004).
+// Every label is a closed set (MET-004): a project's figures come from the fact records and the
+// live figures, never from a label (B41).
 func newExecutionMetrics(namespace string) executionMetrics {
 	return executionMetrics{
 		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "finished_total",
-			Help: "Runs the server executed to their end, by project, kind and verdict (green, red, errored) or cancelled.",
-		}, []string{"project", "kind", "verdict"}),
+			Help: "Runs the server executed to their end, by kind and verdict (green, red, errored, cancelled, stopped).",
+		}, []string{"kind", "verdict"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "execution_duration_seconds",
 			Help:    "Time from a run's slot to its verdict, checkout and sandbox included, by verdict.",
@@ -105,7 +105,7 @@ func newExecutionMetrics(namespace string) executionMetrics {
 		}),
 		failures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "sandbox", Name: "failures_total",
-			Help: "Runs errored by the infrastructure (design B63), by class.",
+			Help: "Runs that ended errored before or while their command ran (design B63), by class: the infrastructure's (image_missing, not_started, out_of_memory, lost, infrastructure) and the tree's (commit_not_found, submodules, workspace_too_large).",
 		}, []string{"class"}),
 	}
 }
@@ -168,7 +168,7 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	stages := &model.Stages{SlotGranted: &started}
 	verdict := s.execute(runContext, ctx, run, stages)
 	we.String("run.verdict", verdict)
-	s.metrics.finished.WithLabelValues(run.Project, string(run.Recipe.Kind), verdict).Inc()
+	s.metrics.finished.WithLabelValues(string(run.Recipe.Kind), verdict).Inc()
 	s.metrics.duration.WithLabelValues(verdict).Observe(time.Since(started).Seconds())
 	if !we.HasError() {
 		we.Success()
@@ -205,11 +205,13 @@ const (
 // stages are the boundaries the run passes here (B8): what Start and Finish record with it.
 func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, stages *model.Stages) string {
 	we := wideevent.FromContext(ctx)
-	if outcome, found := loadOutcome(s.logs.Directory(run.ID)); found {
+	if kept, found := loadOutcome(s.logs.Directory(run.ID)); found {
 		// An earlier attempt decided this run (its setup failed) and the record never got it:
-		// that verdict stands; a run never goes back to queued once decided (B62, B66).
+		// that verdict stands with the stages it measured; a run never goes back to queued once
+		// decided (B62, B66).
 		we.Bool("run.recovered_verdict", true)
-		return s.finish(ctx, server, run, ending{log: nil, outcome: outcome, stages: stages})
+		earlier := kept.stages()
+		return s.finish(ctx, server, run, ending{log: nil, outcome: kept.Outcome, stages: &earlier})
 	}
 	log, err := s.logs.Create(run.ID)
 	if err != nil {
@@ -225,9 +227,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	stages.SandboxRemoved = now()
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled):
-		closeLog(ctx, log)
-		s.logs.End(run.ID)
-		return verdictCancelled
+		return s.cancelled(server, run, log, stages)
 	case ctx.Err() != nil:
 		closeLog(ctx, log)
 		we.String("run.stopped", "the server stopped")
@@ -239,15 +239,27 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	}
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
 	if !decided {
-		closeLog(ctx, log)
-		s.logs.End(run.ID)
-		return verdictCancelled
+		return s.cancelled(server, run, log, stages)
 	}
 	we.String("sandbox.termination", string(termination.Kind))
 	if outcome.Verdict == model.VerdictErrored {
 		s.metrics.failures.WithLabelValues(string(termination.Kind)).Inc()
 	}
 	return s.finish(ctx, server, run, ending{log: log, outcome: outcome, stages: stages})
+}
+
+// cancelled ends the execution of a run cancelled meanwhile: its log is closed, and the stages it
+// passed are written beside the cancel, which they never change (B8, B62).
+func (s *ExecutionService) cancelled(server context.Context, run *model.Run, log *runlog.Writer, stages *model.Stages) string {
+	closeLog(server, log)
+	stages.LogBytes = new(log.Size())
+	s.logs.End(run.ID)
+	attempt, cancel := context.WithTimeout(server, recordAttemptTimeout)
+	defer cancel()
+	if err := s.runs.RecordCancelledStages(attempt, run.ID, *stages); err != nil {
+		wideevent.FromContext(server).Err("run.stages_error", err).Bool("degraded", true)
+	}
+	return verdictCancelled
 }
 
 // now is the server's clock as a stage's time (B8).
@@ -285,10 +297,11 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	}
 	stages.CheckoutBegan = now()
 	checkout, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace)
+	stages.CheckoutEnded = now() // a failed checkout's time counts too
 	if err != nil {
 		return model.Termination{}, err
 	}
-	stages.CheckoutEnded, stages.CheckoutFiles, stages.CheckoutBytes = now(), &checkout.Files, &checkout.Bytes
+	stages.CheckoutFiles, stages.CheckoutBytes = &checkout.Files, &checkout.Bytes
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
 	caches, err := s.ensureCaches(run.ProjectID)
 	if err != nil {
@@ -397,7 +410,7 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, e
 	we.String("run.summary", outcome.Summary)
 	// The verdict is kept beside the log before the record gets it: a server that stops before
 	// the write succeeds finishes the run from it at its next start (B66).
-	if err := saveOutcome(s.logs.Directory(run.ID), outcome); err != nil {
+	if err := saveOutcome(s.logs.Directory(run.ID), keptOutcome{Outcome: outcome, Stages: stages}); err != nil {
 		we.Err("run.outcome_error", err).Bool("degraded", true)
 	}
 	var finished *model.Run
@@ -465,11 +478,27 @@ func finalError(err error) bool {
 // outcomeFile holds a verdict between its decision and its write to the record.
 const outcomeFile = "outcome.json"
 
+// keptOutcome is what outcome.json holds: the outcome's fields as every server writes them
+// (Verdict, ExitCode, Summary, the names of model.Outcome) and the stages the run passed (B8),
+// which a file of an earlier server lacks: it reads as an outcome without stages.
+type keptOutcome struct {
+	model.Outcome
+	Stages *model.Stages `json:",omitempty"`
+}
+
+// stages are the kept stages, none for a file without them.
+func (k keptOutcome) stages() model.Stages {
+	if k.Stages == nil {
+		return model.Stages{}
+	}
+	return *k.Stages
+}
+
 // saveOutcome writes the outcome into the run's directory, replacing it whole and durably: the
 // file is synced before its rename and the directory after it, so a crash leaves the old state or
 // the new one.
-func saveOutcome(directory string, outcome model.Outcome) error {
-	encoded, err := json.Marshal(outcome)
+func saveOutcome(directory string, kept keptOutcome) error {
+	encoded, err := json.Marshal(kept)
 	if err != nil {
 		return fmt.Errorf("encode the outcome: %w", err)
 	}
@@ -500,17 +529,18 @@ func syncDirectory(path string) error {
 	return errors.Join(directory.Sync(), directory.Close())
 }
 
-// loadOutcome reads an outcome a stopped server left; found is false without one.
-func loadOutcome(directory string) (model.Outcome, bool) {
+// loadOutcome reads an outcome a stopped server left, with its stages when the file has them;
+// found is false without one.
+func loadOutcome(directory string) (keptOutcome, bool) {
 	encoded, err := os.ReadFile(filepath.Join(directory, outcomeFile)) //nolint:gosec // G304: the run's own directory
 	if err != nil {
-		return model.Outcome{}, false
+		return keptOutcome{}, false
 	}
-	var outcome model.Outcome
-	if json.Unmarshal(encoded, &outcome) != nil || outcome.Verdict == "" {
-		return model.Outcome{}, false
+	var kept keptOutcome
+	if json.Unmarshal(encoded, &kept) != nil || kept.Verdict == "" {
+		return keptOutcome{}, false
 	}
-	return outcome, true
+	return kept, true
 }
 
 func removeOutcome(directory string) {

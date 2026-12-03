@@ -20,10 +20,12 @@ ON CONFLICT (finished_on, run_id) DO NOTHING;
 
 -- name: ListRunsWithoutFacts :many
 -- Finished runs since a time whose fact is missing: a server stopped between a verdict and its
--- fact. A page at a time, oldest first.
+-- fact, or a write that failed. A page at a time, oldest first, after the run (after_finished_at,
+-- after_id) the previous page ended with.
 SELECT sqlc.embed(runs), projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = 'finished' AND runs.finished_at >= @since::timestamptz
+  AND (runs.finished_at, runs.id) > (@after_finished_at::timestamptz, @after_id::uuid)
   AND NOT EXISTS (
       SELECT FROM run_facts
       WHERE run_facts.run_id = runs.id AND run_facts.finished_on = (runs.finished_at AT TIME ZONE 'UTC')::date
@@ -31,5 +33,5 @@ WHERE runs.state = 'finished' AND runs.finished_at >= @since::timestamptz
 ORDER BY runs.finished_at, runs.id
 LIMIT @maximum;
 
--- name: MaintainRunFacts :exec
-SELECT builder_run_facts_maintain(@days_ahead::integer, @retention_days::integer);
+-- name: MaintainRunFacts :one
+SELECT builder_run_facts_maintain(@days_ahead::integer, @retention_days::integer, @maximum_drops::integer);

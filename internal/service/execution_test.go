@@ -102,6 +102,8 @@ func TestARunOfACommitTheRepositoryLacksIsErrored(t *testing.T) {
 	run := awaitExecution(t, application, requestRef(t, application, strings.Repeat("c", 40)))
 	require.Equal(t, model.VerdictErrored, run.Verdict)
 	require.Equal(t, "the commit is not in the project's repository", run.Summary)
+	require.NotNil(t, run.Stages.CheckoutEnded, "a failed checkout's time counts too")
+	require.Nil(t, run.Stages.CheckoutFiles)
 	require.Empty(t, application.Execution.Sandboxes.Jobs(), "no sandbox for a commit that is not there")
 }
 

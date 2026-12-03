@@ -263,7 +263,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
-		Observers: []service.RunObserver{application.Figures, application.Facts},
+		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: application.Figures.SlotsChanged,
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})

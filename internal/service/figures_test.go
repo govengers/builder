@@ -20,12 +20,17 @@ var (
 	figureClock = time.Date(2026, 12, 3, 12, 0, 0, 0, berlin)
 )
 
+// newFigures is a figures service whose clock stands at now; a zero now is the real clock.
 func newFigures(t *testing.T, now time.Time) *service.FiguresService {
 	t.Helper()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
+	clock := func() time.Time { return now }
+	if now.IsZero() {
+		clock = time.Now
+	}
 	figures, err := service.NewFiguresService(&service.FiguresServiceOptions{
 		RunRepository: repositories.Runs, Emitter: &testapplication.Events{}, TimeZone: berlin,
-		Slots: func() (int, int) { return 1, 4 }, Now: func() time.Time { return now },
+		Slots: func() (int, int) { return 1, 4 }, Now: clock,
 	})
 	require.NoError(t, err)
 	return figures
@@ -110,8 +115,7 @@ func TestFiguresAnnounceEveryChangeOnTheEnginesFeed(t *testing.T) {
 
 func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	figures := newFigures(t, now)
+	figures := newFigures(t, time.Time{})
 	changes := make(chan livewire.Change, 4)
 	inner := &blockingFeed{started: make(chan struct{})}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -120,14 +124,17 @@ func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 		_ = figures.Feed(inner).Run(ctx, func(change livewire.Change) { changes <- change }, func() {})
 	}()
 	<-inner.started
+	now := time.Now()
 	waited := model.Run{ID: uuid.New(), Project: "builder", State: model.RunStateRunning, CreatedAt: now.Add(-time.Hour)}
 	waited.QueuedAt = new(now.Add(-time.Hour))
-	waited.Stages.SlotGranted = new(now.Add(-time.Hour + 50*time.Millisecond)) // leaves the hour in 50 ms
+	waited.Stages.SlotGranted = new(now.Add(-time.Hour + 300*time.Millisecond)) // leaves the hour in 300 ms
 	figures.Observe(t.Context(), []model.Run{waited})
 	<-changes // the observation's own
+	require.Equal(t, 300*time.Millisecond, *figures.Snapshot("").QueueWaitMedian)
 	ran := make(chan error, 1)
 	go func() { ran <- figures.Run(ctx) }()
 	require.Equal(t, service.FiguresTable, (<-changes).Table, "the deadline of the wait's leaving announces the figures, no change of the record needed")
+	require.Nil(t, figures.Snapshot("").QueueWaitMedian, "the wait left the last hour")
 	cancel()
 	require.NoError(t, <-ran)
 }
@@ -153,15 +160,46 @@ func TestFiguresAreRebuiltFromTheRecord(t *testing.T) {
 	_, err = runs.Abort(t.Context(), waiting.ID, model.SummaryNoPush)
 	require.NoError(t, err)
 
+	events := &testapplication.Events{}
 	figures, err := service.NewFiguresService(&service.FiguresServiceOptions{
-		RunRepository: repositories.Runs, Emitter: &testapplication.Events{}, TimeZone: time.UTC, Slots: func() (int, int) { return 0, 4 },
+		RunRepository: repositories.Runs, Emitter: events, TimeZone: time.UTC, Slots: func() (int, int) { return 0, 4 },
 	})
 	require.NoError(t, err)
 	require.Zero(t, figures.Snapshot("").Queued, "nothing before the rebuild")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ran := make(chan error, 1)
+	go func() { ran <- figures.Run(ctx) }()
 	figures.Resync(t.Context())
+	events.AwaitFields(t, map[string]string{"name": "figures.rebuild", "outcome": "success"})
 	rebuilt := figures.Snapshot("builder")
+	require.False(t, rebuilt.Rebuilding)
 	require.Equal(t, 1, rebuilt.Queued, "the open run")
 	require.Zero(t, rebuilt.Waiting, "the cancelled one is no longer open")
+	cancel()
+	require.NoError(t, <-ran)
+}
+
+func TestFiguresSayTheyRebuildUntilTheyDid(t *testing.T) {
+	t.Parallel()
+	figures := newFigures(t, figureClock)
+	figures.Resync(t.Context())
+	require.True(t, figures.Snapshot("").Rebuilding, "asked, not yet rebuilt: Run is not running")
+}
+
+func TestASlotChangeIsAnnounced(t *testing.T) {
+	t.Parallel()
+	figures := newFigures(t, figureClock)
+	changes := make(chan livewire.Change, 4)
+	inner := &blockingFeed{started: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		_ = figures.Feed(inner).Run(ctx, func(change livewire.Change) { changes <- change }, func() {})
+	}()
+	<-inner.started
+	figures.SlotsChanged()
+	require.Equal(t, service.FiguresTable, (<-changes).Table, "the slots in use are part of the figures")
 }
 
 // blockingFeed is an inner change feed that delivers nothing until its context ends.

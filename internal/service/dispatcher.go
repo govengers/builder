@@ -79,8 +79,10 @@ type DispatcherOptions struct {
 	Now              func() time.Time
 	AfterFunc        func(delay time.Duration, work func()) (stop func() bool)
 	// Observers learn of every batch of changed runs after the Dispatcher acted on it, and of
-	// every resync (the live figures and the fact records).
-	Observers []RunObserver
+	// every resync (the live figures and the fact records); SlotsChanged, when set, of every
+	// change of the slots in use, and must not block.
+	Observers    []RunObserver
+	SlotsChanged func()
 }
 
 // NewDispatcher checks the options and builds its Scheduler.
@@ -102,7 +104,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if dispatcher.afterFunc == nil {
 		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
 	}
-	scheduler, err := NewScheduler(&SchedulerOptions{Slots: options.Slots, Start: dispatcher.startExecution})
+	scheduler, err := NewScheduler(&SchedulerOptions{Slots: options.Slots, Start: dispatcher.startExecution, Changed: options.SlotsChanged})
 	if err != nil {
 		return nil, err
 	}
@@ -280,13 +282,13 @@ func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) 
 	var failures []error
 	kept := 0
 	for _, run := range running {
-		outcome, found := loadOutcome(d.logs.Directory(run.ID))
+		recovered, found := loadOutcome(d.logs.Directory(run.ID))
 		if found {
 			kept++
 		} else {
-			outcome = model.Errored(model.SummaryServerRestarted)
+			recovered = keptOutcome{Outcome: model.Errored(model.SummaryServerRestarted)}
 		}
-		if err := d.finishRecovered(ctx, run.ID, outcome); err != nil {
+		if err := d.finishRecovered(ctx, run.ID, recovered); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -296,11 +298,11 @@ func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) 
 
 // finishRecovered writes a recovered verdict to the record in one bounded attempt and removes its
 // file; a failed write leaves the file and is retried (finishLater).
-func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
+func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, recovered keptOutcome) error {
 	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
-	if _, err := d.runs.Finish(attempt, run, outcome, model.Stages{}); err != nil && !errors.Is(err, model.ErrConflict) {
-		d.goOwned(func() { d.finishLater(ctx, run, outcome) })
+	if _, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages()); err != nil && !errors.Is(err, model.ErrConflict) {
+		d.goOwned(func() { d.finishLater(ctx, run, recovered) })
 		return err
 	}
 	removeOutcome(d.logs.Directory(run))
@@ -313,12 +315,12 @@ func (d *Dispatcher) reconcileQueued(ctx context.Context, queued []model.Run) []
 	var failures []error
 	kept := 0
 	for _, run := range queued {
-		outcome, found := loadOutcome(d.logs.Directory(run.ID))
+		recovered, found := loadOutcome(d.logs.Directory(run.ID))
 		if !found {
 			continue
 		}
 		kept++
-		if err := d.finishRecovered(ctx, run.ID, outcome); err != nil {
+		if err := d.finishRecovered(ctx, run.ID, recovered); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -347,14 +349,14 @@ func (d *Dispatcher) reconcileWaiting(ctx context.Context, waiting []model.Run) 
 
 // finishLater writes a recovered verdict to the record with backoff while the server lives, and
 // removes its file once the record holds it (B66).
-func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, outcome model.Outcome) {
+func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered keptOutcome) {
 	we := wideevent.Begin(d.emitter, "startup.finish_recovered")
 	defer we.Emit()
 	we.UUID("run.id", run)
 	attempts, err := retry(ctx, func() error {
 		attempt, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), recordAttemptTimeout)
 		defer cancel()
-		_, err := d.runs.Finish(attempt, run, outcome, model.Stages{})
+		_, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages())
 		return err
 	}, finalError)
 	we.Int("run.finish_attempts", attempts)

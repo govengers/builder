@@ -96,6 +96,7 @@ export interface RunFiguresItem {
   slotsTotal: number
   day: string
   timeZone: string
+  rebuilding: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.RunItem */

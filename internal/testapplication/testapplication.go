@@ -106,7 +106,8 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	require.NoError(t, err)
 	application.Facts, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: application.Events, RetentionDays: 30})
 	require.NoError(t, err)
-	require.NoError(t, application.Facts.Maintain(t.Context()))
+	_, err = application.Facts.Maintain(t.Context())
+	require.NoError(t, err)
 	application.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
 		RunRepository: repositories.Runs, Emitter: application.Events, TimeZone: time.UTC,
 		Slots: func() (int, int) { return application.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
@@ -169,8 +170,9 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	stopped := make(chan error, 1)
 	dispatched := make(chan error, 1)
 	go func() { stopped <- application.Engine.Run(ctx) }()
-	figured := make(chan error, 1)
+	figured, recorded := make(chan error, 1), make(chan error, 1)
 	go func() { figured <- application.Figures.Run(ctx) }()
+	go func() { recorded <- application.Facts.Run(ctx) }()
 	if dispatching {
 		go func() { dispatched <- application.Execution.Dispatcher.Run(ctx) }()
 	} else {
@@ -184,6 +186,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 		require.NoError(t, <-stopped)
 		require.NoError(t, <-dispatched)
 		require.NoError(t, <-figured)
+		require.NoError(t, <-recorded)
 	})
 }
 

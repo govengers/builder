@@ -169,7 +169,7 @@ is written to standard output. A command line the CLI cannot parse is an `error`
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown, as the CLI measured them}, `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt` (absent when empty) | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty) | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4) | the CLI could not do its work |
 

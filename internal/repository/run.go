@@ -10,6 +10,7 @@ import (
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/model"
@@ -328,16 +329,58 @@ func enumValues[T ~string](values []T) []string {
 	return texts
 }
 
-// ForFigures answers what the live figures are rebuilt from: the open runs, the runs that ended
-// since endedSince and those that got their slot since slotSince.
-func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince time.Time) ([]model.Run, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunsForFigures(ctx, sqlc.ListRunsForFiguresParams{EndedSince: endedSince, SlotSince: slotSince})
+// figuresPage bounds one page of the figures' rebuild.
+const figuresPage = 1000
+
+// ForFigures hands each page of what the live figures are rebuilt from to each, in id order: the
+// open runs, the runs that ended since endedSince and those that got their slot since slotSince.
+// Every page is read in one REPEATABLE READ snapshot, so the pages fit together and nothing is
+// cut off.
+func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince time.Time, each func(runs []model.Run) error) error {
+	err := pgx.BeginTxFunc(ctx, r.transactions.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(transaction pgx.Tx) error {
+		queries := sqlc.New(transaction)
+		after := uuid.Nil
+		for {
+			rows, err := queries.ListRunsForFigures(ctx, sqlc.ListRunsForFiguresParams{
+				AfterID: after, EndedSince: endedSince, SlotSince: slotSince, Maximum: figuresPage,
+			})
+			if err != nil {
+				return err
+			}
+			runs := make([]model.Run, 0, len(rows))
+			for _, row := range rows {
+				runs = append(runs, *toRun(row.Run, row.Project))
+			}
+			if len(runs) > 0 {
+				if err := each(runs); err != nil {
+					return err
+				}
+			}
+			if len(rows) < figuresPage {
+				return nil
+			}
+			after = rows[len(rows)-1].Run.ID
+		}
+	})
 	if err != nil {
-		return nil, fmt.Errorf("runs for the figures: %w", err)
+		return fmt.Errorf("runs for the figures: %w", err)
 	}
-	runs := make([]model.Run, 0, len(rows))
-	for _, row := range rows {
-		runs = append(runs, *toRun(row.Run, row.Project))
+	return nil
+}
+
+// RecordCancelledStages writes the stages a cancelled run's execution passed (B8), guarded on the
+// run being cancelled: no state changes (B62), and a stage the record holds stays. It answers
+// whether the run was cancelled.
+func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID, stages model.Stages) (bool, error) {
+	written, err := sqlc.New(r.transactions.database(ctx)).RecordCancelledRunStages(ctx, sqlc.RecordCancelledRunStagesParams{
+		ID: id, SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded,
+		SandboxRemovedAt: stages.SandboxRemoved, LogBytes: stages.LogBytes,
+	})
+	if err != nil {
+		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
 	}
-	return runs, nil
+	return written == 1, nil
 }

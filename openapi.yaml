@@ -1098,6 +1098,9 @@
             "format": "int64",
             "type": "integer"
           },
+          "rebuilding": {
+            "type": "boolean"
+          },
           "red": {
             "format": "int64",
             "type": "integer"
@@ -1151,7 +1154,8 @@
           "slotsInUse",
           "slotsTotal",
           "day",
-          "timeZone"
+          "timeZone",
+          "rebuilding"
         ],
         "type": "object"
       },

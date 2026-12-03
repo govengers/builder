@@ -89,6 +89,7 @@ func toRunFiguresItem(project string, figures model.RunFigures) api.RunFiguresIt
 		TimeToVerdictMedianMs: milliseconds(figures.TimeToVerdictMedian), TimeToVerdictPercentile90Ms: milliseconds(figures.TimeToVerdictPercentile90),
 		QueueWaitMedianMs: milliseconds(figures.QueueWaitMedian), SavedSeconds: int64(figures.Saved / time.Second),
 		SlotsInUse: figures.SlotsInUse, SlotsTotal: figures.SlotsTotal, Day: figures.Day, TimeZone: figures.TimeZone,
+		Rebuilding: figures.Rebuilding,
 	}
 }
 

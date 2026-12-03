@@ -199,16 +199,20 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 const listRunsForFigures = `-- name: ListRunsForFigures :many
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
-WHERE runs.state IN ('waiting', 'queued', 'running')
-   OR runs.finished_at >= $1::timestamptz
-   OR runs.cancelled_at >= $1::timestamptz
-   OR runs.slot_granted_at >= $2::timestamptz
-LIMIT 100000
+WHERE runs.id > $1::uuid
+  AND (runs.state IN ('waiting', 'queued', 'running')
+       OR runs.finished_at >= $2::timestamptz
+       OR runs.cancelled_at >= $2::timestamptz
+       OR runs.slot_granted_at >= $3::timestamptz)
+ORDER BY runs.id
+LIMIT $4
 `
 
 type ListRunsForFiguresParams struct {
+	AfterID    uuid.UUID
 	EndedSince time.Time
 	SlotSince  time.Time
+	Maximum    int32
 }
 
 type ListRunsForFiguresRow struct {
@@ -217,10 +221,15 @@ type ListRunsForFiguresRow struct {
 }
 
 // What the live figures are rebuilt from (internal/service/figures.go): the open runs, the runs
-// that ended since the start of the day, and those that got their slot since @slot_since. Bounded:
-// far above what one day of one server holds.
+// that ended since @ended_since, and those that got their slot since @slot_since; a page in id
+// order after the run @after_id, read in one snapshot (RunRepository.ForFigures).
 func (q *Queries) ListRunsForFigures(ctx context.Context, arg ListRunsForFiguresParams) ([]ListRunsForFiguresRow, error) {
-	rows, err := q.db.Query(ctx, listRunsForFigures, arg.EndedSince, arg.SlotSince)
+	rows, err := q.db.Query(ctx, listRunsForFigures,
+		arg.AfterID,
+		arg.EndedSince,
+		arg.SlotSince,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -457,6 +466,69 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.ServerVersion,
 		arg.ID,
 		arg.ExpectedState,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordCancelledRunStages = `-- name: RecordCancelledRunStages :execrows
+UPDATE runs SET
+    slot_granted_at = COALESCE(slot_granted_at, $1),
+    checkout_began_at = COALESCE(checkout_began_at, $2),
+    checkout_ended_at = COALESCE(checkout_ended_at, $3),
+    checkout_files = COALESCE(checkout_files, $4),
+    checkout_bytes = COALESCE(checkout_bytes, $5),
+    sandbox_prepared_at = COALESCE(sandbox_prepared_at, $6),
+    image_ready_at = COALESCE(image_ready_at, $7),
+    network_created_at = COALESCE(network_created_at, $8),
+    container_created_at = COALESCE(container_created_at, $9),
+    sandbox_created_at = COALESCE(sandbox_created_at, $10),
+    command_started_at = COALESCE(command_started_at, $11),
+    command_ended_at = COALESCE(command_ended_at, $12),
+    sandbox_removed_at = COALESCE(sandbox_removed_at, $13),
+    log_bytes = COALESCE(log_bytes, $14)
+WHERE id = $15 AND state = 'cancelled'
+`
+
+type RecordCancelledRunStagesParams struct {
+	SlotGrantedAt      *time.Time
+	CheckoutBeganAt    *time.Time
+	CheckoutEndedAt    *time.Time
+	CheckoutFiles      *int64
+	CheckoutBytes      *int64
+	SandboxPreparedAt  *time.Time
+	ImageReadyAt       *time.Time
+	NetworkCreatedAt   *time.Time
+	ContainerCreatedAt *time.Time
+	SandboxCreatedAt   *time.Time
+	CommandStartedAt   *time.Time
+	CommandEndedAt     *time.Time
+	SandboxRemovedAt   *time.Time
+	LogBytes           *int64
+	ID                 uuid.UUID
+}
+
+// The stages a cancelled run's execution passed before it stopped (B8): only the measurements,
+// and only while the run is cancelled, so no state ever changes (B62); a stage known already stays.
+func (q *Queries) RecordCancelledRunStages(ctx context.Context, arg RecordCancelledRunStagesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordCancelledRunStages,
+		arg.SlotGrantedAt,
+		arg.CheckoutBeganAt,
+		arg.CheckoutEndedAt,
+		arg.CheckoutFiles,
+		arg.CheckoutBytes,
+		arg.SandboxPreparedAt,
+		arg.ImageReadyAt,
+		arg.NetworkCreatedAt,
+		arg.ContainerCreatedAt,
+		arg.SandboxCreatedAt,
+		arg.CommandStartedAt,
+		arg.CommandEndedAt,
+		arg.SandboxRemovedAt,
+		arg.LogBytes,
+		arg.ID,
 	)
 	if err != nil {
 		return 0, err

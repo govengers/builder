@@ -8,23 +8,28 @@ package sqlc
 import (
 	"context"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const listRunsWithoutFacts = `-- name: ListRunsWithoutFacts :many
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = 'finished' AND runs.finished_at >= $1::timestamptz
+  AND (runs.finished_at, runs.id) > ($2::timestamptz, $3::uuid)
   AND NOT EXISTS (
       SELECT FROM run_facts
       WHERE run_facts.run_id = runs.id AND run_facts.finished_on = (runs.finished_at AT TIME ZONE 'UTC')::date
   )
 ORDER BY runs.finished_at, runs.id
-LIMIT $2
+LIMIT $4
 `
 
 type ListRunsWithoutFactsParams struct {
-	Since   time.Time
-	Maximum int32
+	Since           time.Time
+	AfterFinishedAt time.Time
+	AfterID         uuid.UUID
+	Maximum         int32
 }
 
 type ListRunsWithoutFactsRow struct {
@@ -33,9 +38,15 @@ type ListRunsWithoutFactsRow struct {
 }
 
 // Finished runs since a time whose fact is missing: a server stopped between a verdict and its
-// fact. A page at a time, oldest first.
+// fact, or a write that failed. A page at a time, oldest first, after the run (after_finished_at,
+// after_id) the previous page ended with.
 func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutFactsParams) ([]ListRunsWithoutFactsRow, error) {
-	rows, err := q.db.Query(ctx, listRunsWithoutFacts, arg.Since, arg.Maximum)
+	rows, err := q.db.Query(ctx, listRunsWithoutFacts,
+		arg.Since,
+		arg.AfterFinishedAt,
+		arg.AfterID,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -97,16 +108,19 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 	return items, nil
 }
 
-const maintainRunFacts = `-- name: MaintainRunFacts :exec
-SELECT builder_run_facts_maintain($1::integer, $2::integer)
+const maintainRunFacts = `-- name: MaintainRunFacts :one
+SELECT builder_run_facts_maintain($1::integer, $2::integer, $3::integer)
 `
 
 type MaintainRunFactsParams struct {
 	DaysAhead     int32
 	RetentionDays int32
+	MaximumDrops  int32
 }
 
-func (q *Queries) MaintainRunFacts(ctx context.Context, arg MaintainRunFactsParams) error {
-	_, err := q.db.Exec(ctx, maintainRunFacts, arg.DaysAhead, arg.RetentionDays)
-	return err
+func (q *Queries) MaintainRunFacts(ctx context.Context, arg MaintainRunFactsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, maintainRunFacts, arg.DaysAhead, arg.RetentionDays, arg.MaximumDrops)
+	var builder_run_facts_maintain bool
+	err := row.Scan(&builder_run_facts_maintain)
+	return builder_run_facts_maintain, err
 }

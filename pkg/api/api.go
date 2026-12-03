@@ -226,6 +226,9 @@ type RunFiguresItem struct {
 	SlotsTotal                  int    `json:"slotsTotal"`
 	Day                         string `json:"day"`
 	TimeZone                    string `json:"timeZone"`
+	// Rebuilding says the server is rebuilding the figures from the record (at its start, after a
+	// lost connection to it): they may lag the runs until the next push says false.
+	Rebuilding bool `json:"rebuilding"`
 }
 
 // RunFiguresParameters narrow the figures to one project.

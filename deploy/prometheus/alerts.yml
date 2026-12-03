@@ -5,7 +5,8 @@ groups:
     rules:
       - alert: BuilderRunsErrored
         # The infrastructure, not the trees, ends runs: an image, the runtime, the host (design B63).
-        expr: sum(increase(builder_sandbox_failures_total[30m])) > 3
+        # The tree's classes (commit_not_found, submodules, workspace_too_large) are the caller's.
+        expr: sum(increase(builder_sandbox_failures_total{class!~"commit_not_found|submodules|workspace_too_large"}[30m])) > 3
         labels:
           severity: warning
         annotations:
@@ -25,7 +26,7 @@ groups:
         labels:
           severity: info
         annotations:
-          summary: "90 % of the verdicts of the last hour took longer than {{ $value }} s"
+          summary: "p90 verdict latency is {{ $value }} seconds"
       - alert: BuilderChangeFeedFailing
         # Live reads and the dispatcher miss changes while the record's change feed reconnects (design B1).
         expr: increase(builder_change_feed_errors_total[10m]) > 5

@@ -75,25 +75,36 @@ CREATE TABLE run_facts (
 CREATE TABLE run_facts_default PARTITION OF run_facts DEFAULT;
 
 -- builder_run_facts_maintain creates the partitions of the days from today until days_ahead
--- (UTC), and drops the partitions of the days before today minus retention_days together with the
--- default partition's rows of those days. A day whose rows the default partition caught (the
--- maintenance did not run in time) gets its partition with those rows moved into it. It is
--- idempotent; the server runs it at its start and a housekeeping schedule daily, outside a run's
--- path (the interim exception under the Speed table of the design).
+-- (UTC), and drops at most max_drops partitions of the days before today minus retention_days
+-- together with the default partition's rows of those days (a clock that jumped forward costs a
+-- few days a run, never the table). A day whose rows the default partition caught (the
+-- maintenance did not run in time) gets its partition with those rows moved into it, while the
+-- default partition is locked against writers, so no row of that day arrives between the move and
+-- the attach. One maintenance at a time: it answers false at once when another holds the advisory
+-- lock. Its lock waits are bounded (lock_timeout; the caller bounds the statement), so it never queues every fact
+-- write behind a long reader; a failed run is retried by the next. The server runs it at its start
+-- and a housekeeping schedule daily, outside a run's path (the interim exception under the Speed
+-- table of the design).
 -- +goose StatementBegin
-CREATE FUNCTION builder_run_facts_maintain(days_ahead integer, retention_days integer) RETURNS void
+CREATE FUNCTION builder_run_facts_maintain(days_ahead integer, retention_days integer, max_drops integer) RETURNS boolean
     LANGUAGE plpgsql AS $$
 DECLARE
     today date := (now() AT TIME ZONE 'UTC')::date;
     day date;
     oldest date := today - retention_days;
-    partition record;
+    expired text[];
+    name text;
 BEGIN
+    IF NOT pg_try_advisory_xact_lock(hashtext('builder_run_facts_maintain')) THEN
+        RETURN false;
+    END IF;
+    PERFORM set_config('lock_timeout', '5s', true);
     FOR day IN
         SELECT DISTINCT finished_on FROM run_facts_default WHERE finished_on >= oldest
         UNION SELECT today + offset_days FROM generate_series(0, days_ahead) AS offset_days
     LOOP
         IF to_regclass(format('run_facts_%s', to_char(day, 'YYYYMMDD'))) IS NULL THEN
+            LOCK TABLE run_facts_default IN EXCLUSIVE MODE;
             EXECUTE format('CREATE TABLE %I (LIKE run_facts INCLUDING ALL)', 'run_facts_' || to_char(day, 'YYYYMMDD'));
             EXECUTE format('WITH moved AS (DELETE FROM run_facts_default WHERE finished_on = %L RETURNING *) INSERT INTO %I SELECT * FROM moved',
                 day, 'run_facts_' || to_char(day, 'YYYYMMDD'));
@@ -101,17 +112,22 @@ BEGIN
                 'run_facts_' || to_char(day, 'YYYYMMDD'), day, day + 1);
         END IF;
     END LOOP;
-    FOR partition IN
-        SELECT child.relname AS name
+    -- The names first, then the drops: a drop changes the catalog the query reads.
+    SELECT array_agg(expiring.relname) INTO expired FROM (
+        SELECT child.relname
         FROM pg_inherits
         JOIN pg_class AS child ON child.oid = pg_inherits.inhrelid
         JOIN pg_class AS parent ON parent.oid = pg_inherits.inhparent
         WHERE parent.relname = 'run_facts' AND child.relname ~ '^run_facts_[0-9]{8}$'
           AND to_date(substring(child.relname from 11), 'YYYYMMDD') < oldest
-    LOOP
-        EXECUTE format('DROP TABLE %I', partition.name);
+        ORDER BY child.relname
+        LIMIT max_drops
+    ) AS expiring;
+    FOREACH name IN ARRAY coalesce(expired, '{}') LOOP
+        EXECUTE format('DROP TABLE %I', name);
     END LOOP;
     DELETE FROM run_facts_default WHERE finished_on < oldest;
+    RETURN true;
 END;
 $$;
 -- +goose StatementEnd

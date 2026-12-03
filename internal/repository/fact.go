@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -60,9 +61,15 @@ func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, err
 }
 
 // Missing answers runs that finished since then without a fact, at most a page of them, oldest
-// first.
-func (r *FactRepository) Missing(ctx context.Context, since time.Time) ([]model.Run, error) {
-	rows, err := sqlc.New(r.pool).ListRunsWithoutFacts(ctx, sqlc.ListRunsWithoutFactsParams{Since: since, Maximum: missingFactsPage})
+// first, after the run after (a zero run for the first page).
+func (r *FactRepository) Missing(ctx context.Context, since time.Time, after model.Run) ([]model.Run, error) {
+	afterFinishedAt := since
+	if after.FinishedAt != nil {
+		afterFinishedAt = *after.FinishedAt
+	}
+	rows, err := sqlc.New(r.pool).ListRunsWithoutFacts(ctx, sqlc.ListRunsWithoutFactsParams{
+		Since: since, AfterFinishedAt: afterFinishedAt, AfterID: after.ID, Maximum: missingFactsPage,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("runs without facts since %s: %w", since.Format(time.RFC3339), err)
 	}
@@ -73,15 +80,28 @@ func (r *FactRepository) Missing(ctx context.Context, since time.Time) ([]model.
 	return runs, nil
 }
 
-// Maintain creates the partitions of today and the days ahead and drops the days past the
-// retention (builder_run_facts_maintain).
-func (r *FactRepository) Maintain(ctx context.Context, daysAhead, retentionDays int) error {
-	if err := sqlc.New(r.pool).MaintainRunFacts(ctx, sqlc.MaintainRunFactsParams{
-		DaysAhead: int32(daysAhead), RetentionDays: int32(retentionDays), //nolint:gosec // G115: main bounds both to a few thousand days
-	}); err != nil {
-		return fmt.Errorf("maintain the run facts: %w", err)
+// maintenanceStatementTimeout bounds one maintenance, its lock waits bounded inside it (5 s).
+const maintenanceStatementTimeout = "60s"
+
+// Maintain creates the partitions of today and the days ahead and drops at most maximumDrops days
+// past the retention (builder_run_facts_maintain), in a transaction whose statement is bounded. It
+// answers false when another maintenance held the lock and this one did nothing.
+func (r *FactRepository) Maintain(ctx context.Context, daysAhead, retentionDays, maximumDrops int) (bool, error) {
+	var maintained bool
+	err := pgx.BeginFunc(ctx, r.pool, func(transaction pgx.Tx) error {
+		if _, err := transaction.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", maintenanceStatementTimeout); err != nil {
+			return err
+		}
+		var err error
+		maintained, err = sqlc.New(transaction).MaintainRunFacts(ctx, sqlc.MaintainRunFactsParams{
+			DaysAhead: int32(daysAhead), RetentionDays: int32(retentionDays), MaximumDrops: int32(maximumDrops), //nolint:gosec // G115: a few thousand days at most
+		})
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("maintain the run facts: %w", err)
 	}
-	return nil
+	return maintained, nil
 }
 
 // toFact is the fact of a finished run: its dimensions and the measures of its stages.

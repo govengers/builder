@@ -176,9 +176,7 @@ func run() error {
 	if err := bootstrapAdmin(ctx, emitter, application.keys, values.bootstrapAdminKey); err != nil {
 		return err
 	}
-	if err := maintainFacts(ctx, emitter, application.facts); err != nil {
-		return err
-	}
+	maintainFacts(ctx, emitter, application.facts)
 	return serve(ctx, application, values)
 }
 
@@ -267,17 +265,19 @@ func bootstrapAdmin(ctx context.Context, emitter wideevent.Emitter, keys *servic
 	return nil
 }
 
-// maintainFacts creates today's fact partitions and the days ahead before a fact is written, a
-// startup task with its own wide event (LOG-001); the schedule keeps them daily after that.
-func maintainFacts(ctx context.Context, emitter wideevent.Emitter, facts *service.FactService) error {
+// maintainFacts creates today's fact partitions and the days ahead before the first fact, a
+// startup task with its own wide event (LOG-001). It never stops the start: another replica may
+// hold the maintenance, the default partition takes the facts meanwhile, and the daily schedule
+// runs it again.
+func maintainFacts(ctx context.Context, emitter wideevent.Emitter, facts *service.FactService) {
 	we := wideevent.Begin(emitter, "startup.facts_maintain")
 	defer we.Emit()
-	if err := facts.Maintain(ctx); err != nil {
+	maintained, err := facts.Maintain(ctx)
+	if err != nil {
 		we.Failure(err)
-		return err
+		return
 	}
-	we.Success()
-	return nil
+	we.Bool("facts.maintained", maintained).Success()
 }
 
 // applicationOptions is what the application is built from.
@@ -525,6 +525,7 @@ func serve(ctx context.Context, application *application, values *configuration)
 	group.Go(recovering(func() error { return application.worker.Run(groupContext) }))
 	group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
 	group.Go(recovering(func() error { return application.figures.Run(groupContext) }))
+	group.Go(recovering(func() error { return application.facts.Run(groupContext) }))
 	group.Go(recovering(func() error {
 		defer stopEngine()
 		if err := listen(groupContext, apiServer, apiListener); err != nil {

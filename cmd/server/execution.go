@@ -213,7 +213,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, Sandboxes: sandboxes, Logs: logs,
 		ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
-		Observers: []service.RunObserver{businessServices.figures, businessServices.facts},
+		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
 	})
 	if err != nil {
 		return nil, err

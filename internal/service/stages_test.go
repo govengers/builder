@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // metricFamily is the family of that name the registry gathers, or fails the test.
@@ -74,7 +76,7 @@ func TestAnExecutedRunRecordsItsStagesInOrder(t *testing.T) {
 	}
 
 	metrics := application.Execution.Metrics
-	finished := labelled(metricFamily(t, metrics, "builder_runs_finished_total"), map[string]string{"project": "builder", "kind": "check", "verdict": "green"})
+	finished := labelled(metricFamily(t, metrics, "builder_runs_finished_total"), map[string]string{"kind": "check", "verdict": "green"})
 	require.NotNil(t, finished)
 	require.InDelta(t, 1, finished.GetCounter().GetValue(), 0)
 	command := labelled(metricFamily(t, metrics, "builder_runs_stage_duration_seconds"), map[string]string{"stage": "command"})
@@ -120,4 +122,57 @@ func TestTheSlotGaugesFollowTheRuns(t *testing.T) {
 	require.InDelta(t, 0, gauge("builder_runs_waiting_for_slot"), 0)
 	close(release)
 	awaitExecution(t, application, run)
+}
+
+func TestACancelledRunKeepsTheStagesItPassed(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	started := make(chan uuid.UUID, 1)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("working\n", started))
+	run := requestRef(t, application, commit)
+	<-started
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	cancelled := awaitExecution(t, application, run)
+	require.Equal(t, model.RunStateCancelled, cancelled.State, "the measurements change no state (B62)")
+	require.Empty(t, cancelled.Verdict)
+	stages := cancelled.Stages
+	require.NotNil(t, stages.CommandStarted, "the stages before the cancel are kept (B8)")
+	require.NotNil(t, stages.CommandEnded)
+	require.NotNil(t, stages.SandboxRemoved)
+	require.Equal(t, int64(len("working\n")), *stages.LogBytes)
+	require.False(t, stages.SandboxRemoved.Before(*stages.CommandStarted))
+}
+
+func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Slots: 1})
+	_, commit := project(t, application)
+	started := make(chan uuid.UUID, 2)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
+	gauge := func(name string) float64 {
+		return metricFamily(t, application.Execution.Metrics, name).GetMetric()[0].GetGauge().GetValue()
+	}
+	first := requestRef(t, application, commit)
+	<-started
+	figures, err := application.Client(t, testapplication.AdminKey).SubscribeRunFigures(t.Context(), apiclient.RunFiguresParameters{})
+	require.NoError(t, err)
+	second := requestRef(t, application, commit)
+	// The figures see the queued run after the dispatcher offered it to the scheduler.
+	for pushed := range figures {
+		require.NoError(t, pushed.Err)
+		if pushed.Data.Queued == 1 && pushed.Data.Running == 1 {
+			break
+		}
+	}
+	require.InDelta(t, 1, gauge("builder_runs_executing"), 0, "every slot taken")
+	require.InDelta(t, 1, gauge("builder_runs_slots"), 0)
+	require.InDelta(t, 1, gauge("builder_runs_waiting_for_slot"), 0, "and a run waiting for one: the backlog alert's condition")
+
+	_, err = application.Runs.Cancel(asAdmin(t, application), first)
+	require.NoError(t, err)
+	require.Equal(t, second, <-started, "the freed slot went to the waiting run")
+	require.InDelta(t, 0, gauge("builder_runs_waiting_for_slot"), 0, "the backlog is gone")
+	require.InDelta(t, 1, gauge("builder_runs_executing"), 0)
 }

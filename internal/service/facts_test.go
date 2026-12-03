@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -16,9 +17,10 @@ import (
 
 // factFixture is a fact service with a run service on one database.
 type factFixture struct {
-	pool  *pgxpool.Pool
-	runs  *service.RunService
-	facts *service.FactService
+	pool   *pgxpool.Pool
+	runs   *service.RunService
+	facts  *service.FactService
+	events *testapplication.Events
 	// identity is an admin key's, for the requests (a context is never kept in a struct).
 	identity *auth.Identity
 }
@@ -37,7 +39,8 @@ func newFactFixture(t *testing.T) *factFixture {
 	require.NoError(t, err)
 	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, ServerVersion: "1.2.3"})
 	require.NoError(t, err)
-	facts, err := service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: &testapplication.Events{}, RetentionDays: 30})
+	events := &testapplication.Events{}
+	facts, err := service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: events, RetentionDays: 30})
 	require.NoError(t, err)
 	_, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: &testapplication.Events{}})
 	require.Error(t, err, "a retention is required")
@@ -46,7 +49,7 @@ func newFactFixture(t *testing.T) *factFixture {
 		{Name: "check", Command: []string{"true"}, Timeout: time.Minute, Kind: model.RecipeKindCheck},
 	}})
 	require.NoError(t, err)
-	return &factFixture{pool: pool, runs: runs, facts: facts, identity: auth.IdentityFrom(admin)}
+	return &factFixture{pool: pool, runs: runs, facts: facts, events: events, identity: auth.IdentityFrom(admin)}
 }
 
 // finished requests a run with its commit and finishes it green, with stages.
@@ -69,16 +72,39 @@ func (f *factFixture) factCount(t *testing.T) int {
 	return count
 }
 
+// write runs the fact writer until the test ends.
+func (f *factFixture) write(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- f.facts.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-ended)
+	})
+}
+
+func (f *factFixture) maintain(t *testing.T) {
+	t.Helper()
+	maintained, err := f.facts.Maintain(t.Context())
+	require.NoError(t, err)
+	require.True(t, maintained)
+}
+
 func TestAFinishedRunGetsOneFact(t *testing.T) {
 	t.Parallel()
 	fixture := newFactFixture(t)
-	require.NoError(t, fixture.facts.Maintain(t.Context()))
+	fixture.maintain(t)
 	run := fixture.finished(t)
 	waiting, err := fixture.runs.Request(fixture.admin(t), model.NewRun{Project: "builder", Recipe: "check"})
 	require.NoError(t, err)
+	fixture.write(t)
+	fixture.events.AwaitFields(t, map[string]string{"name": "facts.catch_up"}) // the writer's start catches up first
 
 	fixture.facts.Observe(t.Context(), []model.Run{*run, waiting.Run})
 	fixture.facts.Observe(t.Context(), []model.Run{*run})
+	fixture.facts.Observe(t.Context(), []model.Run{waiting.Run}) // no finished run: nothing queued
+	require.Len(t, fixture.events.AwaitCount(t, "name", "facts.record", 2), 2, "both batches written by the writer, off the observer's way")
 	require.Equal(t, 1, fixture.factCount(t), "one fact per finished run, none for an open one, none twice")
 
 	var verdict, version, partition string
@@ -94,37 +120,128 @@ func TestAFinishedRunGetsOneFact(t *testing.T) {
 	require.Equal(t, "run_facts_"+run.FinishedAt.UTC().Format("20060102"), partition, "the day's own partition, created ahead")
 }
 
-func TestAResyncWritesTheFactsAStoppedServerMissed(t *testing.T) {
+func TestTheCatchUpWritesEveryMissingFactWithinTheRetention(t *testing.T) {
 	t.Parallel()
 	fixture := newFactFixture(t)
 	fixture.finished(t)
-	fixture.finished(t)
+	old := fixture.finished(t)
+	_, err := fixture.pool.Exec(t.Context(), "UPDATE runs SET finished_at = finished_at - interval '20 days', created_at = created_at - interval '20 days' WHERE id = $1", old.ID)
+	require.NoError(t, err)
+	tooOld := fixture.finished(t)
+	_, err = fixture.pool.Exec(t.Context(), "UPDATE runs SET finished_at = finished_at - interval '40 days', created_at = created_at - interval '40 days' WHERE id = $1", tooOld.ID)
+	require.NoError(t, err)
 	require.Zero(t, fixture.factCount(t))
-	fixture.facts.Resync(t.Context())
-	require.Equal(t, 2, fixture.factCount(t))
-	fixture.facts.Resync(t.Context())
+
+	fixture.facts.CatchUp(t.Context())
+	require.Equal(t, 2, fixture.factCount(t), "every finished run of the 30 days' retention, 20 days back too; none older")
+	fixture.facts.CatchUp(t.Context())
 	require.Equal(t, 2, fixture.factCount(t), "a second catch-up finds nothing")
+
+	fixture.finished(t)
+	require.NoError(t, fixture.facts.Housekeep(t.Context()))
+	require.Equal(t, 3, fixture.factCount(t), "the daily housekeeping catches up as well")
+}
+
+func TestAResyncAsksTheWriterForACatchUp(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	fixture.write(t)
+	fixture.events.AwaitFields(t, map[string]string{"name": "facts.catch_up"})
+	fixture.finished(t)
+	fixture.facts.Resync(t.Context())
+	fixture.events.AwaitCount(t, "name", "facts.catch_up", 2)
+	require.Equal(t, 1, fixture.factCount(t))
 }
 
 func TestTheFactPartitionsAreKept(t *testing.T) {
 	t.Parallel()
 	fixture := newFactFixture(t)
-	fixture.facts.Resync(t.Context()) // nothing to do
 	fixture.finished(t)
-	fixture.facts.Resync(t.Context())
+	fixture.facts.CatchUp(t.Context())
 	var inDefault int
 	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&inDefault))
 	require.Equal(t, 1, inDefault, "without a maintenance the default partition catches the fact")
 
-	_, err := fixture.pool.Exec(t.Context(), "CREATE TABLE run_facts_20000101 PARTITION OF run_facts FOR VALUES FROM ('2000-01-01') TO ('2000-01-02')")
-	require.NoError(t, err)
-	require.NoError(t, fixture.facts.Maintain(t.Context()))
-	require.NoError(t, fixture.facts.Maintain(t.Context()), "idempotent")
+	for day := 1; day <= 10; day++ {
+		_, err := fixture.pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE run_facts_200001%02d PARTITION OF run_facts FOR VALUES FROM ('2000-01-%02d') TO ('2000-01-%02d')", day, day, day+1))
+		require.NoError(t, err)
+	}
+	fixture.maintain(t)
+	require.Equal(t, 3, fixture.oldPartitions(t), "at most seven days dropped a run: a clock that jumped forward costs days, never the table")
+	fixture.maintain(t)
+	require.Zero(t, fixture.oldPartitions(t))
 	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&inDefault))
 	require.Zero(t, inDefault, "the day's rows moved into the day's partition")
 	require.Equal(t, 1, fixture.factCount(t))
 	var partitions int
 	require.NoError(t, fixture.pool.QueryRow(t.Context(),
 		"SELECT count(*) FROM pg_inherits JOIN pg_class ON pg_class.oid = inhrelid WHERE inhparent = 'run_facts'::regclass AND relname ~ '^run_facts_[0-9]{8}$'").Scan(&partitions))
-	require.Equal(t, 8, partitions, "today and seven days ahead; the day past the retention was dropped")
+	require.Equal(t, 8, partitions, "today and seven days ahead")
+}
+
+func (f *factFixture) oldPartitions(t *testing.T) int {
+	t.Helper()
+	var old int
+	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT count(*) FROM pg_class WHERE relname LIKE 'run_facts_2000%' AND relkind = 'r'").Scan(&old))
+	return old
+}
+
+func TestOneMaintenanceAtATime(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	transaction, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = transaction.Rollback(context.Background()) }() // the holder of the lock, ended below
+	_, err = transaction.Exec(t.Context(), "SELECT pg_advisory_xact_lock(hashtext('builder_run_facts_maintain'))")
+	require.NoError(t, err)
+	maintained, err := fixture.facts.Maintain(t.Context())
+	require.NoError(t, err, "another maintenance holding the lock is no failure")
+	require.False(t, maintained, "and this one does nothing, at once")
+	require.NoError(t, transaction.Rollback(t.Context()))
+	fixture.maintain(t)
+}
+
+func TestAMaintenanceMovesADaysRowsWhileFactsArrive(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	insert := func(ctx context.Context) error {
+		_, err := fixture.pool.Exec(ctx, `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+			VALUES (uuidv7(), (now() AT TIME ZONE 'UTC')::date, now(), uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1)`)
+		return err
+	}
+	require.NoError(t, insert(t.Context()), "today's partition does not exist yet: the row lands in the default one")
+	stop, inserted := make(chan struct{}), make(chan int, 1)
+	go func() {
+		count := 1
+		for {
+			select {
+			case <-stop:
+				inserted <- count
+				return
+			default:
+			}
+			if insert(context.WithoutCancel(t.Context())) == nil {
+				count++
+			}
+		}
+	}()
+	fixture.maintain(t)
+	close(stop)
+	total := <-inserted
+	require.Equal(t, total, fixture.factCount(t), "every fact written while the day's partition was attached is kept")
+	var inDefault int
+	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&inDefault))
+	require.Zero(t, inDefault, "none was left behind in the default partition")
+}
+
+func TestObservingNeverWaitsForTheDatabase(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	run := fixture.finished(t)
+	for range 1000 { // far more batches than the queue holds, with no writer running: none blocks
+		fixture.facts.Observe(t.Context(), []model.Run{*run})
+	}
+	fixture.write(t)
+	fixture.events.AwaitFields(t, map[string]string{"name": "facts.catch_up", "outcome": "success"})
+	require.Equal(t, 1, fixture.factCount(t), "what the full queue could not take, the catch-up wrote")
 }
