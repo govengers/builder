@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Run ui/src/log
 import { expect, test } from '@playwright/test'
-import { api, createProject, pushSnapshot, requestPushedRun, requestRun, signIn, unique } from './helpers'
+import { api, builderRun, createProject, requestRun, signIn, unique } from './helpers'
 
 test('a waiting run streams its empty log live, and its requester cancels it: the real stream ends', async ({ page }) => {
   const admin = await api()
@@ -67,16 +67,15 @@ test('the log streams in with its colours as text, resumes by offset and ends wi
   await expect(log.getByRole('status')).toHaveText('complete')
 })
 
-test('a pushed run prints coloured output live, resumes by offset after a drop, and ends with its verdict', async ({ page }) => {
+test('a run the CLI pushed prints coloured output live, resumes by offset after a drop, and ends with its verdict', async ({ page }) => {
   const admin = await api()
   const project = unique('real')
-  // the recipe prints three coloured lines with pauses, so the page sees them arrive
-  const script = "printf '\\033[32mfirst ok\\033[0m\\n'; sleep 1; printf '\\033[31msecond\\033[0m\\n'; sleep 1; printf 'third\\n'"
+  // the recipe prints three coloured lines with pauses, so the page sees them arrive while it runs
+  const script = "printf '\\033[32mfirst ok\\033[0m\\n'; sleep 2; printf '\\033[31msecond\\033[0m\\n'; sleep 2; printf 'third\\n'"
   await createProject(admin, project, ['sh', '-c', script])
-  const run = await requestPushedRun(admin, project)
   // the real stream through the page, its first socket dropped after the first bytes
   const offsets: string[] = []
-  await page.routeWebSocket(new RegExp(`/api/v1/runs/${run.id}/log`), (socket) => {
+  await page.routeWebSocket(/\/api\/v1\/runs\/[^/]+\/log/, (socket) => {
     offsets.push(new URL(socket.url()).searchParams.get('offset')!)
     const server = socket.connectToServer()
     const first = offsets.length === 1
@@ -86,10 +85,13 @@ test('a pushed run prints coloured output live, resumes by offset after a drop, 
     })
   })
   await signIn(page)
-  await page.goto(`/runs/${run.id}`)
+  const id = builderRun(project)
+  await page.goto(`/runs/${id}`)
   const log = page.getByRole('region', { name: 'Log' })
-  pushSnapshot(project, run)
+  // live: the first line shows while the run still runs, before the others exist
   await expect(log.getByText('first ok')).toHaveCSS('color', 'rgb(15, 123, 42)')
+  await expect(log.getByText('third')).toHaveCount(0)
+  await expect(page.getByText('Running', { exact: true }).first()).toBeVisible()
   await expect(log.getByText('second')).toHaveCSS('color', 'rgb(192, 38, 38)', { timeout: 10_000 })
   await expect(log.getByText('third')).toBeVisible({ timeout: 10_000 })
   await expect(log.getByRole('status')).toHaveText('complete', { timeout: 10_000 })
@@ -100,9 +102,25 @@ test('a pushed run prints coloured output live, resumes by offset after a drop, 
   expect(offsets.length).toBeGreaterThanOrEqual(2)
   expect(Number(offsets[1])).toBeGreaterThan(0)
   await expect(log.getByText('first ok')).toHaveCount(1)
-  // a reload attaches again and reads the whole log to its end frame
+  // a reload attaches again and reads the whole log once, to its end frame
   await page.reload()
   await expect(log.getByText('third')).toBeVisible()
   await expect(log.getByText('first ok')).toHaveCount(1)
   await expect(log.getByRole('status')).toHaveText('complete')
+})
+
+test('a sign-out in one tab closes the log stream of another and that tab goes to sign-in', async ({ page, context }) => {
+  const admin = await api()
+  const project = unique('tabs')
+  await createProject(admin, project)
+  const id = await requestRun(admin, project)
+  await signIn(page)
+  await page.goto(`/runs/${id}`)
+  await expect(page.getByRole('region', { name: 'Log' }).getByRole('status')).toHaveText('live')
+  const other = await context.newPage()
+  await other.goto('/')
+  await other.getByRole('button', { name: 'Sign out' }).click()
+  await expect(other).toHaveURL(/\/login/)
+  // the first tab's log stream and socket were closed with 4401: it lands on sign-in, with the way back
+  await expect(page).toHaveURL(new RegExp(`/login\\?redirect=%2Fruns%2F${id}`))
 })

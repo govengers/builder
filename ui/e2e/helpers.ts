@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 export const adminKey = (): string => process.env['E2E_ADMIN_KEY']!
 
@@ -22,29 +22,33 @@ export async function createProject(client: APIRequestContext, name: string, com
   expect(response.status(), await response.text()).toBe(201)
 }
 
-/** Requests a run that waits for its push and answers its id and push token. */
-export async function requestPushedRun(client: APIRequestContext, project: string): Promise<{ id: string; pushToken: string }> {
-  const response = await client.post('runs', { data: { project, recipe: 'check' } })
-  expect(response.status(), await response.text()).toBe(201)
-  return (await response.json()) as { id: string; pushToken: string }
-}
-
-/** Pushes a snapshot of one file to the run's ref over the server's git remote, as `builder run` does (B10, B64). */
-export function pushSnapshot(project: string, run: { id: string; pushToken: string }): void {
-  const work = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-push-'))
-  const environment = { ...process.env, GIT_AUTHOR_NAME: 'e2e', GIT_AUTHOR_EMAIL: 'e2e@example.com', GIT_COMMITTER_NAME: 'e2e', GIT_COMMITTER_EMAIL: 'e2e@example.com', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
-  const git = (...arguments_: string[]): void => {
-    const result = spawnSync('git', arguments_, { cwd: work, env: environment, encoding: 'utf8' })
-    expect(result.status, `git ${arguments_.join(' ')}: ${result.stderr}`).toBe(0)
+/**
+ * Runs `builder run check --no-follow` (the built CLI, E2E_BUILDER) in a fresh git repository
+ * against the journeys' server: the CLI snapshots the tree, requests the run and pushes it
+ * (B10, B11). Answers the run's id from the CLI's JSON events.
+ */
+export function builderRun(project: string, key = adminKey()): string {
+  const work = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-checkout-'))
+  const home = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-home-'))
+  const environment = {
+    ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'e2e', GIT_AUTHOR_EMAIL: 'e2e@example.com', GIT_COMMITTER_NAME: 'e2e', GIT_COMMITTER_EMAIL: 'e2e@example.com',
+    BUILDER_URL: process.env['E2E_BASE_URL']!, BUILDER_API_KEY: key, BUILDER_PROJECT: project,
   }
-  writeFileSync(join(work, 'README'), 'a snapshot of the journeys\n')
-  git('init', '--quiet')
-  git('add', 'README')
-  git('commit', '--quiet', '-m', 'snapshot')
-  const remote = new URL(`/git/${project}.git`, process.env['E2E_BASE_URL'])
-  remote.username = run.id
-  remote.password = run.pushToken
-  git('push', '--quiet', remote.toString(), `HEAD:refs/runs/${run.id}`)
+  const run = (command: string, ...arguments_: string[]): string => {
+    const result = spawnSync(command, arguments_, { cwd: work, env: environment, encoding: 'utf8' })
+    expect(result.status, `${command} ${arguments_.join(' ')}: ${result.stdout}${result.stderr}`).toBe(0)
+    return result.stdout
+  }
+  writeFileSync(join(work, 'README'), 'a checkout of the journeys\n')
+  run('git', 'init', '--quiet')
+  run('git', 'add', 'README')
+  run('git', 'commit', '--quiet', '-m', 'start')
+  const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', 'check', '--no-follow', '--json')
+    .split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as { event?: string; run?: string })
+  const requested = events.find((event) => event.event === 'requested')
+  expect(requested?.run, events.map((event) => JSON.stringify(event)).join('\n')).toBeDefined()
+  return requested!.run!
 }
 
 /** Requests a run; with a ref it is queued at once, without one it waits for its push. */

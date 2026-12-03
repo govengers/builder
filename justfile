@@ -18,7 +18,7 @@ e2e_inputs := "test/e2e"
 # The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
 # harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
 browser_specs := "ui/e2e"
-browser_binaries := "./cmd/server ./test/scratchdb ./test/fakedocker github.com/govengers/postgrestest/cmd/postgrestest"
+browser_binaries := "./cmd/server ./cmd/builder ./test/scratchdb ./test/fakedocker github.com/govengers/postgrestest/cmd/postgrestest"
 browser_workers := "2"
 browser_budget_ms := "180000"
 # Paths whose change needs no journey beyond @smoke. Only Go code and embedded files, which the binaries fingerprint,
@@ -326,7 +326,7 @@ ui-e2e *flags: ui-build
     if [ -n "${SHARD:-}" ]; then playwright+=(--shard="$SHARD"); fi
     echo "ui-e2e: playwright test ${playwright[*]} $*"
     binaries="$PWD/sandbox/ui-e2e"
-    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
+    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_BUILDER="$binaries/builder" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
     if [ "$#" -eq 0 ]; then mkdir -p sandbox/ui-e2e-passed && touch "$passed"; fi
 
 # Every browser journey, never skipped: the nightly run

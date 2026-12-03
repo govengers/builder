@@ -41,7 +41,9 @@ export default async function setup(): Promise<() => Promise<void>> {
   const binary = process.env['E2E_SERVER']
   const scratch = process.env['E2E_SCRATCHDB']
   const fakeDocker = process.env['E2E_FAKEDOCKER']
-  if (binary === undefined || scratch === undefined || fakeDocker === undefined) throw new Error('E2E_SERVER, E2E_SCRATCHDB and E2E_FAKEDOCKER are not set: run just ui-e2e')
+  if (binary === undefined || scratch === undefined || fakeDocker === undefined || process.env['E2E_BUILDER'] === undefined) {
+    throw new Error('E2E_SERVER, E2E_SCRATCHDB, E2E_FAKEDOCKER and E2E_BUILDER are not set: run just ui-e2e')
+  }
   const database = spawnSync(resolve(import.meta.dirname, '..', scratch), [], { encoding: 'utf8' })
   if (database.status !== 0) throw new Error(`no scratch database: ${database.stderr}`)
   const adminKey = `e2e-admin-${randomBytes(24).toString('hex')}`

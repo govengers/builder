@@ -25,8 +25,9 @@ Chromium for the journeys, once per machine and Playwright version: `cd ui && bu
 install --only-shell chromium` (CI installs it itself). The journeys run against the built server
 on a scratch database (`ui/e2e/global-setup.ts`, `test/scratchdb`) with the end-to-end suite's fake
 container runtime (`test/fakedocker`), so runs are dispatched and their real log streams end; one
-journey pushes a snapshot over the git remote and follows a recipe's coloured output live through a
-dropped socket to the end frame's verdict, each on its own project; specs
+journey runs the built CLI (`builder run check --no-follow`, `cmd/builder`) in a fresh repository
+and follows the recipe's coloured output live through a dropped socket to the end frame's verdict;
+another signs out in one tab and sees the other tab's log stream end and that tab go to sign-in, each on its own project; specs
 name the paths they cover in a `// covers:` line, and the smoke journeys (`@smoke`: sign-in, a run
 that changes state live on the Live page) run on every change.
 
@@ -93,8 +94,10 @@ change ends the live pair before the request that changes the cookie and builds 
 
 No page polls (B43). The only timers redraw the ticking clocks and move the Live page's day at
 the next local midnight; neither fetches. Live loads at most the 1 000 oldest open runs (ten
-offset pages, each one of the engine's subscriptions, which are bounded per socket; pages are
-added and stopped as the total moves, never more than ten, `ui/src/runs/openRuns.ts`) and says "showing the
+offset pages, each one of the engine's subscriptions, which are bounded per socket). The pages are
+one state machine (`ui/src/runs/openRuns.ts`): one subscribe in flight at most, a page no longer
+wanted cancelled only once it answered, every page but the first dropped when the socket goes and
+added back one at a time; a randomised model test against the generated client checks it and says "showing the
 1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
 and their totals), exact for any number. Each count is a subscription of its own, so while a run
 changes state it can be counted in both states, or in neither, for a moment. Likewise the pages of
