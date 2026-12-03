@@ -18,6 +18,11 @@ export interface CreateProjectRequest {
   recipes?: Recipe[]
 }
 
+/** github.com/govengers/builder/pkg/api.HousekeepingItem */
+export interface HousekeepingItem {
+  jobId: string
+}
+
 /** github.com/govengers/builder/pkg/api.IssuedKeyItem */
 export interface IssuedKeyItem {
   id: string
@@ -108,6 +113,7 @@ export interface RunItem {
   replayed: boolean
   sourceRun: string | null
   savedSeconds: number | null
+  filesPrunedAt: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunState */

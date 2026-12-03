@@ -128,7 +128,7 @@ function download(): void {
 }
 
 const statusText = computed(() => ({
-  connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', missing: 'no log yet', refused: 'not allowed', signedOut: 'signed out', ended: 'complete', closed: 'closed',
+  connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', missing: 'no log yet', refused: 'not allowed', signedOut: 'signed out', pruned: 'pruned', stopped: 'stopped', ended: 'complete', closed: 'closed',
 })[status.value])
 </script>
 
@@ -150,9 +150,11 @@ const statusText = computed(() => ({
     <p v-if="status === 'missing' && ended" class="log__empty">This run has no log: it ended before its recipe started.</p>
     <p v-else-if="status === 'missing'" class="log__empty">No log yet. It starts when the run starts; this page follows it then.</p>
     <p v-else-if="status === 'refused'" class="log__empty">This session may not read the log.</p>
+    <p v-else-if="status === 'pruned'" class="log__empty">The log was pruned: the run ended longer ago than the server keeps logs.</p>
+    <p v-else-if="status === 'stopped' && count === 0" class="log__empty">The server ended the log stream.</p>
     <p v-if="count === 0 && status === 'open'" class="log__waiting">No output yet: the log follows the run live.</p>
     <p v-else-if="count === 0 && status === 'ended'" class="log__waiting">The run wrote no output.</p>
-    <div v-show="status !== 'missing' && status !== 'refused' && count > 0" ref="scroller" class="log__scroller" tabindex="0" @scroll.passive="onScroll">
+    <div v-show="status !== 'missing' && status !== 'refused' && status !== 'pruned' && count > 0" ref="scroller" class="log__scroller" tabindex="0" @scroll.passive="onScroll">
       <div class="log__space" :style="{ height: `${count * lineHeight}px` }">
         <div class="log__window" :style="{ transform: `translateY(${window_.first * lineHeight}px)` }">
           <div v-for="line in window_.lines" :key="line.number" class="log__line"><span class="log__number num" aria-hidden="true">{{ line.number }}</span><span

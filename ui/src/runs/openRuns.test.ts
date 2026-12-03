@@ -449,3 +449,48 @@ test('after a second page runs into its deadline no subscribe of the list reache
   scope.stop()
   connection.end()
 })
+
+test('a silent second page keeps the error shown and the waits growing to the cap', async () => {
+  const server = new Server(() => 0.5)
+  const clock = new ManualClock()
+  const firstPages: number[] = []
+  const replacements: number[] = []
+  const receive = server.receive.bind(server)
+  server.receive = (socket, frame) => {
+    if (frame.op === 'subscribe' && (frame.params?.['offset'] ?? '0') === '0') firstPages.push(clock.now())
+    receive(socket, frame)
+  }
+  const connection = new LiveConnection({
+    url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
+    requestTimeout: deadline, clock,
+    WebSocket: class extends ServerSocket {
+      constructor() {
+        super(server)
+      }
+    },
+  })
+  server.total = 250
+  const scope = effectScope()
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => {
+    replacements.push(clock.now())
+    server.replace()
+  }, { clock, random: () => 1, recoveryDelay: 100, maximumRecoveryDelay: 800 }))!
+  // the server answers every first page at once and never the second
+  for (let step = 0; step < 4000 && firstPages.length < 7; step++) {
+    const index = server.held.findIndex((held) => (held.frame.params?.['offset'] ?? '0') === '0')
+    if (index !== -1) server.answer(index)
+    clock.advance(5)
+    await tick()
+    if (replacements.length > 0) expect(open.error.value, `step ${step}`).toBeDefined()
+  }
+  expect(firstPages.length).toBe(7)
+  const waits = replacements.slice(0, 6).map((replaced, index) => firstPages[index + 1]! - replaced)
+  for (const [index, wait] of waits.entries()) {
+    const expected = Math.min(800, 100 * 2 ** index)
+    expect(wait, `wait ${index}`).toBeGreaterThanOrEqual(expected)
+    expect(wait, `wait ${index}`).toBeLessThan(expected + 20)
+  }
+  expect(open.items.value.length).toBeLessThan(250)
+  scope.stop()
+  connection.end()
+})

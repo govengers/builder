@@ -19,14 +19,14 @@ export interface LogEnd {
   offset: number
 }
 
-export type LogStatus = 'connecting' | 'open' | 'reconnecting' | 'missing' | 'refused' | 'signedOut' | 'ended' | 'closed'
+export type LogStatus = 'connecting' | 'open' | 'reconnecting' | 'missing' | 'refused' | 'signedOut' | 'pruned' | 'stopped' | 'ended' | 'closed'
 
 /** What the stream needs of a WebSocket; the browser's, or a fake in tests. */
 export interface SocketLike {
   binaryType: string
   onopen: ((event: unknown) => void) | null
   onmessage: ((event: { data: unknown }) => void) | null
-  onclose: ((event: { code: number }) => void) | null
+  onclose: ((event: { code: number; reason?: string }) => void) | null
   onerror: ((event: unknown) => void) | null
   close(code?: number): void
 }
@@ -50,6 +50,9 @@ export interface LogStreamOptions {
   /** Waits before a reconnect; a deadline, never a poll (design B1). */
   delay?: (milliseconds: number, run: () => void) => () => void
 }
+
+/** A final no of the server (B72, B75): 1008, with the reason "the log was pruned..." for a pruned log. */
+const closePolicy = 1008
 
 /** The backoff before the n-th reconnect in a row: 0.5 s doubling up to 10 s. */
 export function backoff(attempt: number): number {
@@ -108,7 +111,7 @@ export class LogStream {
    * there is never more than one attempt at a time. An open, ended or closed stream ignores it.
    */
   retry(): void {
-    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'signedOut' || this.state === 'open') return
+    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'signedOut' || this.state === 'pruned' || this.state === 'stopped' || this.state === 'open') return
     if (this.socket !== undefined || this.diagnosing) {
       this.retryPending = true
       return
@@ -159,7 +162,8 @@ export class LogStream {
       this.socket = undefined
       if (this.state === 'ended' || this.state === 'closed') return
       if (event.code === 4401) this.signedOut()
-      else if (opened) this.reconnect()
+      else if (event.code === closePolicy) this.setStatus(event.reason?.startsWith('the log was pruned') === true ? 'pruned' : 'stopped')
+      else if (opened) this.reconnect() // 1013 (try again: the log is being pruned) and any drop resume by offset
       else void this.diagnose()
     }
   }

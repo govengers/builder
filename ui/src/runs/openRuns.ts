@@ -32,7 +32,7 @@
 // the socket, so the client has nothing of the list to subscribe again by itself on the next socket
 // (the connection's other subscriptions are the client's business and come back as usual); between
 // the replacement and the next subscribe it waits a recovery delay of its own, exponential from `recoveryDelay`, capped at
-// `maximumRecoveryDelay`, with jitter; the first answered snapshot resets it, stop cancels it.
+// `maximumRecoveryDelay`, with jitter; it resets once every desired page answered, stop cancels it.
 // It is a deadline on the client's clock, never a poll. Meanwhile the page keeps its last error
 // (with Retry), so the list says that it waits instead of showing a skeleton for ever.
 //
@@ -219,8 +219,12 @@ export class OpenRunPages {
     page.state = 'live'
     page.data = data
     page.error = undefined
-    this.lastError = undefined
-    this.recoveries = 0
+    // recovered only once every desired page answered: a later page that stays silent keeps the
+    // error shown and the waits growing
+    if (this.pages.length === this.desired && this.pages.every((each) => each.state === 'live')) {
+      this.lastError = undefined
+      this.recoveries = 0
+    }
     this.step()
     this.changed()
   }

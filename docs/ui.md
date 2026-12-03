@@ -100,7 +100,7 @@ wanted cancelled only once it answered, a refused page retried only on Retry and
 page whose subscribe ran into the client's deadline holding its slot while the machine replaces
 the socket (`ui/src/socket.ts`: the server drops the old socket's subscriptions) and then waits a
 recovery delay of its own before it subscribes again (exponential, capped at 30 s, with jitter,
-reset by the first answer; the list shows the last error with Retry meanwhile), every page but the first dropped when the socket goes and added back one at a time; a
+reset once every desired page answered; the list shows the last error with Retry meanwhile), every page but the first dropped when the socket goes and added back one at a time; a
 randomised model test against the generated client (answers in any order, refusals, error
 pushes, deadlines, Retry, lost sockets) checks it and says "showing the
 1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
@@ -111,7 +111,9 @@ neighbouring pages for one update. Both are accepted until the rollups. The day'
 so past that. W7's server-side rollups replace both cuts. The log stream makes one
 attempt at a time, reconnects after a drop with a backoff and resumes at the bytes it has; a
 route that answers 404 shows "no log yet" until the run's state changes (the server of W2 opens the stream of a run without output and waits, which shows "No output yet"); a 4401 close or a 401
-means the session ended, and the page goes to sign-in. The log view keeps the
+means the session ended, and the page goes to sign-in. A 1013 (the log is being pruned, design
+B75) resumes by offset like a drop; a 1008 is final: "the log was pruned" shows as such on the Run
+page, which also names when the run's files were pruned. The log view keeps the
 bytes in one store, decodes them in batches whatever the framing, keeps text and a few bytes per
 line, scans each block once, parses only the lines in view, shows at most 4096 characters of a line
 and says what it cut; Download saves the raw log.

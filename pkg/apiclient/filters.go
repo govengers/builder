@@ -306,17 +306,18 @@ type RunsDistinctField string
 
 // The values of RunsDistinctField.
 const (
-	RunsDistinctID          RunsDistinctField = "id"
-	RunsDistinctProject     RunsDistinctField = "project"
-	RunsDistinctRecipe      RunsDistinctField = "recipe"
-	RunsDistinctKind        RunsDistinctField = "kind"
-	RunsDistinctState       RunsDistinctField = "state"
-	RunsDistinctVerdict     RunsDistinctField = "verdict"
-	RunsDistinctCommit      RunsDistinctField = "commit"
-	RunsDistinctRequestedBy RunsDistinctField = "requestedBy"
-	RunsDistinctCreatedAt   RunsDistinctField = "createdAt"
-	RunsDistinctFinishedAt  RunsDistinctField = "finishedAt"
-	RunsDistinctEndedAt     RunsDistinctField = "endedAt"
+	RunsDistinctID            RunsDistinctField = "id"
+	RunsDistinctProject       RunsDistinctField = "project"
+	RunsDistinctRecipe        RunsDistinctField = "recipe"
+	RunsDistinctKind          RunsDistinctField = "kind"
+	RunsDistinctState         RunsDistinctField = "state"
+	RunsDistinctVerdict       RunsDistinctField = "verdict"
+	RunsDistinctCommit        RunsDistinctField = "commit"
+	RunsDistinctRequestedBy   RunsDistinctField = "requestedBy"
+	RunsDistinctCreatedAt     RunsDistinctField = "createdAt"
+	RunsDistinctFinishedAt    RunsDistinctField = "finishedAt"
+	RunsDistinctEndedAt       RunsDistinctField = "endedAt"
+	RunsDistinctFilesPrunedAt RunsDistinctField = "filesPrunedAt"
 )
 
 // RunsIDEqual is the condition id eq.
@@ -682,4 +683,49 @@ func RunsEndedAtNotIn(values ...client.Time) client.Node[RunsField] {
 // RunsEndedAtIsNull is the condition endedAt isNull.
 func RunsEndedAtIsNull(value bool) client.Node[RunsField] {
 	return client.Condition(RunsField("endedAt"), query.OperatorIsNull, value)
+}
+
+// RunsFilesPrunedAtEqual is the condition filesPrunedAt eq.
+func RunsFilesPrunedAtEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorEqual, value)
+}
+
+// RunsFilesPrunedAtNotEqual is the condition filesPrunedAt ne.
+func RunsFilesPrunedAtNotEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorNotEqual, value)
+}
+
+// RunsFilesPrunedAtGreater is the condition filesPrunedAt gt.
+func RunsFilesPrunedAtGreater(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorGreater, value)
+}
+
+// RunsFilesPrunedAtGreaterOrEqual is the condition filesPrunedAt gte.
+func RunsFilesPrunedAtGreaterOrEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// RunsFilesPrunedAtLess is the condition filesPrunedAt lt.
+func RunsFilesPrunedAtLess(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorLess, value)
+}
+
+// RunsFilesPrunedAtLessOrEqual is the condition filesPrunedAt lte.
+func RunsFilesPrunedAtLessOrEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorLessOrEqual, value)
+}
+
+// RunsFilesPrunedAtIn is the condition filesPrunedAt in.
+func RunsFilesPrunedAtIn(values ...client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorIn, values)
+}
+
+// RunsFilesPrunedAtNotIn is the condition filesPrunedAt notIn.
+func RunsFilesPrunedAtNotIn(values ...client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorNotIn, values)
+}
+
+// RunsFilesPrunedAtIsNull is the condition filesPrunedAt isNull.
+func RunsFilesPrunedAtIsNull(value bool) client.Node[RunsField] {
+	return client.Condition(RunsField("filesPrunedAt"), query.OperatorIsNull, value)
 }

@@ -17,11 +17,22 @@ import (
 	"github.com/govengers/livewire"
 	wideevent "github.com/govengers/wide-event-logger"
 
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/service"
 )
 
 // LogRoute is the WebSocket of a run's log (B72), behind the API key.
 const LogRoute = BasePath + "/runs/:id/log"
+
+// logPruning is the reason of the close (1013, try again later) of a stream of a run whose
+// prune housekeeping announced: whether the log stays is not established, and a client resumes
+// by offset (B72, B75).
+const logPruning = "the log is being pruned; try again"
+
+// logPruned is the reason of the close (1008) of a stream of a run whose log housekeeping took
+// (B75): final like offsetBeyondTheLog, the log never comes back.
+const logPruned = "the log was pruned: the run ended longer ago than the retention"
 
 // offsetBeyondTheLog is the reason of the close (1008) of a stream asked for an offset past the
 // end of a complete log: final, asking again is answered the same.
@@ -118,7 +129,7 @@ func (c *LogController) stream(ginContext *gin.Context) {
 	we.Int64("log.offset", offset)
 	reader, err := c.logs.Follow(ctx, run)
 	if err != nil {
-		writeRouteError(ginContext, err)
+		c.refuseFollow(ginContext, err)
 		return
 	}
 	defer func() { _ = reader.Close() }() // only the follower's file handle
@@ -149,12 +160,50 @@ func (c *LogController) stream(ginContext *gin.Context) {
 	we.Err("log.stream_error", err).Success()
 }
 
+// refuseFollow answers a log stream that could not start: the closes of B75 for a pruned log
+// and one being pruned, a route error otherwise.
+func (c *LogController) refuseFollow(ginContext *gin.Context, err error) {
+	we := wideevent.FromContext(ginContext.Request.Context())
+	switch {
+	case errors.Is(err, model.ErrFilesPruned):
+		we.Bool("log.pruned", true)
+		c.refuse(ginContext, websocket.ClosePolicyViolation, logPruned)
+	case errors.Is(err, model.ErrFilesPruning):
+		we.Bool("log.pruning", true)
+		c.refuse(ginContext, websocket.CloseTryAgainLater, logPruning)
+	default:
+		writeRouteError(ginContext, err)
+	}
+}
+
+// refuse upgrades the request and closes the stream at once with code and reason: within B72,
+// 1008 is a final no a client does not ask again, 1013 one it resumes after.
+func (c *LogController) refuse(ginContext *gin.Context, code int, reason string) {
+	if !c.begin() {
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable) // the server is stopping
+		return
+	}
+	defer c.streams.Done()
+	connection, err := c.upgrader.Upgrade(ginContext.Writer, ginContext.Request, nil)
+	if err != nil {
+		wideevent.FromContext(ginContext.Request.Context()).Err("log.upgrade_error", err)
+		return // the upgrader answered the request
+	}
+	defer func() { _ = connection.Close() }() // the close frame says why
+	c.close(connection, code, reason)
+	wideevent.FromContext(ginContext.Request.Context()).Success()
+}
+
 // send writes the log from offset until the end frame and closes the stream; it answers the
 // offset reached.
 func (c *LogController) send(ctx context.Context, connection *websocket.Conn, reader *service.LogReader, offset int64) (int64, error) {
 	frame := make([]byte, frameBytes)
 	for {
 		size, complete, err := reader.Wait(ctx, offset)
+		if errors.Is(err, runlog.ErrPruned) {
+			c.close(connection, websocket.CloseTryAgainLater, logPruning)
+			return offset, nil
+		}
 		if err != nil {
 			c.close(connection, websocket.CloseGoingAway, "the stream ended")
 			return offset, err
@@ -163,22 +212,48 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 			c.close(connection, websocket.ClosePolicyViolation, offsetBeyondTheLog)
 			return offset, nil
 		}
-		for offset < size {
-			read, err := reader.ReadAt(frame[:min(int64(frameBytes), size-offset)], offset)
-			if err != nil {
-				c.close(connection, websocket.CloseInternalServerErr, "the log could not be read")
-				return offset, err
-			}
-			if err := c.write(connection, websocket.BinaryMessage, frame[:read]); err != nil {
-				reader.Dropped()
-				return offset, err
-			}
-			offset += int64(read)
+		offset, err = c.sendBytes(connection, reader, frame, offset, size)
+		if errors.Is(err, errStreamEnded) {
+			return offset, nil
+		}
+		if err != nil {
+			return offset, err
 		}
 		if complete {
 			return offset, c.end(ctx, connection, reader, offset)
 		}
 	}
+}
+
+// errStreamEnded is a stream sendBytes closed with its final frame.
+var errStreamEnded = errors.New("the stream was closed")
+
+// sendBytes writes the log's bytes from offset up to size in frames and answers the offset
+// reached; errStreamEnded once it closed the stream for a pruned log.
+func (c *LogController) sendBytes(connection *websocket.Conn, reader *service.LogReader, frame []byte, offset, size int64) (int64, error) {
+	for offset < size {
+		// Housekeeping marks a run before it removes its log (B75): from the mark on, not a byte
+		// more, whatever the reader holds open.
+		if reader.Pruned() {
+			c.close(connection, websocket.CloseTryAgainLater, logPruning)
+			return offset, errStreamEnded
+		}
+		read, err := reader.ReadAt(frame[:min(int64(frameBytes), size-offset)], offset)
+		if err != nil && reader.Pruned() {
+			c.close(connection, websocket.CloseTryAgainLater, logPruning)
+			return offset, errStreamEnded
+		}
+		if err != nil {
+			c.close(connection, websocket.CloseInternalServerErr, "the log could not be read")
+			return offset, err
+		}
+		if err := c.write(connection, websocket.BinaryMessage, frame[:read]); err != nil {
+			reader.Dropped()
+			return offset, err
+		}
+		offset += int64(read)
+	}
+	return offset, nil
 }
 
 // end sends the end frame from the record and closes normally.
@@ -187,6 +262,18 @@ func (c *LogController) end(ctx context.Context, connection *websocket.Conn, rea
 	if err != nil {
 		c.close(connection, websocket.CloseInternalServerErr, "the run could not be read")
 		return err
+	}
+	// The end frame is admitted against the prune (B75): a run marked in the record gets the
+	// final 1008, one whose prune is announced a resumable close, never a verdict; a prune
+	// announced after the admission comes after the end frame, which every byte of the log
+	// preceded.
+	if run.FilesPrunedAt != nil {
+		c.close(connection, websocket.ClosePolicyViolation, logPruned)
+		return nil
+	}
+	if !reader.AdmitEnd() {
+		c.close(connection, websocket.CloseTryAgainLater, logPruning)
+		return nil
 	}
 	frame := endFrame{Type: "end", State: string(run.State), ExitCode: run.ExitCode, Offset: offset}
 	if run.Verdict != "" {

@@ -66,6 +66,7 @@ const facts = computed(() => {
       ? [['Answered from', `run ${current.sourceRun ? shortID(current.sourceRun) : '-'}, green for this tree${current.savedSeconds === null ? '' : `, saved ${formatClock(current.savedSeconds * 1000)}`}`] as const]
       : []),
     ...(current.fresh ? [['Fresh', 'executed whatever the record holds'] as const] : []),
+    ...(current.filesPrunedAt === null ? [] : [['Files pruned', formatDateTime(current.filesPrunedAt)] as const]),
   ] as const
 })
 const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])

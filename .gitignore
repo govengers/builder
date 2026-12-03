@@ -7,3 +7,10 @@ node_modules/
 internal/web/html/dist/
 ui/test-results/
 ui/playwright-report/
+
+# Binaries a `go build ./cmd/<name>` in the root writes; the justfile builds into sandbox/
+/server
+/builder
+/migrate
+/generate
+/fakedocker

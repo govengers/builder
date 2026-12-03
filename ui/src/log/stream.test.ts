@@ -6,13 +6,13 @@ class FakeSocket implements SocketLike {
   binaryType = 'blob'
   onopen: ((event: unknown) => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
-  onclose: ((event: { code: number }) => void) | null = null
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null
   onerror: ((event: unknown) => void) | null = null
   closed: number | undefined
   constructor(readonly url: string) {}
   open(): void { this.onopen?.({}) }
   send(data: unknown): void { this.onmessage?.({ data }) }
-  drop(): void { this.onclose?.({ code: 1006 }) }
+  drop(code = 1006, reason = ''): void { this.onclose?.({ code, reason }) }
   close(code?: number): void { this.closed = code ?? 1005 }
 }
 
@@ -154,6 +154,28 @@ describe('log stream', () => {
     await Promise.resolve()
     expect(sockets).toHaveLength(2)
     expect(stream.status).toBe('connecting')
+  })
+
+  test('a 1013 resumes by offset; a 1008 is final, and a pruned log says so', () => {
+    const pruning = harness()
+    pruning.last().open()
+    pruning.last().send(frame(1, 2))
+    pruning.last().drop(1013, 'the log is being pruned; try again')
+    expect(pruning.stream.status).toBe('reconnecting')
+    pruning.timers[0]!.run()
+    expect(pruning.last().url).toEndWith('?offset=2')
+    const pruned = harness()
+    pruned.last().open()
+    pruned.last().drop(1008, 'the log was pruned: the run ended longer ago than the retention')
+    expect(pruned.stream.status).toBe('pruned')
+    expect(pruned.timers).toHaveLength(0)
+    pruned.stream.retry()
+    expect(pruned.sockets).toHaveLength(1)
+    const beyond = harness()
+    beyond.last().open()
+    beyond.last().drop(1008, 'offset beyond the log')
+    expect(beyond.stream.status).toBe('stopped')
+    expect(beyond.timers).toHaveLength(0)
   })
 
   test('close stops everything; frames after it are ignored', () => {

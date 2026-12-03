@@ -61,10 +61,13 @@ export type RunsCondition =
   | { field: 'endedAt'; op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; value: TimeValue }
   | { field: 'endedAt'; op: 'in' | 'notIn'; value: readonly TimeValue[] }
   | { field: 'endedAt'; op: 'isNull'; value: boolean }
+  | { field: 'filesPrunedAt'; op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; value: TimeValue }
+  | { field: 'filesPrunedAt'; op: 'in' | 'notIn'; value: readonly TimeValue[] }
+  | { field: 'filesPrunedAt'; op: 'isNull'; value: boolean }
 export type RunsFilter = SearchableFilterDocument<RunsCondition>
 export type RunsSortField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 'verdict' | 'createdAt' | 'finishedAt' | 'endedAt'
 export type RunsSortTerm = SortTerm<RunsSortField>
-export type RunsDistinctField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 'verdict' | 'commit' | 'requestedBy' | 'createdAt' | 'finishedAt' | 'endedAt'
+export type RunsDistinctField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 'verdict' | 'commit' | 'requestedBy' | 'createdAt' | 'finishedAt' | 'endedAt' | 'filesPrunedAt'
 
 /** The filter document of every target a stored filter may name (D13, D56). */
 export interface FilterDocuments {

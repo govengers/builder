@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -28,7 +29,18 @@ type Remote interface {
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
+	PackCount(project uuid.UUID) (int, error)
 }
+
+// Consolidations take the request to merge a project's packs (B75): the housekeeping queue.
+type Consolidations interface {
+	RequestConsolidation(ctx context.Context, project uuid.UUID) error
+}
+
+// consolidationPacks is the pack count above which an accept asks for its repository's packs to
+// be merged: every push lands as a pack (B75), and lookups and connectivity checks slow down
+// with their number.
+const consolidationPacks = 32
 
 // Push is a push the git remote authenticated: the project's repository and the run whose ref
 // it may create.
@@ -52,10 +64,12 @@ const PushDuration = 30 * time.Minute
 // by the run's token, lets git's receive-pack take it under the server's hook, reads the commit
 // and tree itself and queues the run.
 type IntakeService struct {
-	runs     *RunService
-	projects *repository.ProjectRepository
-	remote   Remote
-	pushes   *prometheus.CounterVec
+	recoveryTimeout time.Duration
+	runs            *RunService
+	projects        *repository.ProjectRepository
+	remote          Remote
+	consolidations  Consolidations
+	pushes          *prometheus.CounterVec
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
@@ -84,16 +98,21 @@ type IntakeServiceOptions struct {
 	RunService        *RunService
 	ProjectRepository *repository.ProjectRepository
 	Remote            Remote
+	Consolidations    Consolidations
 	Registerer        prometheus.Registerer
 	Namespace         string
 	WaitingDeadline   time.Duration    // positive: how long a run waits for its push (B66)
 	Now               func() time.Time // nil: time.Now
+	// RecoveryTimeout bounds the taking of a push after its client went, its accept's retries
+	// included; 30 s when zero.
+	RecoveryTimeout time.Duration
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
 func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
-	if options == nil || options.RunService == nil || options.ProjectRepository == nil || options.Remote == nil || options.Registerer == nil || options.WaitingDeadline <= 0 {
-		return nil, errors.New("intake service: RunService, ProjectRepository, Remote, Registerer and a positive WaitingDeadline are required")
+	if options == nil || options.RunService == nil || options.ProjectRepository == nil || options.Remote == nil || options.Consolidations == nil ||
+		options.Registerer == nil || options.WaitingDeadline <= 0 {
+		return nil, errors.New("intake service: RunService, ProjectRepository, Remote, Consolidations, Registerer and a positive WaitingDeadline are required")
 	}
 	pushes := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Subsystem: "git", Name: "pushes_total",
@@ -104,7 +123,8 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
+		recoveryTimeout: cmp.Or(options.RecoveryTimeout, defaultRecoveryTimeout),
+		runs:            options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes,
 	}, nil
 }
 
@@ -276,13 +296,20 @@ func (s *IntakeService) AfterPush(run uuid.UUID, then func()) {
 	}
 }
 
-// recoveryTimeout bounds taking a push after its client went (B66).
-const recoveryTimeout = 30 * time.Second
+// defaultRecoveryTimeout bounds taking a push after its client went (B66).
+const defaultRecoveryTimeout = 30 * time.Second
+
+// RecoveryTimeout is how long one taking of a push may take, its accept's retries included.
+func (s *IntakeService) RecoveryTimeout() time.Duration { return s.recoveryTimeout }
+
+// ErrNotAccepted is a push that landed but whose accept failed for as long as its taking could
+// try (B66, B68).
+var ErrNotAccepted = errors.New("the push could not be accepted")
 
 // recovery is the context of taking a push once the request may be gone: the request's values,
 // at most recoveryTimeout, and ended by the server's shutdown (Stop).
 func (s *IntakeService) recovery(ctx context.Context) (context.Context, func()) {
-	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
+	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.recoveryTimeout)
 	done := make(chan struct{})
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
@@ -391,15 +418,23 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err != nil {
 		return nil, err
 	}
-	if !push.Began.IsZero() && (push.Began.After(push.Deadline) || s.clock().After(push.Began.Add(PushDuration))) {
-		// Admitted only if it began before its run's deadline and within its own duration: else
-		// the run is cancelled as its deadline says, the push dropped (B66).
-		_, abortError := s.runs.AbortWaiting(ctx, push.Run, model.SummaryNoPush)
-		if abortError != nil && !errors.Is(abortError, model.ErrConflict) {
-			return nil, errors.Join(abortError, s.remote.Discard(ctx, push.Project, push.Run))
-		}
-		return nil, errors.Join(fmt.Errorf("the push of run %s completed after its deadline: %w", push.Run, model.ErrConflict),
-			s.remote.Discard(ctx, push.Project, push.Run))
+	if s.overdue(push) {
+		return nil, s.refuse(ctx, push)
+	}
+	// The accept comes first (B66, B68): P(T) and the base ref exist before the run is queued. It
+	// is tried again with backoff for as long as this taking may take (it is safe to repeat); one
+	// that keeps failing leaves the run waiting with its pushed ref, for the deadline's recovery.
+	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, push.Project, push.Run, snapshot) }, func(error) bool { return false })
+	if attempts > 1 {
+		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
+	}
+	if err != nil {
+		return nil, errors.Join(ErrNotAccepted, err)
+	}
+	// The accept may have run past the push's duration: its budget is checked again right
+	// before the run is queued (B66).
+	if s.overdue(push) {
+		return nil, s.refuse(ctx, push)
 	}
 	queued, err := s.runs.Queue(ctx, push.Run, snapshot)
 	if errors.Is(err, model.ErrConflict) {
@@ -408,5 +443,55 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err != nil {
 		return nil, err
 	}
-	return queued, s.remote.Accept(ctx, push.Project, push.Run, snapshot)
+	s.consolidateIfNeeded(ctx, push.Project)
+	return queued, nil
+}
+
+// overdue says whether a push of a client (Began set) began after its run's deadline or ran
+// over its duration (B66).
+func (s *IntakeService) overdue(push Push) bool {
+	return !push.Began.IsZero() && (push.Began.After(push.Deadline) || s.clock().After(push.Began.Add(PushDuration)))
+}
+
+// refuse cancels the run of an overdue push as its deadline says and drops the push (B66).
+func (s *IntakeService) refuse(ctx context.Context, push Push) error {
+	_, abortError := s.runs.AbortWaiting(ctx, push.Run, model.SummaryNoPush)
+	if abortError != nil && !errors.Is(abortError, model.ErrConflict) {
+		return errors.Join(abortError, s.remote.Discard(ctx, push.Project, push.Run))
+	}
+	return errors.Join(fmt.Errorf("the push of run %s completed after its deadline: %w", push.Run, model.ErrConflict),
+		s.remote.Discard(ctx, push.Project, push.Run))
+}
+
+// Drop drops what a push of a run that no longer waits left (B66): its refs.
+func (s *IntakeService) Drop(ctx context.Context, run model.Run) error {
+	return s.remote.Discard(ctx, run.ProjectID, run.ID)
+}
+
+// consolidateIfNeeded asks for the repository's packs to be merged once they are more than
+// consolidationPacks: an event, the accept, not a timer (B1). The push is taken whatever this
+// answers; a failure is recorded, and the next accept asks again.
+func (s *IntakeService) consolidateIfNeeded(ctx context.Context, project uuid.UUID) {
+	we := wideevent.FromContext(ctx)
+	packs, err := s.remote.PackCount(project)
+	if err != nil {
+		we.Err("git.consolidation_error", err)
+		return
+	}
+	if packs <= consolidationPacks {
+		return
+	}
+	we.Int("git.packs", packs)
+	if err := s.consolidations.RequestConsolidation(ctx, project); err != nil {
+		we.Err("git.consolidation_error", err)
+	}
+}
+
+// Reaccept finishes the accept of a queued run whose push a stopped server took but did not
+// accept (B66); a run with nothing to accept is left as it is.
+func (s *IntakeService) Reaccept(ctx context.Context, run model.Run) error {
+	if run.Commit == "" || run.Tree == "" {
+		return nil
+	}
+	return s.remote.Accept(ctx, run.ProjectID, run.ID, model.Snapshot{Commit: run.Commit, Tree: run.Tree})
 }
