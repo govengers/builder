@@ -25,6 +25,8 @@ on:
       - justfile
       - .github/sandbox-run.sh
       - hack/fetch-postgres.sh
+      - hack/postgres.lock
+      - hack/jarmember.go
       - .github/workflows/sandbox.yml
   push:
     branches: [main]
@@ -39,6 +41,8 @@ on:
       - justfile
       - .github/sandbox-run.sh
       - hack/fetch-postgres.sh
+      - hack/postgres.lock
+      - hack/jarmember.go
       - .github/workflows/sandbox.yml
 
 permissions:

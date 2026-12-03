@@ -1,7 +1,8 @@
 # builder-sandbox: the image a run of a Go or Bun project executes in (docs/design.md B70, B73). This
 # repository's `just check-sandbox` passes in it, PostgreSQL for the tests included, without Docker inside;
 # `openapi-check` needs the base branch's history, which a run's workspace does not have, and stays in CI.
-# Build context is the repository root; only hack/fetch-postgres.sh is copied from it:
+# Build context is the repository root; only hack/fetch-postgres.sh, hack/postgres.lock and hack/jarmember.go
+# are copied from it:
 #   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
 # (govengers/.github go-library.yml): golangci-lint, just, Bun.
@@ -14,9 +15,6 @@ FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb472
 # patch versions). It brings git, gcc for -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails
 # instead of downloading one per run.
 FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
-
-# unzip for hack/fetch-postgres.sh, which checks the PostgreSQL archive against the one Maven Central publishes
-RUN apt-get update && apt-get install --yes --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH
 ARG JUST_VERSION=1.59.0
@@ -54,10 +52,13 @@ ENV HOME=/home/builder \
 # PostgreSQL 18 for govengers/postgrestest, baked into the home directory where the launcher looks
 # (~/.embedded-postgres-go): a run neither downloads nor unpacks it. The Go caches of this step are dropped.
 ARG POSTGRESTEST_VERSION=v0.1.0
-# Its download from Maven Central fails now and then: the script tries again before the build fails.
-COPY --chown=1000:1000 hack/fetch-postgres.sh /tmp/bake/fetch-postgres.sh
-RUN GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
-        /tmp/bake/fetch-postgres.sh go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" \
+# The archive comes verified against hack/postgres.lock; the launcher then only unpacks it, and the check
+# fails the build when the launcher wanted another version than the lock pins.
+COPY --chown=1000:1000 hack/fetch-postgres.sh hack/postgres.lock hack/jarmember.go /tmp/bake/
+RUN export GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
+    && /tmp/bake/fetch-postgres.sh \
+    && go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
+    && /tmp/bake/fetch-postgres.sh check \
     && rm -rf /tmp/bake "${HOME}"/.embedded-postgres-go/postgrestest/run-*
 
 WORKDIR /workspace
