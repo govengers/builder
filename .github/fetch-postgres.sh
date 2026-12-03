@@ -3,6 +3,8 @@
 # starts postgrestest, so a test never depends on Maven Central answering at that moment: curl retries with
 # backoff, then postgrestest finds the archive and downloads nothing. Linux on amd64, the runners'.
 set -euo pipefail
+# go list names a module's directory only once the module is in the cache; a fresh runner has none yet.
+go mod download github.com/fergusstrange/embedded-postgres
 module="$(go list -m -f '{{.Dir}}' github.com/fergusstrange/embedded-postgres)"
 version="$(sed -n 's/^[[:space:]]*V18 = PostgresVersion("\(.*\)")/\1/p' "$module/config.go")"
 archive="$HOME/.embedded-postgres-go/embedded-postgres-binaries-linux-amd64-$version.txz"
