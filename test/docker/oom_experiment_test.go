@@ -20,11 +20,13 @@ import (
 // the container's State.OOMKilled turns true, so the executor can wait for the right evidence.
 func TestExperimentOOMEvidence(t *testing.T) { //nolint:paralleltest // timing
 	commands := map[string]string{
-		"child": `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`,
-		"pid1":  `x=a; while :; do x="$x$x"; done`,
+		"child":         `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`,
+		"pid1":          `x=a; while :; do x="$x$x"; done`,
+		"child-delayed": `sleep 2; x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`,
+		"pid1-delayed":  `sleep 2; x=a; while :; do x="$x$x"; done`,
 	}
-	for _, kind := range []string{"child", "pid1"} {
-		for trial := range 10 {
+	for _, kind := range []string{"child", "pid1", "child-delayed", "pid1-delayed"} {
+		for trial := range 15 {
 			name := "builder-oom-experiment-" + uuid.NewString()
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			began := time.Now()
