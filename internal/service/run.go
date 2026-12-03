@@ -62,12 +62,12 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	if err := run.Validate(); err != nil {
 		return nil, err
 	}
-	project, err := s.recipeProject(ctx, run)
+	project, recipe, err := s.recipeProject(ctx, run)
 	if err != nil {
 		return nil, err
 	}
 	parameters := repository.NewRunParameters{
-		ProjectID: project.ID, Recipe: run.Recipe, State: run.InitialState(), Commit: run.Ref, RequestedBy: caller.KeyID,
+		ProjectID: project.ID, Recipe: recipe, Image: project.Image, State: run.InitialState(), Commit: run.Ref, RequestedBy: caller.KeyID,
 	}
 	var token secret.Secret
 	if parameters.State == model.RunStateWaiting {
@@ -84,20 +84,21 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
 }
 
-// recipeProject answers the project the run names, if it has the recipe; an unknown project or
-// recipe is a field of the request that breaks a rule.
-func (s *RunService) recipeProject(ctx context.Context, run model.NewRun) (*model.Project, error) {
+// recipeProject answers the project the run names and the recipe it copies (B61); an unknown
+// project or recipe is a field of the request that breaks a rule.
+func (s *RunService) recipeProject(ctx context.Context, run model.NewRun) (*model.Project, model.Recipe, error) {
 	project, err := s.projects.ByName(ctx, run.Project)
 	if errors.Is(err, model.ErrNotFound) {
-		return nil, &model.ValidationError{Fields: map[string]string{"project": "an existing project"}}
+		return nil, model.Recipe{}, &model.ValidationError{Fields: map[string]string{"project": "an existing project"}}
 	}
 	if err != nil {
-		return nil, err
+		return nil, model.Recipe{}, err
 	}
-	if _, found := project.Recipe(run.Recipe); !found {
-		return nil, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
+	recipe, found := project.Recipe(run.Recipe)
+	if !found {
+		return nil, model.Recipe{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 	}
-	return project, nil
+	return project, recipe, nil
 }
 
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an
@@ -120,15 +121,47 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 	})
 }
 
-// Start marks a queued run running: a sandbox took it.
-func (s *RunService) Start(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+// Start marks a queued run running: a sandbox of the image with that digest took it (B61). A
+// run cancelled meanwhile answers model.ErrConflict: the launch removes what it created (B62).
+func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest string) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "startRun", func(current model.Run) (model.Run, error) {
-		return current.Started()
+		return current.Started(imageDigest)
 	})
 }
 
-// Finish finishes a running run with its outcome (B14); its summary is one line, cut with
-// model.SummaryLine.
+// Abort cancels a run for the server itself, with the reason as its summary: a run still waiting
+// for its push ten minutes after its request ("no push received", B66).
+func (s *RunService) Abort(ctx context.Context, id uuid.UUID, reason string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "abortRun", func(current model.Run) (model.Run, error) {
+		return current.Aborted(reason)
+	})
+}
+
+// AuthenticatePush answers the run a push may write to: the run of that id while it is waiting,
+// if token is its push token (B64, B66). The token stays valid for every try while the run
+// waits. An unknown run or a wrong token is model.ErrNotFound, a run that waits no more
+// model.ErrConflict.
+func (s *RunService) AuthenticatePush(ctx context.Context, id uuid.UUID, token string) (*model.Run, error) {
+	hash, err := s.runs.PushTokenHash(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !secret.Matches(token, hash) {
+		return nil, fmt.Errorf("push to run %s: %w", id, model.ErrNotFound)
+	}
+	run, err := s.runs.ByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if run.State != model.RunStateWaiting {
+		return nil, fmt.Errorf("push to run %s, which is %s: %w", id, run.State, model.ErrConflict)
+	}
+	return run, nil
+}
+
+// Finish finishes a run with its outcome (B63): verdict, exit code and one summary line, cut with
+// model.SummaryLine; model.TimedOut is the outcome of a timeout. A queued run finishes only as
+// errored.
 func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
 		return current.Finished(outcome)

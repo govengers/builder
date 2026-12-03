@@ -11,26 +11,87 @@ import (
 	"github.com/google/uuid"
 )
 
+const getRun = `-- name: GetRun :one
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.id = $1
+`
+
+type GetRunRow struct {
+	Run     Run
+	Project string
+}
+
+func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
+	row := q.db.QueryRow(ctx, getRun, id)
+	var i GetRunRow
+	err := row.Scan(
+		&i.Run.ID,
+		&i.Run.ProjectID,
+		&i.Run.Recipe,
+		&i.Run.Command,
+		&i.Run.TimeoutSeconds,
+		&i.Run.Kind,
+		&i.Run.Image,
+		&i.Run.ImageDigest,
+		&i.Run.State,
+		&i.Run.Verdict,
+		&i.Run.CommitHash,
+		&i.Run.TreeHash,
+		&i.Run.ExitCode,
+		&i.Run.Summary,
+		&i.Run.PushTokenHash,
+		&i.Run.RequestedBy,
+		&i.Run.CancelledBy,
+		&i.Run.CreatedAt,
+		&i.Run.QueuedAt,
+		&i.Run.StartedAt,
+		&i.Run.FinishedAt,
+		&i.Run.CancelledAt,
+		&i.Project,
+	)
+	return i, err
+}
+
+const getRunPushTokenHash = `-- name: GetRunPushTokenHash :one
+SELECT push_token_hash FROM runs WHERE id = $1
+`
+
+func (q *Queries) GetRunPushTokenHash(ctx context.Context, id uuid.UUID) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getRunPushTokenHash, id)
+	var push_token_hash []byte
+	err := row.Scan(&push_token_hash)
+	return push_token_hash, err
+}
+
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, state, commit_hash, push_token_hash, requested_by, queued_at)
-VALUES ($1, $2, $3, $4, $5, $6,
-        CASE WHEN $3::text = 'queued' THEN now() END)
+INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+        CASE WHEN $7::text = 'queued' THEN now() END)
 RETURNING id
 `
 
 type InsertRunParams struct {
-	ProjectID     uuid.UUID
-	Recipe        string
-	State         string
-	CommitHash    *string
-	PushTokenHash []byte
-	RequestedBy   uuid.UUID
+	ProjectID      uuid.UUID
+	Recipe         string
+	Command        []string
+	TimeoutSeconds int32
+	Kind           string
+	Image          string
+	State          string
+	CommitHash     *string
+	PushTokenHash  []byte
+	RequestedBy    uuid.UUID
 }
 
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, insertRun,
 		arg.ProjectID,
 		arg.Recipe,
+		arg.Command,
+		arg.TimeoutSeconds,
+		arg.Kind,
+		arg.Image,
 		arg.State,
 		arg.CommitHash,
 		arg.PushTokenHash,
@@ -42,7 +103,7 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 }
 
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.id = ANY($1::uuid[])
 `
@@ -65,6 +126,11 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.ID,
 			&i.Run.ProjectID,
 			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
 			&i.Run.State,
 			&i.Run.Verdict,
 			&i.Run.CommitHash,
@@ -91,69 +157,35 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 	return items, nil
 }
 
-const lockRun = `-- name: LockRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
-WHERE runs.id = $1
-FOR UPDATE OF runs
-`
-
-type LockRunRow struct {
-	Run     Run
-	Project string
-}
-
-func (q *Queries) LockRun(ctx context.Context, id uuid.UUID) (LockRunRow, error) {
-	row := q.db.QueryRow(ctx, lockRun, id)
-	var i LockRunRow
-	err := row.Scan(
-		&i.Run.ID,
-		&i.Run.ProjectID,
-		&i.Run.Recipe,
-		&i.Run.State,
-		&i.Run.Verdict,
-		&i.Run.CommitHash,
-		&i.Run.TreeHash,
-		&i.Run.ExitCode,
-		&i.Run.Summary,
-		&i.Run.PushTokenHash,
-		&i.Run.RequestedBy,
-		&i.Run.CancelledBy,
-		&i.Run.CreatedAt,
-		&i.Run.QueuedAt,
-		&i.Run.StartedAt,
-		&i.Run.FinishedAt,
-		&i.Run.CancelledAt,
-		&i.Project,
-	)
-	return i, err
-}
-
-const saveRun = `-- name: SaveRun :exec
+const moveRun = `-- name: MoveRun :execrows
 UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
-    exit_code = $5, summary = $6, cancelled_by = $7,
+    exit_code = $5, summary = $6, cancelled_by = $7, image_digest = $8,
     queued_at = CASE WHEN $1::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN $1::text = 'running' THEN now() ELSE started_at END,
     finished_at = CASE WHEN $1::text = 'finished' THEN now() ELSE finished_at END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN now() ELSE cancelled_at END
-WHERE id = $8
+WHERE id = $9 AND state = $10
 `
 
-type SaveRunParams struct {
-	State       string
-	Verdict     *string
-	CommitHash  *string
-	TreeHash    *string
-	ExitCode    *int32
-	Summary     string
-	CancelledBy *uuid.UUID
-	ID          uuid.UUID
+type MoveRunParams struct {
+	State         string
+	Verdict       *string
+	CommitHash    *string
+	TreeHash      *string
+	ExitCode      *int32
+	Summary       string
+	CancelledBy   *uuid.UUID
+	ImageDigest   *string
+	ID            uuid.UUID
+	ExpectedState string
 }
 
-// Writes a locked run's move; the time of the state it enters is the database's.
-func (q *Queries) SaveRun(ctx context.Context, arg SaveRunParams) error {
-	_, err := q.db.Exec(ctx, saveRun,
+// One guarded statement per transition (design B62): it writes only while the run is still in
+// the state its move was decided on, so of a cancel and a start that race exactly one wins and a
+// terminal state never changes. The time of the state it enters is the database's.
+func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, moveRun,
 		arg.State,
 		arg.Verdict,
 		arg.CommitHash,
@@ -161,7 +193,12 @@ func (q *Queries) SaveRun(ctx context.Context, arg SaveRunParams) error {
 		arg.ExitCode,
 		arg.Summary,
 		arg.CancelledBy,
+		arg.ImageDigest,
 		arg.ID,
+		arg.ExpectedState,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

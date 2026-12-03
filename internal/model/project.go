@@ -34,8 +34,8 @@ const (
 )
 
 var (
-	// projectNamePattern keeps a name a safe path segment: it becomes /git/<name>.git (B10).
-	projectNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	// projectNamePattern is the slug of a project (B60): its git URL and its API name.
+	projectNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	recipeNamePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	// reservedProjectNames are the words livewire serves beside a resource's item route.
 	reservedProjectNames = []string{"distinct", "export", "presence", "history"}
@@ -51,8 +51,8 @@ type Recipe struct {
 	Kind    RecipeKind
 }
 
-// Project is a repository builder runs recipes for. Its name never changes: it is the path of
-// its git remote.
+// Project is a repository builder runs recipes for. Its name is a slug that never changes; it
+// appears only in the git URL and the API, storage uses the id (B60).
 type Project struct {
 	ID        uuid.UUID
 	Name      string
@@ -95,8 +95,8 @@ type NewProject struct {
 // Validate names the fields of the project that break a rule.
 func (p NewProject) Validate() error {
 	broken := violations{}
-	if !projectNamePattern.MatchString(p.Name) || strings.HasSuffix(p.Name, ".git") || slices.Contains(reservedProjectNames, p.Name) {
-		broken.add("name", "lower-case letters, digits, '.', '_' and '-', at most 63, starting with a letter or digit, not ending in .git")
+	if !projectNamePattern.MatchString(p.Name) || slices.Contains(reservedProjectNames, p.Name) {
+		broken.add("name", "a slug: lower-case letters, digits and '-', at most 63, starting with a letter or digit")
 	}
 	validateSettings(broken, p.Image, p.OriginURL, p.Recipes)
 	return broken.err()

@@ -75,7 +75,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 	return registry, registry.Add(
 		declarations.projectResource(),
 		livewire.NewMutation("createProject", http.MethodPost, "/projects", &livewire.MutationOptions[livewire.NoParameters, api.CreateProjectRequest, api.ProjectItem]{
-			Description: "Creates a project with its recipes; the name becomes the path of its git remote, /git/<name>.git, and never changes.",
+			Description: "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/<name>.git and in the API.",
 			Check:       isAdmin, Status: http.StatusCreated, Handle: declarations.createProject,
 		}),
 		livewire.NewMutation("updateProject", http.MethodPatch, "/projects/{name}", &livewire.MutationOptions[api.ProjectParameters, api.UpdateProjectRequest, api.ProjectItem]{

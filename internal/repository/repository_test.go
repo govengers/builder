@@ -2,7 +2,9 @@ package repository_test
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
@@ -24,7 +26,30 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 
-const commitHash = "0123456789abcdef0123456789abcdef01234567"
+const (
+	commitHash  = "0123456789abcdef0123456789abcdef01234567"
+	imageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+// checkRecipe is the recipe a run copies.
+func checkRecipe() model.Recipe {
+	return model.Recipe{Name: "check", Command: []string{"just", "check"}, Timeout: time.Minute, Kind: model.RecipeKindCheck}
+}
+
+// queuedRun creates a project and a queued run of it, as an admin key.
+func queuedRun(t *testing.T, repositories *testapplication.Repositories) *model.Run {
+	t.Helper()
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	project, err := repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+	require.NoError(t, err)
+	run, err := repositories.Runs.Create(ctx, repository.NewRunParameters{
+		ProjectID: project.ID, Recipe: checkRecipe(), Image: project.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
+	})
+	require.NoError(t, err)
+	return run
+}
 
 // auditRows counts the audit rows of an operation.
 func auditRows(t *testing.T, pool *pgxpool.Pool, operation string) int {
@@ -109,7 +134,7 @@ func TestProjects(t *testing.T) {
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	ctx := asAdmin(t, repositories.Keys)
 	projects := repositories.Projects
-	project := model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{{Name: "check", Command: []string{"just", "check"}, Timeout: 60e9, Kind: model.RecipeKindCheck}}}
+	project := model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}}
 
 	created, err := projects.Create(ctx, project)
 	require.NoError(t, err)
@@ -135,23 +160,17 @@ func TestProjects(t *testing.T) {
 func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 	t.Parallel()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
-	ctx := asAdmin(t, repositories.Keys)
-	caller, err := actor.Caller(ctx)
-	require.NoError(t, err)
-	project, err := repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1"})
-	require.NoError(t, err)
-
-	run, err := repositories.Runs.Create(ctx, repository.NewRunParameters{
-		ProjectID: project.ID, Recipe: "check", State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
-	})
-	require.NoError(t, err)
+	run := queuedRun(t, repositories)
 	require.Equal(t, "builder", run.Project)
+	require.Equal(t, checkRecipe(), run.Recipe, "the run copied its recipe (B61)")
+	require.Equal(t, "sandbox:1", run.Image)
 	require.NotNil(t, run.QueuedAt)
 
 	system := context.Background()
-	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started() })
+	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
 	require.NoError(t, err)
 	require.NotNil(t, started.StartedAt)
+	require.Equal(t, imageDigest, started.ImageDigest)
 	require.Equal(t, 1, auditRows(t, pool, "startRun"))
 
 	_, err = repositories.Runs.Move(system, run.ID, "queueRun", func(current model.Run) (model.Run, error) {
@@ -168,8 +187,52 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 	require.Equal(t, 0, *finished.ExitCode)
 	require.NotNil(t, finished.FinishedAt)
 
-	_, err = repositories.Runs.Create(ctx, repository.NewRunParameters{ProjectID: uuid.New(), Recipe: "check", State: model.RunStateWaiting, RequestedBy: caller.KeyID})
+	_, err = repositories.Runs.Create(system, repository.NewRunParameters{ProjectID: uuid.New(), Recipe: checkRecipe(), Image: "sandbox:1", State: model.RunStateWaiting, RequestedBy: run.RequestedBy})
 	require.ErrorIs(t, err, model.ErrInvalid, "an unknown project breaks the foreign key")
-	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started() })
+	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
 	require.ErrorIs(t, err, model.ErrNotFound)
+	hash, err := repositories.Runs.PushTokenHash(system, run.ID)
+	require.NoError(t, err)
+	require.Nil(t, hash, "a run with its commit waits for no push")
+}
+
+func TestCancelRacesStart(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	run := queuedRun(t, repositories)
+	moves := map[string]func(current model.Run) (model.Run, error){
+		"cancelRun": func(current model.Run) (model.Run, error) { return current.Aborted("cancelled") },
+		"startRun":  func(current model.Run) (model.Run, error) { return current.Started(imageDigest) },
+	}
+	start := make(chan struct{})
+	var mutex sync.Mutex
+	results := map[string]error{}
+	var waitGroup sync.WaitGroup
+	for operation, move := range moves {
+		waitGroup.Go(func() {
+			<-start
+			_, err := repositories.Runs.Move(context.Background(), run.ID, operation, move)
+			mutex.Lock()
+			defer mutex.Unlock()
+			results[operation] = err
+		})
+	}
+	close(start)
+	waitGroup.Wait()
+
+	require.NoError(t, results["cancelRun"], "a queued or a running run can be cancelled")
+	read, err := repositories.Runs.ByID(context.Background(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, read.State)
+	require.Empty(t, read.Verdict, "cancelled has no verdict (B62)")
+	if results["startRun"] == nil {
+		require.NotNil(t, read.StartedAt, "the start won, the cancel came after it")
+		require.Equal(t, imageDigest, read.ImageDigest)
+	} else {
+		require.ErrorIs(t, results["startRun"], model.ErrConflict, "the cancel won: the start writes nothing (B62)")
+		require.Nil(t, read.StartedAt)
+		require.Empty(t, read.ImageDigest)
+	}
+	_, err = repositories.Runs.Move(context.Background(), run.ID, "startRun", moves["startRun"])
+	require.ErrorIs(t, err, model.ErrConflict, "a terminal state never changes")
 }

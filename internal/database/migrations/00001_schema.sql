@@ -17,11 +17,11 @@ CREATE TABLE api_keys (
 );
 CREATE INDEX api_keys_active_role ON api_keys (role) WHERE revoked_at IS NULL;
 
--- projects are the repositories builder runs recipes for; the name is the path of the git
--- remote /git/<name>.git (design B10) and never changes.
+-- projects are the repositories builder runs recipes for; the name is a slug of the git URL and
+-- the API and never changes, storage uses the id (design B60).
 CREATE TABLE projects (
     id         uuid PRIMARY KEY DEFAULT uuidv7(),
-    name       text NOT NULL UNIQUE CHECK (name ~ '^[a-z0-9][a-z0-9._-]{0,62}$' AND name !~ '\.git$'),
+    name       text NOT NULL UNIQUE CHECK (name ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
     image      text NOT NULL CHECK (image <> '' AND octet_length(image) <= 255),
     origin_url text CHECK (origin_url <> '' AND octet_length(origin_url) <= 2048),
     created_by uuid NOT NULL REFERENCES api_keys (id),
@@ -46,12 +46,20 @@ CREATE TABLE recipes (
     UNIQUE (project_id, position)
 );
 
--- runs are the requests to judge a tree. recipe is the name the run was requested with; a later
--- change of the project's recipes leaves it as it was. Every state change has its time.
+-- runs are the requests to judge a tree. A run copies its recipe and the project's image when it is
+-- requested (design B61), so a later change of the project leaves it as it was; the executor
+-- records the image's digest. Every state change has its time; created_at is the request's.
 CREATE TABLE runs (
     id              uuid PRIMARY KEY DEFAULT uuidv7(),
     project_id      uuid NOT NULL REFERENCES projects (id),
     recipe          text NOT NULL CHECK (recipe <> ''),
+    command         text[] NOT NULL CHECK (cardinality(command) BETWEEN 1 AND 100 AND command[1] <> ''),
+    -- seconds of at most a day
+    -- squawk-ignore prefer-bigint-over-int
+    timeout_seconds integer NOT NULL CHECK (timeout_seconds BETWEEN 1 AND 86400),
+    kind            text NOT NULL CHECK (kind IN ('check', 'full')),
+    image           text NOT NULL CHECK (image <> '' AND octet_length(image) <= 255),
+    image_digest    text CHECK (image_digest ~ '^[a-z0-9]+:[0-9a-f]{32,128}$'),
     state           text NOT NULL CHECK (state IN ('waiting', 'queued', 'running', 'finished', 'cancelled')),
     verdict         text CHECK (verdict IN ('green', 'red', 'errored')),
     commit_hash     text CHECK (commit_hash ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
@@ -71,7 +79,7 @@ CREATE TABLE runs (
     CHECK ((state = 'finished') = (verdict IS NOT NULL)),
     CHECK ((state = 'finished') = (finished_at IS NOT NULL)),
     CHECK ((state = 'cancelled') = (cancelled_at IS NOT NULL)),
-    CHECK ((cancelled_at IS NULL) = (cancelled_by IS NULL)),
+    CHECK (cancelled_by IS NULL OR cancelled_at IS NOT NULL), -- a cancel of the server's own names nobody
     CHECK (state IN ('waiting', 'cancelled') OR commit_hash IS NOT NULL)
 );
 CREATE INDEX runs_created_at ON runs (created_at DESC, id DESC);

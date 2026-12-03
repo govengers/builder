@@ -44,6 +44,12 @@ func (s *ProjectService) Get(ctx context.Context, listQuery *query.ListQuery) (*
 	return s.projects.Get(ctx, listQuery)
 }
 
+// ByName resolves a project's name to the project, once per request (B60), or
+// model.ErrNotFound.
+func (s *ProjectService) ByName(ctx context.Context, name string) (*model.Project, error) {
+	return s.projects.ByName(ctx, name)
+}
+
 // Create creates a project; a taken name is model.ErrConflict.
 func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", project.Name)

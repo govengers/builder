@@ -25,7 +25,9 @@ func toProjectItem(project model.Project) api.ProjectItem {
 
 func toRunItem(run model.Run) api.RunItem {
 	item := api.RunItem{
-		ID: run.ID, Project: run.Project, Recipe: run.Recipe, State: api.RunState(run.State), ExitCode: run.ExitCode,
+		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command,
+		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
+		State: api.RunState(run.State), ExitCode: run.ExitCode,
 		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 	}
@@ -34,6 +36,9 @@ func toRunItem(run model.Run) api.RunItem {
 	}
 	if run.Commit != "" {
 		item.Commit = &run.Commit
+	}
+	if run.ImageDigest != "" {
+		item.ImageDigest = &run.ImageDigest
 	}
 	if run.Tree != "" {
 		item.Tree = &run.Tree

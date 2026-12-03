@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -12,15 +13,16 @@ import (
 )
 
 const (
-	commitHash = "0123456789abcdef0123456789abcdef01234567"
-	treeHash   = "89abcdef0123456789abcdef0123456789abcdef"
+	commitHash  = "0123456789abcdef0123456789abcdef01234567"
+	treeHash    = "89abcdef0123456789abcdef0123456789abcdef"
+	imageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
 func TestRunStateCanBecome(t *testing.T) {
 	t.Parallel()
 	legal := map[model.RunState][]model.RunState{
 		model.RunStateWaiting: {model.RunStateQueued, model.RunStateCancelled},
-		model.RunStateQueued:  {model.RunStateRunning, model.RunStateCancelled},
+		model.RunStateQueued:  {model.RunStateRunning, model.RunStateFinished, model.RunStateCancelled},
 		model.RunStateRunning: {model.RunStateFinished, model.RunStateCancelled},
 	}
 	for _, current := range model.RunStates() {
@@ -43,8 +45,16 @@ func TestRunMoves(t *testing.T) {
 	require.Equal(t, treeHash, queued.Tree)
 	require.Equal(t, model.RunStateWaiting, waiting.State, "the run moved is a copy")
 
-	running, err := queued.Started()
+	_, err = queued.Started("latest")
+	require.ErrorIs(t, err, model.ErrInvalid)
+	running, err := queued.Started(imageDigest)
 	require.NoError(t, err)
+	require.Equal(t, imageDigest, running.ImageDigest)
+	_, err = queued.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1)})
+	require.ErrorIs(t, err, model.ErrConflict, "a queued run never ran: only errored")
+	errored, err := queued.Finished(model.Outcome{Verdict: model.VerdictErrored, Summary: "the commit is not in the project's repository"})
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, errored.State)
 	finished, err := running.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "1 test failed"})
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateFinished, finished.State)
@@ -54,8 +64,17 @@ func TestRunMoves(t *testing.T) {
 
 	_, err = finished.Cancelled(requester)
 	require.ErrorIs(t, err, model.ErrConflict, "a finished run moves no more")
-	_, err = waiting.Started()
+	_, err = waiting.Started(imageDigest)
 	require.ErrorIs(t, err, model.ErrConflict, "a waiting run waits for its push first")
+	aborted, err := waiting.Aborted("no push received")
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, aborted.State)
+	require.Nil(t, aborted.CancelledBy)
+	require.Empty(t, aborted.Verdict, "cancelled has no verdict (B62)")
+	_, err = waiting.Aborted("")
+	require.ErrorIs(t, err, model.ErrInvalid)
+	_, err = finished.Aborted("no push received")
+	require.ErrorIs(t, err, model.ErrConflict)
 	_, err = waiting.Queued(model.Snapshot{Commit: "main", Tree: treeHash})
 	require.ErrorIs(t, err, model.ErrInvalid)
 }
@@ -103,6 +122,7 @@ func TestOutcomeRules(t *testing.T) {
 		{name: "green exited 1", outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(1)}},
 		{name: "red exited 2", outcome: model.Outcome{Verdict: model.VerdictRed, ExitCode: new(2)}, valid: true},
 		{name: "red exited 0", outcome: model.Outcome{Verdict: model.VerdictRed, ExitCode: new(0)}},
+		{name: "red by its timeout", outcome: model.TimedOut(90 * time.Second), valid: true},
 		{name: "errored without exit code", outcome: model.Outcome{Verdict: model.VerdictErrored, Summary: "image not found"}, valid: true},
 		{name: "unknown verdict", outcome: model.Outcome{Verdict: "maybe"}},
 		{name: "two lines", outcome: model.Outcome{Verdict: model.VerdictErrored, Summary: "a\nb"}},
@@ -122,6 +142,11 @@ func TestOutcomeRules(t *testing.T) {
 			require.NotEmpty(t, validation.Error())
 		})
 	}
+}
+
+func TestTimedOut(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, Summary: "timed out after 90 s"}, model.TimedOut(90*time.Second))
 }
 
 func TestSummaryLine(t *testing.T) {

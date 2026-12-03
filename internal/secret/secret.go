@@ -7,6 +7,7 @@ package secret
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
 )
@@ -40,4 +41,9 @@ func Generate(prefix string) (Secret, error) {
 func Hash(text string) []byte {
 	sum := sha256.Sum256([]byte(text))
 	return sum[:]
+}
+
+// Matches says whether a presented credential is the one of hash, compared in constant time.
+func Matches(text string, hash []byte) bool {
+	return len(hash) == sha256.Size && subtle.ConstantTimeCompare(Hash(text), hash) == 1
 }

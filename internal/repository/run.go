@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
@@ -25,6 +26,7 @@ func RunFields() query.Fields {
 		{Name: "id", Type: query.TypeUUID, SQL: "runs.id", Filter: true, Sort: true},
 		{Name: "project", Type: query.TypeText, SQL: "projects.name", Filter: true, Sort: true, Search: true},
 		{Name: "recipe", Type: query.TypeText, SQL: "runs.recipe", Filter: true, Sort: true, Search: true},
+		{Name: "kind", Type: query.TypeEnum, SQL: "runs.kind", Enum: enumValues(model.RecipeKinds()), Filter: true, Sort: true},
 		{Name: "state", Type: query.TypeEnum, SQL: "runs.state", Enum: enumValues(model.RunStates()), Filter: true, Sort: true},
 		{Name: "verdict", Type: query.TypeEnum, SQL: "runs.verdict", Enum: enumValues(model.Verdicts()), Filter: true, Sort: true, Nullable: true},
 		{Name: "commit", Type: query.TypeText, SQL: "runs.commit_hash", Filter: true, Nullable: true},
@@ -78,11 +80,12 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 	return &page.Items[0], nil
 }
 
-// NewRunParameters is what Create writes: the run, who requested it and, for a run that waits
-// for its push, the hash of its push token.
+// NewRunParameters is what Create writes: the run with the copies of its recipe and image (B61),
+// who requested it and, for a run that waits for its push, the hash of its push token.
 type NewRunParameters struct {
 	ProjectID     uuid.UUID
-	Recipe        string
+	Recipe        model.Recipe
+	Image         string
 	State         model.RunState
 	Commit        *string
 	PushTokenHash []byte
@@ -92,32 +95,36 @@ type NewRunParameters struct {
 // Create stores a requested run and answers it.
 func (r *RunRepository) Create(ctx context.Context, parameters NewRunParameters) (*model.Run, error) {
 	var created *model.Run
-	change := Change{Operation: "requestRun", Parameters: map[string]string{"recipe": parameters.Recipe}}
+	recipe := parameters.Recipe
+	change := Change{Operation: "requestRun", Parameters: map[string]string{"recipe": recipe.Name}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		id, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-			ProjectID: parameters.ProjectID, Recipe: parameters.Recipe, State: string(parameters.State),
+			ProjectID: parameters.ProjectID, Recipe: recipe.Name, Command: recipe.Command,
+			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy,
 		})
 		if err != nil {
 			return err
 		}
-		created, err = lockRun(ctx, queries, id)
+		created, err = getRun(ctx, queries, id)
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create a run of recipe %q: %w", parameters.Recipe, mapError(err))
+		return nil, fmt.Errorf("create a run of recipe %q: %w", recipe.Name, mapError(err))
 	}
 	return created, nil
 }
 
-// Move locks a run, asks move for its next state and writes it, all in one transaction
-// (DAT-008); the database records the time the run entered the state. operation names the move
-// in the audit row of a move outside the engine.
+// Move reads a run, asks move for its next state and writes it with one guarded statement
+// (B62): only while the run is still in the state move saw, so a move that lost a race (a cancel
+// against a start) is model.ErrConflict and writes nothing. The database records the time the
+// run entered the state. operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		current, err := lockRun(ctx, queries, id)
+		current, err := getRun(ctx, queries, id)
 		if err != nil {
 			return err
 		}
@@ -125,10 +132,14 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		if err != nil {
 			return err
 		}
-		if err := queries.SaveRun(ctx, toSaveRunParameters(next)); err != nil {
+		written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+		if err != nil {
 			return err
 		}
-		moved, err = lockRun(ctx, queries, id)
+		if written == 0 {
+			return fmt.Errorf("run %s left %s before it became %s: %w", id, current.State, next.State, model.ErrConflict)
+		}
+		moved, err = getRun(ctx, queries, id)
 		return err
 	})
 	if err != nil {
@@ -137,18 +148,38 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 	return moved, nil
 }
 
-func lockRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
-	row, err := queries.LockRun(ctx, id)
+// PushTokenHash answers the hash of a run's push token, nil for a run that waits for no push, or
+// model.ErrNotFound.
+func (r *RunRepository) PushTokenHash(ctx context.Context, id uuid.UUID) ([]byte, error) {
+	hash, err := sqlc.New(r.transactions.database(ctx)).GetRunPushTokenHash(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("push token of run %s: %w", id, mapError(err))
+	}
+	return hash, nil
+}
+
+// ByID reads a run, or model.ErrNotFound.
+func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	run, err := getRun(ctx, sqlc.New(r.transactions.database(ctx)), id)
+	if err != nil {
+		return nil, fmt.Errorf("run %s: %w", id, mapError(err))
+	}
+	return run, nil
+}
+
+func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
+	row, err := queries.GetRun(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	return toRun(row.Run, row.Project), nil
 }
 
-func toSaveRunParameters(run model.Run) sqlc.SaveRunParams {
-	parameters := sqlc.SaveRunParams{
-		ID: run.ID, State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
+func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
+	parameters := sqlc.MoveRunParams{
+		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
 		CommitHash: optionalText(run.Commit), TreeHash: optionalText(run.Tree), Verdict: optionalText(string(run.Verdict)),
+		ImageDigest: optionalText(run.ImageDigest),
 	}
 	if run.ExitCode != nil {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -171,7 +202,10 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 
 func toRun(row sqlc.Run, project string) *model.Run {
 	run := &model.Run{
-		ID: row.ID, ProjectID: row.ProjectID, Project: project, Recipe: row.Recipe, State: model.RunState(row.State),
+		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
+		Recipe: model.Recipe{
+			Name: row.Recipe, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 	}
@@ -180,6 +214,9 @@ func toRun(row sqlc.Run, project string) *model.Run {
 	}
 	if row.CommitHash != nil {
 		run.Commit = *row.CommitHash
+	}
+	if row.ImageDigest != nil {
+		run.ImageDigest = *row.ImageDigest
 	}
 	if row.TreeHash != nil {
 		run.Tree = *row.TreeHash

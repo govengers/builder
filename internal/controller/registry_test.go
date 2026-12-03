@@ -64,7 +64,7 @@ func TestProjects(t *testing.T) {
 	requireRefusal(t, err, http.StatusForbidden)
 	_, err = admin.CreateProject(ctx, projectRequest("builder"), nil)
 	requireRefusal(t, err, http.StatusConflict)
-	invalid := projectRequest("a..b/c")
+	invalid := projectRequest("a_b/c")
 	invalid.Recipes[0].Kind = "slow"
 	refusal := requireRefusal(t, func() error { _, err := admin.CreateProject(ctx, invalid, nil); return err }(), http.StatusBadRequest)
 	require.Contains(t, refusal, "recipes[0].kind")
@@ -118,6 +118,11 @@ func TestRequestAndCancelRuns(t *testing.T) {
 	require.Equal(t, "refs/runs/"+waiting.ID.String(), waiting.RefName)
 	require.NotNil(t, waiting.PushToken)
 	require.Regexp(t, `^bldpush_[A-Za-z0-9_-]{43}$`, *waiting.PushToken)
+	require.Equal(t, []string{"just", "check"}, waiting.Run.Command, "the run carries the recipe it copied (B61)")
+	require.Equal(t, 600, waiting.Run.TimeoutSeconds)
+	require.Equal(t, api.RecipeKindCheck, waiting.Run.Kind)
+	require.Equal(t, "ghcr.io/example/sandbox:1", waiting.Run.Image)
+	require.Nil(t, waiting.Run.ImageDigest)
 
 	queued, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: new(commitHash)}, nil)
 	require.NoError(t, err)
