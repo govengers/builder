@@ -110,8 +110,13 @@ type Outcome struct {
 	Summary  string
 }
 
-// Queued answers the run queued with its snapshot: its push arrived.
+// Queued answers the run queued with its snapshot: its push arrived. Queueing a run that is
+// queued with the same snapshot answers it as it is (B66: the move is idempotent); another
+// snapshot is model.ErrConflict.
 func (r Run) Queued(snapshot Snapshot) (Run, error) {
+	if r.State == RunStateQueued && r.Commit == snapshot.Commit && r.Tree == snapshot.Tree {
+		return r, nil
+	}
 	broken := violations{}
 	if !objectIDPattern.MatchString(snapshot.Commit) {
 		broken.add("commit", "a git object id")

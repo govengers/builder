@@ -133,7 +133,8 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 // Move reads a run, asks move for its next state and writes it with one guarded statement
 // (B62): only while the run is still in the state move saw, so a move that lost a race (a cancel
 // against a start) is model.ErrConflict and writes nothing. The database records the time the
-// run entered the state. operation names the move in the audit row of a move outside the engine.
+// run entered the state. A move to the state the run is in writes nothing and answers the run.
+// operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
@@ -145,6 +146,10 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		next, err := move(*current)
 		if err != nil {
 			return err
+		}
+		if next.State == current.State {
+			moved = current // a repeated move, idempotent where the model allows it (B66)
+			return errNoChange
 		}
 		written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
 		if err != nil {

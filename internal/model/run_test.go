@@ -44,6 +44,11 @@ func TestRunMoves(t *testing.T) {
 	require.Equal(t, commitHash, queued.Commit)
 	require.Equal(t, treeHash, queued.Tree)
 	require.Equal(t, model.RunStateWaiting, waiting.State, "the run moved is a copy")
+	again, err := queued.Queued(model.Snapshot{Commit: commitHash, Tree: treeHash})
+	require.NoError(t, err, "queueing the same snapshot again is idempotent (B66)")
+	require.Equal(t, queued, again)
+	_, err = queued.Queued(model.Snapshot{Commit: treeHash, Tree: treeHash})
+	require.ErrorIs(t, err, model.ErrConflict, "another snapshot is a conflict")
 
 	_, err = queued.Started("latest")
 	require.ErrorIs(t, err, model.ErrInvalid)

@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,11 @@ func TestRunLifecycle(t *testing.T) {
 	queued, err := all.runs.Queue(system, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash})
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
+	again, err := all.runs.Queue(system, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash})
+	require.NoError(t, err, "a retried queue of the same snapshot is idempotent (B66)")
+	require.Equal(t, queued.QueuedAt, again.QueuedAt, "and writes nothing")
+	_, err = all.runs.Queue(system, requested.ID, model.Snapshot{Commit: strings.Repeat("a", 40), Tree: commitHash})
+	require.ErrorIs(t, err, model.ErrConflict, "another snapshot is a conflict")
 	_, err = all.runs.AuthenticatePush(system, requested.ID, requested.PushToken)
 	require.ErrorIs(t, err, model.ErrConflict, "the token is valid while the run waits")
 	running, err := all.runs.Start(system, requested.ID, imageDigest)
