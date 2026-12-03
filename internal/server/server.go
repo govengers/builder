@@ -132,7 +132,10 @@ func notFound(ui http.Handler) gin.HandlerFunc {
 	}
 }
 
-func isServerPath(path string) bool {
+// isServerPath says whether path names the server's own routes, however it is written: cleaned
+// and in any case, so neither "//api/x", "/x/../api" nor "/API" reaches the UI.
+func isServerPath(raw string) bool {
+	path := cleanPath(raw)
 	for _, prefix := range serverPaths {
 		if path == prefix || strings.HasPrefix(path, prefix+"/") {
 			return true

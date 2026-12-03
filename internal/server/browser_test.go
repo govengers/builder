@@ -102,6 +102,7 @@ func TestACookieCannotCarryAWriteFromAnotherOrigin(t *testing.T) {
 		{http.MethodPost, "/api/v1/runs/" + requested.ID.String() + "/cancel", ``},
 		{http.MethodPost, "/api/v1/keys", `{"name":"forged","role":"admin"}`},
 		{http.MethodPost, "/auth/logout", ``},
+		{http.MethodPost, "/api/v1/batch", `{"calls":[{"target":"createKey","body":{"name":"forged","role":"admin"}}]}`},
 	}
 	for _, write := range writes {
 		require.Equal(t, http.StatusForbidden, send(t, application, browserRequest{method: write.method, path: write.path, body: write.body, headers: forged, cookie: cookie}), write.path)

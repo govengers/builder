@@ -119,6 +119,9 @@ func TestASignInIsRefused(t *testing.T) {
 		{name: "without a key", body: `{}`, headers: json, want: http.StatusBadRequest},
 		{name: "from a form", body: "key=" + testapplication.AdminKey, headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, want: http.StatusBadRequest},
 		{name: "from another site", body: `{"key":"` + testapplication.AdminKey + `"}`, headers: map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, want: http.StatusBadRequest},
+		{name: "with content after the value", body: `{"key":"` + testapplication.AdminKey + `"} {"key":"x"}`, headers: json, want: http.StatusBadRequest},
+		{name: "past the size limit", body: `{"key":"` + testapplication.AdminKey + `"}` + strings.Repeat(" ", 5000), headers: json, want: http.StatusBadRequest},
+		{name: "with an unknown field", body: `{"key":"` + testapplication.AdminKey + `","role":"admin"}`, headers: json, want: http.StatusBadRequest},
 		{name: "from another origin", body: `{"key":"` + testapplication.AdminKey + `"}`, headers: map[string]string{"Content-Type": "application/json", "Origin": "https://example.com"}, want: http.StatusBadRequest},
 	}
 	for _, testCase := range testCases {

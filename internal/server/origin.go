@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	pathpkg "path"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -24,7 +25,7 @@ func newCrossOrigin(trusted []string) (gin.HandlerFunc, error) {
 	}
 	return func(ginContext *gin.Context) {
 		request := ginContext.Request
-		if !isCheckedPath(request.URL.Path) {
+		if !isServerPath(request.URL.Path) || strings.HasPrefix(cleanPath(request.URL.Path), "/git") {
 			ginContext.Next()
 			return
 		}
@@ -49,6 +50,7 @@ func asWrite(request *http.Request) *http.Request {
 	return clone
 }
 
-func isCheckedPath(path string) bool {
-	return path == "/api" || path == "/auth" || strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/auth/")
+// cleanPath is the path as isServerPath compares it.
+func cleanPath(raw string) string {
+	return strings.ToLower(pathpkg.Clean("/" + raw))
 }

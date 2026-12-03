@@ -1,7 +1,9 @@
 package authentication
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -32,11 +34,28 @@ func isJSON(request *http.Request) bool {
 	return err == nil && mediaType == "application/json"
 }
 
-// readJSON decodes one JSON value of at most limit bytes from the body into target.
+// errBody is a body that is not exactly one JSON value within its limit.
+var errBody = errors.New("the body is not one JSON value within its limit")
+
+// readJSON decodes the body into target: at most limit bytes, exactly one JSON value, nothing
+// after it but white space (API-005).
 func readJSON(request *http.Request, limit int64, target any) error {
-	decoder := json.NewDecoder(io.LimitReader(request.Body, limit))
+	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(body)) > limit {
+		return errBody
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errBody
+	}
+	return nil
 }
 
 // writeJSON answers value as JSON that no cache keeps.
