@@ -137,7 +137,9 @@ func (s *Sandboxes) createArguments(job model.Job, network, digest string) []str
 		"--pids-limit", strconv.Itoa(s.options.Processes),
 		"--cpus", strconv.Itoa(s.options.CPUs),
 		"--memory", strconv.FormatInt(s.options.MemoryBytes, 10), "--memory-swap", strconv.FormatInt(s.options.MemoryBytes, 10),
-		"--user", user, "--workdir", workspace, "--init",
+		// No --init: with an init process a command missing from the image is an exit status of
+		// the init, not the runtime's error that tells a sandbox that did not start (B63).
+		"--user", user, "--workdir", workspace,
 		"--mount", "type=bind,source=" + job.Workspace + ",target=" + workspace,
 	}
 	for _, cache := range job.Caches {

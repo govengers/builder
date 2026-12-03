@@ -35,6 +35,7 @@ generate-check: generate
 lint:
     go vet ./...
     go vet -tags e2e ./test/e2e/...
+    go vet -tags docker ./test/docker/...
     golangci-lint run ./...
 
 # Migrations and queries, offline: squawk, sqlc generate, build (DAT-006, DAT-016)
@@ -106,6 +107,11 @@ test-budget report:
 
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
+
+# The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel and the restart reconciliation; CI has no
+# Docker for it, run it on a Linux host with one before a change of internal/client/docker is merged
+test-docker *flags:
+    {{postgrestest}} go test -tags docker -race -count=1 {{flags}} ./test/docker/...
 
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
 e2e-build:
