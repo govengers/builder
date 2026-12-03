@@ -49,6 +49,10 @@ health check of the compose deployment.
 
 ## What the server's container needs
 
+- **Docker Engine 29.6.1 or later** for a reliable verdict on a kill for memory (design B63): an older engine
+  can lose such a kill, and the run then reads `red` with exit status 137 instead of `errored`. The server
+  reads the engine's version at its start and says so once (the wide event `startup.runtime`, degraded, and
+  the gauge `builder_runtime_memory_kills_reported` at 0); it runs every run either way.
 - **The Docker socket** (`/var/run/docker.sock`) mounted, and its group added to the server's user:
   `--group-add "$(stat -c %g /var/run/docker.sock)"`. Whoever holds the socket controls the host; only the
   server gets it, never a sandbox (design B70).
