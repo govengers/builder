@@ -1,16 +1,20 @@
 # builder-sandbox: the image a run of a Go or Bun project executes in (docs/design.md B70, B73). This
 # repository's `just check-sandbox` passes in it, PostgreSQL for the tests included, without Docker inside;
 # `openapi-check` needs the base branch's history, which a run's workspace does not have, and stays in CI.
-# Build context is the repository root, though nothing is copied from it:
-#   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+# Build context is the repository root; only hack/fetch-postgres.sh, hack/postgres.lock and hack/jarmember.go
+# are copied from it:
+#   docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+# linux/amd64 only, the one host of version 1 (design B50): on another host pass the platform as above.
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
 # (govengers/.github go-library.yml): golangci-lint, just, Bun.
 
 FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
 FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
 
-# The Go toolchain of go.mod, the same base as docker/server.Dockerfile's build stage. It brings git, gcc for
-# -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of downloading one per run.
+# The Go toolchain of go.mod: the Debian image of the same Go minor version as docker/server.Dockerfile's Alpine
+# build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
+# patch versions). It brings git, gcc for -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails
+# instead of downloading one per run.
 FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
 
 ARG TARGETARCH
@@ -19,8 +23,7 @@ ARG JUST_VERSION=1.59.0
 RUN set -eux; \
     case "${TARGETARCH}" in \
         amd64) arch=x86_64; sum=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e ;; \
-        arm64) arch=aarch64; sum=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d ;; \
-        *) echo "no just release for ${TARGETARCH}" >&2; exit 1 ;; \
+        *) echo "the sandbox image is built for linux/amd64 only (design B50), not ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL -o /tmp/just.tar.gz "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-${arch}-unknown-linux-musl.tar.gz"; \
     echo "${sum}  /tmp/just.tar.gz" | sha256sum -c -; \
@@ -49,13 +52,13 @@ ENV HOME=/home/builder \
 # PostgreSQL 18 for govengers/postgrestest, baked into the home directory where the launcher looks
 # (~/.embedded-postgres-go): a run neither downloads nor unpacks it. The Go caches of this step are dropped.
 ARG POSTGRESTEST_VERSION=v0.1.0
-# Its download from Maven Central fails now and then: a few tries before the build fails.
-RUN for attempt in 1 2 3 4; do \
-        GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
-            go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true && break; \
-        if [ "$attempt" = 4 ]; then exit 1; fi; \
-        sleep $((attempt * 15)); \
-    done \
+# The archive comes verified against hack/postgres.lock; the launcher then only unpacks it, and the check
+# fails the build when the launcher wanted another version than the lock pins.
+COPY --chown=1000:1000 hack/fetch-postgres.sh hack/postgres.lock hack/jarmember.go /tmp/bake/
+RUN export GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
+    && /tmp/bake/fetch-postgres.sh \
+    && go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
+    && /tmp/bake/fetch-postgres.sh check \
     && rm -rf /tmp/bake "${HOME}"/.embedded-postgres-go/postgrestest/run-*
 
 WORKDIR /workspace

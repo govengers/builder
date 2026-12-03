@@ -19,6 +19,13 @@ exceptions:
       and the Docker client instead of distroless. It runs as the numeric non-root uid 1000, the sandbox's user, with
       the Docker socket's group added at run time. Goes when the agent (W8) talks to the runtime's API instead of its
       CLI and git work moves out of process.
+  - rule: DEP-002
+    reason: >-
+      docker/server.Dockerfile has no `go mod download` layer and copies no source into layers: the CI builder starts
+      without layers, so they never hit there, while `go mod download` fetches every module of go.mod, the tools'
+      included (1.1 GB, 38 s), and each layer costs seconds of snapshotting on the runners' disks. The source is bound
+      into the build, which fetches only the server's modules into a cache mount. Goes when the shared workflow keeps
+      the builder's layers or carries the module cache mount between runs (TODO.md).
   - rule: LOG-004
     reason: >-
       internal/database counts a unit of work's queries for its wide event and exports the pool's gauges with a

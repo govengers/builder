@@ -85,6 +85,7 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 type NewRunParameters struct {
 	Recipe        model.Recipe
 	Image         string
+	Fresh         bool
 	State         model.RunState
 	Commit        *string
 	PushTokenHash []byte
@@ -116,7 +117,7 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 			ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
-			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy,
+			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
 		})
 		if err != nil {
 			return err
@@ -143,11 +144,19 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		if err != nil {
 			return err
 		}
+		if judgesItsKey(*current, next) {
+			// Ordered against an answer of the same key (B74): one lock call on the finish.
+			if err := queries.LockAnswerKey(ctx, next.AnswerKey().LockID()); err != nil {
+				return err
+			}
+		}
 		if next.State == current.State {
 			moved = current // a repeated move, idempotent where the model allows it (B66)
 			return errNoChange
 		}
-		written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+		parameters := toMoveRunParameters(next, current.State)
+		parameters.Judged = judgesItsKey(*current, next)
+		written, err := queries.MoveRun(ctx, parameters)
 		if err != nil {
 			return err
 		}
@@ -165,6 +174,13 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// judgesItsKey says whether the move finishes an executed run with a verdict of the recipe, the
+// verdict an answer from the record of its key reads (B74).
+func judgesItsKey(current, next model.Run) bool {
+	return current.State == model.RunStateRunning && next.State == model.RunStateFinished &&
+		(next.Verdict == model.VerdictGreen || next.Verdict == model.VerdictRed)
 }
 
 // decideMove reads the run and asks move for its next state.
@@ -234,6 +250,71 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 	}
 }
 
+// NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red,
+// newest by its judged order (B74), or model.ErrNotFound when there is none or it finished more
+// than maximumAge ago by the database's clock: one indexed read.
+func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, maximumAge time.Duration) (*model.Run, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
+		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest,
+		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Kind: string(key.Kind),
+		TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+		MaximumAgeSeconds: maximumAge.Seconds(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the newest judged run of tree %s: %w", key.Tree, mapError(err))
+	}
+	if !row.WithinAge {
+		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
+	}
+	return toRun(row.Run, row.Project), nil
+}
+
+// Answer moves a queued run to its answer from the record (B74) in the one guarded statement
+// AnswerRun: next is the answered run (model.Run.Answered), and the statement writes it only while
+// the run is queued and its source still is the newest judged run of key, green, within
+// maximumAge by the database's clock. Otherwise nothing is written and the answer is
+// model.ErrConflict. It takes the key's lock first, which the finish of an executed run of the
+// key takes too (Move): an answer and a red of the same key are ordered.
+func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.AnswerKey, maximumAge time.Duration, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	var answered *model.Run
+	change := Change{Operation: "answerRun", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		_, next, err := decideMove(ctx, queries, id, move)
+		if err != nil {
+			return err
+		}
+		// After the key's lock, a red of the key that finished before is committed and seen;
+		// after the run's row lock, a move that held the row (a cancel that rolls back) is over,
+		// so the age is checked now, not before the wait.
+		if err := queries.LockAnswerKey(ctx, key.LockID()); err != nil {
+			return err
+		}
+		if _, err := queries.LockQueuedRun(ctx, id); err != nil {
+			return err
+		}
+		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
+			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
+			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom,
+			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
+			ProjectID:    key.Project, Command: key.Command, Kind: string(key.Kind),
+			TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+			MaximumAgeSeconds: maximumAge.Seconds(),
+		})
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return fmt.Errorf("run %s is no longer queued, or its source no longer answers it: %w", id, model.ErrConflict)
+		}
+		answered, err = getRun(ctx, queries, id)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("answer run %s: %w", id, mapError(err))
+	}
+	return answered, nil
+}
+
 func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
 	row, err := queries.GetRun(ctx, id)
 	if err != nil {
@@ -246,7 +327,11 @@ func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunPar
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
 		CommitHash: optionalText(run.Commit), TreeHash: optionalText(run.Tree), Verdict: optionalText(string(run.Verdict)),
-		ImageDigest: optionalText(run.ImageDigest),
+		ImageDigest: optionalText(run.ImageDigest), AnsweredFrom: run.AnsweredFrom,
+		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
+	}
+	if run.SavedSeconds != nil {
+		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
 	}
 	if run.ExitCode != nil {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -275,6 +360,16 @@ func toRun(row sqlc.Run, project string) *model.Run {
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
+		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil,
+	}
+	if row.WorkspaceCommit != nil {
+		run.WorkspaceCommit = *row.WorkspaceCommit
+	}
+	if row.ExecutionPolicy != nil {
+		run.ExecutionPolicy = *row.ExecutionPolicy
+	}
+	if row.SavedSeconds != nil {
+		run.SavedSeconds = new(int(*row.SavedSeconds))
 	}
 	if row.Verdict != nil {
 		run.Verdict = model.Verdict(*row.Verdict)

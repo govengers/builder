@@ -1,0 +1,7 @@
+# The PostgreSQL archive hack/fetch-postgres.sh puts into postgrestest's cache, pinned here, in git: the
+# version the postgrestest of go.mod runs and the sha256 of the jar Maven Central publishes for it and of the
+# archive inside. `hack/fetch-postgres.sh check` fails when the launcher used another version. Linux on amd64
+# only: CI's runners and the sandbox image.
+version=18.3.0
+linux-amd64.jar=1974c3a59c3ae010e9818e81637e425aad94eaac26e4ef533b42e081fe7ca345
+linux-amd64.txz=e09b13df10e9df257275d498b19b8c214a3e86d7a5d8cd263b0860e308e8b0b6
