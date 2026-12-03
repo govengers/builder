@@ -140,12 +140,7 @@ jobs:
           echo 'module example.com/m1' > "$snapshot/go.mod"
           git -C "$snapshot" add -A
           tree="$(git -C "$snapshot" write-tree)"
-          commit="$(printf 'tree %s
-author builder <snapshot@builder.invalid> 946684800 +0000
-committer builder <snapshot@builder.invalid> 946684800 +0000
-
-builder snapshot
-' "$tree" | git -C "$snapshot" hash-object -w -t commit --stdin)"
+          commit="$(printf 'tree %s\nauthor builder <snapshot@builder.invalid> 946684800 +0000\ncommitter builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n' "$tree" | git -C "$snapshot" hash-object -w -t commit --stdin)"
           git -C "$snapshot" -c "http.extraHeader=Authorization: Basic $(printf '%s:%s' "$run" "$token" | base64 -w0)" \
             push --quiet "http://127.0.0.1:8080/git/m1.git" "$commit:refs/runs/$run"
           # a test script may wait on a deadline; the server itself polls nothing (B1)
