@@ -10,10 +10,15 @@
 // - `retrying`: Retry was asked for it; it holds no slot until the machine subscribes it again,
 //   one page at a time, as `subscribing`;
 // - `unanswered`: its subscribe ran into the client's deadline. The server may still hold it (it
-//   may answer late, and the client then unsubscribes), so the page keeps its slot, and nothing is
-//   added, retried or cancelled until the socket is replaced: the server ends every subscription
-//   of a socket that goes. This is the choice for a deadline: the reservation stays until the
-//   socket is replaced, never re-admitted while the server may hold it.
+//   may answer late, and the client then unsubscribes, an acknowledgement nobody outside the
+//   client sees), so the page keeps its slot and nothing is added, retried or cancelled. The
+//   machine then replaces the socket (`replaceSocket`, socket.ts): the server ends every
+//   subscription of a socket that goes, the client reconnects with its own backoff (a deadline
+//   that leads to a reconnect, not a poll), and the pages come back one at a time as after any
+//   loss. So `unanswered` ends by itself, and the reservation is never re-admitted while the
+//   server may hold it: the bound of `maximumPages` on the server holds in every state. (The
+//   alternative, freeing the reservation once the client's late unsubscribe is acknowledged,
+//   needs what the generated client keeps private.)
 //
 // The rules: the desired number of pages comes from the first page's total (one page until it is
 // live); while a page is subscribing or unanswered nothing changes, so at most one subscribe is in
@@ -61,6 +66,7 @@ export class OpenRunPages {
     private readonly pageSize: number,
     private readonly maximumPages: number,
     private readonly changed: () => void,
+    private readonly replaceSocket: () => void = () => undefined,
   ) {
     this.socketOpen = connection.status === 'open'
     this.stopStatus = connection.onStatus((status) => this.status(status))
@@ -160,6 +166,9 @@ export class OpenRunPages {
     if (this.stopped || !this.pages.includes(page) || failure instanceof EndedError) return
     page.error = failure
     page.state = failure instanceof ApiError ? 'refused' : 'unanswered'
+    // after the client's own handling of the deadline: replacing the socket inside it would
+    // re-enter the client
+    if (page.state === 'unanswered') queueMicrotask(() => this.stopped || this.replaceSocket())
     this.step()
     this.changed()
   }
@@ -176,6 +185,12 @@ export class OpenRunPages {
         // (refused, unanswered) the machine retries once the socket is open
         first.state = first.state === 'live' || first.state === 'subscribing' ? 'subscribing' : 'retrying'
       }
+      // a first page the client no longer holds (refused, unanswered) asks for the next socket
+      // itself: without a subscription the client would not reconnect
+      queueMicrotask(() => {
+        this.step()
+        this.changed()
+      })
       this.changed()
     }
     this.socketOpen = open
@@ -209,14 +224,14 @@ export interface OpenRuns {
   retry(): void
 }
 
-/** The open runs, at most pageSize × maximumPages of them, on the connection given. */
-export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSize: number, maximumPages: number): OpenRuns {
+/** The open runs, at most pageSize × maximumPages of them, on the connection given; replaceSocket closes its socket. */
+export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSize: number, maximumPages: number, replaceSocket?: () => void): OpenRuns {
   const machine = shallowRef<OpenRunPages>()
   const changed = (): void => triggerRef(machine)
   // Another identity's pair or connection starts the pages again on it.
   watch(() => toValue(connection), (next) => {
     machine.value?.stop()
-    machine.value = new OpenRunPages(next, pageSize, maximumPages, changed)
+    machine.value = new OpenRunPages(next, pageSize, maximumPages, changed, replaceSocket)
   }, { immediate: true })
   onScopeDispose(() => machine.value?.stop())
   return {

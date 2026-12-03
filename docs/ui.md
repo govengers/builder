@@ -97,8 +97,9 @@ the next local midnight; neither fetches. Live loads at most the 1 000 oldest op
 offset pages, each one of the engine's subscriptions, which are bounded per socket). The pages are
 one state machine (`ui/src/runs/openRuns.ts`): one subscribe in flight at most, a page no longer
 wanted cancelled only once it answered, a refused page retried only on Retry and one at a time, a
-page whose subscribe ran into the client's deadline holding its slot until the socket is
-replaced, every page but the first dropped when the socket goes and added back one at a time; a
+page whose subscribe ran into the client's deadline holding its slot while the machine replaces
+the socket (`ui/src/socket.ts`: the client reconnects with its own backoff and the server drops
+the old socket's subscriptions), every page but the first dropped when the socket goes and added back one at a time; a
 randomised model test against the generated client (answers in any order, refusals, error
 pushes, deadlines, Retry, lost sockets) checks it and says "showing the
 1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists

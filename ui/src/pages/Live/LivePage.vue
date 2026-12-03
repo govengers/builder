@@ -17,6 +17,7 @@ import type { TipContent } from '@/charts/tip'
 import VerdictBar from '@/charts/VerdictBar.vue'
 import { dayFigures } from '@/runs/figures'
 import { useOpenRuns } from '@/runs/openRuns'
+import { replaceSockets } from '@/socket'
 import { formatClock, startOfDay, startOfNextDay } from '@/runs/time'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
@@ -39,7 +40,7 @@ const todayFilter = (start: number): RunsFilter => ({ where: { field: 'endedAt',
 // of its own, so a run changing state can be counted in both states, or neither, for a moment:
 // accepted until W7's rollups replace these reads (docs/ui.md).
 const openPages = 10
-const open = useOpenRuns(useLiveConnection(), limit, openPages)
+const open = useOpenRuns(useLiveConnection(), limit, openPages, replaceSockets)
 const counted = (state: 'waiting' | 'queued' | 'running') => useLiveList(live.runs, { filter: { where: { field: 'state', op: 'eq', value: state } }, sort: ['createdAt'], limit: 1 })
 const running = counted('running')
 const waiting = counted('waiting')

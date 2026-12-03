@@ -60,6 +60,7 @@ class Server {
   most = { subscriptions: 0, inFlight: 0 }
   private next = 0
   sockets: ServerSocket[] = []
+  constructor(private readonly random: () => number) {}
 
   receive(socket: ServerSocket, frame: Frame): void {
     if (frame.op === 'subscribe') {
@@ -67,7 +68,14 @@ class Server {
       this.most.inFlight = Math.max(this.most.inFlight, this.held.length)
       return
     }
-    if (frame.op === 'unsubscribe') this.subscriptions.delete(frame.target) // handled at once, in order
+    if (frame.op === 'unsubscribe') {
+      // handled at once, in order; the answer may be a refusal (an unknown subscription) or none
+      this.subscriptions.delete(frame.target)
+      const answer = this.random()
+      if (answer < 0.1) socket.reply({ id: frame.id, ok: false, status: 404, error: { code: 'not_found', message: 'no such subscription' } })
+      else if (answer < 0.8) socket.reply({ id: frame.id, ok: true, status: 200 })
+      return
+    }
     socket.reply({ id: frame.id, ok: true, status: 200 })
   }
 
@@ -166,7 +174,7 @@ const totals = [0, 1, 40, 99, 100, 101, 250, 999, 1000, 1001, 1050, 1100, 2000]
 
 async function model(seed: number, steps: number): Promise<void> {
   const random = randomSource(seed)
-  const server = new Server()
+  const server = new Server(random)
   const clock = new ManualClock()
   const connection = new LiveConnection({
     url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
@@ -178,7 +186,8 @@ async function model(seed: number, steps: number): Promise<void> {
     },
   })
   const scope = effectScope()
-  const open = scope.run(() => useOpenRuns(connection, 100, 10))!
+  // replacing the socket is a loss the client initiates: the server ends the socket's subscriptions
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.lose()))!
   const check = (step: string): void => {
     expect(server.subscriptions.size, `seed ${seed}, ${step}: subscriptions`).toBeLessThanOrEqual(10)
     expect(server.inFlight, `seed ${seed}, ${step}: subscribes in flight`).toBeLessThanOrEqual(1)
@@ -189,16 +198,15 @@ async function model(seed: number, steps: number): Promise<void> {
     else if (choice < 0.6 && server.held.length > 0) server.answer(Math.floor(random() * server.held.length))
     else if (choice < 0.66 && server.held.length > 0) server.refuse(Math.floor(random() * server.held.length))
     else if (choice < 0.7) server.failPush(Math.floor(random() * 10))
-    else if (choice < 0.76) clock.advance(deadline + 1) // silence: the held subscribes run into the deadline
+    else if (choice < 0.76) clock.advance(deadline + 1) // silence on a healthy socket: held subscribes run into the deadline
     else if (choice < 0.84) open.retry()
     else if (choice < 0.88) server.lose()
     else clock.advance(5) // reconnect delays
     await tick()
     check(`step ${step}`)
   }
-  // settled: a fresh socket (it ends what deadlines left), every held subscribe answered and every
-  // refused page retried, until nothing is held for a while
-  server.lose()
+  // settled on the socket the run left, no loss: every held subscribe answered and every refused
+  // page retried, until nothing is held for a while; an unanswered page recovers by itself
   server.move(totals[Math.floor(random() * totals.length)]!)
   for (let quiet = 0; quiet < 20;) {
     clock.advance(5)
@@ -235,3 +243,38 @@ for (const seed of [...fixed, ...extra]) {
     }
   }, 60_000)
 }
+
+test('a first page whose subscribe runs into the deadline on a healthy socket recovers by itself', async () => {
+  const server = new Server(() => 0.5)
+  const clock = new ManualClock()
+  const connection = new LiveConnection({
+    url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
+    requestTimeout: deadline, clock,
+    WebSocket: class extends ServerSocket {
+      constructor() {
+        super(server)
+      }
+    },
+  })
+  server.total = 150
+  const scope = effectScope()
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.lose()))!
+  await tick()
+  expect(server.held).toHaveLength(1)
+  const socketsBefore = server.sockets.length
+  clock.advance(deadline + 1) // the server stays silent; the socket itself is healthy
+  await tick()
+  // the socket was replaced: after the client's backoff the first page asks again, then the second
+  for (let round = 0; round < 10 && server.subscriptions.size < 2; round++) {
+    clock.advance(5)
+    await tick()
+    if (server.held.length > 0) server.answer(0)
+    await tick()
+  }
+  expect(server.sockets.length, 'the socket was replaced').toBe(socketsBefore + 1)
+  expect(server.subscriptions.size).toBe(2)
+  expect(open.items.value).toHaveLength(150)
+  expect(open.error.value).toBeUndefined()
+  scope.stop()
+  connection.end()
+})

@@ -5,7 +5,8 @@
 // change ends the livewire pair before the request that changes the cookie and builds the next
 // pair from what GET /auth/me answers afterwards. The pair is built here, nowhere else.
 import { shallowRef } from 'vue'
-import { createLivePair, type LivePair } from './api/runtime'
+import { createLivePair, type LivePair, type WebSocketLike } from './api/runtime'
+import { ReplaceableWebSocket } from './socket'
 
 /** Who the session acts as, as /auth/me answers it: the key's id, name and role. */
 export interface Identity {
@@ -29,7 +30,10 @@ function pairOf(identity: Identity | null): LivePair {
   return createLivePair({
     identity: () => identityKey(identity),
     client: { baseURL: '/api/v1', onUnauthorized: signedOut },
-    connection: { url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/socket`, onUnauthorized: signedOut },
+    connection: {
+      url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/socket`, onUnauthorized: signedOut,
+      WebSocket: ReplaceableWebSocket as unknown as new (url: string) => WebSocketLike,
+    },
   })
 }
 
