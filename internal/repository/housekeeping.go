@@ -1,0 +1,143 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/jobs"
+	jobspostgres "github.com/govengers/jobs/postgresadapter"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// HousekeepingRepository is what housekeeping reads and writes in the record (B75): it marks the
+// runs whose files go, reads what the record knows of the runs and projects it finds on disk, and
+// enqueues a pass.
+type HousekeepingRepository struct {
+	transactions transactions
+	jobs         *jobspostgres.Store
+}
+
+// HousekeepingRepositoryOptions are the dependencies of a HousekeepingRepository; all are
+// required.
+type HousekeepingRepositoryOptions struct {
+	Pool     *pgxpool.Pool
+	Auditor  Auditor
+	JobStore *jobspostgres.Store
+}
+
+// NewHousekeepingRepository fails without a dependency.
+func NewHousekeepingRepository(options *HousekeepingRepositoryOptions) (*HousekeepingRepository, error) {
+	if options == nil || options.JobStore == nil {
+		return nil, errors.New("housekeeping repository: the JobStore is required")
+	}
+	created, err := newTransactions(options.Pool, options.Auditor)
+	if err != nil {
+		return nil, err
+	}
+	return &HousekeepingRepository{transactions: created, jobs: options.JobStore}, nil
+}
+
+// MarkPruned marks at most maximum of the oldest runs that ended before endedBefore as runs whose
+// files are taken, and answers them; nothing is removed yet. The runs are locked first and
+// marked by a second statement of the same transaction, whose snapshot is taken after the locks
+// are held: a writer that holds one of those rows (an answer that names it as its source, B74)
+// is either skipped or seen. A second pass skips the rows this one holds (SKIP LOCKED); the
+// dispatcher and a push never touch an ended run, so nothing of theirs waits for it.
+func (r *HousekeepingRepository) MarkPruned(ctx context.Context, endedBefore time.Time, maximum int) ([]model.PrunedRun, error) {
+	var marked []model.PrunedRun
+	// The audit row is written after the work, so it names the runs the work marked.
+	audited := &prunedRuns{Runs: []uuid.UUID{}}
+	err := r.transactions.write(ctx, Change{Operation: "pruneRunFiles", Parameters: audited}, func(ctx context.Context, queries *sqlc.Queries) error {
+		locked, err := queries.LockPrunableRuns(ctx, sqlc.LockPrunableRunsParams{EndedBefore: endedBefore, Maximum: int32(maximum)}) //nolint:gosec // G115: a batch is small
+		if err != nil {
+			return err
+		}
+		if len(locked) == 0 {
+			return errNoChange
+		}
+		rows, err := queries.MarkRunFilesPruned(ctx, locked)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			marked = append(marked, model.PrunedRun{ID: row.ID, ProjectID: row.ProjectID})
+			audited.Runs = append(audited.Runs, row.ID)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mark the files of runs ended before %s as pruned: %w", endedBefore.Format(time.RFC3339), mapError(err))
+	}
+	return marked, nil
+}
+
+// prunedRuns are the parameters of the audit row of a MarkPruned.
+type prunedRuns struct {
+	Runs []uuid.UUID `json:"runs"`
+}
+
+// RunFiles answers what the record knows of the runs of these ids; an id without a run is
+// missing from the answer.
+func (r *HousekeepingRepository) RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunFiles(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("read %d runs: %w", len(ids), mapError(err))
+	}
+	found := make(map[uuid.UUID]model.RunFiles, len(rows))
+	for _, row := range rows {
+		found[row.ID] = model.RunFiles{ID: row.ID, ProjectID: row.ProjectID, State: model.RunState(row.State), FilesPrunedAt: row.FilesPrunedAt}
+	}
+	return found, nil
+}
+
+// ExistingProjects answers which of these project ids the record holds.
+func (r *HousekeepingRepository) ExistingProjects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListProjectIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("read %d projects: %w", len(ids), mapError(err))
+	}
+	existing := make(map[uuid.UUID]bool, len(rows))
+	for _, id := range rows {
+		existing[id] = true
+	}
+	return existing, nil
+}
+
+// OldestRetainedEnd answers when the oldest run ended whose files are still kept, nil without
+// one.
+func (r *HousekeepingRepository) OldestRetainedEnd(ctx context.Context) (*time.Time, error) {
+	ended, err := sqlc.New(r.transactions.database(ctx)).GetOldestRetainedRunEnd(ctx)
+	if err != nil {
+		if errors.Is(mapError(err), model.ErrNotFound) {
+			return nil, nil //nolint:nilnil // no run ended whose files are kept
+		}
+		return nil, fmt.Errorf("read the oldest retained run: %w", mapError(err))
+	}
+	return &ended, nil
+}
+
+// RequestPass enqueues a housekeeping pass in the transaction of ctx, the engine's or one of its
+// own with its audit row (JOB-007); a pass that waits to start already takes the request
+// (UniqueKey). It answers the job's id.
+func (r *HousekeepingRepository) RequestPass(ctx context.Context) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := r.transactions.write(ctx, Change{Operation: "runHousekeeping"}, func(ctx context.Context, _ *sqlc.Queries) error {
+		job := model.HousekeepingPassKind.New(struct{}{}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey})
+		ids, err := r.jobs.Enqueue(ctx, r.transactions.database(ctx), job)
+		if err != nil {
+			return err
+		}
+		id = ids[0]
+		return nil
+	})
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("request a housekeeping pass: %w", err)
+	}
+	return id, nil
+}

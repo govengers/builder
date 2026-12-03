@@ -62,8 +62,10 @@ type LogReader struct {
 	closing sync.Once
 }
 
-// Follow starts reading a run's log; model.ErrNotFound for an unknown run. The reader follows
-// before the run is read, so an end between the two is not missed.
+// Follow starts reading a run's log; model.ErrNotFound for an unknown run, model.ErrFilesPruned
+// for a run whose log housekeeping took (B75). The reader follows before the run is read, so an
+// end between the two is not missed, and so is a prune: housekeeping marks the run before it
+// removes the log, so a log found missing here belongs to a run this read sees marked.
 func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, error) {
 	wideevent.FromContext(ctx).UUID("run.id", run)
 	follower, err := s.logs.Follow(run)
@@ -73,6 +75,9 @@ func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, err
 	current, err := s.runs.ByID(ctx, run)
 	if err != nil {
 		return nil, errors.Join(err, follower.Close())
+	}
+	if current.FilesPrunedAt != nil {
+		return nil, errors.Join(fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruned), follower.Close())
 	}
 	if current.State == model.RunStateFinished || current.State == model.RunStateCancelled {
 		s.logs.End(run)

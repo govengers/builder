@@ -58,6 +58,9 @@ type Dispatcher struct {
 	// a runtime that could not list them, which holds every slot.
 	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
 	unknownLeftovers bool
+	// reconciled is closed once the reconciliation at the start is done; housekeeping waits for
+	// it (B75).
+	reconciled chan struct{}
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -90,7 +93,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
-		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
+		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, reconciled: make(chan struct{}),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -146,6 +149,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 		}
 		return err
 	}
+	close(d.reconciled)
 	handling, stopHandling := context.WithCancel(ctx)
 	handled, executed := make(chan struct{}), make(chan struct{})
 	d.goOwned(func() {
@@ -165,6 +169,10 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	}
 	return err
 }
+
+// Reconciled is closed once the reconciliation at the start is done: nothing of a previous
+// server is left that housekeeping could mistake for its own to remove (B66, B75).
+func (d *Dispatcher) Reconciled() <-chan struct{} { return d.reconciled }
 
 // stop disarms every deadline, takes no new work and waits for the work the Dispatcher
 // started.

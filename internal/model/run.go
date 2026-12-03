@@ -91,6 +91,9 @@ type Run struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time
+	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (B75); nil while
+	// they are kept.
+	FilesPrunedAt *time.Time
 }
 
 // The summaries of a run the server ended on its own (B66).

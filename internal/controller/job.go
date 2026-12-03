@@ -7,6 +7,9 @@ import (
 
 	"github.com/govengers/jobs"
 	"github.com/govengers/livewire/postgresadapter"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 )
 
 // QueueMaintenance is the queue of livewire's maintenance jobs.
@@ -26,36 +29,52 @@ var (
 	auditMaintainKind    = jobs.NewKind[struct{}]("livewire.audit.maintain", &jobs.KindOptions{Queue: QueueMaintenance})
 )
 
-// JobController translates the maintenance jobs into calls of livewire's stores, so one
-// replica runs them, not every engine (JOB-008, JOB-009).
+// JobController translates the maintenance jobs into calls of livewire's stores, and the
+// housekeeping passes into calls of the HousekeepingService, so one replica runs them, not every
+// engine (JOB-008, JOB-009).
 type JobController struct {
-	filters     *postgresadapter.FilterStore
-	idempotency *postgresadapter.IdempotencyStore
-	audit       *postgresadapter.AuditStore
+	filters      *postgresadapter.FilterStore
+	idempotency  *postgresadapter.IdempotencyStore
+	audit        *postgresadapter.AuditStore
+	housekeeping *service.HousekeepingService
 }
 
 // JobControllerOptions are the dependencies of a JobController; every field is required.
 type JobControllerOptions struct {
-	FilterStore      *postgresadapter.FilterStore
-	IdempotencyStore *postgresadapter.IdempotencyStore
-	AuditStore       *postgresadapter.AuditStore
+	FilterStore         *postgresadapter.FilterStore
+	IdempotencyStore    *postgresadapter.IdempotencyStore
+	AuditStore          *postgresadapter.AuditStore
+	HousekeepingService *service.HousekeepingService
 }
 
-// NewJobController fails without one of the stores.
+// NewJobController fails without one of the stores or the HousekeepingService.
 func NewJobController(options *JobControllerOptions) (*JobController, error) {
-	if options == nil || options.FilterStore == nil || options.IdempotencyStore == nil || options.AuditStore == nil {
-		return nil, errors.New("controller: JobControllerOptions needs the three stores")
+	if options == nil || options.FilterStore == nil || options.IdempotencyStore == nil || options.AuditStore == nil || options.HousekeepingService == nil {
+		return nil, errors.New("controller: JobControllerOptions needs the three stores and the HousekeepingService")
 	}
-	return &JobController{filters: options.FilterStore, idempotency: options.IdempotencyStore, audit: options.AuditStore}, nil
+	return &JobController{
+		filters: options.FilterStore, idempotency: options.IdempotencyStore, audit: options.AuditStore, housekeeping: options.HousekeepingService,
+	}, nil
 }
 
-// Schedules are the maintenance jobs every worker enqueues once per period with every other
-// worker (JOB-009); pass them as WorkerOptions.Schedules.
-func Schedules() []jobs.Schedule {
+// ScheduleOptions are the times of the schedules that are configuration: the daily ones run at a
+// wall-clock time.
+type ScheduleOptions struct {
+	// HousekeepingAt is the daily housekeeping pass's time (B75), jobs.DailyAt's Next.
+	HousekeepingAt func(now time.Time) time.Time
+}
+
+// Schedules are the maintenance jobs and the housekeeping pass every worker enqueues once per
+// period with every other worker (JOB-009); pass them as WorkerOptions.Schedules.
+func Schedules(options *ScheduleOptions) []jobs.Schedule {
 	return []jobs.Schedule{
 		{Name: filterSweepKind.Name(), Next: jobs.Every(sweepInterval), Job: filterSweepKind.New(struct{}{}, nil)},
 		{Name: idempotencySweepKind.Name(), Next: jobs.Every(sweepInterval), Job: idempotencySweepKind.New(struct{}{}, nil)},
 		{Name: auditMaintainKind.Name(), Next: jobs.Every(maintainInterval), Job: auditMaintainKind.New(struct{}{}, nil)},
+		{
+			Name: model.HousekeepingPassKind.Name(), Next: options.HousekeepingAt,
+			Job: model.HousekeepingPassKind.New(struct{}{}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey}),
+		},
 	}
 }
 
@@ -71,6 +90,7 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 			return err
 		})),
 		jobs.Handle(worker, auditMaintainKind, maintenance(c.audit.Maintain)),
+		jobs.Handle(worker, model.HousekeepingPassKind, maintenance(c.housekeeping.Pass)),
 	)
 }
 

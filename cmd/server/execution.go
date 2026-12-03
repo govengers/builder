@@ -163,11 +163,12 @@ type clients struct {
 	logs      *runlog.Logs
 }
 
-// execution is the git remote, the executor and the log stream, wired.
+// execution is the git remote, the executor, the log stream and housekeeping, wired.
 type execution struct {
-	git        *controller.GitController
-	logs       *controller.LogController
-	dispatcher *service.Dispatcher
+	git          *controller.GitController
+	logs         *controller.LogController
+	dispatcher   *service.Dispatcher
+	housekeeping *service.HousekeepingService
 }
 
 // newExecution wires the clients, the services that take a push, execute a run and dispatch
@@ -225,5 +226,13 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
-	return &execution{git: gitController, logs: logController, dispatcher: dispatcher}, nil
+	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
+		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Reconciled: dispatcher.Reconciled(),
+		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), PruneGrace: options.Housekeeping.pruneGrace(),
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &execution{git: gitController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
 }

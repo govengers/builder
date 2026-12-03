@@ -33,6 +33,7 @@ func RunFields() query.Fields {
 		{Name: "requestedBy", Type: query.TypeUUID, SQL: "runs.requested_by", Filter: true},
 		{Name: "createdAt", Type: query.TypeTime, SQL: "runs.created_at", Filter: true, Sort: true},
 		{Name: "finishedAt", Type: query.TypeTime, SQL: "runs.finished_at", Filter: true, Sort: true, Nullable: true},
+		{Name: "filesPrunedAt", Type: query.TypeTime, SQL: "runs.files_pruned_at", Filter: true, Nullable: true},
 	}
 }
 
@@ -275,6 +276,7 @@ func toRun(row sqlc.Run, project string) *model.Run {
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
+		FilesPrunedAt: row.FilesPrunedAt,
 	}
 	if row.Verdict != nil {
 		run.Verdict = model.Verdict(*row.Verdict)

@@ -229,6 +229,18 @@
         ],
         "type": "object"
       },
+      "HousekeepingItem": {
+        "properties": {
+          "jobId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "jobId"
+        ],
+        "type": "object"
+      },
       "IssuedKeyItem": {
         "properties": {
           "createdAt": {
@@ -1105,6 +1117,11 @@
             "nullable": true,
             "type": "integer"
           },
+          "filesPrunedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "finishedAt": {
             "format": "date-time",
             "nullable": true,
@@ -1189,7 +1206,8 @@
           "queuedAt",
           "startedAt",
           "finishedAt",
-          "cancelledAt"
+          "cancelledAt",
+          "filesPrunedAt"
         ],
         "type": "object"
       },
@@ -2175,6 +2193,111 @@
               "value"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -2486,6 +2609,62 @@
         "tags": [
           "filters"
         ]
+      }
+    },
+    "/api/v1/housekeeping": {
+      "post": {
+        "description": "Requests a housekeeping pass (design B75): the files and accepted refs of runs past the retention go, git packs and prunes. A worker starts it within a minute; a pass already waiting takes the request.",
+        "operationId": "runHousekeeping",
+        "parameters": [
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HousekeepingItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "runHousekeeping"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "runHousekeeping"
+        }
       }
     },
     "/api/v1/keys": {

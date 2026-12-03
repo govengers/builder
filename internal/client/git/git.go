@@ -367,7 +367,11 @@ type gitCall struct {
 // git runs one git process in directory with an empty configuration (package comment), no
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
-	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false", "-c", "protocol.file.allow=always"}
+	// A ref deletion waits for packed-refs.lock, which a collection's pack-refs holds for a
+	// moment (B75): ten seconds instead of git's one, so a run's accept never fails on it.
+	arguments := []string{
+		"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false", "-c", "protocol.file.allow=always", "-c", "core.packedRefsTimeout=10000",
+	}
 	for _, entry := range call.configuration {
 		arguments = append(arguments, "-c", entry)
 	}

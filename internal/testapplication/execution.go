@@ -13,12 +13,14 @@ import (
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/telemetry"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -204,6 +206,11 @@ type Execution struct {
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
 	LogStream     *controller.LogController
+	// Housekeeping runs a pass when a test calls its Pass; nothing schedules it.
+	Housekeeping        *service.HousekeepingService
+	HousekeepingRecords *repository.HousekeepingRepository
+	// Metrics is the registry of the execution's metrics.
+	Metrics *prometheus.Registry
 }
 
 // ExecutionOptions configure a test application's execution: the clock of the dispatcher's
@@ -217,6 +224,11 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+	// Retention and PruneGrace are housekeeping's (B75), 30 days and 24 hours when zero;
+	// HousekeepingNow its clock, nil for the real one.
+	Retention       time.Duration
+	PruneGrace      time.Duration
+	HousekeepingNow func() time.Time
 }
 
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *Execution {
@@ -265,5 +277,19 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout})
 	require.NoError(t, err)
+	retention, grace := options.Retention, options.PruneGrace
+	if retention == 0 {
+		retention = 30 * 24 * time.Hour
+	}
+	if grace == 0 {
+		grace = 24 * time.Hour
+	}
+	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
+		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions,
+		Reconciled: execution.Dispatcher.Reconciled(), DataDirectory: execution.DataDirectory, Retention: retention, PruneGrace: grace,
+		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow,
+	})
+	require.NoError(t, err)
+	execution.Metrics, execution.HousekeepingRecords = metrics, repositories.Housekeeping
 	return execution
 }

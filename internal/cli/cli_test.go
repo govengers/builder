@@ -350,6 +350,16 @@ func TestLogDetachesOnInterrupt(t *testing.T) {
 	require.Equal(t, map[string]any{"event": "detached", "run": runID, "reattach": "builder log " + runID}, events[len(events)-1])
 }
 
+func TestLogOfAPrunedRunSaysSoAndExitsFour(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.log = ""
+	harness.follower.err = fmt.Errorf("%w: the log was pruned: the run ended longer ago than the retention", follow.ErrRefused)
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", runID))
+	require.Contains(t, harness.stderr.String(), "the log was pruned: the run ended longer ago than the retention")
+	require.Empty(t, harness.stdout.String(), "no verdict is read from a pruned log (B72, B75)")
+}
+
 func TestLogRefusesANegativeOffset(t *testing.T) {
 	harness := newHarness(t)
 

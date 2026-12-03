@@ -28,6 +28,9 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is `errored` before anything is written: a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
+| `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
+| `GIT_PRUNE_GRACE_HOURS` | `24` | Hours an object no ref reaches stays in a project's repository before `git gc` prunes it (B75), 1 to 720: what a push or a checkout in flight still needs is never younger than this. |
+| `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75). A pass also runs after every start, once the reconciliation is done. |
 
 ## Endpoints
 
@@ -53,7 +56,7 @@ health check of the compose deployment.
   hooks/pre-receive            the hook the server writes at every start (design B65)
   installation-id              this installation's id, written at the first start; containers carry it
   lock                         held by the one server that uses the directory; a second one fails its start
-  runs/<run id>/log            the log, kept
+  runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
   ```
@@ -74,10 +77,19 @@ advertises `object-format=sha1`, and the push never reaches it.
 The bounds of M1 are the pack's size, the tree's size and its file count (design B71); there is no quota on the
 file system, so put the data directory on a volume of its own, where a full disk stops builder and nothing else.
 
-Known limit of M1: nothing prunes the data directory. Every run keeps its log and leaves a ref under
-`refs/accepted/` and its objects in the project's repository, and nothing runs `git gc` (receive-pack's own
-gc is off): the data directory grows with the runs. Watch its size; the housekeeping package of M2
-(`docs/plan.md`) prunes accepted refs, old logs and workspaces and runs `git gc` on a schedule.
+Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
+start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
+and its ref `refs/accepted/<run id>`, the directories under `runs/` that no run owns, the workspaces ended runs left,
+and the caches of projects that no longer exist; then `git gc` packs each project's repository and prunes the
+objects no ref reaches that are older than `GIT_PRUNE_GRACE_HOURS`. The run's record stays and says it with
+`filesPrunedAt`; `builder log` of such a run says the log was pruned and exits 4. An admin starts a pass with
+`builder api run-housekeeping`; a worker takes it within a minute. One pass runs at most 30 minutes and marks at
+most 10 000 runs; the next pass continues. The metrics `builder_housekeeping_*` and `builder_data_directory_bytes`
+say what it removed and what is left.
+
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the 50 base refs and their
+snapshots (bounded), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
+cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes

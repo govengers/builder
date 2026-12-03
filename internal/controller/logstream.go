@@ -17,11 +17,16 @@ import (
 	"github.com/govengers/livewire"
 	wideevent "github.com/govengers/wide-event-logger"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 )
 
 // LogRoute is the WebSocket of a run's log (B72), behind the API key.
 const LogRoute = BasePath + "/runs/:id/log"
+
+// logPruned is the reason of the close (1008) of a stream of a run whose log housekeeping took
+// (B75): final like offsetBeyondTheLog, the log never comes back.
+const logPruned = "the log was pruned: the run ended longer ago than the retention"
 
 // offsetBeyondTheLog is the reason of the close (1008) of a stream asked for an offset past the
 // end of a complete log: final, asking again is answered the same.
@@ -101,6 +106,11 @@ func (c *LogController) stream(ginContext *gin.Context) {
 	}
 	we.Int64("log.offset", offset)
 	reader, err := c.logs.Follow(ctx, run)
+	if errors.Is(err, model.ErrFilesPruned) {
+		we.Bool("log.pruned", true)
+		c.refuse(ginContext, logPruned)
+		return
+	}
 	if err != nil {
 		writeRouteError(ginContext, err)
 		return
@@ -129,6 +139,24 @@ func (c *LogController) stream(ginContext *gin.Context) {
 	// A reader that went or fell behind ends its stream; it resumes by offset, the server did
 	// its part.
 	we.Err("log.stream_error", err).Success()
+}
+
+// refuse upgrades the request and closes the stream at once with 1008 and reason: within B72 a
+// final no that a client does not ask again, never an end frame it would read a verdict from.
+func (c *LogController) refuse(ginContext *gin.Context, reason string) {
+	if !c.begin() {
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable) // the server is stopping
+		return
+	}
+	defer c.streams.Done()
+	connection, err := c.upgrader.Upgrade(ginContext.Writer, ginContext.Request, nil)
+	if err != nil {
+		wideevent.FromContext(ginContext.Request.Context()).Err("log.upgrade_error", err)
+		return // the upgrader answered the request
+	}
+	defer func() { _ = connection.Close() }() // the close frame says why
+	c.close(connection, websocket.ClosePolicyViolation, reason)
+	wideevent.FromContext(ginContext.Request.Context()).Success()
 }
 
 // send writes the log from offset until the end frame and closes the stream; it answers the

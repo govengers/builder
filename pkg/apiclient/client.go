@@ -376,6 +376,23 @@ func BatchCancelRun(parameters CancelRunParameters) (livewire.BatchCall, error) 
 	return call, nil
 }
 
+// RunHousekeeping calls POST /api/v1/housekeeping, answering 202, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) RunHousekeeping(ctx context.Context, options *client.CallOptions) (*api.HousekeepingItem, error) {
+	var wire client.Parameters
+	var response api.HousekeepingItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/housekeeping", Parameters: wire, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchRunHousekeeping is a RunHousekeeping call as one call of a batch (D47, Client.Batch).
+func BatchRunHousekeeping() (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "runHousekeeping"}
+	return call, nil
+}
+
 // CreateKey calls POST /api/v1/keys, answering 201, under the Idempotency-Key of
 // options (D16; a fresh one for nil).
 func (c *Client) CreateKey(ctx context.Context, body api.CreateKeyRequest, options *client.CallOptions) (*api.IssuedKeyItem, error) {
