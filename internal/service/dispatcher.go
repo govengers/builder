@@ -129,6 +129,9 @@ func registerSchedulerGauges(registerer prometheus.Registerer, namespace string,
 func (d *Dispatcher) Run(ctx context.Context) error {
 	defer d.stop()
 	if err := d.reconcile(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil // the server stopped while it reconciled; the next start reconciles again
+		}
 		return err
 	}
 	handling, stopHandling := context.WithCancel(ctx)

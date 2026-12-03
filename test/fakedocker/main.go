@@ -180,7 +180,7 @@ func (r *runtime) start(name string) (int, error) {
 	err = command.Wait()
 	current, loadError := r.load("container", name)
 	if loadError != nil {
-		return 1, loadError // removed while it ran
+		return 137, nil //nolint:nilerr // removed while it ran: killed, as the runtime's attachment ends
 	}
 	current.State = state{Status: "exited", ExitCode: command.ProcessState.ExitCode(), StartedAt: started.State.StartedAt}
 	if current.State.ExitCode < 0 {
