@@ -19,7 +19,7 @@ import (
 	"runtime/debug"
 	"syscall"
 	"time"
-	_ "time/tzdata" // TIME_ZONE in the distroless image, which has no zone files
+	_ "time/tzdata" // TIME_ZONE in the Alpine runtime image, which has no zone files (the compose job runs Europe/Berlin)
 
 	"github.com/gin-gonic/gin"
 	authginadapter "github.com/govengers/auth/ginadapter"

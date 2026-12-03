@@ -114,6 +114,9 @@ jobs:
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)"
             echo "BOOTSTRAP_ADMIN_KEY=$key"
             echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)"
+            # A zone other than UTC: the runtime image has no zone files, so the server starts only with the
+            # zone database embedded in its binary (time/tzdata).
+            echo TIME_ZONE=Europe/Berlin
           } > .env
           docker compose -p builder up -d --wait --wait-timeout 180
           docker compose -p builder ps
