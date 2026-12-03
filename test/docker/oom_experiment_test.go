@@ -61,7 +61,7 @@ func TestExperimentOOMEvidence(t *testing.T) { //nolint:paralleltest // timing
 				actions = append(actions, fmt.Sprintf("%s@%dms", action, time.Unix(0, nano).Sub(began).Milliseconds()))
 			}
 			_ = events.Wait()
-			t.Logf("EXPERIMENT %s %d: run exited after %dms (%v, %q); events %v; state %v", kind, trial, exited.Milliseconds(), runError, strings.TrimSpace(string(runOutput)), actions, states)
+			t.Errorf("EXPERIMENT %s %d: run exited after %dms (%v, %q); events %v; state %v", kind, trial, exited.Milliseconds(), runError, strings.TrimSpace(string(runOutput)), actions, states)
 			_ = exec.Command("docker", "rm", "-f", name).Run() //nolint:gosec,noctx // G204: the experiment's own
 		}
 	}
