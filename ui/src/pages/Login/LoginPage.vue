@@ -2,7 +2,7 @@
 // Sign in with an API key (docs/ui.md): the key goes once in the body of POST /auth/login, the
 // field is cleared whatever the answer, and the session lives on in an HttpOnly cookie. The form
 // posts, so even without script the key never lands in a URL.
-import { ref } from 'vue'
+import { nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { safeRedirect, SignInError, signIn } from '@/session'
 import Banner from '@/ui/Banner/Banner.vue'
@@ -16,6 +16,13 @@ const router = useRouter()
 const key = ref<string | number | null>('')
 const busy = ref(false)
 const error = ref<string>()
+const form = ref<HTMLFormElement | null>(null)
+
+/** The key field has the focus on arrival and again after a refusal. */
+function focusKey(): void {
+  form.value?.querySelector<HTMLInputElement>('input[name="key"]')?.focus()
+}
+onMounted(focusKey)
 
 const sentences: Record<string, string> = {
   unauthenticated: 'This key is unknown or revoked.',
@@ -28,6 +35,7 @@ async function submit(): Promise<void> {
   key.value = ''
   if (presented === '') {
     error.value = sentences['invalid_request']
+    await nextTick(focusKey)
     return
   }
   busy.value = true
@@ -40,6 +48,7 @@ async function submit(): Promise<void> {
   } finally {
     busy.value = false
   }
+  if (error.value !== undefined) await nextTick(focusKey)
 }
 </script>
 
@@ -47,7 +56,7 @@ async function submit(): Promise<void> {
   <div class="login" data-page="login">
     <div class="login__brand"><i aria-hidden="true"><b /><b /><b /><b /></i>builder</div>
     <Card as="section" title="Sign in">
-      <form method="post" action="/auth/login" class="login__form" novalidate @submit.prevent="submit">
+      <form ref="form" method="post" action="/auth/login" class="login__form" novalidate @submit.prevent="submit">
         <p class="login__intro">Sign in with an API key. The browser keeps only a session; the key is not stored.</p>
         <Banner v-if="error" variant="danger">{{ error }}</Banner>
         <Field label="API key">
