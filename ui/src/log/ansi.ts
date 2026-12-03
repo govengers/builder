@@ -26,6 +26,9 @@ export type Line = Segment[]
 
 const escape = '\u001b'
 
+/** The longest escape sequence kept: a hyperlink's OSC with its URL fits; anything longer is a stray. */
+const maximumSequence = 512
+
 /**
  * A parser that keeps its state across chunks: the style in force, an escape sequence cut by the
  * chunk's end and the line not yet ended. push answers the lines that a chunk completed; the
@@ -94,26 +97,28 @@ export class AnsiParser {
     else this.line.push({ text: visible, style: this.style })
   }
 
-  /** Reads the escape sequence at index; answers its length, 0 when the text ends inside it. */
+  /**
+   * Reads the escape sequence at index; answers its length, 0 when the text ends inside it. A
+   * sequence never reaches past its line: a line feed before its end makes it a stray, and so does
+   * a sequence longer than `maximumSequence`; a stray drops only its two characters of introducer,
+   * so no log content can hide the text after it (a failure on the next line included).
+   */
   private sequence(input: string, index: number): number {
     const kind = input[index + 1]
     if (kind === undefined) return 0
-    if (kind === '[') {
-      let end = index + 2
-      while (end < input.length && !/[@-~]/.test(input[end]!)) end++
-      if (end >= input.length) return input.length - index > 64 ? input.length - index : 0
-      if (input[end] === 'm') this.select(input.slice(index + 2, end))
-      return end - index + 1
-    }
-    if (kind === ']') {
-      // an operating system command (a title, a hyperlink): ends with BEL or ESC \
-      for (let end = index + 2; end < input.length; end++) {
-        if (input[end] === '\u0007') return end - index + 1
-        if (input[end] === escape && input[end + 1] === '\\') return end - index + 2
+    if (kind !== '[' && kind !== ']') return 2 // a two-character escape: dropped
+    for (let end = index + 2; end < input.length && end - index <= maximumSequence; end++) {
+      const character = input[end]!
+      if (character === '\n') return 2
+      if (kind === '[' && /[\u0040-\u007e]/.test(character)) {
+        if (character === 'm') this.select(input.slice(index + 2, end))
+        return end - index + 1
       }
-      return input.length - index > 4096 ? input.length - index : 0
+      // an operating system command (a title, a hyperlink) ends with BEL or ESC \
+      if (kind === ']' && character === '\u0007') return end - index + 1
+      if (kind === ']' && character === escape && input[end + 1] === '\\') return end - index + 2
     }
-    return 2 // a two-character escape: dropped
+    return input.length - index > maximumSequence ? 2 : 0
   }
 
   /** Applies the parameters of an SGR sequence to the style in force; a new style object each time. */

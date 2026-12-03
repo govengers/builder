@@ -14,7 +14,7 @@ import StatTile from '@/charts/StatTile.vue'
 import type { TipContent } from '@/charts/tip'
 import VerdictBar from '@/charts/VerdictBar.vue'
 import { liveFigures } from '@/runs/figures'
-import { endedAt, formatClock, startOfDay } from '@/runs/time'
+import { formatClock, startOfDay, startOfNextDay } from '@/runs/time'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
 import EmptyState from '@/ui/EmptyState/EmptyState.vue'
@@ -28,36 +28,31 @@ const shownEnded = 15
 
 const now = useNow()
 const dayStart = ref(startOfDay(Date.now()))
-const todayFilter = (start: number): RunsFilter => {
-  const since = new Date(start).toISOString()
-  return {
-    where: {
-      or: [
-        { field: 'finishedAt', op: 'gte', value: since },
-        { and: [{ field: 'state', op: 'eq', value: 'cancelled' }, { field: 'createdAt', op: 'gte', value: since }] },
-      ],
-    },
-  }
-}
+const todayFilter = (start: number): RunsFilter => ({ where: { field: 'endedAt', op: 'gte', value: new Date(start).toISOString() } })
 
 const open = useLiveList(live.runs, { filter: { where: { field: 'state', op: 'in', value: ['waiting', 'queued', 'running'] } }, sort: ['-createdAt'], limit })
-const ended = useLiveList(live.runs, { filter: todayFilter(dayStart.value), sort: ['-createdAt'], limit })
+const ended = useLiveList(live.runs, { filter: todayFilter(dayStart.value), sort: ['-endedAt'], limit })
 
-// The deadline at the next midnight moves the day (design B1: a timer is a deadline, never a poll).
+// The deadline at the next midnight moves the day (design B1: a timer is a deadline, never a
+// poll); the next midnight comes from the calendar, so a day of 23 or 25 hours ends on time.
 let midnight: ReturnType<typeof setTimeout> | undefined
 function scheduleMidnight(): void {
   midnight = setTimeout(() => {
     dayStart.value = startOfDay(Date.now())
     ended.filter.value = todayFilter(dayStart.value)
     scheduleMidnight()
-  }, dayStart.value + 86_400_000 - Date.now() + 1000)
+  }, Math.max(1000, startOfNextDay(Date.now()) - Date.now() + 1000))
 }
 scheduleMidnight()
 onScopeDispose(() => clearTimeout(midnight))
 
 const figures = computed(() => liveFigures(open.items.value, ended.items.value, dayStart.value, now.value))
-const endedNewestFirst = computed(() => [...ended.items.value].sort((a, b) => Date.parse(endedAt(b) ?? b.createdAt) - Date.parse(endedAt(a) ?? a.createdAt)))
-const cut = computed(() => (ended.total.value ?? 0) > ended.items.value.length)
+const endedTotal = computed(() => ended.total.value ?? ended.items.value.length)
+const openTotal = computed(() => open.total.value ?? open.items.value.length)
+/** The day's figures come from the newest `limit` ended runs; past that they say so. */
+const cut = computed(() => endedTotal.value > ended.items.value.length)
+const covered = computed(() => (cut.value ? `newest ${ended.items.value.length} of ${endedTotal.value} today` : 'today'))
+const openCut = computed(() => openTotal.value > open.items.value.length)
 const error = computed(() => open.error.value ?? ended.error.value)
 const loading = computed(() => open.loading.value || ended.loading.value)
 
@@ -83,17 +78,17 @@ function retry(): void {
 
     <section class="kpis" aria-label="Figures">
       <StatTile label="Active runs" period="now" :value="loading ? undefined : String(figures.running + figures.waiting)"
-        :foot="`${figures.running} running · ${figures.waiting} waiting for push`" />
+        :foot="`${figures.running} running · ${figures.waiting} waiting for push${openCut ? ` · of the newest ${open.items.value.length} of ${openTotal} open` : ''}`" />
       <StatTile label="Queued runs" period="now" :value="loading ? undefined : String(figures.queued)"
-        :foot="figures.longestQueued === undefined ? 'nothing waits for a sandbox' : `longest wait ${formatClock(figures.longestQueued)}`" />
-      <StatTile label="Time to verdict" period="median, today" :value="loading ? undefined : figures.medianToVerdict === undefined ? '-' : formatClock(figures.medianToVerdict)"
+        :foot="(figures.longestQueued === undefined ? 'nothing waits for a sandbox' : `longest wait ${formatClock(figures.longestQueued)}`) + (openCut ? ` · of the newest ${open.items.value.length} open` : '')" />
+      <StatTile label="Time to verdict" :period="`median, ${covered}`" :value="loading ? undefined : figures.medianToVerdict === undefined ? '-' : formatClock(figures.medianToVerdict)"
         :foot="`of ${plural(figures.finished, 'finished run')}`">
         <Sparkline :values="figures.verdicts.map((verdict) => verdict.milliseconds)" label="Time to verdict of today's latest runs, oldest first"
           :describe="(index) => verdictTip(index)" />
       </StatTile>
-      <StatTile label="Runs ended" period="today" :value="loading ? undefined : String(ended.total.value ?? ended.items.value.length)"
-        :foot="`${figures.byStatus.green} green · ${figures.byStatus.red} red · ${figures.byStatus.errored} errored`">
-        <Sparkline :values="figures.endedPerHour" label="Runs ended per hour of today"
+      <StatTile label="Runs ended" period="today" :value="loading ? undefined : String(endedTotal)"
+        :foot="`${cut ? `newest ${ended.items.value.length}: ` : ''}${figures.byStatus.green} green · ${figures.byStatus.red} red · ${figures.byStatus.errored} errored`">
+        <Sparkline :values="figures.endedPerHour" :label="`Runs ended per hour, ${covered}`"
           :describe="(index) => ({ title: hour(index), rows: [['ended', String(figures.endedPerHour[index])]] })" />
       </StatTile>
     </section>
@@ -112,24 +107,25 @@ function retry(): void {
           description="A run shows here the moment it is requested: builder run, or requestRun over the API." />
         <div v-else class="runs">
           <RunRow v-for="run in open.items.value" :key="run.id" :run="run" :now="now" />
+          <p v-if="openCut" class="sub">and {{ openTotal - open.items.value.length }} older open runs not shown</p>
         </div>
       </div>
 
       <div class="card" aria-labelledby="today">
-        <div class="head"><h2 id="today">Today</h2><span class="sub num">{{ plural(ended.total.value ?? ended.items.value.length, 'run') }} ended</span></div>
+        <div class="head"><h2 id="today">Today</h2><span class="sub num">{{ plural(endedTotal, 'run') }} ended</span></div>
         <div class="big num">{{ figures.medianToVerdict === undefined ? '-' : formatClock(figures.medianToVerdict) }}<small>median time to verdict</small></div>
         <VerdictBar :counts="figures.byStatus" />
-        <p v-if="cut" class="sub cut">Figures of the newest {{ ended.items.value.length }} of {{ ended.total.value }} runs.</p>
+        <p v-if="cut" class="sub cut">The median and the shares are of the newest {{ ended.items.value.length }} of {{ endedTotal }} runs ended today.</p>
       </div>
     </section>
 
     <section class="card" aria-labelledby="ended">
-      <div class="head"><h2 id="ended">Ended today</h2><span class="sub">newest first</span></div>
+      <div class="head"><h2 id="ended">Ended today</h2><span class="sub">the latest end first</span></div>
       <Skeleton v-if="ended.loading.value && !ended.error.value" :lines="2" />
       <EmptyState v-else-if="ended.items.value.length === 0" icon="clock" title="No run ended today" />
       <div v-else class="runs">
-        <RunRow v-for="run in endedNewestFirst.slice(0, shownEnded)" :key="run.id" :run="run" :now="now" compact />
-        <p v-if="endedNewestFirst.length > shownEnded" class="sub">and {{ endedNewestFirst.length - shownEnded }} more today</p>
+        <RunRow v-for="run in ended.items.value.slice(0, shownEnded)" :key="run.id" :run="run" :now="now" compact />
+        <p v-if="endedTotal > shownEnded" class="sub">and {{ endedTotal - shownEnded }} more today</p>
       </div>
     </section>
   </Page>

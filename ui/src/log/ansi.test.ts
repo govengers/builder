@@ -38,6 +38,22 @@ describe('ansi', () => {
     expect(text(parser.push('\n')[0]!)).toBe('done')
   })
 
+  test('an unterminated sequence hides nothing after its line, whatever the chunks', () => {
+    const parser = new AnsiParser()
+    const lines = [...parser.push('build \u001b]8;;https://example.com'), ...parser.push('\n--- FAIL: TestHidden\n')]
+    expect(lines.map(text)).toEqual(['build 8;;https://example.com', '--- FAIL: TestHidden'])
+    const long = new AnsiParser().push(`\u001b]0;${'x'.repeat(600)}`)
+    expect(long).toEqual([])
+    const csi = new AnsiParser().push('\u001b[12;34\nnext\n')
+    expect(csi.map(text)).toEqual(['12;34', 'next'])
+  })
+
+  test('a long unterminated sequence turns into text once past the bound', () => {
+    const parser = new AnsiParser()
+    parser.push(`\u001b]0;${'x'.repeat(600)}`)
+    expect(text(parser.current)).toBe(`0;${'x'.repeat(600)}`)
+  })
+
   test('the style carries over to the next line until reset', () => {
     const lines = new AnsiParser().push('\u001b[32mone\ntwo\u001b[m\nthree\n')
     expect(lines.map((line) => line[0]!.style.foreground)).toEqual([{ index: 2 }, { index: 2 }, undefined])

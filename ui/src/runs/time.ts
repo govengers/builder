@@ -38,6 +38,16 @@ export function startOfDay(now: number): number {
   return day.getTime()
 }
 
+/**
+ * Local midnight of the day after the one `now` falls in, from the calendar: a day of 23 or 25
+ * hours (a change of daylight saving time) ends at its own midnight.
+ */
+export function startOfNextDay(now: number): number {
+  const day = new Date(startOfDay(now))
+  day.setDate(day.getDate() + 1)
+  return day.getTime()
+}
+
 /** When the run ended (finished or cancelled), undefined while it is open. */
 export function endedAt(run: RunItem): string | undefined {
   return run.finishedAt ?? run.cancelledAt ?? undefined

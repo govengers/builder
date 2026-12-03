@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { RunItem } from '@/api/types'
 import { liveFigures } from './figures'
 import { isOpen, shortID, statusLooks, statusOf } from './status'
-import { between, elapsed, formatClock, median, stageSpans, startOfDay, timeline, timeToVerdict } from './time'
+import { between, elapsed, formatClock, median, stageSpans, startOfDay, startOfNextDay, timeline, timeToVerdict } from './time'
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 11, 3, 10, 0, seconds)).toISOString()
 const t0 = Date.parse(at(0))
@@ -69,6 +69,21 @@ describe('time', () => {
       { label: 'Queued', at: at(2), since: 2000 },
       { label: 'Started', at: at(5), since: 3000 },
     ])
+  })
+
+  test('the next day starts at the next local midnight, also on a day of 25 hours', () => {
+    const next = startOfNextDay(t0)
+    expect(new Date(next).getHours()).toBe(0)
+    expect(new Date(next).getDate()).not.toBe(new Date(t0).getDate())
+    // whatever the time zone of the run, the day after a midnight is never that midnight again
+    let day = startOfDay(t0)
+    for (let index = 0; index < 400; index++) {
+      const following = startOfNextDay(day)
+      expect(following).toBeGreaterThan(day)
+      expect(new Date(following).getHours()).toBe(0)
+      expect([23, 24, 25]).toContain(Math.round((following - day) / 3_600_000))
+      day = following
+    }
   })
 
   test('the start of the day is local midnight', () => {
