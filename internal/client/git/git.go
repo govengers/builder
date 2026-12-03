@@ -50,12 +50,14 @@ const (
 const maximumBaseRefs = 50
 
 // Options configures the Repositories. Runner, Program and DataDirectory are required;
-// MaximumPackBytes bounds a pushed pack (receive.maxInputSize, B65).
+// MaximumPackBytes bounds a pushed pack (receive.maxInputSize, B65), MaximumWorkspaceBytes the
+// files of a checkout, which a small pack of deltas can make huge.
 type Options struct {
-	Runner           process.Runner
-	Program          string
-	DataDirectory    string
-	MaximumPackBytes int64
+	Runner                process.Runner
+	Program               string
+	DataDirectory         string
+	MaximumPackBytes      int64
+	MaximumWorkspaceBytes int64
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -66,6 +68,7 @@ type Repositories struct {
 	repositories     string
 	hooks            string
 	maximumPackBytes int64
+	maximumWorkspace int64
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> *sync.Mutex
@@ -73,11 +76,11 @@ type Repositories struct {
 
 // New checks the options; Prepare creates the directories.
 func New(options *Options) (*Repositories, error) {
-	if options == nil || options.Runner == nil || options.Program == "" || !filepath.IsAbs(options.DataDirectory) || options.MaximumPackBytes < 1 {
-		return nil, errors.New("git: Options needs the Runner, the Program, an absolute DataDirectory and a positive MaximumPackBytes")
+	if options == nil || options.Runner == nil || options.Program == "" || !filepath.IsAbs(options.DataDirectory) || options.MaximumPackBytes < 1 || options.MaximumWorkspaceBytes < 1 {
+		return nil, errors.New("git: Options needs the Runner, the Program, an absolute DataDirectory and positive MaximumPackBytes and MaximumWorkspaceBytes")
 	}
 	return &Repositories{
-		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes,
+		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes, maximumWorkspace: options.MaximumWorkspaceBytes,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 	}, nil
 }
@@ -157,6 +160,8 @@ func (r *Repositories) receiveConfiguration() []string {
 		"receive.hideRefs=" + acceptedRefs,
 		"receive.maxInputSize=" + strconv.FormatInt(r.maximumPackBytes, 10),
 		"receive.denyDeletes=true",
+		// Malformed objects are refused before the hook sees them.
+		"receive.fsckObjects=true",
 		"receive.denyNonFastForwards=true",
 		"receive.advertisePushOptions=false",
 		// gc --auto would run inside the push and delay its answer.
@@ -236,6 +241,13 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	return err
 }
 
+// Discard drops a push that is not taken (its run no longer waits): the ref of refs/runs, if
+// any; an accepted one stays.
+func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
+	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", runRefs + run.String()}})
+	return err
+}
+
 // Checkout makes workspace a repository of its own holding commit, fetched shallow from the
 // project's repository, checked out without submodules and with no link back to it (B69). It
 // answers the commit's tree; model.ErrCommitNotFound when the repository lacks the commit.
@@ -247,6 +259,9 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 		if process.ExitCode(err) > 0 {
 			return "", fmt.Errorf("check out %s: %w", commit, model.ErrCommitNotFound)
 		}
+		return "", err
+	}
+	if err := r.boundWorkspace(ctx, project, commit); err != nil {
 		return "", err
 	}
 	steps := []gitCall{
@@ -266,6 +281,44 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 		return "", fmt.Errorf("check out %s: %w", commit, err)
 	}
 	return string(bytes.TrimSpace(tree)), nil
+}
+
+// boundWorkspace refuses a commit whose files add up to more than MaximumWorkspaceBytes, before
+// anything is written: the sizes come from the repository's index of the tree.
+func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, commit string) error {
+	sizes := &treeSizes{}
+	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"ls-tree", "-r", "-l", "-z", "--full-tree", commit}, stdout: sizes}); err != nil {
+		return fmt.Errorf("check out %s: %w", commit, err)
+	}
+	if sizes.total > r.maximumWorkspace {
+		return fmt.Errorf("check out %s: %d bytes of files, at most %d: %w", commit, sizes.total, r.maximumWorkspace, model.ErrWorkspaceTooLarge)
+	}
+	return nil
+}
+
+// treeSizes adds up the blob sizes of `git ls-tree -r -l -z` as it streams by, whatever the
+// tree's length: "<mode> <type> <id> <size>\t<path>\x00" per entry, "-" for a submodule.
+type treeSizes struct {
+	total   int64
+	partial []byte
+}
+
+func (t *treeSizes) Write(data []byte) (int, error) {
+	t.partial = append(t.partial, data...)
+	for {
+		end := bytes.IndexByte(t.partial, 0)
+		if end < 0 {
+			return len(data), nil
+		}
+		header, _, _ := bytes.Cut(t.partial[:end], []byte("\t"))
+		fields := bytes.Fields(header)
+		if len(fields) == 4 {
+			if size, err := strconv.ParseInt(string(fields[3]), 10, 64); err == nil {
+				t.total += size
+			}
+		}
+		t.partial = t.partial[end+1:]
+	}
 }
 
 // gitCall is one git process.

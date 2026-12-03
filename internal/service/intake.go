@@ -22,6 +22,7 @@ type Remote interface {
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error
+	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 }
 
@@ -77,6 +78,11 @@ func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, to
 	we := wideevent.FromContext(ctx)
 	we.String("project.name", projectName)
 	project, err := s.projects.ByName(ctx, projectName)
+	if errors.Is(err, model.ErrNotFound) {
+		// As a wrong token: a caller without a run's token learns no project's name.
+		we.String("authn.reason", "unknown project")
+		return Push{}, auth.ErrUnauthenticated
+	}
 	if err != nil {
 		return Push{}, err
 	}
@@ -113,28 +119,55 @@ func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writ
 // with the commit and tree the repository holds (B66). A push the hook refused leaves the run
 // waiting; its refusal is in the report receive-pack wrote.
 func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
-	if err := s.remote.Receive(ctx, push.Project, push.Run, input, output); err != nil {
-		s.pushes.WithLabelValues("failed").Inc()
-		return err
+	we := wideevent.FromContext(ctx)
+	counted := &countingReader{reader: input}
+	receiveError := s.remote.Receive(ctx, push.Project, push.Run, counted, output)
+	if receiveError == nil && counted.count <= len(flushPacket) {
+		// git's probe of a large push: a flush and nothing else, no command to take.
+		we.String("git.push", "probe")
+		return nil
 	}
-	queued, err := s.take(ctx, push)
+	if receiveError != nil {
+		// The ref may have landed before receive-pack was cut off (a client that went while it
+		// reported): it is taken all the same, so a retry finds the run queued.
+		we.Err("git.receive_error", receiveError)
+	}
+	queued, err := s.take(context.WithoutCancel(ctx), push)
 	switch {
+	case errors.Is(err, model.ErrNotFound) && receiveError != nil:
+		s.pushes.WithLabelValues("failed").Inc()
+		return receiveError
 	case errors.Is(err, model.ErrNotFound):
 		s.pushes.WithLabelValues("refused").Inc()
-		wideevent.FromContext(ctx).String("git.push", "refused")
+		we.String("git.push", "refused")
 		return nil
 	case errors.Is(err, model.ErrConflict):
-		// The run was cancelled while its push ran: the snapshot stays unused.
+		// The run was cancelled while its push ran: the snapshot is dropped, no base is made.
 		s.pushes.WithLabelValues("late").Inc()
-		wideevent.FromContext(ctx).String("git.push", "late")
+		we.String("git.push", "late")
 		return nil
 	case err != nil:
 		s.pushes.WithLabelValues("failed").Inc()
 		return err
 	}
 	s.pushes.WithLabelValues("accepted").Inc()
-	wideevent.FromContext(ctx).String("git.push", "accepted").String("run.commit", queued.Commit).String("run.tree", queued.Tree).String("run.state", string(queued.State))
+	we.String("git.push", "accepted").String("run.commit", queued.Commit).String("run.tree", queued.Tree).String("run.state", string(queued.State))
 	return nil
+}
+
+// flushPacket is git's flush-pkt: a request that holds only it carries no command.
+const flushPacket = "0000"
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	reader io.Reader
+	count  int
+}
+
+func (c *countingReader) Read(data []byte) (int, error) {
+	read, err := c.reader.Read(data)
+	c.count += read
+	return read, err
 }
 
 // Reconcile queues a waiting run whose push arrived before the server could queue it (B66),
@@ -147,16 +180,21 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 	return err == nil, err
 }
 
-// take reads the run's snapshot from the repository, never from the caller (B12), moves it out
-// of the advertisement, makes P(T) of its tree a base and queues the run; model.ErrNotFound when no push
-// created the run's ref.
+// take reads the run's snapshot from the repository, never from the caller (B12), queues the
+// run, then moves the snapshot out of the advertisement and makes P(T) of its tree a base;
+// model.ErrNotFound when no push created the run's ref. A run that no longer waits (cancelled
+// while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
 func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.remote.Accept(ctx, push.Project, push.Run, snapshot); err != nil {
+	queued, err := s.runs.Queue(ctx, push.Run, snapshot)
+	if errors.Is(err, model.ErrConflict) {
+		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
+	}
+	if err != nil {
 		return nil, err
 	}
-	return s.runs.Queue(ctx, push.Run, snapshot)
+	return queued, s.remote.Accept(ctx, push.Project, push.Run, snapshot)
 }

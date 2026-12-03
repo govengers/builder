@@ -39,7 +39,7 @@ type remote struct {
 
 func newRepositories(t *testing.T) *git.Repositories {
 	t.Helper()
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
 	return repositories
@@ -397,11 +397,33 @@ func TestCheckoutIsAStandaloneShallowRepository(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrCommitNotFound)
 }
 
+func TestACheckoutLargerThanTheBoundIsRefusedBeforeItIsWritten(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1000})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("small.txt", strings.Repeat("s", 600))
+	small := caller.commit(caller.tree())
+	caller.write("large.txt", strings.Repeat("l", 600))
+	large := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), small+":refs/bases/small", large+":refs/bases/large")
+
+	_, err = repositories.Checkout(t.Context(), project, small, filepath.Join(t.TempDir(), "small"))
+	require.NoError(t, err)
+	workspace := filepath.Join(t.TempDir(), "large")
+	_, err = repositories.Checkout(t.Context(), project, large, workspace)
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "1200 bytes of files over a bound of 1000")
+	require.NoDirExists(t, workspace)
+}
+
 func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := git.New(nil)
 	require.Error(t, err)
-	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1})
+	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1, MaximumWorkspaceBytes: 1})
 	require.Error(t, err)
 }
 

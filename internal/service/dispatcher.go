@@ -44,9 +44,12 @@ type Dispatcher struct {
 	pending   map[uuid.UUID]bool
 	resync    bool
 	wake      chan struct{}
-	ctx       context.Context //nolint:containedctx // the context of Run, which the executions and deadlines it starts belong to
-	work      sync.WaitGroup
-	stopped   bool
+	// starts carries the runs the Scheduler gave a slot to Run, which executes them on its
+	// context; closed ends a send after Run stopped.
+	starts  chan uuid.UUID
+	closed  chan struct{}
+	work    sync.WaitGroup
+	stopped bool
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -79,6 +82,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		starts: make(chan uuid.UUID), closed: make(chan struct{}),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -121,22 +125,24 @@ func registerSchedulerGauges(registerer prometheus.Registerer, namespace string,
 // Run reconciles, then follows the change feed until ctx ends; it waits for the executions it
 // started, which end with ctx, before it returns. Run it once.
 func (d *Dispatcher) Run(ctx context.Context) error {
-	d.mutex.Lock()
-	d.ctx = ctx
-	d.mutex.Unlock()
 	defer d.stop()
 	if err := d.reconcile(ctx); err != nil {
 		return err
 	}
 	handling, stopHandling := context.WithCancel(ctx)
-	handled := make(chan struct{})
+	handled, executed := make(chan struct{}), make(chan struct{})
 	d.goOwned(func() {
 		defer close(handled)
 		d.handleChanges(handling)
 	})
+	d.goOwned(func() {
+		defer close(executed)
+		d.executeStarts(handling)
+	})
 	err := d.feed.Run(ctx, d.onChange, d.onResync)
 	stopHandling()
 	<-handled
+	<-executed
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return nil
 	}
@@ -148,6 +154,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 func (d *Dispatcher) stop() {
 	d.mutex.Lock()
 	d.stopped = true
+	close(d.closed)
 	for run, stop := range d.deadlines {
 		stop()
 		delete(d.deadlines, run)
@@ -216,7 +223,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 		if taken {
 			queued++
 		} else {
-			d.arm(run)
+			d.arm(ctx, run)
 		}
 	}
 	we.Int("reconcile.running_errored", len(running)).Int("reconcile.waiting", len(waiting)).Int("reconcile.waiting_queued", queued)
@@ -279,19 +286,31 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 	}
 }
 
-// resynchronise reads every waiting and queued run again (a unit of work of its own).
+// resynchronise reads every waiting and queued run again, and every run this server executes
+// or whose log someone follows, so an end missed while the feed reconnected still stops an
+// execution and ends the log's followers (a unit of work of its own).
 func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
-	open, err := d.runs.InStates(wideevent.NewContext(ctx, we), model.RunStateWaiting, model.RunStateQueued)
+	ctx = wideevent.NewContext(ctx, we)
+	open, err := d.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued)
 	if err != nil {
 		we.Failure(err)
 		return
 	}
 	for _, run := range open {
-		d.dispatch(run)
+		d.dispatch(ctx, run)
 	}
-	we.Int("runs.open", len(open)).Success()
+	watched := append(d.executions.Executing(), d.logs.Followed()...)
+	for _, id := range watched {
+		run, err := d.runs.ByID(ctx, id)
+		if err != nil {
+			we.Err("resync.error", err)
+			continue
+		}
+		d.dispatch(ctx, *run)
+	}
+	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
 }
 
 // handle reads one changed run and acts on its state (a unit of work of its own).
@@ -305,15 +324,15 @@ func (d *Dispatcher) handle(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	we.String("run.state", string(run.State))
-	d.dispatch(*run)
+	d.dispatch(ctx, *run)
 	we.Success()
 }
 
 // dispatch acts on a run's state.
-func (d *Dispatcher) dispatch(run model.Run) {
+func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 	switch run.State {
 	case model.RunStateWaiting:
-		d.arm(run)
+		d.arm(ctx, run)
 	case model.RunStateQueued:
 		d.disarm(run.ID)
 		queuedAt := run.CreatedAt
@@ -331,7 +350,7 @@ func (d *Dispatcher) dispatch(run model.Run) {
 }
 
 // arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).
-func (d *Dispatcher) arm(run model.Run) {
+func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
 	if _, armed := d.deadlines[run.ID]; armed || d.stopped {
 		d.mutex.Unlock()
@@ -340,7 +359,7 @@ func (d *Dispatcher) arm(run model.Run) {
 	d.deadlines[run.ID] = func() bool { return false } // claimed; the timer replaces it below
 	d.mutex.Unlock()
 	delay := max(0, run.CreatedAt.Add(d.deadline).Sub(d.now()))
-	stop := d.afterFunc(delay, func() { d.goOwned(func() { d.expire(run.ID) }) })
+	stop := d.afterFunc(delay, func() { d.goOwned(func() { d.expire(ctx, run) }) })
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if _, claimed := d.deadlines[run.ID]; claimed {
@@ -359,16 +378,26 @@ func (d *Dispatcher) disarm(run uuid.UUID) {
 	}
 }
 
-// expire cancels a run whose push did not arrive in time (a unit of work of its own).
-func (d *Dispatcher) expire(id uuid.UUID) {
+// expire cancels a run whose push did not arrive in time (a unit of work of its own). A push
+// whose ref landed but was never taken (its client went before the server read it) is taken
+// now instead (B66).
+func (d *Dispatcher) expire(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
-	ctx := d.ctx
-	delete(d.deadlines, id)
+	delete(d.deadlines, run.ID)
 	d.mutex.Unlock()
 	we := wideevent.Begin(d.emitter, "run.expire")
 	defer we.Emit()
-	we.UUID("run.id", id)
-	_, err := d.runs.Abort(wideevent.NewContext(ctx, we), id, model.SummaryNoPush)
+	we.UUID("run.id", run.ID)
+	ctx = wideevent.NewContext(context.WithoutCancel(ctx), we)
+	taken, err := d.intake.Reconcile(ctx, run)
+	if err != nil {
+		we.Err("run.reconcile_error", err)
+	}
+	if taken {
+		we.String("run.expire", "its push had arrived; queued").Success()
+		return
+	}
+	_, err = d.runs.Abort(ctx, run.ID, model.SummaryNoPush)
 	switch {
 	case errors.Is(err, model.ErrConflict):
 		we.String("run.expire", "the run moved on").Success()
@@ -379,17 +408,27 @@ func (d *Dispatcher) expire(id uuid.UUID) {
 	}
 }
 
-// startExecution is the Scheduler's Start: the run executes on a goroutine of its own and
-// frees its slot when done.
+// startExecution is the Scheduler's Start: it hands the run to executeStarts, which runs it on
+// Run's context; after Run stopped it drops it (the run stays queued for the next start).
 func (d *Dispatcher) startExecution(run uuid.UUID) {
-	d.mutex.Lock()
-	ctx := d.ctx
-	d.mutex.Unlock()
-	if ctx == nil || ctx.Err() != nil {
-		return
+	select {
+	case d.starts <- run:
+	case <-d.closed:
 	}
-	d.goOwned(func() {
-		defer d.scheduler.Done(run)
-		d.executions.Execute(ctx, run)
-	})
+}
+
+// executeStarts executes every run the Scheduler started, each on a goroutine of its own that
+// frees its slot when done, until ctx ends.
+func (d *Dispatcher) executeStarts(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case run := <-d.starts:
+			d.goOwned(func() {
+				defer d.scheduler.Done(run)
+				d.executions.Execute(ctx, run)
+			})
+		}
+	}
 }

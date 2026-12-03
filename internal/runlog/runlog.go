@@ -131,6 +131,19 @@ func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	return &Follower{logs: l, run: run}, nil
 }
 
+// Followed answers the runs whose logs have followers now.
+func (l *Logs) Followed() []uuid.UUID {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	var followed []uuid.UUID
+	for run, current := range l.entries {
+		if current.followers > 0 {
+			followed = append(followed, run)
+		}
+	}
+	return followed
+}
+
 // entryOf answers the run's entry, created when missing; the caller holds the mutex.
 func (l *Logs) entryOf(run uuid.UUID) *entry {
 	current, found := l.entries[run]

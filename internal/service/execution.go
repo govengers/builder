@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -137,6 +139,13 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	}
 }
 
+// Executing answers the runs this server executes now.
+func (s *ExecutionService) Executing() []uuid.UUID {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Collect(maps.Keys(s.cancels))
+}
+
 func (s *ExecutionService) track(run uuid.UUID, cancel context.CancelCauseFunc) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -173,6 +182,7 @@ func (s *ExecutionService) execute(ctx context.Context, run *model.Run) string {
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled):
 		closeLog(ctx, log)
+		s.logs.End(run.ID)
 		return verdictCancelled
 	case ctx.Err() != nil:
 		closeLog(ctx, log)
@@ -184,6 +194,7 @@ func (s *ExecutionService) execute(ctx context.Context, run *model.Run) string {
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
 	if !decided {
 		closeLog(ctx, log)
+		s.logs.End(run.ID)
 		return verdictCancelled
 	}
 	we.String("sandbox.termination", string(termination.Kind))
@@ -193,6 +204,10 @@ func (s *ExecutionService) execute(ctx context.Context, run *model.Run) string {
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
 // and runs the sandbox. A sandbox an earlier server left for the run is removed first.
 func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
+	// A server that stopped during an earlier attempt may have left a partial checkout.
+	if err := removeTree(workspace); err != nil {
+		return model.Termination{}, err
+	}
 	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
 		return model.Termination{}, err
 	}
@@ -243,6 +258,8 @@ func failureOutcome(err error) model.Outcome {
 	switch {
 	case errors.Is(err, model.ErrCommitNotFound):
 		return model.Errored(model.ErrCommitNotFound.Error())
+	case errors.Is(err, model.ErrWorkspaceTooLarge):
+		return model.Errored(model.ErrWorkspaceTooLarge.Error() + ": " + err.Error())
 	case errors.Is(err, model.ErrImageMissing):
 		return model.Errored("the image is missing: " + err.Error())
 	case errors.Is(err, model.ErrSandboxNotStarted):
@@ -266,11 +283,17 @@ func (s *ExecutionService) finish(ctx context.Context, run *model.Run, log *runl
 		closeLog(ctx, log)
 	}
 	we.String("run.summary", outcome.Summary)
-	if _, err := s.runs.Finish(context.WithoutCancel(ctx), run.ID, outcome); err != nil {
-		if errors.Is(err, model.ErrConflict) {
-			return verdictCancelled
-		}
+	_, err := s.runs.Finish(context.WithoutCancel(ctx), run.ID, outcome)
+	if err != nil && !errors.Is(err, model.ErrConflict) {
 		we.Failure(err)
+		return string(outcome.Verdict)
+	}
+	// The run ended in the record (finished, or cancelled meanwhile): its log's followers end
+	// here too, not only through the change feed, which may miss a change while it reconnects
+	// (B72).
+	s.logs.End(run.ID)
+	if err != nil {
+		return verdictCancelled
 	}
 	return string(outcome.Verdict)
 }

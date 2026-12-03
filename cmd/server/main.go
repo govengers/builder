@@ -80,14 +80,15 @@ type configuration struct {
 
 // executionConfiguration is what the git remote and the executor read (docs/deployment.md).
 type executionConfiguration struct {
-	dataDirectory          string
-	dockerProgram          string
-	runsAtOnce             int
-	sandboxCPUs            int
-	sandboxMemoryMebibytes int
-	sandboxProcesses       int
-	packMaximumMebibytes   int
-	waitingDeadlineSeconds int
+	dataDirectory             string
+	dockerProgram             string
+	runsAtOnce                int
+	sandboxCPUs               int
+	sandboxMemoryMebibytes    int
+	sandboxProcesses          int
+	packMaximumMebibytes      int
+	workspaceMaximumMebibytes int
+	waitingDeadlineSeconds    int
 }
 
 // readinessDelay is READINESS_DELAY_SECONDS as a duration; loadConfiguration bounded it first.
@@ -178,6 +179,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
 		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
+		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(10240).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 	}, options)
 	if err != nil {

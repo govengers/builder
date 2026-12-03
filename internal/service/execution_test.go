@@ -290,3 +290,81 @@ func TestAWorkspaceWithReadOnlyFilesIsRemoved(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, run.Verdict)
 	require.NoDirExists(t, application.Execution.Sandboxes.Jobs()[0].Workspace)
 }
+
+// pushDirectly lands a snapshot on the run's ref as a receive-pack cut off before the server
+// read it would leave it: the ref is there, the run still waits.
+func pushDirectly(t *testing.T, application *testapplication.Application, project uuid.UUID, refName string) string {
+	t.Helper()
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	commit := caller.Snapshot()
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(project), commit+":"+refName)
+	return commit
+}
+
+func TestADeadlineTakesAPushThatLandedButWasNotTaken(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	commit := pushDirectly(t, application, projectID, requested.RefName)
+
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
+	run := awaitExecution(t, application, requested.ID)
+	require.Equal(t, model.VerdictGreen, run.Verdict, "the lost push was taken, not cancelled")
+	require.Equal(t, commit, run.Commit)
+}
+
+func TestAPushToARunCancelledMeanwhileIsDroppedWithoutABase(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName)
+	cancelled, err := application.Runs.Cancel(asAdmin(t, application), requested.ID)
+	require.NoError(t, err)
+
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *cancelled)
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.False(t, taken)
+	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
+	require.ErrorIs(t, err, model.ErrNotFound, "the ref was dropped")
+	var advertised strings.Builder
+	require.NoError(t, application.Execution.Remote.Advertise(t.Context(), projectID, &advertised))
+	require.NotContains(t, advertised.String(), "refs/bases/"+requested.ID.String(), "no base from a run that was not queued")
+}
+
+func TestAnExecutionEndsItsLogFollowersWithoutTheChangeFeed(t *testing.T) {
+	t.Parallel()
+	// Idle: no dispatcher, so no change feed; the execution alone must end the followers.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	reader, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer reader.Close()
+	// a partial checkout an earlier server left is replaced
+	workspace := filepath.Join(application.Execution.Logs.Directory(run), "workspace")
+	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "partial"), 0o750))
+
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("done\n", 0))
+	application.Execution.Executions.Execute(t.Context(), run)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for offset := int64(0); ; {
+		size, complete, err := reader.Wait(ctx, offset)
+		require.NoError(t, err)
+		if complete && size == offset {
+			break
+		}
+		offset = size
+	}
+	ended, err := reader.Ended(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, ended.Verdict)
+}

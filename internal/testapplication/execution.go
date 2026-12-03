@@ -173,7 +173,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
 	var err error
-	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes})
+	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes})
 	require.NoError(t, err)
 	require.NoError(t, execution.Remote.Prepare())
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})

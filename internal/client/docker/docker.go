@@ -162,13 +162,28 @@ func (s *Sandboxes) createArguments(job model.Job, network, digest string) []str
 // ends stops the command too, which then ends Cancelled. The error is the runtime's failure.
 func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error) {
 	var timedOut atomic.Bool
+	// The two stops run on goroutines of the timer and of ctx; Run waits for every one that
+	// fired before it returns, so none outlives Run or writes to its event late (LOG-008).
+	var stopping sync.WaitGroup
+	stopping.Add(2)
 	stopTimer := s.options.AfterFunc(sandbox.Job.Timeout, func() {
+		defer stopping.Done()
 		timedOut.Store(true)
 		s.stop(ctx, sandbox.Container)
 	})
-	defer stopTimer()
-	stopOnCancel := context.AfterFunc(ctx, func() { s.stop(ctx, sandbox.Container) })
-	defer stopOnCancel()
+	stopOnCancel := context.AfterFunc(ctx, func() {
+		defer stopping.Done()
+		s.stop(ctx, sandbox.Container)
+	})
+	defer func() {
+		if stopTimer() {
+			stopping.Done()
+		}
+		if stopOnCancel() {
+			stopping.Done()
+		}
+		stopping.Wait()
+	}()
 	started := time.Now()
 	// The attached start ends with the container: a timeout or a cancel stops the container, so
 	// the start itself runs on a context that ends only for the server's shutdown.
@@ -195,23 +210,58 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	return classify(state, timedOut.Load(), startError), nil
 }
 
-// eventsMargin covers a clock of the runtime's that runs behind the server's; the runtime runs on
-// the server's host in M1 (B50), so --until is the server's now.
+// eventsMargin covers a clock of the runtime's that runs behind the server's.
 const eventsMargin = time.Minute
 
 // killedForMemory asks the runtime whether the kernel killed a process of the container for
 // memory while it ran. The container's state says so only for its first process, which under
 // --init is the init, not the command's process the kernel picks: the runtime's oom events cover
-// every process. It reads the events up to now only (--until), so it waits on nothing.
+// every process.
 func (s *Sandboxes) killedForMemory(ctx context.Context, container string, started time.Time) bool {
-	since := started.Add(-eventsMargin).Unix()
-	output, err := s.docker(ctx, nil, "events", "--since", strconv.FormatInt(since, 10), "--until", strconv.FormatInt(time.Now().Unix()+1, 10),
-		"--filter", "type=container", "--filter", "container="+container, "--filter", "event=oom", "--format", "{{.Action}}")
-	if err != nil {
+	// The runtime may report the oom event after the exit: the events are read, past and live,
+	// until the container's die event, which comes after any oom of it, or eventsBound.
+	reading, cancel := context.WithTimeout(ctx, eventsBound)
+	defer cancel()
+	events := &eventLines{seen: cancel}
+	_, err := s.docker(reading, events, "events", "--since", strconv.FormatInt(started.Add(-eventsMargin).Unix(), 10),
+		"--filter", "type=container", "--filter", "container="+container, "--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}}")
+	if err != nil && reading.Err() == nil {
 		wideevent.FromContext(ctx).Err("sandbox.events_error", err)
-		return false
 	}
-	return strings.Contains(string(output), "oom")
+	oom, died := events.result()
+	if !died {
+		wideevent.FromContext(ctx).Bool("sandbox.events_incomplete", true)
+	}
+	return oom
+}
+
+// eventsBound bounds the wait for a container's die event.
+const eventsBound = 10 * time.Second
+
+// eventLines notes the oom and die events the runtime streams and ends the stream at the die.
+type eventLines struct {
+	mutex sync.Mutex
+	oom   bool
+	died  bool
+	seen  context.CancelFunc
+}
+
+func (e *eventLines) Write(data []byte) (int, error) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	text := string(data)
+	e.oom = e.oom || strings.Contains(text, "oom")
+	if strings.Contains(text, "die") && !e.died {
+		e.died = true
+		e.seen()
+	}
+	return len(data), nil
+}
+
+func (e *eventLines) result() (oom, died bool) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	return e.oom, e.died
 }
 
 // The exit statuses of an init process that could not execute the command.
@@ -308,6 +358,11 @@ func (s *Sandboxes) state(ctx context.Context, container string) (containerState
 // stop stops the container within stopGrace and kills it then; a failure is recorded, the
 // removal that follows is the cleanup that counts.
 func (s *Sandboxes) stop(ctx context.Context, container string) {
+	defer func() {
+		if recovered := recover(); recovered != nil { // CON-001: the stop runs on a goroutine of its own
+			wideevent.FromContext(ctx).Err("sandbox.stop_error", fmt.Errorf("panic: %v", recovered))
+		}
+	}()
 	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if _, err := s.docker(stopping, nil, "stop", "--time", strconv.Itoa(int(stopGrace/time.Second)), container); err != nil {

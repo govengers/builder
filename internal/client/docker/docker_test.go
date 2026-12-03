@@ -73,6 +73,9 @@ func (f *fakeRuntime) Run(ctx context.Context, invocation process.Invocation) (p
 	if reply.run != nil {
 		reply.run(ctx, invocation)
 	}
+	if reply.stdout != "" && invocation.Stdout != nil {
+		_, _ = io.WriteString(invocation.Stdout, reply.stdout)
+	}
 	if reply.exit > 0 {
 		return process.Result{Stderr: []byte(reply.stderr)}, &process.ExitError{Program: "docker", Code: reply.exit, Stderr: reply.stderr, Argument: invocation.Arguments[0]}
 	}
@@ -91,24 +94,35 @@ func (f *fakeRuntime) commandsStartingWith(prefix ...string) [][]string {
 	return found
 }
 
-// clock fires the timeout only when the test says so.
+// clock fires the timeout only when the test says so; like time.AfterFunc, its stop reports
+// whether it stopped the work before it fired.
 type clock struct {
 	mutex sync.Mutex
 	work  func()
+	fired bool
 }
 
 func (c *clock) AfterFunc(_ time.Duration, work func()) func() bool {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	c.work = work
-	return func() bool { return true }
+	return func() bool {
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+		stopped := !c.fired
+		c.fired = true
+		return stopped
+	}
 }
 
 func (c *clock) fire() {
 	c.mutex.Lock()
-	work := c.work
+	work, fired := c.work, c.fired
+	c.fired = true
 	c.mutex.Unlock()
-	work()
+	if !fired {
+		work()
+	}
 }
 
 func newSandboxes(t *testing.T, runtime *fakeRuntime, timer *clock) *docker.Sandboxes {
@@ -230,7 +244,7 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 		},
 		{
 			name: "a child killed for memory under the init", state: `{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "oom\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
+			events: "oom\ndie\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{name: "a script whose command is missing", state: `{"Status":"exited","ExitCode":127,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationExited, ExitCode: 127}},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},

@@ -12,6 +12,10 @@ import (
 // the run is errored.
 var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
 
+// ErrWorkspaceTooLarge is a commit whose files exceed the server's bound for a workspace; the
+// run is errored.
+var ErrWorkspaceTooLarge = errors.New("the tree is larger than a workspace may be")
+
 // The failures of a sandbox before its command ran; both make a run `errored` (B63).
 var (
 	ErrImageMissing      = errors.New("the image is missing")

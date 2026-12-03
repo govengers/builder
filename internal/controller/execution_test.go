@@ -104,7 +104,7 @@ func TestTheGitRemoteRefusesWhatB64AndB65Refuse(t *testing.T) {
 		{name: "a wrong token", remote: remote, run: run, token: "bldpush_wrong", refspecs: []string{commit + ":" + requested.RefName}, output: authenticationFailed},
 		{name: "another run's token", remote: remote, run: run, token: *elsewhere.PushToken, refspecs: []string{commit + ":" + requested.RefName}, output: authenticationFailed},
 		{name: "a run of another project", remote: remote, run: elsewhere.ID.String(), token: *elsewhere.PushToken, refspecs: []string{commit + ":" + elsewhere.RefName}, output: authenticationFailed},
-		{name: "an unknown project", remote: remoteOf(application, "missing"), run: run, token: token, refspecs: []string{commit + ":" + requested.RefName}, output: "not found"},
+		{name: "an unknown project", remote: remoteOf(application, "missing"), run: run, token: token, refspecs: []string{commit + ":" + requested.RefName}, output: authenticationFailed},
 		{name: "another ref", remote: remote, run: run, token: token, refspecs: []string{commit + ":refs/heads/main"}, output: "pre-receive hook declined"},
 		{name: "another run's ref", remote: remote, run: run, token: token, refspecs: []string{commit + ":" + elsewhere.RefName}, output: "pre-receive hook declined"},
 		{name: "two refs", remote: remote, run: run, token: token, refspecs: []string{commit + ":" + requested.RefName, commit + ":refs/heads/main"}, output: "pre-receive hook declined"},
@@ -157,9 +157,28 @@ func TestOnlyTheTwoGitRoutesExist(t *testing.T) {
 		require.NoError(t, response.Body.Close())
 		require.Equal(t, testCase.status, response.StatusCode, "%s %s", testCase.method, testCase.path)
 	}
+	probe, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/git-receive-pack", strings.NewReader("0000"))
+	require.NoError(t, err)
+	probe.SetBasicAuth(requested.ID.String(), *requested.PushToken)
+	probe.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	response, err := application.Server.Client().Do(probe)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "probe", "run.id": requested.ID.String()})
+	require.Empty(t, application.Events.Matching("git.push", "refused"), "git's probe of a large push is no refused push")
+
+	for _, path := range []string{base + "/info/refs?service=git-receive-pack", application.Server.URL + "/git/missing.git/info/refs?service=git-receive-pack"} {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		require.NoError(t, err)
+		response, err := application.Server.Client().Do(request)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusUnauthorized, response.StatusCode, "without credentials a project's name is not told: %s", path)
+	}
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/info/refs?service=git-receive-pack", nil)
 	require.NoError(t, err)
-	response, err := application.Server.Client().Do(request)
+	response, err = application.Server.Client().Do(request)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	require.Equal(t, http.StatusUnauthorized, response.StatusCode, "no credentials")
