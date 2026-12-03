@@ -1,0 +1,53 @@
+# builder-sandbox: the image a run of a Go or Bun project executes in (docs/design.md B70, B73). This
+# repository's own `just check` passes in it, PostgreSQL for the tests included, without Docker inside.
+# Build context is the repository root, though nothing is copied from it:
+#   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+# Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
+# (govengers/.github go-library.yml): golangci-lint, just, Bun.
+
+FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
+
+# The Go toolchain of go.mod, the same base as docker/server.Dockerfile's build stage. It brings git, gcc for
+# -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of downloading one per run.
+FROM golang:1.26@sha256:670bb5aa5349ae03b8516764718486f4f16399134bdc9acd0c46a23f043ab05c
+
+ARG TARGETARCH
+ARG JUST_VERSION=1.59.0
+# just from its release, checked against the release's SHA256SUMS
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) arch=x86_64; sum=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e ;; \
+        arm64) arch=aarch64; sum=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d ;; \
+        *) echo "no just release for ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/just.tar.gz "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-${arch}-unknown-linux-musl.tar.gz"; \
+    echo "${sum}  /tmp/just.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/just.tar.gz -C /usr/local/bin just; \
+    rm /tmp/just.tar.gz
+
+COPY --from=golangci-lint /usr/bin/golangci-lint /usr/local/bin/golangci-lint
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN ln -s bun /usr/local/bin/bunx
+
+# The user of every run (B70: 1000:1000, home /home/builder). /workspace and /cache are mount points.
+RUN useradd --uid 1000 --user-group --create-home --home-dir /home/builder --shell /bin/bash builder \
+    && mkdir -p /workspace /cache \
+    && chown builder:builder /workspace /cache
+
+USER 1000:1000
+# The server sets these for every run (B70); here they serve a container started by hand.
+ENV HOME=/home/builder \
+    GOCACHE=/cache/go-build \
+    GOMODCACHE=/cache/go-mod \
+    BUN_INSTALL_CACHE_DIR=/cache/bun \
+    CI=true
+
+# PostgreSQL 18 for govengers/postgrestest, baked into the home directory where the launcher looks
+# (~/.embedded-postgres-go): a run neither downloads nor unpacks it. The Go caches of this step are dropped.
+ARG POSTGRESTEST_VERSION=v0.1.0
+RUN GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
+        go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
+    && rm -rf /tmp/bake
+
+WORKDIR /workspace

@@ -1,0 +1,73 @@
+# builder on one Docker host: the server and its PostgreSQL 18. README.md beside this file explains the
+# variables (.env.example) and the commands; docs/deployment.md the server's configuration.
+#
+#   cp .env.example .env && chmod 600 .env    # then fill it in
+#   docker compose -p builder up -d
+name: builder
+
+services:
+  postgres:
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: builder
+      POSTGRES_DB: builder
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      # PostgreSQL 18 images keep the cluster in a versioned directory below this mount
+      - postgres:/var/lib/postgresql
+    # No ports: a sandbox has open egress (design B70), so the database is never published on the host.
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username=builder", "--dbname=builder"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    stop_grace_period: 30s
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  server:
+    image: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # The server owns the host's data (design "Layout of a host's data") as the user the sandboxes run as
+    # (1000:1000, B70), and starts them through the Docker socket, so it joins the socket's group.
+    user: "${BUILDER_UID:-1000}:${BUILDER_GID:-1000}"
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
+    environment:
+      DATABASE_URL: postgres://builder:${POSTGRES_PASSWORD}@postgres:5432/builder?sslmode=disable
+      BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:?set BOOTSTRAP_ADMIN_KEY in .env}
+      LISTEN_ADDRESS: ":8080"
+      METRICS_ADDRESS: ":9090"
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      GOMEMLIMIT: ${GOMEMLIMIT:-900MiB}
+    ports:
+      # The API and the WebSocket; put TLS in front (a reverse proxy or an ingress). The metrics port 9090
+      # stays unpublished: scrape it from the compose network.
+      - "${BUILDER_PORT:-8080}:8080"
+    volumes:
+      # The same path inside and outside: the server hands host paths of workspaces and caches to the
+      # sandboxes it starts (B70), so the two must agree.
+      - /var/lib/builder:/var/lib/builder
+      - /var/run/docker.sock:/var/run/docker.sock
+    mem_limit: ${BUILDER_MEMORY:-1g}
+    healthcheck:
+      # `server probe` asks /api/ready from inside the container; it needs no shell or curl in the image.
+      test: ["CMD", "/server", "probe"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # The server drains for up to 25 s after SIGTERM (docs/deployment.md, "Shutdown").
+    stop_grace_period: 30s
+    logging: *logging
+
+volumes:
+  postgres:
