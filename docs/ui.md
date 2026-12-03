@@ -24,7 +24,9 @@ Screenshots: `docs/screenshots/` (Live and Run, dark and light).
 Chromium for the journeys, once per machine and Playwright version: `cd ui && bunx playwright
 install --only-shell chromium` (CI installs it itself). The journeys run against the built server
 on a scratch database (`ui/e2e/global-setup.ts`, `test/scratchdb`) with the end-to-end suite's fake
-container runtime (`test/fakedocker`), so runs are dispatched and their real log streams end, each on its own project; specs
+container runtime (`test/fakedocker`), so runs are dispatched and their real log streams end; one
+journey pushes a snapshot over the git remote and follows a recipe's coloured output live through a
+dropped socket to the end frame's verdict, each on its own project; specs
 name the paths they cover in a `// covers:` line, and the smoke journeys (`@smoke`: sign-in, a run
 that changes state live on the Live page) run on every change.
 

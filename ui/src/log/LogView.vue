@@ -137,7 +137,7 @@ const statusText = computed(() => ({
     <div class="log__bar">
       <span class="log__status" :data-status="status" role="status">{{ statusText }}</span>
       <span class="log__size num">{{ formatBytes(size, 'en') }} · {{ count }} lines</span>
-      <span v-if="end" class="log__end">end of log at byte {{ end.offset }}</span>
+      <span v-if="end" class="log__end">end of log at byte {{ end.offset }} · {{ end.state }}<template v-if="end.verdict">, verdict {{ end.verdict }}</template><template v-if="end.exitCode !== null">, exit code {{ end.exitCode }}</template></span>
       <span class="log__actions">
       <Button v-if="size > 0" size="sm" variant="ghost" data-action="downloadLog" @click="download">
         <template #icon><Icon name="download" /></template>Download

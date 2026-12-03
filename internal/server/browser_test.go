@@ -61,8 +61,13 @@ func send(t *testing.T, application *testapplication.Application, sent browserRe
 // and the status of a refused upgrade.
 func dial(t *testing.T, application *testapplication.Application, cookie *http.Cookie, origin string) (*websocket.Conn, int) {
 	t.Helper()
-	header := http.Header{"Cookie": {cookie.String()}, "Origin": {origin}}
-	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(application.Server.URL, "http")+"/api/v1/socket", header)
+	return dialPath(t, application, "/api/v1/socket", http.Header{"Cookie": {cookie.String()}, "Origin": {origin}})
+}
+
+// dialPath opens the WebSocket at path with the headers.
+func dialPath(t *testing.T, application *testapplication.Application, path string, header http.Header) (*websocket.Conn, int) {
+	t.Helper()
+	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(application.Server.URL, "http")+path, header)
 	if response != nil {
 		_ = response.Body.Close() // the upgrade's body is empty
 	}
@@ -335,4 +340,34 @@ func TestARevocationRacingWritesAndRevocationsNeverDeadlocks(t *testing.T) {
 		}
 	}
 	require.Less(t, time.Since(started), 15*time.Second)
+}
+
+func TestTheLogStreamTakesTheCookieOnlyFromItsOwnOriginAndTheKeyFromAnyClient(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "logs", Image: "sandbox:1", Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}}}, nil)
+	require.NoError(t, err)
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "logs", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	path := "/api/v1/runs/" + requested.ID.String() + "/log?offset=0"
+	cookie := signIn(t, application, testapplication.AdminKey)
+
+	for name, header := range map[string]http.Header{
+		"a sibling origin":       {"Cookie": {cookie.String()}, "Origin": {"https://evil.example.com"}, "Sec-Fetch-Site": {"same-site"}},
+		"a cross-site fetch":     {"Cookie": {cookie.String()}, "Sec-Fetch-Site": {"cross-site"}},
+		"neither key nor cookie": {"Origin": {application.Server.URL}},
+	} {
+		connection, status := dialPath(t, application, path, header)
+		require.Nil(t, connection, name)
+		require.Contains(t, []int{http.StatusForbidden, http.StatusUnauthorized}, status, name)
+	}
+	// the browser: its cookie from its own origin
+	connection, status := dialPath(t, application, path, http.Header{"Cookie": {cookie.String()}, "Origin": {application.Server.URL}, "Sec-Fetch-Site": {"same-origin"}})
+	require.NotNil(t, connection)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
+	// the CLI: the key in a header, no browser headers
+	connection, status = dialPath(t, application, path, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
+	require.NotNil(t, connection)
+	require.Equal(t, http.StatusSwitchingProtocols, status)
 }
