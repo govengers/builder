@@ -21,6 +21,7 @@ const (
 	flagRef               = "ref"
 	flagNoFollow          = "no-follow"
 	flagCancelOnInterrupt = "cancel-on-interrupt"
+	flagFresh             = "fresh"
 )
 
 // cleanupTimeout bounds the cancel the CLI sends after an interrupt or a failed push, on a
@@ -42,6 +43,7 @@ func (c *CLI) runCommand() *cli.Command {
 			&cli.StringFlag{Name: flagRef, Usage: "judge this commit of the project's origin instead of the working tree; nothing is pushed"},
 			&cli.BoolFlag{Name: flagNoFollow, Usage: "return once the run is requested and pushed"},
 			&cli.BoolFlag{Name: flagCancelOnInterrupt, Usage: "cancel the run on Ctrl-C instead of leaving it running"},
+			&cli.BoolFlag{Name: flagFresh, Usage: "execute the recipe even when an earlier green run of the same tree, recipe and image could answer it"},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
 			verb, err := c.newRunVerb(command)
@@ -64,6 +66,7 @@ type runVerb struct {
 	ref               string
 	noFollow          bool
 	cancelOnInterrupt bool
+	fresh             bool
 	started           time.Time
 	measured          durations
 }
@@ -88,7 +91,7 @@ func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
 	return &runVerb{
 		cli: c, api: api, follower: follower, reporter: c.reporterFor(command), settings: resolved,
 		recipe: recipe, ref: command.String(flagRef), noFollow: command.Bool(flagNoFollow),
-		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), started: started,
+		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), started: started,
 	}, nil
 }
 
@@ -139,7 +142,7 @@ func (r *runVerb) submitRef(ctx context.Context) (RequestedRun, error) {
 	if err != nil {
 		return RequestedRun{}, err
 	}
-	requested, err := r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Ref: commit})
+	requested, err := r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Ref: commit, Fresh: r.fresh})
 	if err != nil {
 		return RequestedRun{}, fmt.Errorf("request a run of %s for %s: %w", r.recipe, short(commit), err)
 	}
@@ -162,7 +165,7 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	}))
 	group.Go(recovering(func() error {
 		var err error
-		requested, err = r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe})
+		requested, err = r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh})
 		if err != nil {
 			return fmt.Errorf("request a run of %s: %w", r.recipe, err)
 		}
