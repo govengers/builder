@@ -60,6 +60,14 @@ type Sandbox struct {
 	ImageDigest string
 }
 
+// Leftover is what an earlier server left of a run's sandbox: the containers and networks by
+// their immutable ids, so its removal touches exactly them, never a sandbox made since (B66).
+type Leftover struct {
+	Run        uuid.UUID
+	Containers []string
+	Networks   []string
+}
+
 // TerminationKind is how a sandbox's command ended, as the runtime reports it (B63).
 type TerminationKind string
 

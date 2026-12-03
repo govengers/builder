@@ -78,7 +78,7 @@ func run(arguments []string) (int, error) {
 	case "network ls":
 		return 0, fake.list("network", arguments)
 	case "network rm":
-		return 0, fake.remove("network", arguments[2:])
+		return 0, fake.remove("network", slices.DeleteFunc(arguments[2:], func(argument string) bool { return argument == "--" }))
 	}
 	switch arguments[0] {
 	case "pull":
@@ -109,7 +109,7 @@ type runtime struct {
 func (r *runtime) imageInspect(image string) (int, error) {
 	if strings.Contains(image, "missing") {
 		fmt.Println("[]")
-		return 1, fmt.Errorf("no such image: %s", image)
+		return 1, fmt.Errorf("No such image: %s", image) //nolint:staticcheck // ST1005: the runtime's own words, which builder reads
 	}
 	sum := sha256.Sum256([]byte(image))
 	fmt.Printf("[{\"Id\":\"sha256:%s\"}]\n", hex.EncodeToString(sum[:]))
@@ -200,7 +200,7 @@ func (r *runtime) inspect(name string) (int, error) {
 	inspected, err := r.load("container", name)
 	if err != nil {
 		fmt.Println("[]")
-		return 1, fmt.Errorf("no such container: %s", name)
+		return 1, fmt.Errorf("No such container: %s", name) //nolint:staticcheck // ST1005: the runtime's own words
 	}
 	encoded, err := json.Marshal([]map[string]state{{"State": inspected.State}})
 	if err != nil {
@@ -227,14 +227,14 @@ func (r *runtime) list(kind string, arguments []string) error {
 	if err != nil {
 		return err
 	}
-	byLabel := slices.Contains(arguments, `{{.Label "builder.run"}}`)
+	byLabel := slices.Contains(arguments, `{{.ID}} {{.Label "builder.run"}}`)
 	for _, entry := range entries {
 		found, err := r.load(kind, strings.TrimSuffix(entry.Name(), ".json"))
 		if err != nil || !matches(found.Labels, arguments) {
 			continue
 		}
 		if byLabel {
-			fmt.Println(found.Labels["builder.run"])
+			fmt.Println(found.Name + " " + found.Labels["builder.run"])
 		} else {
 			fmt.Println(found.Name)
 		}

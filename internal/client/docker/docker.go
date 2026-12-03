@@ -337,26 +337,20 @@ func classify(state containerState, timedOut bool, startError error) model.Termi
 // errNoSuchObject is a container or image the runtime does not know.
 var errNoSuchObject = errors.New("no such object")
 
-// inspect reads `docker <kind> inspect` as JSON: the runtime answers an empty list, with a
-// non-zero exit status, for an object it does not know; an empty list from a daemon that does not
-// answer is a failure, not an absence. A missing object is told from a failure by the answer's
-// structure and the daemon's reply, not by the words of an error.
+// inspect reads `docker <kind> inspect` as JSON. An object is absent only by inspect's own
+// answer: exit status 1 and the runtime's "No such <kind>" on standard error for exactly that
+// kind; any other failure (the daemon, authorisation, a server error) is an error (ERR-005).
 func (s *Sandboxes) inspect(ctx context.Context, kind, object string, into any) error {
-	output, err := s.docker(ctx, nil, kind, "inspect", "--", object)
-	var objects []json.RawMessage
-	if decodeError := json.Unmarshal(bytes.TrimSpace(output), &objects); decodeError != nil {
-		if err != nil {
-			return fmt.Errorf("inspect %s %s: %w", kind, object, err)
+	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: []string{kind, "inspect", "--", object}})
+	if err != nil {
+		if process.ExitCode(err) == 1 && strings.Contains(string(result.Stderr), "No such "+kind) {
+			return fmt.Errorf("inspect %s %s: %w", kind, object, errNoSuchObject)
 		}
-		return fmt.Errorf("inspect %s %s: decode: %w", kind, object, decodeError)
+		return fmt.Errorf("inspect %s %s: %w", kind, object, err)
 	}
-	if len(objects) == 0 {
-		// The runtime's CLI prints an empty list also when it could not reach the daemon: the
-		// object is absent only if the daemon answers.
-		if err != nil && !s.daemonAnswers(ctx) {
-			return fmt.Errorf("inspect %s %s: %w", kind, object, err)
-		}
-		return fmt.Errorf("inspect %s %s: %w", kind, object, errNoSuchObject)
+	var objects []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(result.Stdout), &objects); err != nil || len(objects) == 0 {
+		return fmt.Errorf("inspect %s %s: an answer that names no object: %w", kind, object, errors.Join(err, errUnexpectedAnswer))
 	}
 	if err := json.Unmarshal(objects[0], into); err != nil {
 		return fmt.Errorf("inspect %s %s: decode: %w", kind, object, err)
@@ -364,11 +358,8 @@ func (s *Sandboxes) inspect(ctx context.Context, kind, object string, into any) 
 	return nil
 }
 
-// daemonAnswers says whether the runtime's daemon answers: its version is the daemon's own reply.
-func (s *Sandboxes) daemonAnswers(ctx context.Context) bool {
-	output, err := s.docker(ctx, nil, "version", "--format", "{{.Server.Version}}")
-	return err == nil && strings.TrimSpace(string(output)) != ""
-}
+// errUnexpectedAnswer is an answer of the runtime outside its contract.
+var errUnexpectedAnswer = errors.New("unexpected answer of the runtime")
 
 func (s *Sandboxes) state(ctx context.Context, container string) (containerState, error) {
 	var inspected struct {
@@ -565,26 +556,67 @@ func (s *Sandboxes) taken(run uuid.UUID) *eventWatch {
 	return watch
 }
 
-// Leftovers answers the runs that have a container or a network of this server's labels, for
-// the reconciliation at a start, when none of them runs (B66).
-func (s *Sandboxes) Leftovers(ctx context.Context) ([]uuid.UUID, error) {
+// Leftovers answers the containers and networks of this server's runs, by their ids, for the
+// reconciliation at a start, when none of them runs (B66).
+func (s *Sandboxes) Leftovers(ctx context.Context) ([]model.Leftover, error) {
 	filters := []string{"--filter", "label=" + RunLabel, "--filter", "label=" + InstanceLabel + "=" + s.options.Instance}
-	format := []string{"--format", `{{.Label "` + RunLabel + `"}}`}
-	containers, err := s.docker(ctx, nil, append(append([]string{"ps", "--all"}, filters...), format...)...)
+	format := []string{"--format", `{{.ID}} {{.Label "` + RunLabel + `"}}`}
+	containers, err := s.docker(ctx, nil, append(append([]string{"ps", "--all", "--no-trunc"}, filters...), format...)...)
 	if err != nil {
 		return nil, fmt.Errorf("list the leftover containers: %w", err)
 	}
-	networks, err := s.docker(ctx, nil, append(append([]string{"network", "ls"}, filters...), format...)...)
+	networks, err := s.docker(ctx, nil, append(append([]string{"network", "ls", "--no-trunc"}, filters...), format...)...)
 	if err != nil {
 		return nil, fmt.Errorf("list the leftover networks: %w", err)
 	}
-	found := map[uuid.UUID]bool{}
-	for _, field := range strings.Fields(string(containers) + "\n" + string(networks)) {
-		if run, err := uuid.Parse(field); err == nil {
-			found[run] = true
+	byRun := map[uuid.UUID]*model.Leftover{}
+	collect := func(listing []byte, add func(leftover *model.Leftover, id string)) {
+		for line := range strings.Lines(string(listing)) {
+			id, label, _ := strings.Cut(strings.TrimSpace(line), " ")
+			run, err := uuid.Parse(label)
+			if err != nil || id == "" {
+				continue
+			}
+			if byRun[run] == nil {
+				byRun[run] = &model.Leftover{Run: run}
+			}
+			add(byRun[run], id)
 		}
 	}
-	return slices.SortedFunc(maps.Keys(found), func(left, right uuid.UUID) int { return strings.Compare(left.String(), right.String()) }), nil
+	collect(containers, func(leftover *model.Leftover, id string) { leftover.Containers = append(leftover.Containers, id) })
+	collect(networks, func(leftover *model.Leftover, id string) { leftover.Networks = append(leftover.Networks, id) })
+	leftovers := make([]model.Leftover, 0, len(byRun))
+	for _, run := range slices.SortedFunc(maps.Keys(byRun), func(left, right uuid.UUID) int { return strings.Compare(left.String(), right.String()) }) {
+		leftovers = append(leftovers, *byRun[run])
+	}
+	return leftovers, nil
+}
+
+// RemoveLeftover removes exactly the leftover's containers and networks by their ids, never a
+// sandbox of the same run made since; one already gone is no error.
+func (s *Sandboxes) RemoveLeftover(ctx context.Context, leftover model.Leftover) error {
+	removing, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	var failures []error
+	for _, container := range leftover.Containers {
+		failures = append(failures, s.removeGone(removing, "container", []string{"rm", "--force", "--volumes", "--", container}))
+	}
+	for _, network := range leftover.Networks {
+		failures = append(failures, s.removeGone(removing, "network", []string{"network", "rm", "--", network}))
+	}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("remove the leftover of run %s: %w", leftover.Run, err)
+	}
+	return nil
+}
+
+// removeGone runs a removal; the runtime's "No such <kind>" means it is gone already.
+func (s *Sandboxes) removeGone(ctx context.Context, kind string, arguments []string) error {
+	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: arguments})
+	if err != nil && process.ExitCode(err) == 1 && strings.Contains(string(result.Stderr), "No such "+kind) {
+		return nil
+	}
+	return err
 }
 
 // Remove removes every container and network of the run, found by its label: after the run,

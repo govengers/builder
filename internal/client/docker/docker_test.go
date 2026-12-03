@@ -60,8 +60,12 @@ func newFakeRuntime() *fakeRuntime {
 // stateOf is the answer of `docker container inspect` for a container in that state.
 func stateOf(state string) string { return `[{"State":` + state + `}]` }
 
-// missing is the runtime's answer for an object it does not know: an empty list, exit 1.
-var missing = answer{stdout: "[]", exit: 1, stderr: "Error: No such object"}
+// The runtime's answers for an object it does not know: an empty list, exit 1, and its words for
+// the kind.
+var (
+	missing          = answer{stdout: "[]", exit: 1, stderr: "Error: No such image: example.com/sandbox:1"}
+	missingContainer = answer{stdout: "[]", exit: 1, stderr: "Error: No such container: container-id"}
+)
 
 func (f *fakeRuntime) set(command string, reply answer) {
 	f.mutex.Lock()
@@ -269,7 +273,7 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 			events: "create container-id\n", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
 		},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
-		{name: "removed underneath", inspect: missing, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
+		{name: "removed underneath", inspect: missingContainer, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
 		{name: "timed out", state: `{"Status":"exited","ExitCode":143,"StartedAt":"2026-12-03T01:00:00Z"}`, timedOut: true, expected: model.Termination{Kind: model.TerminationTimedOut, ExitCode: 143}},
 		{name: "still running", state: `{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}},
 	}
@@ -394,17 +398,28 @@ func TestNewNeedsItsOptions(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestLeftoversAreTheRunsOfThisInstanceOnly(t *testing.T) {
+func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
 	first, second := uuid.New(), uuid.New()
-	runtime.set("ps", answer{stdout: first.String() + "\n" + second.String() + "\n"})
-	runtime.set("network ls", answer{stdout: first.String() + "\nnot-a-run\n"})
-	leftovers, err := newSandboxes(t, runtime, nil).Leftovers(t.Context())
+	runtime.set("ps", answer{stdout: "c1 " + first.String() + "\nc2 " + second.String() + "\n"})
+	runtime.set("network ls", answer{stdout: "n1 " + first.String() + "\nn2 not-a-run\n"})
+	sandboxes := newSandboxes(t, runtime, nil)
+	leftovers, err := sandboxes.Leftovers(t.Context())
 	require.NoError(t, err)
-	require.ElementsMatch(t, []uuid.UUID{first, second}, leftovers)
+	require.ElementsMatch(t, []model.Leftover{
+		{Run: first, Containers: []string{"c1"}, Networks: []string{"n1"}},
+		{Run: second, Containers: []string{"c2"}},
+	}, leftovers)
 	listed := strings.Join(runtime.commandsStartingWith("ps")[0], " ")
 	require.Contains(t, listed, "--filter label=builder.instance=test", "another server's sandboxes are not this server's leftovers")
+
+	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: No such container: c1"})
+	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), leftovers[0]), "a leftover already gone is removed")
+	require.Equal(t, [][]string{{"rm", "--force", "--volumes", "--", "c1"}}, runtime.commandsStartingWith("rm"), "by its id, never by the run's label")
+	require.Equal(t, [][]string{{"network", "rm", "--", "n1"}}, runtime.commandsStartingWith("network", "rm"))
+	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: permission denied"})
+	require.Error(t, sandboxes.RemoveLeftover(t.Context(), leftovers[1]))
 }
 
 func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
@@ -452,11 +467,11 @@ func TestACreateWhoseEventNeverComesDidNotStart(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrSandboxNotStarted, "a stream that never showed this container's create covers nothing")
 }
 
-func TestAnEmptyAnswerOfADaemonThatDoesNotAnswerIsAFailure(t *testing.T) {
+func TestOnlyInspectsOwnAnswerTellsAnAbsence(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
-	runtime.set("image inspect", answer{stdout: "[]", exit: 1, stderr: "Cannot connect to the Docker daemon"})
-	runtime.set("version", answer{exit: 1, stderr: "Cannot connect to the Docker daemon"})
+	// the CLI prints an empty list here too, and the daemon may answer other calls
+	runtime.set("image inspect", answer{stdout: "[]", exit: 1, stderr: "Error response from daemon: permission denied"})
 	_, err := newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), io.Discard)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, model.ErrImageMissing)
