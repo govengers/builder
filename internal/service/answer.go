@@ -189,7 +189,7 @@ func (s *AnswerService) finish(ctx context.Context, run, source model.Run, key m
 	if err != nil {
 		return nil, err
 	}
-	answered, err := s.runs.Answer(ctx, run.ID, source, key, s.maximumAge, now)
+	answered, err := s.runs.Answer(ctx, run.ID, Answer{Key: key, Source: source, MaximumAge: s.maximumAge, Now: now})
 	if err != nil {
 		// The run moved on (cancelled, or another path executes it): its log stays as it was.
 		return nil, errors.Join(err, log.Close())

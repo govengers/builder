@@ -319,7 +319,7 @@ func TestAnAnswerAndACancelRaceCleanly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State)
 	require.Nil(t, cancelled.AnsweredFrom)
-	lost, err := os.ReadFile(application.Execution.Logs.Path(queued.ID)) //nolint:gosec // G304: the test's own data directory
+	lost, err := os.ReadFile(application.Execution.Logs.Path(queued.ID))
 	require.NoError(t, err)
 	require.Empty(t, lost, "an answer that lost its move writes no line")
 
@@ -586,7 +586,7 @@ func TestARunWhoseAnswerStoppedBeforeTheMoveExecutesWithItsOwnLogAlone(t *testin
 	executed, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	require.Nil(t, executed.AnsweredFrom)
-	log, err := os.ReadFile(application.Execution.Logs.Path(run)) //nolint:gosec // G304: the test's own data directory
+	log, err := os.ReadFile(application.Execution.Logs.Path(run))
 	require.NoError(t, err)
 	require.Equal(t, "ok\n", string(log), "an executed run's log holds no answer line")
 }

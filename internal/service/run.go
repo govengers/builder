@@ -168,13 +168,21 @@ func (s *RunService) AuthenticatePush(ctx context.Context, id uuid.UUID, token s
 	return run, nil
 }
 
-// Answer finishes a queued run green with the verdict of source (B74) in one guarded statement
-// that re-checks, by the database's clock, that source still is the newest judged run of key,
-// green, within maximumAge; otherwise model.ErrConflict and nothing changes. now is the answer's
-// time for its summary.
-func (s *RunService) Answer(ctx context.Context, id uuid.UUID, source model.Run, key model.AnswerKey, maximumAge time.Duration, now time.Time) (*model.Run, error) {
-	return s.runs.Answer(ctx, id, key, maximumAge, func(current model.Run) (model.Run, error) {
-		return current.Answered(source, key, now)
+// Answer is an answer from the record (B74): the run's key, its source, the age a source may
+// have, and the answer's time for its summary.
+type Answer struct {
+	Key        model.AnswerKey
+	Source     model.Run
+	MaximumAge time.Duration
+	Now        time.Time
+}
+
+// Answer finishes a queued run green with the verdict of answer's source in one guarded
+// statement that re-checks, by the database's clock, that the source still is the newest judged
+// run of the key, green, within the age; otherwise model.ErrConflict and nothing changes.
+func (s *RunService) Answer(ctx context.Context, id uuid.UUID, answer Answer) (*model.Run, error) {
+	return s.runs.Answer(ctx, id, answer.Key, answer.MaximumAge, func(current model.Run) (model.Run, error) {
+		return current.Answered(answer.Source, answer.Key, answer.Now)
 	})
 }
 

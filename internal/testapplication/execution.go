@@ -276,6 +276,31 @@ type ExecutionOptions struct {
 	Slots            int
 }
 
+// newExecutors builds the services that execute a run and answer one from the record, under one
+// execution policy.
+func (e *Execution) newExecutors(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) {
+	t.Helper()
+	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: MaximumPackBytes, WorkspaceFiles: 10000}.Fingerprint()
+	if options.ExecutionPolicy != "" {
+		e.Policy = options.ExecutionPolicy
+	}
+	var err error
+	e.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
+		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.Sandboxes, Logs: e.Logs, DataDirectory: e.DataDirectory,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, Registerer: e.Metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
+	maximumAge := options.AnswerMaximumAge
+	if maximumAge == 0 {
+		maximumAge = 7 * 24 * time.Hour
+	}
+	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
+		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: e.Metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
+}
+
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *Execution {
 	t.Helper()
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
@@ -292,25 +317,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 	})
 	require.NoError(t, err)
-	execution.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: MaximumPackBytes, WorkspaceFiles: 10000}.Fingerprint()
-	if options.ExecutionPolicy != "" {
-		execution.Policy = options.ExecutionPolicy
-	}
-	execution.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
-		ExecutionPolicy: execution.Policy,
-		RunService:      application.Runs, Remote: execution.Remote, Sandboxes: execution.Sandboxes, Logs: execution.Logs,
-		DataDirectory: execution.DataDirectory, Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
-	})
-	require.NoError(t, err)
-	maximumAge := options.AnswerMaximumAge
-	if maximumAge == 0 {
-		maximumAge = 7 * 24 * time.Hour
-	}
-	execution.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
-		RunService: application.Runs, RunRepository: repositories.Runs, Remote: execution.Remote, Images: execution.Sandboxes,
-		Logs: execution.Logs, ExecutionPolicy: execution.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
-	})
-	require.NoError(t, err)
+	execution.newExecutors(t, application, repositories, options)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
 	require.NoError(t, err)
 	pool := application.Pool

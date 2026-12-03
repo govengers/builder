@@ -177,6 +177,30 @@ type execution struct {
 	dispatcher *service.Dispatcher
 }
 
+// newExecutors wires the services that execute a run and that answer one from the record, both
+// under one execution policy (B74).
+func newExecutors(options *applicationOptions, businessServices *services, reached *clients) (*service.ExecutionService, *service.AnswerService, error) {
+	values := options.Execution
+	head, tail := reached.logs.Bounds()
+	policy := model.ExecutionPolicy{
+		Sandbox: reached.sandboxes.Policy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
+		WorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, WorkspaceFiles: int64(values.workspaceMaximumFiles),
+	}.Fingerprint()
+	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
+		RunService: businessServices.runs, Remote: reached.remote, Sandboxes: reached.sandboxes, Logs: reached.logs,
+		DataDirectory: values.dataDirectory, ExecutionPolicy: policy, Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
+		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
+		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	return executions, answers, err
+}
+
 // newExecution wires the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
 func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
@@ -194,25 +218,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
-	head, tail := logs.Bounds()
-	policy := model.ExecutionPolicy{
-		Sandbox: sandboxes.Policy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
-		WorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, WorkspaceFiles: int64(values.workspaceMaximumFiles),
-	}.Fingerprint()
-	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
-		RunService: businessServices.runs, Remote: remote, Sandboxes: sandboxes, Logs: logs, DataDirectory: values.dataDirectory,
-		ExecutionPolicy: policy,
-		Emitter:         options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
-	})
-	if err != nil {
-		return nil, err
-	}
-	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
-		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: remote, Images: sandboxes, Logs: logs,
-		ExecutionPolicy: policy,
-		Emitter:         options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
-		Registerer: options.Metrics, Namespace: server.Namespace,
-	})
+	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
 		return nil, err
 	}
