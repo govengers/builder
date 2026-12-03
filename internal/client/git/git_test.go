@@ -526,10 +526,14 @@ func TestAcceptStopsWaitingForTheProjectWithItsContext(t *testing.T) {
 	commit := caller.commit(tree)
 	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
 	require.NoError(t, err, output)
-	ended, cancel := context.WithCancel(t.Context())
+	release := served.repositories.HoldProject(served.project)
+	waiting, cancel := context.WithCancel(t.Context())
+	accepted := make(chan error, 1)
+	go func() {
+		accepted <- served.repositories.Accept(waiting, served.project, served.run, model.Snapshot{Commit: commit, Tree: tree})
+	}()
 	cancel()
-	err = served.repositories.Accept(ended, served.project, served.run, model.Snapshot{Commit: commit, Tree: tree})
-	if err != nil {
-		require.ErrorIs(t, err, context.Canceled, "a free lock may be taken; a wait ends with the context")
-	}
+	require.ErrorIs(t, <-accepted, context.Canceled, "an Accept waiting for the held project gives up with its context")
+	release()
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: tree}), "the released lock is taken")
 }

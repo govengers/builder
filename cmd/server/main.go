@@ -138,6 +138,12 @@ func run() error {
 	}
 	config.Print()
 	gin.SetMode(gin.ReleaseMode) // gin's route listing is not the service's log
+	// One server per data directory: a second one fails here, before it touches anything.
+	dataLock, err := lockDataDirectory(values.execution.dataDirectory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dataLock.Close() }() // the process ends; closing releases the lock
 	emitter, err := newEmitter(values.developmentLogs)
 	if err != nil {
 		return err

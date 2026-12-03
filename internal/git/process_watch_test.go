@@ -66,8 +66,9 @@ func TestRunKillsAHelperThatOutlivesGit(t *testing.T) {
 	require.Eventually(t, func() bool { return gone(helper) }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
 }
 
-// gone says whether the process ended: no such process, or a zombie nobody reaped yet, which is
-// what a killed child of a sandbox's PID 1 stays without an init (design B70).
+// gone says whether the process ended: no such process, or an orphan the kernel handed to PID 1
+// that it did not reap yet, which is what a killed child stays under a sandbox's PID 1 without an
+// init (design B70). A zombie of any other parent is a reap the code under test missed: alive.
 func gone(pid int) bool {
 	if syscall.Kill(pid, 0) != nil {
 		return true
@@ -76,10 +77,14 @@ func gone(pid int) bool {
 	if err != nil {
 		return false
 	}
-	// "<pid> (<command>) <state> ...": the state follows the last parenthesis.
+	// "<pid> (<command>) <state> <parent pid> ...": the fields after the last parenthesis.
 	text := string(stat)
 	end := strings.LastIndexByte(text, ')')
-	return end >= 0 && len(text) > end+2 && text[end+2] == 'Z'
+	if end < 0 {
+		return false
+	}
+	fields := strings.Fields(text[end+1:])
+	return len(fields) >= 2 && fields[0] == "Z" && fields[1] == "1"
 }
 
 func readPID(t *testing.T, path string) int {

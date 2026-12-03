@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,7 +77,8 @@ const installationFile = "installation-id"
 // installationOf names this installation among the runtime's users (docker.InstanceLabel): a UUID
 // kept in the data directory, written once, at the first start, with an exclusive create and
 // synced, so every spelling of the directory's path and every later start name the same
-// installation, and a second server never takes it over (B66).
+// installation. That a second server never uses the same directory at the same time is the data
+// directory's lock (lockDataDirectory), not this id.
 func installationOf(dataDirectory string) (string, error) {
 	path := filepath.Join(dataDirectory, installationFile)
 	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
@@ -103,6 +105,31 @@ func installationOf(dataDirectory string) (string, error) {
 		return "", fmt.Errorf("%s holds no installation id: %w", path, err)
 	}
 	return id.String(), nil
+}
+
+// lockFile is the data directory's lock, held by the one server that uses it.
+const lockFile = "lock"
+
+// lockDataDirectory takes an exclusive lock on the data directory, held until the returned file
+// is closed or the process ends: two servers on one directory would remove each other's sandboxes
+// and write the same repositories. A second server fails its start with a clear message.
+func lockDataDirectory(dataDirectory string) (*os.File, error) {
+	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
+		return nil, fmt.Errorf("create %s: %w", dataDirectory, err)
+	}
+	path := filepath.Join(dataDirectory, lockFile)
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o640) //nolint:gosec // G304: the server's own data directory
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close() // the lock is the error to report
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another builder server uses the data directory %s (it holds %s)", dataDirectory, path)
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return file, nil
 }
 
 func syncDirectory(path string) error {

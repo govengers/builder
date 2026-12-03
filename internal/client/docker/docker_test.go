@@ -414,12 +414,16 @@ func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T
 	listed := strings.Join(runtime.commandsStartingWith("ps")[0], " ")
 	require.Contains(t, listed, "--filter label=builder.instance=test", "another server's sandboxes are not this server's leftovers")
 
+	byRun := map[uuid.UUID]model.Leftover{}
+	for _, leftover := range leftovers {
+		byRun[leftover.Run] = leftover
+	}
 	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: No such container: c1"})
-	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), leftovers[0]), "a leftover already gone is removed")
+	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), byRun[first]), "a leftover already gone is removed")
 	require.Equal(t, [][]string{{"rm", "--force", "--volumes", "--", "c1"}}, runtime.commandsStartingWith("rm"), "by its id, never by the run's label")
 	require.Equal(t, [][]string{{"network", "rm", "--", "n1"}}, runtime.commandsStartingWith("network", "rm"))
 	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: permission denied"})
-	require.Error(t, sandboxes.RemoveLeftover(t.Context(), leftovers[1]))
+	require.Error(t, sandboxes.RemoveLeftover(t.Context(), byRun[second]))
 }
 
 func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {

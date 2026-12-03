@@ -52,6 +52,7 @@ health check of the compose deployment.
   git/<project id>.git         bare repository of a project's git remote
   hooks/pre-receive            the hook the server writes at every start (design B65)
   installation-id              this installation's id, written at the first start; containers carry it
+  lock                         held by the one server that uses the directory; a second one fails its start
   runs/<run id>/log            the log, kept
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
