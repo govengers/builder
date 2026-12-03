@@ -30,11 +30,12 @@ CREATE TABLE projects (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- builder_valid_arguments says whether an argument list is one-dimensional and holds no NULL and
--- no argument over 4096 bytes, as model.Recipe does (DAT-007).
+-- builder_valid_arguments says whether an argument list is one-dimensional, starts at index 1 (so
+-- command[1] is its executable) and holds no NULL and no argument over 4096 bytes, as
+-- model.Recipe does (DAT-007).
 CREATE FUNCTION builder_valid_arguments(arguments text[]) RETURNS boolean
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-    RETURN array_ndims(arguments) = 1 AND NOT EXISTS (
+    RETURN array_ndims(arguments) = 1 AND array_lower(arguments, 1) = 1 AND NOT EXISTS (
         SELECT FROM unnest(arguments) AS argument WHERE argument IS NULL OR octet_length(argument) > 4096
     );
 
