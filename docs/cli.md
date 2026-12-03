@@ -135,6 +135,11 @@ Cancels a run that is `waiting`, `queued` or `running`. A finished run cannot be
 
 Prints the CLI's version.
 
+### `builder runner`
+
+Not for people: the entry point of every sandbox, PID 1 under the agent (design B87). It refuses
+to start as any other pid and on any system but Linux.
+
 ## JSON events
 
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else
