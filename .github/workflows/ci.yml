@@ -44,7 +44,7 @@ jobs:
       # Bun on every job's PATH for squawk in db-check; no UI, so no TypeScript job
       bun-version: "1.4.4"
       typescript: false
-      # one job for the three checks (justfile ci-checks): runs queue for the runner pool, and each job costs a
+      # one job for the four checks (justfile ci-checks): runs queue for the runner pool, and each job costs a
       # runner, its start and a cache restore, more than these recipes take
       recipes: '["ci-checks"]'
       hot-path-seconds: 600 # TST-018: the cap from the run's start to the pushed image; fails the run over it
