@@ -19,8 +19,9 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// ErrRefused is a log stream the server refused at the handshake (an unknown run, a wrong API
-// key); asking again would be refused again.
+// ErrRefused is a log stream the server refused: at the handshake (an unknown run, a wrong API
+// key) or by closing it with a policy violation (1008, an offset beyond the log); asking again
+// would be refused again.
 var ErrRefused = errors.New("the server refused the log stream")
 
 // ErrProtocol is a stream that breaks B72's frame format; a new connection would not mend it.
@@ -271,6 +272,11 @@ func (r *frameReader) extendDeadline() {
 func (r *frameReader) next(output io.Writer) (*End, int64, error) {
 	for {
 		messageType, message, err := r.connection.NextReader()
+		var closeError *websocket.CloseError
+		if errors.As(err, &closeError) && closeError.Code == websocket.ClosePolicyViolation {
+			// The server's final no, such as "offset beyond the log": asking again gets it again.
+			return nil, 0, fmt.Errorf("%w: %s", ErrRefused, closeError.Text)
+		}
 		if err != nil {
 			return nil, 0, &resumableError{cause: fmt.Errorf("read the log stream: %w", err)}
 		}

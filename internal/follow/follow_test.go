@@ -306,6 +306,20 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
 
+func TestFollowStopsAtAPolicyViolationClose(t *testing.T) {
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		message := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "offset beyond the log")
+		_ = connection.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second)) // the follower reports what arrived
+		waitForClient(connection)
+	})
+
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 1<<20, &bytes.Buffer{})
+
+	require.ErrorIs(t, err, follow.ErrRefused)
+	require.ErrorContains(t, err, "offset beyond the log")
+	require.Len(t, server.offsets(), 1, "a final no is not asked again")
+}
+
 func TestNewRefusesAnInvalidServer(t *testing.T) {
 	_, err := follow.New(&follow.Options{ServerURL: "ftp://example.com", APIKey: apiKey})
 	require.ErrorContains(t, err, "not http or https")
