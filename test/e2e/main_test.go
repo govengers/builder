@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -38,6 +39,34 @@ func TestMain(m *testing.M) {
 type builder struct {
 	serverURL string
 	baseURL   string
+	events    *serverEvents
+	data      string // the server's DATA_DIRECTORY
+}
+
+// serverEvents are the wide events a server wrote, as JSON lines.
+type serverEvents struct {
+	mutex sync.Mutex
+	lines [][]byte
+}
+
+func (e *serverEvents) add(line []byte) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.lines = append(e.lines, append([]byte(nil), line...))
+}
+
+// all answers every event so far, decoded.
+func (e *serverEvents) all() []map[string]any {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	var decoded []map[string]any
+	for _, line := range e.lines {
+		var event map[string]any
+		if json.Unmarshal(line, &event) == nil {
+			decoded = append(decoded, event)
+		}
+	}
+	return decoded
 }
 
 // listenEvent is the wide event the server records once its listeners are bound.
@@ -58,37 +87,40 @@ func start(t *testing.T) *builder {
 	command := exec.CommandContext(context.WithoutCancel(t.Context()), binary) //nolint:gosec // G702: the suite runs the binary the recipe built
 	fakeDocker := os.Getenv("E2E_FAKEDOCKER")
 	require.NotEmpty(t, fakeDocker, "E2E_FAKEDOCKER names the fake container runtime: just test-e2e")
+	data := t.TempDir()
 	command.Env = append(os.Environ(),
 		"DATABASE_URL="+postgres.Database(t), "BOOTSTRAP_ADMIN_KEY="+adminKey,
 		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
 		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker).
-		"DATA_DIRECTORY="+t.TempDir(), "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
+		"DATA_DIRECTORY="+data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
 	)
 	events, err := command.StderrPipe()
 	require.NoError(t, err)
 	require.NoError(t, command.Start())
 	stopped := make(chan error, 1)
 	address := make(chan string, 1)
-	go readEvents(events, address, stopped, command)
+	recorded := &serverEvents{}
+	go readEvents(events, address, stopped, command, recorded)
 	t.Cleanup(func() {
 		require.NoError(t, command.Process.Signal(syscall.SIGTERM))
 		require.NoError(t, <-stopped, "the server stops cleanly on SIGTERM (LAY-003)")
 	})
 	select {
 	case api := <-address:
-		return &builder{serverURL: "http://" + api, baseURL: "http://" + api + "/api/v1"}
+		return &builder{serverURL: "http://" + api, baseURL: "http://" + api + "/api/v1", events: recorded, data: data}
 	case err := <-stopped:
 		t.Fatalf("the server stopped before it listened: %v", err)
 		return nil
 	}
 }
 
-// readEvents reads the server's wide events, sends the API's address once it is bound and the
-// server's exit once it ended.
-func readEvents(events io.Reader, address chan<- string, stopped chan<- error, command *exec.Cmd) {
+// readEvents reads the server's wide events, keeps them, sends the API's address once it is bound
+// and the server's exit once it ended.
+func readEvents(events io.Reader, address chan<- string, stopped chan<- error, command *exec.Cmd, recorded *serverEvents) {
 	lines := bufio.NewScanner(events)
 	lines.Buffer(make([]byte, 0, 1<<16), 1<<20)
 	for lines.Scan() {
+		recorded.add(lines.Bytes())
 		var event listenEvent
 		if json.Unmarshal(lines.Bytes(), &event) == nil && event.Name == "startup.listen" && event.Listen.API != "" {
 			address <- event.Listen.API

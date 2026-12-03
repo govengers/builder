@@ -16,6 +16,7 @@ on:
       - docker/**
       - test/docker/**
       - .github/workflows/docker.yml
+      - .github/fetch-postgres.sh
       - go.mod
       - go.sum
   push:
@@ -57,13 +58,7 @@ jobs:
             !~/.embedded-postgres-go/postgrestest
           key: embedded-postgres-${{ runner.os }}-${{ steps.postgrestest.outputs.version }}
       - name: Fetch PostgreSQL, with retries
-        run: |
-          for attempt in 1 2 3 4; do
-            if go tool postgrestest true; then exit 0; fi
-            echo "::warning::fetching PostgreSQL failed (attempt $attempt), trying again"
-            sleep $((attempt * 15))
-          done
-          exit 1
+        run: .github/fetch-postgres.sh && go tool postgrestest true
       - name: Docker
         run: docker version
       - name: just test-docker
