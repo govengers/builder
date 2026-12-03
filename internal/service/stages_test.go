@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -206,4 +209,55 @@ func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
 	require.Equal(t, second, <-started, "the freed slot went to the waiting run")
 	require.InDelta(t, 0, gauge("builder_runs_waiting_for_slot"), 0, "the backlog is gone")
 	require.InDelta(t, 1, gauge("builder_runs_executing"), 0)
+}
+
+// A cancelled run's stages outlast a record that stays down past the execution's budget: they
+// wait in the run's outcome file, and the next start writes them through the guarded update (B8).
+func TestTheStagesOfACancelOutlastAnOutageAndARestart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	broken, pool := testapplication.NewRepositories(t, postgres)
+	pool.Close() // the record is down: every write fails
+	brokenRuns, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	require.NoError(t, err)
+	stopping, err := service.NewExecutionService(&service.ExecutionServiceOptions{
+		RunService: brokenRuns, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
+		DataDirectory: application.Execution.DataDirectory, Emitter: application.Events, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	directory := application.Execution.Logs.Directory(run)
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	commandEnded, removed := time.Now(), time.Now()
+	stages := model.Stages{CommandEnded: &commandEnded, SandboxRemoved: &removed, LogBytes: new(int64(42))}
+	budget, stop := context.WithTimeout(t.Context(), 200*time.Millisecond) // the server stops before the record is back
+	defer stop()
+
+	stopping.RecordCancelledStages(budget, run, stages)
+	require.FileExists(t, filepath.Join(directory, "outcome.json"), "the stages the record refused stay in the file")
+	cancelled, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Nil(t, cancelled.Stages.LogBytes)
+
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{ // the next start, the record back
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(ctx) }()
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.kept_stages": "1"})
+	cancel()
+	require.NoError(t, <-stopped)
+	cancelled, err = application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, cancelled.State)
+	require.Equal(t, int64(42), *cancelled.Stages.LogBytes, "the stages arrived beside the cancel")
+	require.NotNil(t, cancelled.Stages.CommandEnded)
+	require.NoFileExists(t, filepath.Join(directory, "outcome.json"), "and the file went once the record had them")
 }

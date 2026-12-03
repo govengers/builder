@@ -50,3 +50,8 @@ func (s *FiguresService) HoldRebuilds() (started <-chan struct{}, release chan<-
 func (s *FiguresService) OnArm(hook func(wait time.Duration)) {
 	s.armed = hook
 }
+
+// RecordCancelledStages writes a cancelled run's stages as an execution that saw the cancel does.
+func (s *ExecutionService) RecordCancelledStages(server context.Context, run uuid.UUID, stages model.Stages) {
+	s.recordCancelledStages(server, run, stages)
+}

@@ -51,6 +51,9 @@ type ExecutionService struct {
 	metrics   executionMetrics
 	mutex     sync.Mutex
 	cancels   map[uuid.UUID]context.CancelCauseFunc
+	// pendingStages are the cancelled runs whose stages wait in their outcome file for the
+	// record (settleCancelled), guarded by mutex.
+	pendingStages map[uuid.UUID]struct{}
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
@@ -125,7 +128,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), emitter: options.Emitter, metrics: metrics,
-		cancels: map[uuid.UUID]context.CancelCauseFunc{},
+		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{},
 	}, nil
 }
 
@@ -205,7 +208,7 @@ const (
 // stages are the boundaries the run passes here (B8): what Start and Finish record with it.
 func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, stages *model.Stages) string {
 	we := wideevent.FromContext(ctx)
-	if kept, found := loadOutcome(s.logs.Directory(run.ID)); found {
+	if kept, found := loadOutcome(s.logs.Directory(run.ID)); found && !kept.Cancelled {
 		// An earlier attempt decided this run (its setup failed) and the record never got it:
 		// that verdict stands with the stages it measured; a run never goes back to queued once
 		// decided (B62, B66).
@@ -256,29 +259,6 @@ func (s *ExecutionService) cancelled(server context.Context, run *model.Run, log
 	s.logs.End(run.ID)
 	s.recordCancelledStages(server, run.ID, *stages)
 	return verdictCancelled
-}
-
-// cancelledStagesBudget bounds the attempts to write a cancelled run's stages.
-const cancelledStagesBudget = time.Minute
-
-// recordCancelledStages writes the stages a cancelled run passed, each attempt bounded and
-// retried with backoff within cancelledStagesBudget while the server lives; what still fails is
-// recorded as degraded on the execution's event.
-func (s *ExecutionService) recordCancelledStages(server context.Context, run uuid.UUID, stages model.Stages) {
-	we := wideevent.FromContext(server)
-	budget, cancel := context.WithTimeout(server, cancelledStagesBudget)
-	defer cancel()
-	attempts, err := retry(budget, func() error {
-		attempt, cancelAttempt := context.WithTimeout(budget, recordAttemptTimeout)
-		defer cancelAttempt()
-		return s.runs.RecordCancelledStages(attempt, run, stages)
-	}, finalError)
-	if attempts > 1 {
-		we.Int("run.stages_attempts", attempts)
-	}
-	if err != nil {
-		we.Err("run.stages_error", err).Bool("degraded", true)
-	}
 }
 
 // now is the server's clock as a stage's time (B8).
@@ -451,10 +431,13 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, e
 		return string(outcome.Verdict)
 	}
 	if err != nil {
-		// A cancel won while the verdict was written: the stages go beside the cancel (B8, B62).
+		// A cancel won while the verdict was written: the stages go beside the cancel (B8, B62),
+		// kept in the outcome file until the record has them.
 		s.recordCancelledStages(server, run.ID, *stages)
+	} else {
+		removeOutcome(s.logs.Directory(run.ID))
+		s.settleCancelled(server) // the record answers again: stages it refused earlier go now
 	}
-	removeOutcome(s.logs.Directory(run.ID))
 	// The run ended in the record (finished, or cancelled meanwhile): its log's followers end
 	// here too, not only through the change feed, which may miss a change while it reconnects
 	// (B72).
@@ -505,9 +488,13 @@ const outcomeFile = "outcome.json"
 // keptOutcome is what outcome.json holds: the outcome's fields as every server writes them
 // (Verdict, ExitCode, Summary, the names of model.Outcome) and the stages the run passed (B8),
 // which a file of an earlier server lacks: it reads as an outcome without stages.
+//
+// A cancelled run's file has no verdict: Cancelled says it holds only the stages its execution
+// passed, waiting for the guarded write beside the cancel (recordCancelledStages).
 type keptOutcome struct {
 	model.Outcome
-	Stages *model.Stages `json:",omitempty"`
+	Stages    *model.Stages `json:",omitempty"`
+	Cancelled bool          `json:",omitempty"`
 }
 
 // stages are the kept stages, none for a file without them.
@@ -561,7 +548,7 @@ func loadOutcome(directory string) (keptOutcome, bool) {
 		return keptOutcome{}, false
 	}
 	var kept keptOutcome
-	if json.Unmarshal(encoded, &kept) != nil || kept.Verdict == "" {
+	if json.Unmarshal(encoded, &kept) != nil || (kept.Verdict == "" && !kept.Cancelled) {
 		return keptOutcome{}, false
 	}
 	return kept, true

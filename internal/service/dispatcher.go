@@ -235,6 +235,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 		return err
 	}
 	failures = append(failures, d.reconcileQueued(ctx, queued)...)
+	failures = append(failures, d.reconcileKeptStages(ctx, append(running, queued...))...)
 	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
 	if err != nil {
 		we.Failure(err)
@@ -301,7 +302,12 @@ func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) 
 func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, recovered keptOutcome) error {
 	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
-	if _, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages()); err != nil && !errors.Is(err, model.ErrConflict) {
+	_, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages())
+	switch {
+	case errors.Is(err, model.ErrConflict):
+		// The run ended meanwhile; cancelled, it takes the kept stages beside its cancel (B8).
+		return d.executions.settleKeptStages(ctx, run, recovered)
+	case err != nil:
 		d.goOwned(func() { d.finishLater(ctx, run, recovered) })
 		return err
 	}
@@ -325,6 +331,41 @@ func (d *Dispatcher) reconcileQueued(ctx context.Context, queued []model.Run) []
 		}
 	}
 	wideevent.FromContext(ctx).Int("reconcile.queued_with_verdict", kept)
+	return failures
+}
+
+// reconcileKeptStages writes the stages a stopped server kept in the outcome files of cancelled
+// runs, which the record refused while it was down (recordCancelledStages), through the same
+// guarded update, and removes each file the record took; a refused one waits for the next contact
+// with the record. A file of a run the record holds as finished is a leftover and goes. The
+// running and queued runs' files are their verdicts (reconcileRunning, reconcileQueued).
+func (d *Dispatcher) reconcileKeptStages(ctx context.Context, open []model.Run) []error {
+	files, err := filepath.Glob(filepath.Join(d.logs.Root(), "*", outcomeFile))
+	if err != nil {
+		return []error{err}
+	}
+	handled := map[uuid.UUID]bool{}
+	for _, run := range open {
+		handled[run.ID] = true
+	}
+	var failures []error
+	settled := 0
+	for _, file := range files {
+		id, err := uuid.Parse(filepath.Base(filepath.Dir(file)))
+		if err != nil || handled[id] {
+			continue
+		}
+		kept, found := loadOutcome(filepath.Dir(file))
+		if !found {
+			continue
+		}
+		if err := d.executions.settleKeptStages(ctx, id, kept); err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		settled++
+	}
+	wideevent.FromContext(ctx).Int("reconcile.kept_stages", settled)
 	return failures
 }
 
@@ -360,11 +401,17 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered k
 		return err
 	}, finalError)
 	we.Int("run.finish_attempts", attempts)
-	if err != nil && !errors.Is(err, model.ErrConflict) {
+	switch {
+	case errors.Is(err, model.ErrConflict):
+		if err := d.executions.settleKeptStages(ctx, run, recovered); err != nil {
+			we.Err("run.stages_error", err).Bool("degraded", true)
+		}
+	case err != nil:
 		we.Failure(err)
 		return
+	default:
+		removeOutcome(d.logs.Directory(run))
 	}
-	removeOutcome(d.logs.Directory(run))
 	d.logs.End(run)
 	we.Success()
 }
@@ -529,6 +576,9 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	for _, observer := range d.observers {
 		observer.Resync(ctx) // each a unit of work of its own, whatever the reads below find
 	}
+	// The feed is back, so is the record: stages it refused while down go now (B8).
+	settling := ctx
+	d.goOwned(func() { d.executions.settleCancelled(settling) })
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
