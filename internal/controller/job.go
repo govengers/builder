@@ -7,6 +7,8 @@ import (
 
 	"github.com/govengers/jobs"
 	"github.com/govengers/livewire/postgresadapter"
+
+	"github.com/govengers/builder/internal/service"
 )
 
 // QueueMaintenance is the queue of livewire's maintenance jobs.
@@ -24,14 +26,16 @@ var (
 	filterSweepKind      = jobs.NewKind[struct{}]("livewire.filters.sweep", &jobs.KindOptions{Queue: QueueMaintenance})
 	idempotencySweepKind = jobs.NewKind[struct{}]("livewire.idempotency.sweep", &jobs.KindOptions{Queue: QueueMaintenance})
 	auditMaintainKind    = jobs.NewKind[struct{}]("livewire.audit.maintain", &jobs.KindOptions{Queue: QueueMaintenance})
+	factsMaintainKind    = jobs.NewKind[struct{}]("facts.maintain", &jobs.KindOptions{Queue: QueueMaintenance})
 )
 
-// JobController translates the maintenance jobs into calls of livewire's stores, so one
-// replica runs them, not every engine (JOB-008, JOB-009).
+// JobController translates the maintenance jobs into calls of livewire's stores and of the fact
+// records' partitions, so one replica runs them, not every engine (JOB-008, JOB-009).
 type JobController struct {
 	filters     *postgresadapter.FilterStore
 	idempotency *postgresadapter.IdempotencyStore
 	audit       *postgresadapter.AuditStore
+	facts       *service.FactService
 }
 
 // JobControllerOptions are the dependencies of a JobController; every field is required.
@@ -39,14 +43,15 @@ type JobControllerOptions struct {
 	FilterStore      *postgresadapter.FilterStore
 	IdempotencyStore *postgresadapter.IdempotencyStore
 	AuditStore       *postgresadapter.AuditStore
+	FactService      *service.FactService
 }
 
-// NewJobController fails without one of the stores.
+// NewJobController fails without one of the stores or the FactService.
 func NewJobController(options *JobControllerOptions) (*JobController, error) {
-	if options == nil || options.FilterStore == nil || options.IdempotencyStore == nil || options.AuditStore == nil {
-		return nil, errors.New("controller: JobControllerOptions needs the three stores")
+	if options == nil || options.FilterStore == nil || options.IdempotencyStore == nil || options.AuditStore == nil || options.FactService == nil {
+		return nil, errors.New("controller: JobControllerOptions needs the three stores and the FactService")
 	}
-	return &JobController{filters: options.FilterStore, idempotency: options.IdempotencyStore, audit: options.AuditStore}, nil
+	return &JobController{filters: options.FilterStore, idempotency: options.IdempotencyStore, audit: options.AuditStore, facts: options.FactService}, nil
 }
 
 // Schedules are the maintenance jobs every worker enqueues once per period with every other
@@ -56,6 +61,7 @@ func Schedules() []jobs.Schedule {
 		{Name: filterSweepKind.Name(), Next: jobs.Every(sweepInterval), Job: filterSweepKind.New(struct{}{}, nil)},
 		{Name: idempotencySweepKind.Name(), Next: jobs.Every(sweepInterval), Job: idempotencySweepKind.New(struct{}{}, nil)},
 		{Name: auditMaintainKind.Name(), Next: jobs.Every(maintainInterval), Job: auditMaintainKind.New(struct{}{}, nil)},
+		{Name: factsMaintainKind.Name(), Next: jobs.Every(maintainInterval), Job: factsMaintainKind.New(struct{}{}, nil)},
 	}
 }
 
@@ -71,6 +77,7 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 			return err
 		})),
 		jobs.Handle(worker, auditMaintainKind, maintenance(c.audit.Maintain)),
+		jobs.Handle(worker, factsMaintainKind, maintenance(c.facts.Maintain)),
 	)
 }
 

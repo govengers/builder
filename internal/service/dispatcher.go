@@ -41,6 +41,7 @@ type Dispatcher struct {
 	now        func() time.Time
 	afterFunc  func(delay time.Duration, work func()) (stop func() bool)
 	scheduler  *Scheduler
+	observers  []RunObserver
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]func() bool
@@ -77,6 +78,9 @@ type DispatcherOptions struct {
 	Namespace        string
 	Now              func() time.Time
 	AfterFunc        func(delay time.Duration, work func()) (stop func() bool)
+	// Observers learn of every batch of changed runs after the Dispatcher acted on it, and of
+	// every resync (the live figures and the fact records).
+	Observers []RunObserver
 }
 
 // NewDispatcher checks the options and builds its Scheduler.
@@ -88,7 +92,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	dispatcher := &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, sandboxes: options.Sandboxes,
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
-		now: options.Now, afterFunc: options.AfterFunc,
+		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
 	}
@@ -122,7 +126,11 @@ func registerSchedulerGauges(registerer prometheus.Registerer, namespace string,
 		_, waiting := scheduler.Counts()
 		return float64(waiting)
 	})
-	for _, collector := range []prometheus.Collector{executing, waiting} {
+	slots := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace, Subsystem: "runs", Name: "slots", Help: "Runs that may execute at once (RUNS_AT_ONCE).",
+	})
+	slots.Set(float64(scheduler.Slots()))
+	for _, collector := range []prometheus.Collector{executing, waiting, slots} {
 		if err := registerer.Register(collector); err != nil {
 			return fmt.Errorf("dispatcher: register metrics: %w", err)
 		}
@@ -291,7 +299,7 @@ func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) 
 func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
 	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
-	if _, err := d.runs.Finish(attempt, run, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
+	if _, err := d.runs.Finish(attempt, run, outcome, model.Stages{}); err != nil && !errors.Is(err, model.ErrConflict) {
 		d.goOwned(func() { d.finishLater(ctx, run, outcome) })
 		return err
 	}
@@ -346,7 +354,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, outcome mod
 	attempts, err := retry(ctx, func() error {
 		attempt, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), recordAttemptTimeout)
 		defer cancel()
-		_, err := d.runs.Finish(attempt, run, outcome)
+		_, err := d.runs.Finish(attempt, run, outcome, model.Stages{})
 		return err
 	}, finalError)
 	we.Int("run.finish_attempts", attempts)
@@ -440,6 +448,12 @@ func backoff(attempt int) time.Duration {
 	return wait + rand.N(wait/5+1) //nolint:gosec // G404: jitter needs no cryptographic randomness
 }
 
+// Slots answers the slots in use, by runs and by leftovers the runtime keeps, and their total.
+func (d *Dispatcher) Slots() (inUse, total int) {
+	executing, _ := d.scheduler.Counts()
+	return executing, d.scheduler.Slots()
+}
+
 // Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
 // the runtime did not remove holds one, or while the runtime cannot be asked for them
 // (readiness, design B66).
@@ -510,6 +524,9 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 // or whose log someone follows, so an end missed while the feed reconnected still stops an
 // execution and ends the log's followers (a unit of work of its own).
 func (d *Dispatcher) resynchronise(ctx context.Context) {
+	for _, observer := range d.observers {
+		observer.Resync(ctx) // each a unit of work of its own, whatever the reads below find
+	}
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
@@ -546,6 +563,9 @@ func (d *Dispatcher) handleAll(ctx context.Context, ids []uuid.UUID) {
 	slices.SortFunc(runs, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range runs {
 		d.dispatch(ctx, run)
+	}
+	for _, observer := range d.observers {
+		observer.Observe(ctx, runs)
 	}
 }
 

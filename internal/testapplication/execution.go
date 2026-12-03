@@ -13,6 +13,7 @@ import (
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/telemetry"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -204,6 +205,8 @@ type Execution struct {
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
 	LogStream     *controller.LogController
+	// Metrics is the registry the execution's services register on.
+	Metrics *prometheus.Registry
 }
 
 // ExecutionOptions configure a test application's execution: the clock of the dispatcher's
@@ -223,6 +226,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	t.Helper()
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
+	execution.Metrics = metrics
 	var err error
 	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
 	require.NoError(t, err)
@@ -259,6 +263,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
+		Observers: []service.RunObserver{application.Figures, application.Facts},
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})

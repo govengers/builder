@@ -213,10 +213,12 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, Sandboxes: sandboxes, Logs: logs,
 		ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
+		Observers: []service.RunObserver{businessServices.figures, businessServices.facts},
 	})
 	if err != nil {
 		return nil, err
 	}
+	businessServices.slots.dispatcher = dispatcher
 	gitController, err := controller.NewGitController(&controller.GitControllerOptions{IntakeService: intake, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte})
 	if err != nil {
 		return nil, err

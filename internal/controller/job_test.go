@@ -10,6 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
 )
 
@@ -24,7 +27,13 @@ func TestMaintenanceJobsRun(t *testing.T) {
 	require.NoError(t, err)
 	_, err = controller.NewJobController(&controller.JobControllerOptions{FilterStore: filters})
 	require.Error(t, err)
-	jobController, err := controller.NewJobController(&controller.JobControllerOptions{FilterStore: filters, IdempotencyStore: idempotency, AuditStore: audit})
+	factRecords, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
+	facts, err := service.NewFactService(&service.FactServiceOptions{FactRepository: factRecords, Emitter: &testapplication.Events{}, RetentionDays: 30})
+	require.NoError(t, err)
+	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
+		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: audit, FactService: facts,
+	})
 	require.NoError(t, err)
 
 	store, err := jobspostgres.New(&jobspostgres.Options{Pool: pool})

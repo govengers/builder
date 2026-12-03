@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
@@ -48,6 +49,8 @@ type Application struct {
 	Projects *service.ProjectService
 	Runs     *service.RunService
 	Audit    *postgresadapter.AuditStore
+	Figures  *service.FiguresService
+	Facts    *service.FactService
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
@@ -58,6 +61,7 @@ type Repositories struct {
 	Keys     *repository.KeyRepository
 	Projects *repository.ProjectRepository
 	Runs     *repository.RunRepository
+	Facts    *repository.FactRepository
 	Audit    *postgresadapter.AuditStore
 }
 
@@ -73,7 +77,9 @@ func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories
 	require.NoError(t, err)
 	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: audit})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Audit: audit}, pool
+	facts, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
+	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Facts: facts, Audit: audit}, pool
 }
 
 // Option changes the router of a test application.
@@ -96,7 +102,15 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	require.NoError(t, err)
 	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
+	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, ServerVersion: "test"})
+	require.NoError(t, err)
+	application.Facts, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: application.Events, RetentionDays: 30})
+	require.NoError(t, err)
+	require.NoError(t, application.Facts.Maintain(t.Context()))
+	application.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
+		RunRepository: repositories.Runs, Emitter: application.Events, TimeZone: time.UTC,
+		Slots: func() (int, int) { return application.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
+	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
@@ -127,7 +141,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys,
+		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures,
 		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events),
 	})
 	require.NoError(t, err)
@@ -141,7 +155,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	})
 	require.NoError(t, errors.Join(transactorError, filtersError, idempotencyError, listenerError))
 	engine, err := livewire.NewEngine(&livewire.EngineOptions{
-		Registry: registry, ChangeFeed: listener, IdentitySource: identities, Transactor: transactor,
+		Registry: registry, ChangeFeed: application.Figures.Feed(listener), IdentitySource: identities, Transactor: transactor,
 		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, SameHostOnly: true,
 	})
 	require.NoError(t, err)
@@ -155,6 +169,8 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	stopped := make(chan error, 1)
 	dispatched := make(chan error, 1)
 	go func() { stopped <- application.Engine.Run(ctx) }()
+	figured := make(chan error, 1)
+	go func() { figured <- application.Figures.Run(ctx) }()
 	if dispatching {
 		go func() { dispatched <- application.Execution.Dispatcher.Run(ctx) }()
 	} else {
@@ -167,6 +183,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 		cancel()
 		require.NoError(t, <-stopped)
 		require.NoError(t, <-dispatched)
+		require.NoError(t, <-figured)
 	})
 }
 

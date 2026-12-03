@@ -12,6 +12,7 @@ import (
 	"github.com/govengers/builder/internal/generated"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/server"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -85,6 +86,11 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			}},
 			{Table: "api_keys", Commit: func(ctx context.Context) error {
 				_, err := admin.CreateKey(ctx, api.CreateKeyRequest{Name: "ci", Role: api.Role(model.RoleMember)}, nil)
+				return err
+			}},
+			// The figures change when a run does: a request adds a waiting run (B43).
+			{Table: service.FiguresTable, Commit: func(ctx context.Context) error {
+				_, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "full"}, nil)
 				return err
 			}},
 		},
