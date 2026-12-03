@@ -10,8 +10,9 @@ exceptions:
   - rule: CFG-001
     reason: >-
       READINESS_DELAY_SECONDS and WAITING_DEADLINE_SECONDS are Ints of seconds, SANDBOX_MEMORY_MEBIBYTES,
-      PACK_MAXIMUM_MEBIBYTES and WORKSPACE_MAXIMUM_MEBIBYTES Ints of mebibytes: the released govengers/config (v2.0.0) has no Duration or size value
-      yet (docs/dependencies.md).
+      PACK_MAXIMUM_MEBIBYTES and WORKSPACE_MAXIMUM_MEBIBYTES Ints of mebibytes, RUN_RETENTION_DAYS an Int
+      of days, HOUSEKEEPING_AT a String read as HH:MM in main: the released
+      govengers/config (v2.0.0) has no Duration, size or time-of-day value yet (docs/dependencies.md).
   - rule: DEP-003
     reason: >-
       The server runs git (receive-pack, the pre-receive hook in sh, the checkout of a run) and the container

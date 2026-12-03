@@ -193,12 +193,16 @@ docker-build:
     docker build -f docker/server.Dockerfile --build-arg VERSION={{version}} -t {{image}}:{{version}} .
 
 # Each check is short, runs queue for the self-hosted runner pool, and every job takes a runner and a cache restore
-# generate-check, db-check and openapi-check in one job, CI's recipe job (ci.yml `recipes`)
-ci-checks: generate-check db-check openapi-check
+# generate-check, db-check, openapi-check and script-test in one job, CI's recipe job (ci.yml `recipes`)
+ci-checks: generate-check db-check openapi-check script-test
+
+# The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes
+script-test:
+    hack/fetch-postgres_test.sh
 
 # Everything CI runs on a change, in one go
-check: lint generate-check db-check openapi-check test test-e2e vulncheck
+check: lint generate-check db-check openapi-check script-test test test-e2e vulncheck
 
 # What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
 # branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69)
-check-sandbox: lint generate-check db-check test test-e2e vulncheck
+check-sandbox: lint generate-check db-check script-test test test-e2e vulncheck

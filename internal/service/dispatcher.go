@@ -81,6 +81,10 @@ type Dispatcher struct {
 	established bool
 	led         bool
 	leader      Leadership
+	// reconciled is closed once the reconciliation at the start is done, ended once Run
+	// returned; housekeeping waits for the one or the other (B75).
+	reconciled chan struct{}
+	ended      chan struct{}
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -121,7 +125,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
-		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, resumes: make(chan resumption),
+		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -177,6 +181,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	defer func() {
 		cancel()
 		d.stop()
+		close(d.ended)
 	}()
 	if !d.led {
 		if err := d.establish(ctx, ctx); err != nil {
@@ -204,6 +209,28 @@ func (d *Dispatcher) Run(parent context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// ErrNotReconciled is a wait for the reconciliation that the dispatcher ended without.
+var ErrNotReconciled = errors.New("the dispatcher stopped before it reconciled")
+
+// AwaitReconciled waits until the reconciliation at the start is done, so nothing of a previous
+// server is left that housekeeping could mistake for its own to remove (B66, B75). It answers
+// ErrNotReconciled when the dispatcher stopped without it, and ctx's error when ctx ends first.
+func (d *Dispatcher) AwaitReconciled(ctx context.Context) error {
+	select {
+	case <-d.reconciled:
+		return nil
+	case <-d.ended:
+		select {
+		case <-d.reconciled:
+			return nil
+		default:
+			return ErrNotReconciled
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // stop disarms every deadline, takes no new work and waits for the work the Dispatcher
@@ -564,6 +591,9 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 	d.mutex.Lock()
 	d.established = true
 	d.mutex.Unlock()
+	if first {
+		close(d.reconciled) // housekeeping may go now (B75)
+	}
 	d.scheduler.Pause(false)
 	d.startLookups(server)
 	d.onResync()
@@ -1005,9 +1035,9 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 	// Bounded, and ended by the server's stop: it may wait on a project's repository.
 	fenced, release, _ := fence(wideevent.NewContext(server, we), d.leader) // a pause ends it; the resume arms the deadline again
 	defer release()
-	ctx, cancel := context.WithTimeout(fenced, recoveryTimeout)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(fenced, d.intake.RecoveryTimeout())
 	taken, err := d.intake.Reconcile(ctx, run)
+	cancel()
 	if errors.Is(err, ErrPushInFlight) {
 		// A push of the run is being taken; it decides. Its end, not a timer, brings the deadline
 		// back to the run (B1).
@@ -1022,15 +1052,46 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 		we.String("run.expire", "its push had arrived; queued").Success()
 		return
 	}
-	_, err = d.runs.AbortWaiting(ctx, run.ID, model.SummaryNoPush)
+	summary := model.SummaryNoPush
+	if errors.Is(err, ErrNotAccepted) {
+		summary = model.SummaryNotAccepted
+	}
+	d.cancelExpired(wideevent.NewContext(server, we), run, summary)
+}
+
+// cancelExpired cancels a run whose deadline passed without its push taken, with summary, and
+// drops what its push left. The deadline keeps the run until the record holds that end: every
+// attempt has a fresh bounded context, tried again with backoff while the server lives (B66).
+func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, summary string) {
+	we := wideevent.FromContext(ctx)
+	attempts, err := retry(ctx, func() error {
+		if err := awaitLeader(ctx, d.leader); err != nil { // a paused server writes nothing (B81)
+			return err
+		}
+		fenced, release, _ := fence(ctx, d.leader)
+		defer release()
+		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
+		defer cancel()
+		_, err := d.runs.AbortWaiting(attempt, run.ID, summary)
+		return err
+	}, finalError)
+	if attempts > 1 {
+		we.Int("run.abort_attempts", attempts)
+	}
 	switch {
 	case errors.Is(err, model.ErrConflict):
 		we.String("run.expire", "the run moved on").Success()
+		return
 	case err != nil:
 		we.Failure(err)
-	default:
-		we.String("run.expire", model.SummaryNoPush).Success()
+		return
 	}
+	dropping, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	if err := d.intake.Drop(dropping, run); err != nil {
+		we.Err("run.drop_error", err).Bool("degraded", true)
+	}
+	we.String("run.expire", summary).Success()
 }
 
 // startExecution is the Scheduler's Start: it hands the run to executeStarts, which runs it on

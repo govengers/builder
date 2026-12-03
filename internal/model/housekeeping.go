@@ -1,0 +1,150 @@
+package model
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/jobs"
+)
+
+// RemovedKind is what housekeeping removed (B75), a closed set for its metrics.
+type RemovedKind string
+
+// The kinds of what housekeeping removes.
+const (
+	// RemovedLog is the directory of a run whose files were pruned: its log and outcome file.
+	RemovedLog RemovedKind = "log"
+	// RemovedWorkspace is a workspace an ended run left behind.
+	RemovedWorkspace RemovedKind = "workspace"
+	// RemovedRef is an accepted, pushed or pin ref of a pruned run, or a retired base ref.
+	RemovedRef RemovedKind = "ref"
+	// RemovedOrphan is a directory under runs/ without a run, or a ref of no run.
+	RemovedOrphan RemovedKind = "orphan"
+	// RemovedCache is the cache directory of a project that no longer exists.
+	RemovedCache RemovedKind = "cache"
+)
+
+// RemovedKinds are every kind, in the order the metrics list them.
+func RemovedKinds() []RemovedKind {
+	return []RemovedKind{RemovedLog, RemovedWorkspace, RemovedRef, RemovedOrphan, RemovedCache}
+}
+
+// DataKind is a part of the data directory whose size housekeeping measures.
+type DataKind string
+
+// The measured parts of the data directory: git/, runs/ and cache/.
+const (
+	DataGit   DataKind = "git"
+	DataRuns  DataKind = "runs"
+	DataCache DataKind = "cache"
+)
+
+// DataKinds are every measured part.
+func DataKinds() []DataKind { return []DataKind{DataGit, DataRuns, DataCache} }
+
+// PrunedRun is a run whose files housekeeping marked as taken (B75), and when.
+type PrunedRun struct {
+	ID       uuid.UUID
+	PrunedAt time.Time
+}
+
+// RunFiles is what the record says of a run whose directory or ref housekeeping found.
+type RunFiles struct {
+	ID            uuid.UUID
+	ProjectID     uuid.UUID
+	State         RunState
+	FilesPrunedAt *time.Time
+}
+
+// ended says whether the run reached a state it never leaves.
+func (f RunFiles) ended() bool {
+	return f.State == RunStateFinished || f.State == RunStateCancelled
+}
+
+// DirectoryAction is what housekeeping does with a run's directory runs/<run id>/.
+type DirectoryAction int
+
+// The actions on a run's directory.
+const (
+	KeepDirectory DirectoryAction = iota
+	RemoveDirectory
+	RemoveWorkspaceOnly
+)
+
+// RunDirectory is what housekeeping found of one directory runs/<run id>/: the record's run of
+// that id (nil without one), whether it holds a workspace, and whether the run may still be in use
+// on this server (it executes, a container of it exists, or the runtime could not be asked).
+type RunDirectory struct {
+	Record       *RunFiles
+	HasWorkspace bool
+	InUse        bool
+}
+
+// Decide answers what to do with the directory and as which kind it counts (B75). Whatever may
+// still be in use stays, a directory without a run included: a container may mount it. Otherwise
+// a directory without a run goes whole as an orphan, and so does one whose run's files are marked
+// as taken (the rest of a pass that stopped in the middle); an ended run that left its workspace
+// loses the workspace. Everything else stays, the directory of every waiting, queued or running
+// run above all.
+func (d RunDirectory) Decide() (DirectoryAction, RemovedKind) {
+	switch {
+	case d.InUse:
+		return KeepDirectory, ""
+	case d.Record == nil:
+		return RemoveDirectory, RemovedOrphan
+	case !d.Record.ended():
+		return KeepDirectory, ""
+	case d.Record.FilesPrunedAt != nil:
+		return RemoveDirectory, RemovedLog
+	case d.HasWorkspace:
+		return RemoveWorkspaceOnly, RemovedWorkspace
+	default:
+		return KeepDirectory, ""
+	}
+}
+
+// OrphanRefAge is how old a run id must be before a ref of it without a run goes: the pin of
+// a run with ref is written before the run's row commits (B69, B75).
+const OrphanRefAge = time.Hour
+
+// RefAction answers whether housekeeping deletes the refs of run (refs/accepted/<run id>,
+// refs/runs/<run id>, refs/pins/<run id>) and as which kind (B75): the refs of a run whose files
+// are marked as taken go, and so do those of a run the record does not know once its id, a
+// UUIDv7, is older than OrphanRefAge at now. Base refs are never asked about.
+func RefAction(run uuid.UUID, record *RunFiles, now time.Time) (bool, RemovedKind) {
+	switch {
+	case record == nil:
+		seconds, nanoseconds := run.Time().UnixTime()
+		return now.Sub(time.Unix(seconds, nanoseconds)) > OrphanRefAge, RemovedOrphan
+	case record.FilesPrunedAt != nil:
+		return true, RemovedRef
+	default:
+		return false, ""
+	}
+}
+
+// QueueHousekeeping is the job queue of the housekeeping passes: a queue of its own, so a long
+// pass never delays livewire's maintenance.
+const QueueHousekeeping = "housekeeping"
+
+// HousekeepingPassKind is one housekeeping pass (B75). It carries nothing: a pass reads the
+// record and the data directory as they are when it runs. A failed pass is tried again a few
+// times; the next day's pass takes over after that.
+var HousekeepingPassKind = jobs.NewKind[struct{}]("housekeeping.pass", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 3})
+
+// HousekeepingPassKey coalesces the requests of a pass while one waits to start.
+const HousekeepingPassKey = "housekeeping.pass"
+
+// ConsolidationPayload names the project whose repository's packs a consolidation merges.
+type ConsolidationPayload struct {
+	ProjectID uuid.UUID `json:"projectId"`
+}
+
+// ConsolidationKind merges the packs of one project's repository without pruning anything (B75),
+// requested by an accept that finds too many.
+var ConsolidationKind = jobs.NewKind[ConsolidationPayload]("housekeeping.consolidate", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 3})
+
+// ConsolidationKey coalesces the requests of one repository's consolidation while one waits.
+func ConsolidationKey(project uuid.UUID) string {
+	return "housekeeping.consolidate:" + project.String()
+}

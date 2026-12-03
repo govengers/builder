@@ -139,6 +139,14 @@ type RunItem struct {
 	Replayed     bool       `json:"replayed"`
 	SourceRun    *uuid.UUID `json:"sourceRun"`
 	SavedSeconds *int       `json:"savedSeconds"`
+	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (design B75); the
+	// run's record stays, its log is gone.
+	FilesPrunedAt *time.Time `json:"filesPrunedAt"`
+}
+
+// HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.
+type HousekeepingItem struct {
+	JobID uuid.UUID `json:"jobId"`
 }
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's

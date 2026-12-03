@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/govengers/livewire/client"
 	"github.com/govengers/postgrestest"
@@ -53,44 +54,41 @@ type builder struct {
 type serverEvents struct {
 	mutex   sync.Mutex
 	lines   [][]byte
-	written chan struct{} // closed and replaced at every line
+	changed chan struct{} // closed and replaced by every add; nil until someone waits
 }
 
 func (e *serverEvents) add(line []byte) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 	e.lines = append(e.lines, append([]byte(nil), line...))
-	if e.written != nil {
-		close(e.written)
-		e.written = nil
+	if e.changed != nil {
+		close(e.changed)
+		e.changed = nil
 	}
 }
 
-// next is a channel closed when the server writes its next line.
-func (e *serverEvents) next() <-chan struct{} {
-	e.mutex.Lock()
-	defer e.mutex.Unlock()
-	if e.written == nil {
-		e.written = make(chan struct{})
-	}
-	return e.written
-}
-
-// awaitEvent waits until the server wrote an event of that name, or ended, or ctx ended.
-func (b *builder) awaitEvent(ctx context.Context, name string) {
+// await waits until the server wrote an event that matches, woken by every new event, never
+// polling; it fails the test after the deadline.
+func (e *serverEvents) await(t *testing.T, deadline time.Duration, matches func(event map[string]any) bool) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
 	for {
-		next := b.events.next()
-		for _, event := range b.events.all() {
-			if event["name"] == name {
-				return
+		for _, event := range e.all() {
+			if matches(event) {
+				return event
 			}
 		}
+		e.mutex.Lock()
+		if e.changed == nil {
+			e.changed = make(chan struct{})
+		}
+		changed := e.changed
+		e.mutex.Unlock()
 		select {
-		case <-next:
-		case <-b.exited:
-			return
+		case <-changed:
 		case <-ctx.Done():
-			return
+			t.Fatal("no matching event from the server")
 		}
 	}
 }

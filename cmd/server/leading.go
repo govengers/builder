@@ -102,7 +102,7 @@ func standbyHandler(probes *health.Health) http.Handler {
 }
 
 // lead takes the data directory's lock and the leadership of the database (B81), wires the
-// application on it and stores the first admin key. It answers nil without an application when
+// application on it, stores the first admin key and asks for the housekeeping pass (B75). It answers nil without an application when
 // ctx ended first. Nothing serves yet: publish does, once the leadership is established.
 func lead(ctx context.Context, front *front, values *configuration) (*application, error) {
 	dataLock, err := lockDataDirectory(ctx, values.execution.dataDirectory, front.emitter)
@@ -138,7 +138,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	front.mutex.Unlock()
 	running, err := newApplication(&applicationOptions{
 		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
-		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
+		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Housekeeping: values.housekeeping,
 	})
 	if err != nil {
 		return nil, err
@@ -147,6 +147,9 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	fenced, release := leader.FenceContext(ctx)
 	defer release()
 	if err := bootstrapAdmin(fenced, front.emitter, running.keys, values.bootstrapAdminKey); err != nil {
+		return nil, stopped(ctx, err)
+	}
+	if err := requestHousekeeping(fenced, front.emitter, running.housekeeping); err != nil {
 		return nil, stopped(ctx, err)
 	}
 	return running, nil

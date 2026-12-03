@@ -78,3 +78,9 @@ type Run struct {
 	ExecutionPolicy *string
 	JudgedOrder     *int64
 }
+
+type RunFile struct {
+	RunID    uuid.UUID
+	EndedAt  time.Time
+	PrunedAt *time.Time
+}

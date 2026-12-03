@@ -3,13 +3,13 @@
 package e2e
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -78,16 +78,7 @@ func TestASecondServerOnTheDataDirectoryIsAStandbyUntilTheFirstEnds(t *testing.T
 	require.Contains(t, first.metrics(t), `builder_leadership_state{state="leading"} 1`)
 
 	first.stop(t)
-	led := make(chan struct{})
-	go func() {
-		defer close(led)
-		second.awaitEvent(context.WithoutCancel(t.Context()), "startup.lead")
-	}()
-	select {
-	case <-led:
-	case <-second.exited:
-		t.Fatalf("the standby ended instead of leading: %v\n%s", *second.exit, second.events.text())
-	}
+	second.events.await(t, 30*time.Second, func(event map[string]any) bool { return event["name"] == "startup.lead" })
 	require.Equal(t, http.StatusOK, second.status(t, "/api/v1/projects"), "the standby leads once the first server ended")
 	require.EqualValues(t, 1, first.event("startup.lead")["leadership"].(map[string]any)["epoch"])
 	require.EqualValues(t, 2, second.event("startup.lead")["leadership"].(map[string]any)["epoch"], "every acquisition raises the epoch")
