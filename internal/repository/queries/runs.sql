@@ -40,13 +40,14 @@ WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
 
--- name: FindAnswer :one
--- The newest executed green run of the key of design B74, finished since not_before: the one read
--- that answers a run from the record, on the index runs_answer.
+-- name: NewestJudgedRun :one
+-- The newest executed run of the key of design B74 that the recipe judged (green or red; errored
+-- is the infrastructure's), finished since not_before: the one read that answers a run from the
+-- record, on the index runs_answer. Only a green one answers.
 SELECT sqlc.embed(runs), projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
-  AND runs.state = 'finished' AND runs.verdict = 'green' AND runs.answered_from IS NULL
+  AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
   AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
   AND runs.finished_at >= @not_before
 ORDER BY runs.finished_at DESC

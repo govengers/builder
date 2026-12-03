@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"time"
@@ -22,10 +23,10 @@ type Images interface {
 	LocalImageDigest(ctx context.Context, image string) (digest string, present bool, err error)
 }
 
-// AnswerService answers a queued run from the record (design B3, B74): when an executed green
-// run of the same key finished within MaximumAge and its log is there, the run is finished green
-// at once, without a slot and without a sandbox. Everything else is no answer, and the run
-// executes as always.
+// AnswerService answers a queued run from the record (design B3, B74): when the newest executed
+// run of the same key that the recipe judged is green, finished within MaximumAge, and its log is
+// there, the run is finished green at once, without a slot and without a sandbox. Everything else
+// is no answer, and the run executes as always.
 type AnswerService struct {
 	runs       *RunService
 	records    *repository.RunRepository
@@ -118,12 +119,16 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run) (*model.Run, 
 		return nil, err
 	}
 	now := s.now()
-	source, err := s.records.FindAnswer(ctx, key, now.Add(-s.maximumAge))
+	source, err := s.records.NewestJudgedRun(ctx, key, now.Add(-s.maximumAge))
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if source.Verdict != model.VerdictGreen {
+		// The newest verdict of the key stands: a red after a green is no flake the record hides.
+		return nil, fmt.Errorf("%w: the newest run of this key, %s, was %s", errNoAnswer, source.ID, source.Verdict)
 	}
 	if _, err := os.Stat(s.logs.Path(source.ID)); errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: the log of run %s is gone", errNoAnswer, source.ID)
@@ -160,7 +165,10 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 }
 
 // finish records the answer: the log is opened first, so its followers wait for its line, then
-// the guarded move, then the line that says where the verdict comes from, and the end.
+// the guarded move, then the line that says where the verdict comes from, and the end. The line
+// follows the move, so a run that loses the race never shows it; a server that stops between the
+// move and the line leaves the log empty, and LogService writes the line from the record when
+// the log is followed (runlog.Logs.Restore).
 func (s *AnswerService) finish(ctx context.Context, run, source model.Run, key model.AnswerKey, now time.Time) (*model.Run, error) {
 	log, err := s.logs.Create(run.ID)
 	if err != nil {
@@ -171,8 +179,7 @@ func (s *AnswerService) finish(ctx context.Context, run, source model.Run, key m
 		// The run moved on (cancelled, or another path executes it): its log stays as it was.
 		return nil, errors.Join(err, log.Close())
 	}
-	_, writeError := fmt.Fprintf(log, "[builder] %s: the same tree, recipe and image were green there (design B74); its log: builder log --source %s\n",
-		answered.Summary, run.ID)
+	_, writeError := io.WriteString(log, answered.AnswerLine())
 	if err := errors.Join(writeError, log.Close()); err != nil {
 		wideevent.FromContext(ctx).Err("log.error", err).Bool("degraded", true)
 	}

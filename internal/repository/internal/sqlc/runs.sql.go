@@ -12,76 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const findAnswer = `-- name: FindAnswer :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
-WHERE runs.project_id = $1 AND runs.tree_hash = $2 AND runs.image_digest = $3
-  AND runs.state = 'finished' AND runs.verdict = 'green' AND runs.answered_from IS NULL
-  AND runs.command = $4::text[] AND runs.kind = $5 AND runs.timeout_seconds = $6
-  AND runs.finished_at >= $7
-ORDER BY runs.finished_at DESC
-LIMIT 1
-`
-
-type FindAnswerParams struct {
-	ProjectID      uuid.UUID
-	TreeHash       *string
-	ImageDigest    *string
-	Command        []string
-	Kind           string
-	TimeoutSeconds int32
-	NotBefore      *time.Time
-}
-
-type FindAnswerRow struct {
-	Run     Run
-	Project string
-}
-
-// The newest executed green run of the key of design B74, finished since not_before: the one read
-// that answers a run from the record, on the index runs_answer.
-func (q *Queries) FindAnswer(ctx context.Context, arg FindAnswerParams) (FindAnswerRow, error) {
-	row := q.db.QueryRow(ctx, findAnswer,
-		arg.ProjectID,
-		arg.TreeHash,
-		arg.ImageDigest,
-		arg.Command,
-		arg.Kind,
-		arg.TimeoutSeconds,
-		arg.NotBefore,
-	)
-	var i FindAnswerRow
-	err := row.Scan(
-		&i.Run.ID,
-		&i.Run.ProjectID,
-		&i.Run.Recipe,
-		&i.Run.Command,
-		&i.Run.TimeoutSeconds,
-		&i.Run.Kind,
-		&i.Run.Image,
-		&i.Run.ImageDigest,
-		&i.Run.State,
-		&i.Run.Verdict,
-		&i.Run.CommitHash,
-		&i.Run.TreeHash,
-		&i.Run.ExitCode,
-		&i.Run.Summary,
-		&i.Run.PushTokenHash,
-		&i.Run.RequestedBy,
-		&i.Run.CancelledBy,
-		&i.Run.CreatedAt,
-		&i.Run.QueuedAt,
-		&i.Run.StartedAt,
-		&i.Run.FinishedAt,
-		&i.Run.CancelledAt,
-		&i.Run.Fresh,
-		&i.Run.AnsweredFrom,
-		&i.Run.SavedSeconds,
-		&i.Project,
-	)
-	return i, err
-}
-
 const getRun = `-- name: GetRun :one
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
@@ -359,4 +289,75 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const newestJudgedRun = `-- name: NewestJudgedRun :one
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.project_id = $1 AND runs.tree_hash = $2 AND runs.image_digest = $3
+  AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
+  AND runs.command = $4::text[] AND runs.kind = $5 AND runs.timeout_seconds = $6
+  AND runs.finished_at >= $7
+ORDER BY runs.finished_at DESC
+LIMIT 1
+`
+
+type NewestJudgedRunParams struct {
+	ProjectID      uuid.UUID
+	TreeHash       *string
+	ImageDigest    *string
+	Command        []string
+	Kind           string
+	TimeoutSeconds int32
+	NotBefore      *time.Time
+}
+
+type NewestJudgedRunRow struct {
+	Run     Run
+	Project string
+}
+
+// The newest executed run of the key of design B74 that the recipe judged (green or red; errored
+// is the infrastructure's), finished since not_before: the one read that answers a run from the
+// record, on the index runs_answer. Only a green one answers.
+func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams) (NewestJudgedRunRow, error) {
+	row := q.db.QueryRow(ctx, newestJudgedRun,
+		arg.ProjectID,
+		arg.TreeHash,
+		arg.ImageDigest,
+		arg.Command,
+		arg.Kind,
+		arg.TimeoutSeconds,
+		arg.NotBefore,
+	)
+	var i NewestJudgedRunRow
+	err := row.Scan(
+		&i.Run.ID,
+		&i.Run.ProjectID,
+		&i.Run.Recipe,
+		&i.Run.Command,
+		&i.Run.TimeoutSeconds,
+		&i.Run.Kind,
+		&i.Run.Image,
+		&i.Run.ImageDigest,
+		&i.Run.State,
+		&i.Run.Verdict,
+		&i.Run.CommitHash,
+		&i.Run.TreeHash,
+		&i.Run.ExitCode,
+		&i.Run.Summary,
+		&i.Run.PushTokenHash,
+		&i.Run.RequestedBy,
+		&i.Run.CancelledBy,
+		&i.Run.CreatedAt,
+		&i.Run.QueuedAt,
+		&i.Run.StartedAt,
+		&i.Run.FinishedAt,
+		&i.Run.CancelledAt,
+		&i.Run.Fresh,
+		&i.Run.AnsweredFrom,
+		&i.Run.SavedSeconds,
+		&i.Project,
+	)
+	return i, err
 }

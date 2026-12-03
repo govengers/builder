@@ -43,6 +43,15 @@ type Sandboxes struct {
 	live        map[uuid.UUID]bool // created and not removed since
 	removeError map[uuid.UUID]error
 	digests     map[string]string // an image's digest other than DigestOf, "" for an image not held
+	onDigest    func(ctx context.Context, image string)
+}
+
+// OnDigest calls hook with every LocalImageDigest before it answers; a hook that blocks until ctx
+// ends is a runtime that hangs.
+func (s *Sandboxes) OnDigest(hook func(ctx context.Context, image string)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.onDigest = hook
 }
 
 // Ends is a Script whose command ends as termination says, without output.
@@ -200,7 +209,16 @@ func (s *Sandboxes) digestOf(image string) string {
 }
 
 // LocalImageDigest implements service.Images: every image is held, with digestOf.
-func (s *Sandboxes) LocalImageDigest(_ context.Context, image string) (string, bool, error) {
+func (s *Sandboxes) LocalImageDigest(ctx context.Context, image string) (string, bool, error) {
+	s.mutex.Lock()
+	hook := s.onDigest
+	s.mutex.Unlock()
+	if hook != nil {
+		hook(ctx, image)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	digest := s.digestOf(image)
@@ -248,6 +266,7 @@ type ExecutionOptions struct {
 	AfterFunc        func(delay time.Duration, work func()) func() bool
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
+	LookupDeadline   time.Duration    // zero for the dispatcher's own
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
@@ -302,6 +321,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
+		LookupDeadline: options.LookupDeadline,
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})

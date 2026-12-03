@@ -235,16 +235,17 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 	}
 }
 
-// FindAnswer reads the newest executed green run of the key that finished since notBefore (B74),
+// NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red and
+// that finished since notBefore (B74),
 // or model.ErrNotFound: one indexed read.
-func (r *RunRepository) FindAnswer(ctx context.Context, key model.AnswerKey, notBefore time.Time) (*model.Run, error) {
-	row, err := sqlc.New(r.transactions.database(ctx)).FindAnswer(ctx, sqlc.FindAnswerParams{
+func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, notBefore time.Time) (*model.Run, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
 		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, Command: key.Command, Kind: string(key.Kind),
 		TimeoutSeconds: int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		NotBefore:      &notBefore,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("find an answer for tree %s: %w", key.Tree, mapError(err))
+		return nil, fmt.Errorf("read the newest judged run of tree %s: %w", key.Tree, mapError(err))
 	}
 	return toRun(row.Run, row.Project), nil
 }

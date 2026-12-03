@@ -347,6 +347,12 @@ func (r Run) Answered(source Run, key AnswerKey, now time.Time) (Run, error) {
 	return moved, nil
 }
 
+// AnswerLine is the log of a run answered from the record (B74): one line that names the source
+// and how to read its log.
+func (r Run) AnswerLine() string {
+	return fmt.Sprintf("[builder] %s: the same tree, recipe and image were green there (design B74); its log: builder log --source %s\n", r.Summary, r.ID)
+}
+
 // maximumSavedSeconds bounds the time an answer saved, as the database does: a day.
 const maximumSavedSeconds = 86400
 

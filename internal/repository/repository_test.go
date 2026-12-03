@@ -357,7 +357,7 @@ func TestEveryOpenRunIsReadPastOnePage(t *testing.T) {
 	}))
 }
 
-func TestTheAnswerIsTheNewestExecutedGreenRunOfTheWholeKey(t *testing.T) {
+func TestTheNewestJudgedRunIsReadForTheWholeKey(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	system := context.Background()
@@ -373,7 +373,7 @@ func TestTheAnswerIsTheNewestExecutedGreenRunOfTheWholeKey(t *testing.T) {
 	key := model.AnswerKey{Project: source.ProjectID, Tree: commitHash, ImageDigest: imageDigest, Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout}
 	before := finished.FinishedAt.Add(-time.Minute)
 
-	found, err := repositories.Runs.FindAnswer(system, key, before)
+	found, err := repositories.Runs.NewestJudgedRun(system, key, before)
 	require.NoError(t, err)
 	require.Equal(t, source.ID, found.ID)
 
@@ -388,9 +388,39 @@ func TestTheAnswerIsTheNewestExecutedGreenRunOfTheWholeKey(t *testing.T) {
 	for name, change := range misses {
 		changed := key
 		change(&changed)
-		_, err := repositories.Runs.FindAnswer(system, changed, before)
+		_, err := repositories.Runs.NewestJudgedRun(system, changed, before)
 		require.ErrorIs(t, err, model.ErrNotFound, name)
 	}
-	_, err = repositories.Runs.FindAnswer(system, key, finished.FinishedAt.Add(time.Minute))
+	_, err = repositories.Runs.NewestJudgedRun(system, key, finished.FinishedAt.Add(time.Minute))
 	require.ErrorIs(t, err, model.ErrNotFound, "too old")
+	// a later errored run is the infrastructure's and does not count; a later red one does (B74)
+	errored := anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictErrored, Summary: "the sandbox was lost"})
+	found, err = repositories.Runs.NewestJudgedRun(system, key, before)
+	require.NoError(t, err)
+	require.Equal(t, source.ID, found.ID, "not the errored run %s", errored)
+	red := anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	found, err = repositories.Runs.NewestJudgedRun(system, key, before)
+	require.NoError(t, err)
+	require.Equal(t, red, found.ID)
+	require.Equal(t, model.VerdictRed, found.Verdict)
+}
+
+// anotherRun executes one more run of queuedRun's project and commit, with outcome.
+func anotherRun(t *testing.T, repositories *testapplication.Repositories, outcome model.Outcome) uuid.UUID {
+	t.Helper()
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	run, err := repositories.Runs.Create(ctx, "builder", func(shared model.Project) (repository.NewRunParameters, error) {
+		return repository.NewRunParameters{
+			Recipe: shared.Recipes[0], Image: shared.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
+		}, nil
+	})
+	require.NoError(t, err)
+	system := context.Background()
+	_, err = repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest, commitHash) })
+	require.NoError(t, err)
+	_, err = repositories.Runs.Move(system, run.ID, "finishRun", func(current model.Run) (model.Run, error) { return current.Finished(outcome) })
+	require.NoError(t, err)
+	return run.ID
 }

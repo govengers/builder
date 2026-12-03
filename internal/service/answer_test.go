@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"os"
 	"strings"
 	"sync"
@@ -25,13 +26,19 @@ type answerProject struct {
 	t           *testing.T
 	application *testapplication.Application
 	id          uuid.UUID
+	name        string
 	caller      *testapplication.Checkout
 }
 
 func newAnswerProject(t *testing.T, application *testapplication.Application) *answerProject {
 	t.Helper()
+	return newNamedAnswerProject(t, application, "builder", sandboxImage)
+}
+
+func newNamedAnswerProject(t *testing.T, application *testapplication.Application, name, image string) *answerProject {
+	t.Helper()
 	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
-		Name: "builder", Image: sandboxImage,
+		Name: name, Image: image,
 		Recipes: []api.Recipe{
 			{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck},
 			{Name: "all", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindFull},
@@ -39,7 +46,7 @@ func newAnswerProject(t *testing.T, application *testapplication.Application) *a
 	}, nil)
 	require.NoError(t, err)
 	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))
-	return &answerProject{t: t, application: application, id: created.ID, caller: testapplication.NewCheckout(t)}
+	return &answerProject{t: t, application: application, id: created.ID, name: name, caller: testapplication.NewCheckout(t)}
 }
 
 // commit writes main.go with content and answers the snapshot commit, which the repository holds.
@@ -54,7 +61,7 @@ func (p *answerProject) commit(content string) string {
 // request requests a run of recipe for commit: it is queued at once.
 func (p *answerProject) request(recipe, commit string, fresh bool) uuid.UUID {
 	p.t.Helper()
-	request := api.RequestRunRequest{Project: "builder", Recipe: recipe, Ref: &commit}
+	request := api.RequestRunRequest{Project: p.name, Recipe: recipe, Ref: &commit}
 	if fresh {
 		request.Fresh = &fresh
 	}
@@ -313,4 +320,87 @@ func TestAnAnswerAndACancelRaceCleanly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &source, answered.AnsweredFrom)
 	require.Equal(t, tree, answered.Tree)
+}
+
+func TestTheNewestVerdictOfTheKeyStands(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	require.Equal(t, model.VerdictGreen, project.executed("check", commit).Verdict)
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("FAIL\n", 1))
+	red := awaitExecution(t, application, project.request("check", commit, true))
+	require.Equal(t, model.VerdictRed, red.Verdict, "a fresh run that went red")
+
+	afterRed := awaitAnswer(t, application, project.request("check", commit, false))
+	require.Nil(t, afterRed.AnsweredFrom, "a red after a green is never hidden by the older green")
+	require.Equal(t, model.VerdictRed, afterRed.Verdict)
+
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("ok\n", 0))
+	green := awaitAnswer(t, application, project.request("check", commit, true))
+	require.Equal(t, model.VerdictGreen, green.Verdict)
+	afterGreen := awaitAnswer(t, application, project.request("check", commit, false))
+	require.Equal(t, &green.ID, afterGreen.AnsweredFrom, "a green after a red answers")
+}
+
+func TestALookupThatRunsIntoItsDeadlineExecutes(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{LookupDeadline: 100 * time.Millisecond})
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	source := project.executed("check", commit)
+	application.Execution.Sandboxes.OnDigest(func(ctx context.Context, _ string) { <-ctx.Done() }) // a runtime that hangs
+
+	run := awaitAnswer(t, application, project.request("check", commit, false))
+
+	require.Nil(t, run.AnsweredFrom, "not answered from %s", source.ID)
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.Equal(t, 1, jobsOf(application, run.ID))
+}
+
+func TestRunsAreOfferedInTheOrderTheyWereQueued(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Slots: 1})
+	older := newNamedAnswerProject(t, application, "older", "example.com/older:1")
+	younger := newNamedAnswerProject(t, application, "younger", "example.com/younger:1")
+	olderCommit, youngerCommit := older.commit("package older\n"), younger.commit("package younger\n")
+	release := make(chan struct{})
+	application.Execution.Sandboxes.OnDigest(func(ctx context.Context, image string) {
+		if image == "example.com/older:1" {
+			select { // the older run's lookup is slow
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	})
+
+	first := older.request("check", olderCommit, false)
+	second := younger.request("check", youngerCommit, false)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": second.String()})
+	close(release)
+	awaitExecution(t, application, first)
+	awaitExecution(t, application, second)
+
+	jobs := application.Execution.Sandboxes.Jobs()
+	require.Len(t, jobs, 2)
+	require.Equal(t, first, jobs[0].Run, "the older run took the one slot first, though its lookup ended last")
+}
+
+func TestTheLogOfAnAnswerIsWrittenFromTheRecordWhenAServerStoppedBeforeIt(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	project.executed("check", commit)
+	answered := awaitAnswer(t, application, project.request("check", commit, false))
+	path := application.Execution.Logs.Path(answered.ID)
+	require.NoError(t, os.Truncate(path, 0), "the server stopped between the answer and its line")
+
+	reader, err := application.Execution.LogService.Follow(t.Context(), answered.ID)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+
+	log, err := os.ReadFile(path) //nolint:gosec // G304: the test's own data directory
+	require.NoError(t, err)
+	require.Equal(t, answered.AnswerLine(), string(log))
 }

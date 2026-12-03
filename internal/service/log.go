@@ -74,6 +74,14 @@ func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, err
 	if err != nil {
 		return nil, errors.Join(err, follower.Close())
 	}
+	if current.AnsweredFrom != nil {
+		// A server that stopped between the answer and its line left the log empty (B74).
+		restored, err := s.logs.Restore(run, []byte(current.AnswerLine()))
+		if err != nil {
+			return nil, errors.Join(err, follower.Close())
+		}
+		wideevent.FromContext(ctx).Bool("log.restored", restored)
+	}
 	if current.State == model.RunStateFinished || current.State == model.RunStateCancelled {
 		s.logs.End(run)
 	}

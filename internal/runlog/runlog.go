@@ -134,6 +134,40 @@ func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	return &Follower{logs: l, run: run}, nil
 }
 
+// Restore writes content as the whole log of an ended run whose log is missing or empty and has
+// no writer, and answers whether it did: the log a server that stopped never wrote, made again
+// from the record (B74). A log that has bytes or a writer is left as it is.
+func (l *Logs) Restore(run uuid.UUID, content []byte) (bool, error) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	current := l.entryOf(run)
+	defer l.release(run, current)
+	if current.writing {
+		return false, nil
+	}
+	information, err := os.Stat(l.Path(run))
+	switch {
+	case err == nil && information.Size() > 0:
+		return false, nil
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return false, fmt.Errorf("runlog: read the log of run %s: %w", run, err)
+	}
+	if err := os.MkdirAll(l.Directory(run), 0o750); err != nil {
+		return false, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
+	}
+	file, err := os.OpenFile(l.Path(run), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
+	if err != nil {
+		return false, fmt.Errorf("runlog: restore the log of run %s: %w", run, err)
+	}
+	_, err = file.Write(content)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return false, fmt.Errorf("runlog: restore the log of run %s: %w", run, err)
+	}
+	current.size = int64(len(content))
+	current.wake()
+	return true, nil
+}
+
 // Followed answers the runs whose logs have followers now.
 func (l *Logs) Followed() []uuid.UUID {
 	l.mutex.Lock()

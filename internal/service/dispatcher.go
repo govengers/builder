@@ -39,18 +39,24 @@ type Dispatcher struct {
 	feed       livewire.ChangeFeed
 	emitter    wideevent.Emitter
 	deadline   time.Duration
-	now        func() time.Time
-	afterFunc  func(delay time.Duration, work func()) (stop func() bool)
-	scheduler  *Scheduler
+	// lookupDeadline bounds one lookup of an answer from the record (B74).
+	lookupDeadline time.Duration
+	now            func() time.Time
+	afterFunc      func(delay time.Duration, work func()) (stop func() bool)
+	scheduler      *Scheduler
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]func() bool
 	pending   map[uuid.UUID]bool
-	// asked are the queued runs whose answer from the record (B74) was looked up: true while the
-	// lookup runs, false once it found none and the run went to the Scheduler.
-	asked  map[uuid.UUID]bool
-	resync bool
-	wake   chan struct{}
+	// lookups are the queued runs whose answer from the record (B74) is looked up, lookupOrder the
+	// same in queued order, lookingUp how many lookups run; offered are the runs that the record
+	// did not answer and that went to the Scheduler.
+	lookups     map[uuid.UUID]*lookup
+	lookupOrder []*lookup
+	lookingUp   int
+	offered     map[uuid.UUID]bool
+	resync      bool
+	wake        chan struct{}
 	// starts carries the runs the Scheduler gave a slot to Run, which executes them on its
 	// context; closed ends a send after Run stopped.
 	starts  chan uuid.UUID
@@ -82,6 +88,8 @@ type DispatcherOptions struct {
 	Namespace        string
 	Now              func() time.Time
 	AfterFunc        func(delay time.Duration, work func()) (stop func() bool)
+	// LookupDeadline bounds one lookup of an answer from the record; zero is 5 s (B74).
+	LookupDeadline time.Duration
 }
 
 // NewDispatcher checks the options and builds its Scheduler.
@@ -95,11 +103,15 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		sandboxes: options.Sandboxes,
 		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
-		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, asked: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
+	}
+	dispatcher.lookupDeadline = options.LookupDeadline
+	if dispatcher.lookupDeadline <= 0 {
+		dispatcher.lookupDeadline = defaultLookupDeadline
 	}
 	if dispatcher.afterFunc == nil {
 		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
@@ -599,46 +611,109 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 	}
 }
 
+// The lookups of answers from the record (B74): at most lookupsAtOnce at a time, each bounded by
+// the Dispatcher's lookup deadline (defaultLookupDeadline), after which the run executes as if the record had no answer.
+const (
+	lookupsAtOnce         = 8
+	defaultLookupDeadline = 5 * time.Second
+)
+
+// lookup is a queued run whose answer from the record is looked up.
+type lookup struct {
+	run      model.Run
+	started  bool
+	done     bool
+	answered bool
+	ended    bool // the run ended meanwhile: it is not offered
+}
+
 // offer hands a queued run to the Scheduler, after the record had its one chance to answer it
-// (B74). The lookup runs on a goroutine of its own, so a slow runtime or database never holds the
-// runs behind it; the run is offered only after it found no answer. An answer and a start that
-// race anyway (a run offered again by a resync while it is looked up is not) are both guarded
-// transitions from `queued` (B62): exactly one wins.
+// (B74). The lookups run on goroutines of their own, at most lookupsAtOnce, so a slow runtime or
+// database never holds the dispatcher, and each has the lookup deadline. The runs are offered in the
+// order they were queued (B71), each once the lookups of every older run ended: a younger run
+// whose lookup ended first never takes the slot of an older one. A run offered again by a resync
+// while it is looked up is not offered; one whose lookup found no answer is offered as before.
+// An answer and a start that race anyway are both guarded transitions from `queued` (B62).
 func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
-	looking, asked := d.asked[run.ID]
-	if !asked {
-		d.asked[run.ID] = true
-	}
-	d.mutex.Unlock()
-	switch {
-	case looking:
-		return
-	case asked:
+	if d.offered[run.ID] {
+		d.mutex.Unlock()
 		d.scheduler.Offer(run.ID, queuedAt(run))
 		return
 	}
-	d.goOwned(func() {
-		if d.answers.Answer(ctx, run) {
-			return // finished green: the change feed ends its followers and forgets it
-		}
-		d.mutex.Lock()
-		_, open := d.asked[run.ID]
-		if open {
-			d.asked[run.ID] = false
-		}
+	if _, looking := d.lookups[run.ID]; looking {
 		d.mutex.Unlock()
-		if open { // an ended run was forgotten meanwhile and is not offered
-			d.scheduler.Offer(run.ID, queuedAt(run))
-		}
-	})
+		return
+	}
+	added := &lookup{run: run}
+	d.lookups[run.ID] = added
+	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
+	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
+	d.mutex.Unlock()
+	d.startLookups(ctx)
 }
 
-// forget drops what offer noted about an ended run.
+func compareLookups(left, right *lookup) int {
+	if order := queuedAt(left.run).Compare(queuedAt(right.run)); order != 0 {
+		return order
+	}
+	return slices.Compare(left.run.ID[:], right.run.ID[:])
+}
+
+// startLookups starts the oldest lookups not started yet, as far as lookupsAtOnce allows.
+func (d *Dispatcher) startLookups(ctx context.Context) {
+	d.mutex.Lock()
+	var starting []*lookup
+	for _, waiting := range d.lookupOrder {
+		if d.lookingUp >= lookupsAtOnce {
+			break
+		}
+		if !waiting.started {
+			waiting.started = true
+			d.lookingUp++
+			starting = append(starting, waiting)
+		}
+	}
+	d.mutex.Unlock()
+	for _, started := range starting {
+		d.goOwned(func() { d.lookUp(ctx, started) })
+	}
+}
+
+// lookUp asks the record for the run's answer, then offers every run at the head of the order
+// whose lookup ended without an answer, and starts the next lookups.
+func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
+	bounded, cancel := context.WithTimeout(ctx, d.lookupDeadline)
+	answered := d.answers.Answer(bounded, current.run)
+	cancel()
+	d.mutex.Lock()
+	d.lookingUp--
+	current.done, current.answered = true, answered
+	var ready []model.Run
+	for len(d.lookupOrder) > 0 && d.lookupOrder[0].done {
+		head := d.lookupOrder[0]
+		d.lookupOrder = d.lookupOrder[1:]
+		delete(d.lookups, head.run.ID)
+		if !head.answered && !head.ended {
+			d.offered[head.run.ID] = true
+			ready = append(ready, head.run)
+		}
+	}
+	d.mutex.Unlock()
+	for _, run := range ready {
+		d.scheduler.Offer(run.ID, queuedAt(run))
+	}
+	d.startLookups(ctx)
+}
+
+// forget drops what offer noted about an ended run; a lookup still under way is not offered.
 func (d *Dispatcher) forget(run uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	delete(d.asked, run)
+	delete(d.offered, run)
+	if pending, found := d.lookups[run]; found {
+		pending.ended = true
+	}
 }
 
 // arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).
