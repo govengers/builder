@@ -1,17 +1,17 @@
 -- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
-VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
         CASE WHEN @state::text = 'queued' THEN now() END)
 RETURNING id;
 
 -- name: ListRunsByIDs :many
-SELECT sqlc.embed(runs), projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = @id;
 
 -- name: MoveRun :execrows
@@ -41,8 +41,8 @@ SELECT push_token_hash FROM runs WHERE id = @id;
 -- name: ListRunsInStates :many
 -- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
 -- oldest first, one page after the run (after_created_at, after_id).
-SELECT sqlc.embed(runs), projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
@@ -99,3 +99,17 @@ SELECT pg_advisory_xact_lock(@key::bigint);
 -- Takes the row lock of a run an answer is about to move (design B74), before its guarded
 -- statement checks the source's age: a move that holds the row (a cancel) is waited for first.
 SELECT state FROM runs WHERE id = @id FOR UPDATE;
+
+-- name: KeepSourceFiles :one
+-- Holds the files of an answer's source against housekeeping (design B74, B75) for the answer's
+-- transaction: the source's row of run_files FOR SHARE, which the mark's FOR UPDATE SKIP LOCKED
+-- passes by; it answers whether the files are still kept. An answer waits for a mark that holds the
+-- row, and then finds it marked.
+SELECT (pruned_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = @id FOR SHARE;
+
+-- name: RecordSourceEnd :exec
+-- Records the end of an answer's source in run_files when the backfill has not yet (B75), so the
+-- answer can hold its row.
+INSERT INTO run_files (run_id, ended_at)
+SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE id = @id AND state IN ('finished', 'cancelled')
+ON CONFLICT (run_id) DO NOTHING;
