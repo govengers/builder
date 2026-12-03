@@ -63,7 +63,23 @@ func TestRunKillsAHelperThatOutlivesGit(t *testing.T) {
 	}
 	require.Less(t, time.Since(started), 3*time.Second, "neither the helper nor os/exec's WaitDelay held Run")
 	helper := readPID(t, marker)
-	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+	require.Eventually(t, func() bool { return gone(helper) }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+}
+
+// gone says whether the process ended: no such process, or a zombie nobody reaped yet, which is
+// what a killed child of a sandbox's PID 1 stays without an init (design B70).
+func gone(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return true
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// "<pid> (<command>) <state> ...": the state follows the last parenthesis.
+	text := string(stat)
+	end := strings.LastIndexByte(text, ')')
+	return end >= 0 && len(text) > end+2 && text[end+2] == 'Z'
 }
 
 func readPID(t *testing.T, path string) int {
@@ -89,5 +105,5 @@ func TestRunKillsAQuietHelperWhenGitExits(t *testing.T) {
 	require.NoError(t, err)
 	require.Less(t, time.Since(started), 3*time.Second, "the helper died with git; Run did not wait for os/exec's WaitDelay")
 	helper := readPID(t, marker)
-	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+	require.Eventually(t, func() bool { return gone(helper) }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
 }
