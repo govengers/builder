@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -238,6 +240,57 @@ func TestFollowStopsWhenTheContextEnds(t *testing.T) {
 
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestFollowCopiesALogReplayedAsOneLargeFrame(t *testing.T) {
+	const logBytes = 16 << 20 // the largest log B71 keeps
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		sendBinary(t, connection, strings.Repeat("x", logBytes))
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: logBytes})
+	})
+	counter := &countingWriter{}
+
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, counter)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(logBytes), counter.written)
+	require.Equal(t, "green", end.Verdict)
+	require.Len(t, server.offsets(), 1)
+}
+
+func TestFollowStopsAtATextFrameThatIsNoJSON(t *testing.T) {
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		sendText(t, connection, `{"type":"end",`)
+		waitForClient(connection)
+	})
+
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{})
+
+	require.ErrorIs(t, err, follow.ErrProtocol)
+	require.Len(t, server.offsets(), 1, "a protocol error is not retried")
+}
+
+func TestFollowStopsWhenTheLogCannotBeWritten(t *testing.T) {
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		sendBinary(t, connection, "line\n")
+		waitForClient(connection)
+	})
+
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, failingWriter{})
+
+	require.ErrorContains(t, err, "write the log: disk full")
+	require.Len(t, server.offsets(), 1)
+}
+
+type countingWriter struct{ written int64 }
+
+func (c *countingWriter) Write(data []byte) (int, error) {
+	c.written += int64(len(data))
+	return len(data), nil
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
 
 func TestNewRefusesAnInvalidServer(t *testing.T) {
 	_, err := follow.New(&follow.Options{ServerURL: "ftp://example.com", APIKey: apiKey})

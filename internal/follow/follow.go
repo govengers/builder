@@ -23,6 +23,9 @@ import (
 // key); asking again would be refused again.
 var ErrRefused = errors.New("the server refused the log stream")
 
+// ErrProtocol is a stream that breaks B72's frame format; a new connection would not mend it.
+var ErrProtocol = errors.New("the log stream broke its protocol")
+
 // End is the end frame of a run's log: the run has ended and every byte up to Offset was sent.
 type End struct {
 	State    string `json:"state"`
@@ -65,7 +68,8 @@ const (
 	defaultIdleTimeout      = 75 * time.Second
 	defaultHandshakeTimeout = 10 * time.Second
 	pongTimeout             = 5 * time.Second
-	maximumFrameBytes       = 8 << 20
+	copyBufferBytes         = 32 << 10
+	maximumTextFrameBytes   = 64 << 10
 )
 
 // Follower reads log streams of one server with one API key.
@@ -187,18 +191,19 @@ func (f *Follower) stream(ctx context.Context, runID string, offset int64, outpu
 	reader := &frameReader{connection: connection, idleTimeout: f.options.IdleTimeout}
 	reader.prepare()
 	for {
-		data, end, err := reader.next()
-		if err != nil {
-			return offset, End{}, err
+		end, written, err := reader.next(output)
+		offset += written
+		if err != nil || end != nil {
+			return offset, valueOf(end), err
 		}
-		if end != nil {
-			return offset, *end, nil
-		}
-		if _, err := output.Write(data); err != nil {
-			return offset, End{}, fmt.Errorf("write the log: %w", err)
-		}
-		offset += int64(len(data))
 	}
+}
+
+func valueOf(end *End) End {
+	if end == nil {
+		return End{}
+	}
+	return *end
 }
 
 func (f *Follower) dial(ctx context.Context, runID string, offset int64) (*websocket.Conn, error) {
@@ -244,7 +249,6 @@ type frameReader struct {
 }
 
 func (r *frameReader) prepare() {
-	r.connection.SetReadLimit(maximumFrameBytes)
 	r.extendDeadline()
 	r.connection.SetPingHandler(func(data string) error {
 		r.extendDeadline()
@@ -260,26 +264,65 @@ func (r *frameReader) extendDeadline() {
 	_ = r.connection.SetReadDeadline(time.Now().Add(r.idleTimeout)) // fails only on a closed connection, which the next read reports
 }
 
-// next answers the bytes of the next binary frame, or the end frame. Unknown text frames are
-// skipped, so the server may add frame types.
-func (r *frameReader) next() ([]byte, *End, error) {
+// next copies the next binary frame to output as it arrives, however large (a replay of the
+// whole log is one frame, B71), and answers how many bytes it wrote; or it answers the end
+// frame. Unknown text frame types are skipped, so the server may add some; a text frame that is
+// no JSON is a protocol error, which no new connection mends.
+func (r *frameReader) next(output io.Writer) (*End, int64, error) {
 	for {
-		messageType, data, err := r.connection.ReadMessage()
+		messageType, message, err := r.connection.NextReader()
 		if err != nil {
-			return nil, nil, &resumableError{cause: fmt.Errorf("read the log stream: %w", err)}
+			return nil, 0, &resumableError{cause: fmt.Errorf("read the log stream: %w", err)}
 		}
 		r.extendDeadline()
 		switch messageType {
 		case websocket.BinaryMessage:
-			return data, nil, nil
+			written, err := r.copyFrame(output, message)
+			return nil, written, err
 		case websocket.TextMessage:
-			var received frame
-			if err := json.Unmarshal(data, &received); err != nil {
-				return nil, nil, &resumableError{cause: fmt.Errorf("decode a text frame of the log stream: %w", err)}
-			}
-			if received.Type == frameTypeEnd {
-				return nil, &received.End, nil
+			end, err := r.readTextFrame(message)
+			if err != nil || end != nil {
+				return end, 0, err
 			}
 		}
 	}
+}
+
+func (r *frameReader) copyFrame(output io.Writer, message io.Reader) (int64, error) {
+	buffer := make([]byte, copyBufferBytes)
+	var written int64
+	for {
+		read, readError := message.Read(buffer)
+		if read > 0 {
+			r.extendDeadline()
+			if _, err := output.Write(buffer[:read]); err != nil {
+				return written, fmt.Errorf("write the log: %w", err)
+			}
+			written += int64(read)
+		}
+		if errors.Is(readError, io.EOF) {
+			return written, nil
+		}
+		if readError != nil {
+			return written, &resumableError{cause: fmt.Errorf("read the log stream: %w", readError)}
+		}
+	}
+}
+
+func (r *frameReader) readTextFrame(message io.Reader) (*End, error) {
+	data, err := io.ReadAll(io.LimitReader(message, maximumTextFrameBytes+1))
+	if err != nil {
+		return nil, &resumableError{cause: fmt.Errorf("read the log stream: %w", err)}
+	}
+	if len(data) > maximumTextFrameBytes {
+		return nil, fmt.Errorf("%w: a text frame over %d bytes", ErrProtocol, maximumTextFrameBytes)
+	}
+	var received frame
+	if err := json.Unmarshal(data, &received); err != nil {
+		return nil, fmt.Errorf("%w: a text frame that is no JSON object: %w", ErrProtocol, err)
+	}
+	if received.Type != frameTypeEnd {
+		return nil, nil //nolint:nilnil // an unknown frame type: no end, no error, the caller reads on
+	}
+	return &received.End, nil
 }
