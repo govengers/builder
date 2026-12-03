@@ -25,7 +25,8 @@ health check of the compose deployment.
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
 | `PACK_MAXIMUM_MEBIBYTES` | `500` | Largest pack one push may send (`receive.maxInputSize`, design B65). |
-| `WORKSPACE_MAXIMUM_MEBIBYTES` | `10240` | Largest sum of file sizes of a run's checkout; a larger tree is `errored` before anything is written (a small pack of deltas can unpack huge). |
+| `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is `errored` before anything is written: a small pack of compressible blobs or deltas unpacks huge. |
+| `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
 
 ## Endpoints
@@ -60,7 +61,18 @@ health check of the compose deployment.
 - The images the projects name, or access to their registry: a missing image is pulled once, a run whose image
   cannot be pulled is `errored`.
 
-Nothing prunes the data directory yet: logs and the git repositories grow with the runs.
+The projects' repositories use SHA-1 object ids. A caller whose repository uses SHA-256 is refused by its own git
+after the discovery, with "the receiving end does not support this repository's hash algorithm": the server
+advertises `object-format=sha1`, and the push never reaches it.
+
+Known limit of M1: nothing prunes the data directory. Every run keeps its log and leaves a ref under
+`refs/accepted/` and its objects in the project's repository, and nothing runs `git gc` (receive-pack's own
+gc is off): the data directory grows with the runs. Watch its size; the housekeeping package of M2
+(`docs/plan.md`) prunes accepted refs, old logs and workspaces and runs `git gc` on a schedule.
+
+A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
+meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
+every container and network labelled `builder.run` before it dispatches anything.
 
 ## Shutdown
 
@@ -105,11 +117,11 @@ database) goes into the caches the server mounts (B70), or over the network.
 
 A run as B70 starts it, in which this repository's `just check-sandbox` passes. The process, CPU and memory
 limits come from the server's configuration; the values here are those of "Measured" below.
-`--init` puts a minimal init in front of the recipe's command, so the processes a recipe leaves behind
-(PostgreSQL's, a test server's) are reaped and the stop signal reaches the command:
+The command runs as PID 1, without an init (B70), so the runtime alone says how it ended; processes a recipe
+leaves behind (PostgreSQL's, a test server's) stay zombies until the container ends:
 
 ```sh
-docker run --rm --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 4096 --cpus 8 --memory 16g --network <a network of the run> \
   -v <workspace>:/workspace \
   -v <cache>/go-build:/cache/go-build -v <cache>/go-mod:/cache/go-mod -v <cache>/bun:/cache/bun \

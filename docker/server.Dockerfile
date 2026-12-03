@@ -29,7 +29,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # sandbox's own user (design B70), so the workspaces and caches the server creates are the sandbox's. The
 # Docker socket's group is added at run time (docker run --group-add <gid>), see docs/deployment.md.
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
-RUN apk add --no-cache git docker-cli
+# Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
+# breaks the build at its next security fix; the base digest pins the rest.
+RUN apk add --no-cache git=~2.49 docker-cli=~28.3
 COPY --from=build /out/server /server
 # uid 1000 has no home in the image and the root file system may be read-only (deploy/compose): git and the
 # Docker client keep what they write under /tmp, a tmpfs there. git reads no global configuration anyway: the
