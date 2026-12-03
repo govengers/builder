@@ -1,0 +1,50 @@
+// Package model holds builder's domain types, their rules and the domain errors, imported by
+// every layer (ARC-001).
+package model
+
+import (
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+)
+
+// The conditions callers branch on (ERR-005); the repository maps the driver's errors to them
+// (DAT-004) and the controller maps them to responses (API-002).
+var (
+	ErrNotFound         = errors.New("not found")
+	ErrConflict         = errors.New("conflict")
+	ErrInvalid          = errors.New("invalid")
+	ErrPermissionDenied = errors.New("permission denied")
+)
+
+// ValidationError names every field of an input that breaks a rule, with what the rule asks;
+// it matches ErrInvalid.
+type ValidationError struct {
+	Fields map[string]string
+}
+
+func (e *ValidationError) Error() string {
+	names := slices.Sorted(maps.Keys(e.Fields))
+	return "invalid " + strings.Join(names, ", ")
+}
+
+// Is makes errors.Is(err, ErrInvalid) true.
+func (e *ValidationError) Is(target error) bool { return target == ErrInvalid }
+
+// violations collects the broken rules of one input, by field.
+type violations map[string]string
+
+func (v violations) add(field, rule string) {
+	if _, found := v[field]; !found {
+		v[field] = rule
+	}
+}
+
+// err is nil without a violation, a *ValidationError otherwise.
+func (v violations) err() error {
+	if len(v) == 0 {
+		return nil
+	}
+	return &ValidationError{Fields: maps.Clone(v)}
+}

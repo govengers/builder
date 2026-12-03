@@ -1,0 +1,163 @@
+package model_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+)
+
+const (
+	commitHash = "0123456789abcdef0123456789abcdef01234567"
+	treeHash   = "89abcdef0123456789abcdef0123456789abcdef"
+)
+
+func TestRunStateCanBecome(t *testing.T) {
+	t.Parallel()
+	legal := map[model.RunState][]model.RunState{
+		model.RunStateWaiting: {model.RunStateQueued, model.RunStateCancelled},
+		model.RunStateQueued:  {model.RunStateRunning, model.RunStateCancelled},
+		model.RunStateRunning: {model.RunStateFinished, model.RunStateCancelled},
+	}
+	for _, current := range model.RunStates() {
+		for _, next := range model.RunStates() {
+			want := slices.Contains(legal[current], next)
+			require.Equal(t, want, current.CanBecome(next), "%s to %s", current, next)
+		}
+	}
+}
+
+func TestRunMoves(t *testing.T) {
+	t.Parallel()
+	requester := model.Caller{KeyID: uuid.New(), Role: model.RoleMember}
+	waiting := model.Run{ID: uuid.New(), State: model.RunStateWaiting, RequestedBy: requester.KeyID}
+
+	queued, err := waiting.Queued(model.Snapshot{Commit: commitHash, Tree: treeHash})
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+	require.Equal(t, commitHash, queued.Commit)
+	require.Equal(t, treeHash, queued.Tree)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "the run moved is a copy")
+
+	running, err := queued.Started()
+	require.NoError(t, err)
+	finished, err := running.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "1 test failed"})
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, finished.State)
+	require.Equal(t, model.VerdictRed, finished.Verdict)
+	require.Equal(t, 1, *finished.ExitCode)
+	require.Equal(t, "1 test failed", finished.Summary)
+
+	_, err = finished.Cancelled(requester)
+	require.ErrorIs(t, err, model.ErrConflict, "a finished run moves no more")
+	_, err = waiting.Started()
+	require.ErrorIs(t, err, model.ErrConflict, "a waiting run waits for its push first")
+	_, err = waiting.Queued(model.Snapshot{Commit: "main", Tree: treeHash})
+	require.ErrorIs(t, err, model.ErrInvalid)
+}
+
+func TestRunCancelled(t *testing.T) {
+	t.Parallel()
+	requester := model.Caller{KeyID: uuid.New(), Role: model.RoleMember}
+	other := model.Caller{KeyID: uuid.New(), Role: model.RoleMember}
+	admin := model.Caller{KeyID: uuid.New(), Role: model.RoleAdmin}
+	run := model.Run{ID: uuid.New(), State: model.RunStateRunning, RequestedBy: requester.KeyID}
+
+	testCases := []struct {
+		name      string
+		caller    model.Caller
+		wantError error
+	}{
+		{name: "its requester cancels it", caller: requester},
+		{name: "an admin cancels it", caller: admin},
+		{name: "another member may not", caller: other, wantError: model.ErrPermissionDenied},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			cancelled, err := run.Cancelled(testCase.caller)
+			require.ErrorIs(t, err, testCase.wantError)
+			require.Equal(t, testCase.wantError == nil, model.CanCancel(run, testCase.caller))
+			if testCase.wantError == nil {
+				require.Equal(t, model.RunStateCancelled, cancelled.State)
+				require.Equal(t, testCase.caller.KeyID, *cancelled.CancelledBy)
+			}
+		})
+	}
+}
+
+func TestOutcomeRules(t *testing.T) {
+	t.Parallel()
+	running := model.Run{ID: uuid.New(), State: model.RunStateRunning}
+	testCases := []struct {
+		name    string
+		outcome model.Outcome
+		valid   bool
+	}{
+		{name: "green exited 0", outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, valid: true},
+		{name: "green without exit code", outcome: model.Outcome{Verdict: model.VerdictGreen}},
+		{name: "green exited 1", outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(1)}},
+		{name: "red exited 2", outcome: model.Outcome{Verdict: model.VerdictRed, ExitCode: new(2)}, valid: true},
+		{name: "red exited 0", outcome: model.Outcome{Verdict: model.VerdictRed, ExitCode: new(0)}},
+		{name: "errored without exit code", outcome: model.Outcome{Verdict: model.VerdictErrored, Summary: "image not found"}, valid: true},
+		{name: "unknown verdict", outcome: model.Outcome{Verdict: "maybe"}},
+		{name: "two lines", outcome: model.Outcome{Verdict: model.VerdictErrored, Summary: "a\nb"}},
+		{name: "too long", outcome: model.Outcome{Verdict: model.VerdictErrored, Summary: strings.Repeat("x", 501)}},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := running.Finished(testCase.outcome)
+			if testCase.valid {
+				require.NoError(t, err)
+				return
+			}
+			var validation *model.ValidationError
+			require.ErrorAs(t, err, &validation)
+			require.ErrorIs(t, err, model.ErrInvalid)
+			require.NotEmpty(t, validation.Error())
+		})
+	}
+}
+
+func TestSummaryLine(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{name: "keeps one line", text: "ok", want: "ok"},
+		{name: "keeps the first line", text: "first\r\nsecond", want: "first"},
+		{name: "cuts at 500 bytes", text: strings.Repeat("a", 600), want: strings.Repeat("a", 500)},
+		{name: "never splits a character", text: strings.Repeat("a", 499) + "ü", want: strings.Repeat("a", 499)},
+		{name: "replaces invalid UTF-8", text: "a\xffb", want: "a�b"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, testCase.want, model.SummaryLine(testCase.text))
+		})
+	}
+}
+
+func TestNewRun(t *testing.T) {
+	t.Parallel()
+	waiting := model.NewRun{Project: "builder", Recipe: "check"}
+	require.NoError(t, waiting.Validate())
+	require.Equal(t, model.RunStateWaiting, waiting.InitialState())
+
+	withRef := model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)}
+	require.NoError(t, withRef.Validate())
+	require.Equal(t, model.RunStateQueued, withRef.InitialState())
+
+	var validation *model.ValidationError
+	require.ErrorAs(t, model.NewRun{Ref: new("main")}.Validate(), &validation)
+	require.Equal(t, []string{"project", "recipe", "ref"}, sortedKeys(validation.Fields))
+	id := uuid.New()
+	require.Equal(t, "refs/runs/"+id.String(), model.Run{ID: id}.RefName())
+}
