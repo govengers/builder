@@ -139,11 +139,7 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		current, err := getRun(ctx, queries, id)
-		if err != nil {
-			return err
-		}
-		next, err := move(*current)
+		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err
 		}
@@ -156,7 +152,11 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 			return err
 		}
 		if written == 0 {
-			return fmt.Errorf("run %s left %s before it became %s: %w", id, current.State, next.State, model.ErrConflict)
+			moved, err = retryLostMove(ctx, queries, id, move)
+			if err != nil {
+				return err
+			}
+			return errNoChange
 		}
 		moved, err = getRun(ctx, queries, id)
 		return err
@@ -165,6 +165,30 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// decideMove reads the run and asks move for its next state.
+func decideMove(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move func(current model.Run) (model.Run, error)) (*model.Run, model.Run, error) {
+	current, err := getRun(ctx, queries, id)
+	if err != nil {
+		return nil, model.Run{}, err
+	}
+	next, err := move(*current)
+	return current, next, err
+}
+
+// retryLostMove decides a move that lost its guarded statement to another move once more, on the
+// state that won: a move that is now idempotent (a second queue of the same snapshot racing the
+// first) answers the run, any other is model.ErrConflict (B62, B66).
+func retryLostMove(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	latest, again, err := decideMove(ctx, queries, id, move)
+	if err != nil {
+		return nil, err
+	}
+	if again.State != latest.State {
+		return nil, fmt.Errorf("run %s became %s meanwhile: %w", id, latest.State, model.ErrConflict)
+	}
+	return latest, nil
 }
 
 // PushTokenHash answers the hash of a run's push token, nil for a run that waits for no push, or

@@ -205,45 +205,85 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 	require.Nil(t, hash, "a run with its commit waits for no push")
 }
 
+// blockedOnce is a move that, the first time it is asked, signals that it decided on the state it
+// read and waits until released before its guarded statement runs: the race of B62, fixed in one
+// order.
+func blockedOnce(move func(current model.Run) (model.Run, error), decided chan<- struct{}, release <-chan struct{}) func(current model.Run) (model.Run, error) {
+	var once sync.Once
+	return func(current model.Run) (model.Run, error) {
+		once.Do(func() {
+			close(decided)
+			<-release
+		})
+		return move(current)
+	}
+}
+
+// race runs loser's move up to its decision, then winner's move to its commit, then lets the loser
+// write; it answers the loser's error.
+func race(t *testing.T, runs *repository.RunRepository, id uuid.UUID, winner, loser func(current model.Run) (model.Run, error)) error {
+	t.Helper()
+	decided, release, lost := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, err := runs.Move(context.Background(), id, "loser", blockedOnce(loser, decided, release))
+		lost <- err
+	}()
+	<-decided
+	_, err := runs.Move(context.Background(), id, "winner", winner)
+	require.NoError(t, err)
+	close(release)
+	return <-lost
+}
+
 func TestCancelRacesStart(t *testing.T) {
 	t.Parallel()
-	repositories, _ := testapplication.NewRepositories(t, postgres)
-	run := queuedRun(t, repositories)
-	moves := map[string]func(current model.Run) (model.Run, error){
-		"cancelRun": func(current model.Run) (model.Run, error) { return current.Aborted("cancelled") },
-		"startRun":  func(current model.Run) (model.Run, error) { return current.Started(imageDigest) },
-	}
-	start := make(chan struct{})
-	var mutex sync.Mutex
-	results := map[string]error{}
-	var waitGroup sync.WaitGroup
-	for operation, move := range moves {
-		waitGroup.Go(func() {
-			<-start
-			_, err := repositories.Runs.Move(context.Background(), run.ID, operation, move)
-			mutex.Lock()
-			defer mutex.Unlock()
-			results[operation] = err
-		})
-	}
-	close(start)
-	waitGroup.Wait()
+	cancel := func(current model.Run) (model.Run, error) { return current.Aborted("cancelled") }
+	start := func(current model.Run) (model.Run, error) { return current.Started(imageDigest) }
 
-	require.NoError(t, results["cancelRun"], "a queued or a running run can be cancelled")
-	read, err := repositories.Runs.ByID(context.Background(), run.ID)
-	require.NoError(t, err)
-	require.Equal(t, model.RunStateCancelled, read.State)
-	require.Empty(t, read.Verdict, "cancelled has no verdict (B62)")
-	if results["startRun"] == nil {
-		require.NotNil(t, read.StartedAt, "the start won, the cancel came after it")
+	t.Run("the start commits first", func(t *testing.T) {
+		t.Parallel()
+		repositories, _ := testapplication.NewRepositories(t, postgres)
+		run := queuedRun(t, repositories)
+		err := race(t, repositories.Runs, run.ID, start, cancel)
+		require.ErrorIs(t, err, model.ErrConflict, "the cancel decided on queued and loses cleanly (B62)")
+		read, err := repositories.Runs.ByID(context.Background(), run.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateRunning, read.State)
 		require.Equal(t, imageDigest, read.ImageDigest)
-	} else {
-		require.ErrorIs(t, results["startRun"], model.ErrConflict, "the cancel won: the start writes nothing (B62)")
+		require.Nil(t, read.CancelledAt)
+	})
+	t.Run("the cancel commits first", func(t *testing.T) {
+		t.Parallel()
+		repositories, _ := testapplication.NewRepositories(t, postgres)
+		run := queuedRun(t, repositories)
+		err := race(t, repositories.Runs, run.ID, cancel, start)
+		require.ErrorIs(t, err, model.ErrConflict, "the launch finds its run cancelled (B62)")
+		read, err := repositories.Runs.ByID(context.Background(), run.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateCancelled, read.State)
+		require.Empty(t, read.Verdict, "cancelled has no verdict")
 		require.Nil(t, read.StartedAt)
 		require.Empty(t, read.ImageDigest)
-	}
-	_, err = repositories.Runs.Move(context.Background(), run.ID, "startRun", moves["startRun"])
-	require.ErrorIs(t, err, model.ErrConflict, "a terminal state never changes")
+		_, err = repositories.Runs.Move(context.Background(), run.ID, "startRun", start)
+		require.ErrorIs(t, err, model.ErrConflict, "a terminal state never changes")
+	})
+	t.Run("two queues of the same snapshot", func(t *testing.T) {
+		t.Parallel()
+		repositories, _ := testapplication.NewRepositories(t, postgres)
+		ctx := asAdmin(t, repositories.Keys)
+		caller, err := actor.Caller(ctx)
+		require.NoError(t, err)
+		_, err = repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+		require.NoError(t, err)
+		waiting, err := repositories.Runs.Create(ctx, "builder", func(project model.Project) (repository.NewRunParameters, error) {
+			return repository.NewRunParameters{Recipe: project.Recipes[0], Image: project.Image, State: model.RunStateWaiting, PushTokenHash: secret.Hash("token"), RequestedBy: caller.KeyID}, nil
+		})
+		require.NoError(t, err)
+		queue := func(current model.Run) (model.Run, error) {
+			return current.Queued(model.Snapshot{Commit: commitHash, Tree: commitHash})
+		}
+		require.NoError(t, race(t, repositories.Runs, waiting.ID, queue, queue), "a retried queue that lost the race is idempotent (B66)")
+	})
 }
 
 func TestARunCopiesOneVersionOfItsProject(t *testing.T) {
