@@ -520,9 +520,15 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			return err
 		}
 		group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
-		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.worker.Run) }))
 		group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
-		group.Go(recovering(func() error { return front.publish(groupContext, application) }))
+		group.Go(recovering(func() error {
+			// The startup's writes come first, so the worker's first poll finds the pass they
+			// requested (B75), instead of the next one a minute later.
+			if err := front.publish(groupContext, application, values.bootstrapAdminKey); err != nil {
+				return err
+			}
+			return application.leader.WhileLeading(groupContext, application.worker.Run)
+		}))
 		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume})
 	}))
 	err := group.Wait()

@@ -101,9 +101,9 @@ func standbyHandler(probes *health.Health) http.Handler {
 	return mux
 }
 
-// lead takes the data directory's lock and the leadership of the database (B81), wires the
-// application on it, stores the first admin key and asks for the housekeeping pass (B75). It answers nil without an application when
-// ctx ended first. Nothing serves yet: publish does, once the leadership is established.
+// lead takes the data directory's lock and the leadership of the database (B81) and wires the
+// application on it. It answers nil without an application when ctx ended first. Nothing serves
+// and nothing is written yet: publish does both, once the leadership is established.
 func lead(ctx context.Context, front *front, values *configuration) (*application, error) {
 	dataLock, err := lockDataDirectory(ctx, values.execution.dataDirectory, front.emitter)
 	if err != nil {
@@ -143,24 +143,16 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	if err != nil {
 		return nil, err
 	}
-	// A startup task, fenced like every write: a database lost meanwhile fails the start.
-	fenced, release := leader.FenceContext(ctx)
-	defer release()
-	if err := bootstrapAdmin(fenced, front.emitter, running.keys, values.bootstrapAdminKey); err != nil {
-		return nil, stopped(ctx, err)
-	}
-	if err := requestHousekeeping(fenced, front.emitter, running.housekeeping); err != nil {
-		return nil, stopped(ctx, err)
-	}
 	return running, nil
 }
 
-// publish hands the API's listener to the router and readiness to the application once the
-// leadership is established: the start's reconciliation completed (B66, B81). Until then the
-// standby's handler answers, liveness 200 and everything else 503.
-func (f *front) publish(ctx context.Context, running *application) error {
-	if err := running.leader.Await(ctx); err != nil {
-		return nil //nolint:nilerr // the server stopped before it led
+// publish runs the startup tasks once the leadership is established (the start's reconciliation
+// completed, B66, B81): it stores the first admin key and asks for the housekeeping pass (B75).
+// Then it hands the API's listener to the router and readiness to the application. Until then
+// the standby's handler answers, liveness 200 and everything else 503.
+func (f *front) publish(ctx context.Context, running *application, bootstrapAdminKey string) error {
+	if err := running.startupTasks(ctx, f.emitter, bootstrapAdminKey); err != nil {
+		return stopped(ctx, err)
 	}
 	f.current.Store(running)
 	router := running.router
@@ -169,6 +161,27 @@ func (f *front) publish(ctx context.Context, running *application) error {
 	we.Int64("leadership.epoch", running.leader.Epoch()).String("leadership.session", running.leader.ApplicationName()).Success()
 	we.Emit()
 	return nil
+}
+
+// startupTasks run the startup's writes once the server leads, each fenced like every write: a
+// pause during them (B81: a loss during the start pauses) ends them, and they run again once the
+// server leads again; both are idempotent. Any other failure fails the start.
+func (a *application) startupTasks(ctx context.Context, emitter wideevent.Emitter, bootstrapAdminKey string) error {
+	for {
+		if err := a.leader.Await(ctx); err != nil {
+			return err
+		}
+		fenced, release := a.leader.FenceContext(ctx)
+		err := bootstrapAdmin(fenced, emitter, a.keys, bootstrapAdminKey)
+		if err == nil {
+			err = requestHousekeeping(fenced, emitter, a.housekeeping)
+		}
+		paused := errors.Is(context.Cause(fenced), leadership.ErrNotLeading)
+		release()
+		if err == nil || !paused || ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 // stopped is nil when err came from the server's stop, else err.
