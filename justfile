@@ -48,7 +48,8 @@ lint: sandbox-versions
     golangci-lint run ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
-# the other would make every run download and unpack PostgreSQL again (design B73)
+# the other would make every run download and unpack PostgreSQL again (design B73). The Go minor version of
+# both Dockerfiles' bases is go.mod's (the sandbox's Debian and the server's Alpine image)
 sandbox-versions:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -58,6 +59,14 @@ sandbox-versions:
         echo "docker/sandbox.Dockerfile bakes postgrestest $image, go.mod requires $module: set POSTGRESTEST_VERSION=$module" >&2
         exit 1
     fi
+    go_minor="$(awk '/^go / { split($2, parts, "."); print parts[1] "." parts[2] }' go.mod)"
+    for dockerfile in docker/sandbox.Dockerfile docker/server.Dockerfile; do
+        base="$(sed -n 's#^FROM .*golang:\([0-9]*\.[0-9]*\).*#\1#p' "$dockerfile")"
+        if [ "$base" != "$go_minor" ]; then
+            echo "$dockerfile builds with Go ${base:-none}, go.mod says $go_minor" >&2
+            exit 1
+        fi
+    done
 
 # Migrations and queries, offline: squawk, sqlc generate, build (DAT-006, DAT-016)
 db-lint:
@@ -333,6 +342,10 @@ ui-e2e *flags: ui-build
 [positional-arguments]
 ui-e2e-all *flags:
     FULL=true "{{just_executable()}}" ui-e2e "$@"
+
+# Each check is short, runs queue for the self-hosted runner pool, and every job takes a runner and a cache restore
+# generate-check, db-check and openapi-check in one job, CI's recipe job (ci.yml `recipes`)
+ci-checks: generate-check db-check openapi-check
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check test test-e2e test-typescript ui-e2e vulncheck

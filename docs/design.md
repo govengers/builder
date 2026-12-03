@@ -78,7 +78,7 @@ Interim exception to B1: housekeeping schedules run through govengers/jobs, whos
 
 | # | Decision |
 |---|----------|
-| B50 | Version 1: one bare-metal Linux host that runs server, one agent and the sandboxes (Docker-compatible containers). Version 2: one orchestrator, agents on several hosts and clusters, registering architecture and capacity. |
+| B50 | Version 1: one bare-metal Linux host on linux/amd64 that runs server, one agent and the sandboxes (Docker-compatible containers); the server image is published for that platform only. Version 2: one orchestrator, agents on several hosts and clusters, registering architecture and capacity. |
 | B51 | Milestones are vertical slices. Each one runs end to end on a real host before the next starts; `docs/plan.md` is the ledger. A slice may implement a decision in a simpler form and says which. |
 
 ## The first slice and what it simplifies

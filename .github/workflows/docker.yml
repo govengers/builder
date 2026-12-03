@@ -16,7 +16,9 @@ on:
       - docker/**
       - test/docker/**
       - .github/workflows/docker.yml
-      - .github/fetch-postgres.sh
+      - hack/fetch-postgres.sh
+      - hack/postgres.lock
+      - hack/jarmember.go
       - go.mod
       - go.sum
   push:
@@ -56,13 +58,15 @@ jobs:
             ~/.embedded-postgres-go/*
             !~/.embedded-postgres-go/*-test
             !~/.embedded-postgres-go/postgrestest
-          key: embedded-postgres-${{ runner.os }}-${{ steps.postgrestest.outputs.version }}
-      - name: Fetch PostgreSQL, with retries
-        run: .github/fetch-postgres.sh && go tool postgrestest true
+          key: embedded-postgres-${{ runner.os }}-${{ steps.postgrestest.outputs.version }}-${{ hashFiles('hack/postgres.lock') }}
+      - name: Fetch PostgreSQL, verified against hack/postgres.lock
+        run: hack/fetch-postgres.sh
       - name: Docker
         run: docker version
       - name: just test-docker
         run: just test-docker
+      - name: The launcher used the pinned PostgreSQL
+        run: hack/fetch-postgres.sh check
       - name: Nothing left behind
         if: always()
         run: |

@@ -8,6 +8,9 @@ working tree, pushes it to the server's own git remote and follows the run live 
 Status: under construction. `docs/design.md` is the binding design, `docs/plan.md` the ledger of
 what exists.
 
+Version 1 runs on one Linux host on amd64 (design B50): the server image `ghcr.io/govengers/builder` is published
+for linux/amd64 only.
+
 Module `github.com/govengers/builder`, Apache 2.0. Built to the
 [govengers standards](https://github.com/govengers/standards), service profile.
 
