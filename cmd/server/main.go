@@ -345,7 +345,7 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 
 // serve runs the engine, the job worker, the API and the metrics listener until ctx ends, then
 // drains (LAY-003): the API within shutdownBudget, the worker within its DrainTimeout, side by
-// side, so both fit a 30 s termination grace period.
+// side, so both fit a 30 s termination grace period; the engine stops once the API drained.
 func serve(ctx context.Context, application *application, values *configuration) error {
 	apiServer := newServer(values.listenAddress, application.router)
 	metricsServer, err := telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: application.metrics, Address: values.metricsAddress})
@@ -357,9 +357,13 @@ func serve(ctx context.Context, application *application, values *configuration)
 		return err
 	}
 	group, groupContext := errgroup.WithContext(ctx)
-	group.Go(recovering(func() error { return application.engine.Run(groupContext) }))
+	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
+	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
+	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
+	group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
 	group.Go(recovering(func() error { return application.worker.Run(groupContext) }))
 	group.Go(recovering(func() error {
+		defer stopEngine()
 		if err := listen(groupContext, apiServer, apiListener); err != nil {
 			return err
 		}
