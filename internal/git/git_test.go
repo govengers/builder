@@ -1,13 +1,62 @@
 package git_test
 
 import (
+	"bytes"
 	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/git"
 )
+
+// fakeGitVariable makes this test binary act as a git that floods its standard output, so the
+// overflow kill is tested the same way on every system.
+const fakeGitVariable = "BUILDER_TEST_FAKE_GIT"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(fakeGitVariable) == "flood" {
+		flood()
+	}
+	os.Exit(m.Run())
+}
+
+func flood() {
+	line := bytes.Repeat([]byte("x"), 1024)
+	for {
+		if _, err := os.Stdout.Write(line); err != nil {
+			os.Exit(1)
+		}
+	}
+}
+
+func TestRunKillsAGitThatOverflowsItsBound(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	shims := t.TempDir()
+	name := "git"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	binary, err := os.ReadFile(executable) //nolint:gosec // G304: this test binary itself
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(shims, name), binary, 0o700)) //nolint:gosec // G306: the fake git must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	started := time.Now()
+
+	_, err = git.Run(t.Context(), git.Invocation{
+		Directory:          t.TempDir(),
+		Arguments:          []string{"cat-file"},
+		Environment:        append(os.Environ(), fakeGitVariable+"=flood"),
+		MaximumOutputBytes: 64 << 10,
+	})
+
+	require.ErrorContains(t, err, "more than 65536 bytes of output")
+	require.Less(t, time.Since(started), 3*time.Second, "git was killed at the bound, not left writing")
+}
 
 func TestRunAnswersStandardOutput(t *testing.T) {
 	output, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"--version"}})

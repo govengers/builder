@@ -94,7 +94,7 @@ func runInGroup(command *exec.Cmd, group *processGroup) error {
 	killedAtExit := group.killWhenLeaderExits()
 	err := command.Wait()
 	if !killedAtExit {
-		group.kill()
+		group.lastKill() // without an unreaped wait on this system: the best that is left
 	}
 	return err
 }
