@@ -98,7 +98,8 @@ the process list, the configuration files and every output.
 A run whose tree, recipe and image were green in an earlier run of the project, at most seven
 days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a
 sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind
-`full` and a run with `--fresh` always execute.
+`full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
+tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
