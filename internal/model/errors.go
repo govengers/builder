@@ -17,6 +17,8 @@ var (
 	ErrConflict         = errors.New("conflict")
 	ErrInvalid          = errors.New("invalid")
 	ErrPermissionDenied = errors.New("permission denied")
+	// ErrKeyRevoked is a write whose acting key was revoked before the write committed.
+	ErrKeyRevoked = errors.New("the acting key is revoked")
 )
 
 // ValidationError names every field of an input that breaks a rule, with what the rule asks;

@@ -28,6 +28,11 @@ FROM api_keys WHERE key_hash = @key_hash AND revoked_at IS NULL;
 SELECT *
 FROM api_keys WHERE id = @id AND revoked_at IS NULL;
 
+-- name: ShareActiveAPIKey :one
+-- Holds the acting key of a write against its revocation until the write commits: a revocation
+-- that committed first leaves no row, one that comes later waits for the write.
+SELECT id FROM api_keys WHERE id = @id AND revoked_at IS NULL FOR SHARE;
+
 -- name: LockAPIKey :one
 SELECT *
 FROM api_keys WHERE id = @id FOR UPDATE;

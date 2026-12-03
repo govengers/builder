@@ -215,3 +215,16 @@ func (q *Queries) RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (Api
 	)
 	return i, err
 }
+
+const shareActiveAPIKey = `-- name: ShareActiveAPIKey :one
+SELECT id FROM api_keys WHERE id = $1 AND revoked_at IS NULL FOR SHARE
+`
+
+// Holds the acting key of a write against its revocation until the write commits: a revocation
+// that committed first leaves no row, one that comes later waits for the write.
+func (q *Queries) ShareActiveAPIKey(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, shareActiveAPIKey, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}

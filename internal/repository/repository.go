@@ -65,6 +65,7 @@ func (t transactions) write(ctx context.Context, change Change, work func(ctx co
 }
 
 func (t transactions) writeAudited(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	work = fenced(work)
 	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
 		return work(ctx, sqlc.New(transaction))
 	}
@@ -79,6 +80,25 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 			Status: statusOK, Duration: time.Since(started),
 		})
 	})
+}
+
+// fenced runs work only while the key the write acts as is still active, holding that key's row
+// (FOR SHARE) until the transaction ends: a request that authenticated before its key was
+// revoked, and waited (a slow body), cannot commit after the revocation (model.ErrKeyRevoked).
+// What builder does on its own acts as no key and is not fenced.
+func fenced(work func(ctx context.Context, queries *sqlc.Queries) error) func(ctx context.Context, queries *sqlc.Queries) error {
+	return func(ctx context.Context, queries *sqlc.Queries) error {
+		if caller := callerKeyID(ctx); caller != nil {
+			_, err := queries.ShareActiveAPIKey(ctx, *caller)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return model.ErrKeyRevoked
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return work(ctx, queries)
+	}
 }
 
 // record writes an audit row of what a write changed, field by field (INT-002), in the

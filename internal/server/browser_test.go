@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -181,4 +182,40 @@ func TestASignOutClosesItsSocketsAndKeepsTheOthers(t *testing.T) {
 	var closed *websocket.CloseError
 	require.NotErrorAs(t, err, &closed, "the other session's socket stays open")
 	require.Equal(t, http.StatusOK, send(t, application, browserRequest{method: http.MethodGet, path: "/api/v1/projects", cookie: staying}))
+}
+
+func TestAWriteWhoseKeyWasRevokedMeanwhileCommitsNothing(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	actingID, acting := application.IssueKey(t, "slow", model.RoleAdmin)
+	body, sending := io.Pipe()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, application.Server.URL+"/api/v1/keys", body)
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+acting)
+	answered := make(chan int, 1)
+	go func() {
+		response, err := application.Server.Client().Do(request)
+		if err != nil {
+			answered <- 0
+			return
+		}
+		_ = response.Body.Close() // the status is the answer
+		answered <- response.StatusCode
+	}()
+	// the request authenticated and waits for its body; the key is revoked meanwhile
+	_, err = sending.Write([]byte(`{"name":"minted",`))
+	require.NoError(t, err)
+	_, err = application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: actingID}, nil)
+	require.NoError(t, err)
+	_, err = sending.Write([]byte(`"role":"admin"}`))
+	require.NoError(t, err)
+	require.NoError(t, sending.Close())
+	status := <-answered
+	require.Equal(t, http.StatusUnauthorized, status)
+	keys, err := application.Client(t, testapplication.AdminKey).GetKeys(t.Context())
+	require.NoError(t, err)
+	for _, key := range keys.Items {
+		require.NotEqual(t, "minted", key.Name, "no key was minted")
+	}
 }

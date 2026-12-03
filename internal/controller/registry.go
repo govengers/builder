@@ -244,6 +244,8 @@ func responseError(err error) error {
 		return livewire.Conflict()
 	case errors.Is(err, model.ErrPermissionDenied):
 		return auth.ErrForbidden
+	case errors.Is(err, model.ErrKeyRevoked):
+		return auth.ErrUnauthenticated
 	default:
 		return err
 	}
