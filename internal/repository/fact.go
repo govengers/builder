@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -87,12 +88,20 @@ const (
 	maintenanceLockTimeout      = "5s"
 )
 
-// Maintain creates the partitions of today and the days ahead, moving the rows the default
-// partition caught into their days, drops at most maximumDrops days past the retention and
-// deletes the default partition's expired rows: one transaction per step, each committed, so a
-// maintenance cut off by ctx resumes where it stopped. One maintenance runs at a time (a session's
-// advisory lock): it answers false at once when another holds it.
-func (r *FactRepository) Maintain(ctx context.Context, daysAhead, retentionDays, maximumDrops int) (bool, error) {
+// MaintenancePolicy bounds a maintenance of the run facts: the days ahead it creates, the days it
+// keeps, the expired days it drops at most per run, and the rows one step moves or deletes.
+type MaintenancePolicy struct {
+	DaysAhead, RetentionDays, MaximumDrops, BatchSize int
+}
+
+// Maintain deletes the default partition's expired rows, attaches the partitions of today, the
+// days ahead and every day whose rows the default partition caught (moved into the day's table
+// first), and drops at most MaximumDrops days past the retention. Every step is a transaction of
+// its own of at most BatchSize rows, each committed, so a maintenance cut off at any point resumes
+// where it stopped; a day that fails keeps the others going, and the answer joins the failures.
+// One maintenance runs at a time (a session's advisory lock): it answers false at once when
+// another holds it.
+func (r *FactRepository) Maintain(ctx context.Context, policy MaintenancePolicy) (bool, error) {
 	connection, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return false, fmt.Errorf("maintain the run facts: %w", err)
@@ -111,38 +120,79 @@ func (r *FactRepository) Maintain(ctx context.Context, daysAhead, retentionDays,
 			_ = connection.Conn().Close(context.WithoutCancel(ctx)) // the lock ends with the session
 		}
 	}()
-	if err := r.maintainSteps(ctx, connection.Conn(), daysAhead, retentionDays, maximumDrops); err != nil {
+	if err := maintainSteps(ctx, connection.Conn(), policy); err != nil {
 		return false, fmt.Errorf("maintain the run facts: %w", err)
 	}
 	return true, nil
 }
 
-func (r *FactRepository) maintainSteps(ctx context.Context, connection *pgx.Conn, daysAhead, retentionDays, maximumDrops int) error {
-	retention := int32(retentionDays)                                                                                                       //nolint:gosec // G115: main bounds the retention to 3650 days
-	days, err := sqlc.New(connection).RunFactDaysDue(ctx, sqlc.RunFactDaysDueParams{DaysAhead: int32(daysAhead), RetentionDays: retention}) //nolint:gosec // G115: a week
+func maintainSteps(ctx context.Context, connection *pgx.Conn, policy MaintenancePolicy) error {
+	retention, batch := int32(policy.RetentionDays), int32(policy.BatchSize) //nolint:gosec // G115: main bounds the retention to 3650 days, the batch is a constant
+	// Expired rows never arrive anew (none is written for a day past the retention), so it ends.
+	if err := inBatches(ctx, connection, batch, unboundedBatches, func(queries *sqlc.Queries) (int32, error) {
+		return queries.DeleteExpiredDefaultRunFacts(ctx, sqlc.DeleteExpiredDefaultRunFactsParams{RetentionDays: retention, BatchSize: batch})
+	}); err != nil {
+		return fmt.Errorf("delete the expired rows of the default partition: %w", err)
+	}
+	days, err := sqlc.New(connection).RunFactDaysDue(ctx, sqlc.RunFactDaysDueParams{DaysAhead: int32(policy.DaysAhead), RetentionDays: retention}) //nolint:gosec // G115: a week
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, day := range days {
-		if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.AttachRunFactDay(ctx, day) }); err != nil {
-			return fmt.Errorf("the day %s: %w", day.Time.Format(time.DateOnly), err)
+		if err := attachDay(ctx, connection, day, batch); err != nil {
+			failures = append(failures, fmt.Errorf("the day %s: %w", day.Time.Format(time.DateOnly), err))
 		}
 	}
 	expired, err := sqlc.New(connection).ExpiredRunFactPartitions(ctx, sqlc.ExpiredRunFactPartitionsParams{
-		RetentionDays: retention, MaximumDrops: int32(maximumDrops), //nolint:gosec // G115: a week
+		RetentionDays: retention, MaximumDrops: int32(policy.MaximumDrops), //nolint:gosec // G115: a week
 	})
 	if err != nil {
-		return err
+		return errors.Join(append(failures, err)...)
 	}
 	for _, partition := range expired {
 		if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.DropRunFactPartition(ctx, partition) }); err != nil {
-			return fmt.Errorf("drop %s: %w", partition, err)
+			failures = append(failures, fmt.Errorf("drop %s: %w", partition, err))
 		}
 	}
-	return step(ctx, connection, func(queries *sqlc.Queries) error {
-		_, err := queries.DeleteExpiredDefaultRunFacts(ctx, retention)
+	return errors.Join(failures...)
+}
+
+// attachDay moves the day's rows out of the default partition in batches, as many as it held at
+// the start (rows that arrive meanwhile wait for the attach's last move, so the drain ends), then
+// attaches the day.
+func attachDay(ctx context.Context, connection *pgx.Conn, day pgtype.Date, batch int32) error {
+	held, err := sqlc.New(connection).CountDefaultRunFactDay(ctx, day)
+	if err != nil {
 		return err
-	})
+	}
+	if err := inBatches(ctx, connection, batch, held/batch+1, func(queries *sqlc.Queries) (int32, error) {
+		return queries.DrainRunFactDay(ctx, sqlc.DrainRunFactDayParams{Day: day, BatchSize: batch})
+	}); err != nil {
+		return err
+	}
+	return step(ctx, connection, func(queries *sqlc.Queries) error { return queries.AttachRunFactDay(ctx, day) })
+}
+
+// unboundedBatches lets inBatches run until a step takes fewer rows than a batch.
+const unboundedBatches = math.MaxInt32
+
+// inBatches runs work, a step each, until a step takes fewer rows than a batch or after most steps.
+func inBatches(ctx context.Context, connection *pgx.Conn, batch, most int32, work func(queries *sqlc.Queries) (int32, error)) error {
+	for range most {
+		var taken int32
+		if err := step(ctx, connection, func(queries *sqlc.Queries) error {
+			var err error
+			taken, err = work(queries)
+			return err
+		}); err != nil {
+			return err
+		}
+		if taken < batch {
+			return nil
+		}
+	}
+	return nil
 }
 
 // step runs one maintenance step in a transaction of its own with bounded waits.

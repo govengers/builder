@@ -24,12 +24,14 @@ type RunObserver interface {
 // The fact records' bounds: the days created ahead, the partitions one maintenance drops at most,
 // the batches waiting for the writer, and the attempts of one batch.
 const (
-	factDaysAhead       = 7
-	factMaximumDrops    = 7
-	factQueueLength     = 64
-	factAttempts        = 5
-	factAttemptTimeout  = 10 * time.Second
-	factFirstRetryDelay = time.Second
+	factDaysAhead    = 7
+	factMaximumDrops = 7
+	// factMaintenanceBatch is the most rows one maintenance step moves or deletes, a few seconds of work.
+	factMaintenanceBatch = 10_000
+	factQueueLength      = 64
+	factAttempts         = 5
+	factAttemptTimeout   = 10 * time.Second
+	factFirstRetryDelay  = time.Second
 	// A catch-up that failed is due again after a backoff, doubling up to the cap.
 	catchUpFirstRetry = 10 * time.Second
 	catchUpRetryCap   = 10 * time.Minute
@@ -46,9 +48,11 @@ type FactService struct {
 	facts         *repository.FactRepository
 	emitter       wideevent.Emitter
 	retentionDays int
-	now           func() time.Time
-	queue         chan []model.Run
-	catchUp       chan struct{}
+	// maintenanceBatch is the most rows a maintenance step moves or deletes.
+	maintenanceBatch int
+	now              func() time.Time
+	queue            chan []model.Run
+	catchUp          chan struct{}
 }
 
 // FactServiceOptions are the dependencies of a FactService. FactRepository and Emitter are
@@ -59,6 +63,8 @@ type FactServiceOptions struct {
 	Emitter        wideevent.Emitter
 	RetentionDays  int
 	Now            func() time.Time
+	// MaintenanceBatch is the most rows a step of the maintenance moves or deletes; 0 is 10 000.
+	MaintenanceBatch int
 }
 
 // NewFactService fails without a dependency or a positive retention.
@@ -72,7 +78,8 @@ func NewFactService(options *FactServiceOptions) (*FactService, error) {
 	}
 	return &FactService{
 		facts: options.FactRepository, emitter: options.Emitter, retentionDays: options.RetentionDays, now: now,
-		queue: make(chan []model.Run, factQueueLength), catchUp: make(chan struct{}, 1),
+		maintenanceBatch: cmp.Or(options.MaintenanceBatch, factMaintenanceBatch),
+		queue:            make(chan []model.Run, factQueueLength), catchUp: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -242,5 +249,7 @@ func (s *FactService) Housekeep(ctx context.Context) error {
 // Maintain creates the fact partitions of the next days and drops those past the retention, a
 // few days a run at most; false when another maintenance was running and this one did nothing.
 func (s *FactService) Maintain(ctx context.Context) (bool, error) {
-	return s.facts.Maintain(ctx, factDaysAhead, s.retentionDays, factMaximumDrops)
+	return s.facts.Maintain(ctx, repository.MaintenancePolicy{
+		DaysAhead: factDaysAhead, RetentionDays: s.retentionDays, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
+	})
 }

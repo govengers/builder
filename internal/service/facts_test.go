@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +41,10 @@ func newFactFixture(t *testing.T) *factFixture {
 	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, ServerVersion: "1.2.3"})
 	require.NoError(t, err)
 	events := &testapplication.Events{}
-	facts, err := service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: events, RetentionDays: 30})
+	facts, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: repositories.Facts, Emitter: events, RetentionDays: 30,
+		MaintenanceBatch: 2, // several steps for a few rows
+	})
 	require.NoError(t, err)
 	_, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: &testapplication.Events{}})
 	require.Error(t, err, "a retention is required")
@@ -209,10 +213,12 @@ func TestAMaintenanceMovesADaysRowsWhileFactsArrive(t *testing.T) {
 			VALUES (uuidv7(), (now() AT TIME ZONE 'UTC')::date, now(), uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1)`)
 		return err
 	}
-	require.NoError(t, insert(t.Context()), "today's partition does not exist yet: the row lands in the default one")
+	for range 10 { // five batches of two to drain while more arrive
+		require.NoError(t, insert(t.Context()), "today's partition does not exist yet: the row lands in the default one")
+	}
 	stop, inserted := make(chan struct{}), make(chan int, 1)
 	go func() {
-		count := 1
+		count := 10
 		for {
 			select {
 			case <-stop:
@@ -316,4 +322,53 @@ func (f *factFixture) inDefault(t *testing.T) int {
 	var count int
 	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&count))
 	return count
+}
+
+func TestADrainThatFailsBetweenBatchesResumes(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	var last string
+	for range 5 {
+		require.NoError(t, fixture.pool.QueryRow(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+			VALUES (uuidv7(), $1::date, $1::date + time '12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1) RETURNING run_id::text`, day).Scan(&last))
+	}
+	_, err := fixture.pool.Exec(t.Context(), `CREATE FUNCTION test_refuse_move() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+	require.NoError(t, err)
+	_, err = fixture.pool.Exec(t.Context(), fmt.Sprintf(
+		"CREATE TRIGGER refuse BEFORE DELETE ON run_facts_default FOR EACH ROW WHEN (OLD.run_id = '%s') EXECUTE FUNCTION test_refuse_move()", last))
+	require.NoError(t, err)
+
+	_, err = fixture.facts.Maintain(t.Context())
+	require.ErrorContains(t, err, "refused", "the third batch of two fails")
+	require.False(t, fixture.isPartition(t, day))
+	var moved int
+	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_"+strings.ReplaceAll(day, "-", "")).Scan(&moved))
+	require.Equal(t, 4, moved, "the batches before the failure stay moved, each committed")
+	require.Equal(t, 1, fixture.inDefault(t))
+	require.True(t, fixture.isPartition(t, time.Now().UTC().Format(time.DateOnly)), "the other days went on")
+
+	_, err = fixture.pool.Exec(t.Context(), "DROP TRIGGER refuse ON run_facts_default")
+	require.NoError(t, err)
+	fixture.maintain(t)
+	require.True(t, fixture.isPartition(t, day), "the next maintenance resumes the drain and attaches the day")
+	require.Zero(t, fixture.inDefault(t))
+	require.Equal(t, 5, fixture.factCount(t))
+}
+
+func TestExpiredRowsGoWhateverAnAttachDoes(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	_, err := fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+		SELECT uuidv7(), day, day + time '12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1
+		FROM (VALUES ((now() AT TIME ZONE 'UTC')::date - 40), ((now() AT TIME ZONE 'UTC')::date - 40), ((now() AT TIME ZONE 'UTC')::date - 40),
+		             ((now() AT TIME ZONE 'UTC')::date - 2)) AS days (day)`)
+	require.NoError(t, err)
+	_, err = fixture.pool.Exec(t.Context(), `CREATE FUNCTION test_refuse_move() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+	require.NoError(t, err)
+	_, err = fixture.pool.Exec(t.Context(), "CREATE TRIGGER refuse BEFORE DELETE ON run_facts_default FOR EACH ROW WHEN (OLD.finished_on > (now() AT TIME ZONE 'UTC')::date - 30) EXECUTE FUNCTION test_refuse_move()")
+	require.NoError(t, err)
+	_, err = fixture.facts.Maintain(t.Context())
+	require.ErrorContains(t, err, "refused")
+	require.Equal(t, 1, fixture.inDefault(t), "the three expired rows went in batches of their own; the retained one waits for its day")
 }

@@ -36,6 +36,12 @@ LIMIT @maximum;
 -- name: RunFactDaysDue :many
 SELECT day::date FROM builder_run_facts_days_due(@days_ahead::integer, @retention_days::integer) AS day LIMIT 4000;
 
+-- name: CountDefaultRunFactDay :one
+SELECT count(*)::integer FROM run_facts_default WHERE finished_on = @day::date;
+
+-- name: DrainRunFactDay :one
+SELECT builder_run_facts_drain_day(@day::date, @batch_size::integer)::integer;
+
 -- name: AttachRunFactDay :exec
 SELECT builder_run_facts_attach_day(@day::date);
 
@@ -45,5 +51,5 @@ SELECT name::text FROM builder_run_facts_expired(@retention_days::integer, @maxi
 -- name: DropRunFactPartition :exec
 SELECT builder_run_facts_drop(@partition::text);
 
--- name: DeleteExpiredDefaultRunFacts :execrows
-DELETE FROM run_facts_default WHERE finished_on < (now() AT TIME ZONE 'UTC')::date - @retention_days::integer;
+-- name: DeleteExpiredDefaultRunFacts :one
+SELECT builder_run_facts_delete_expired(@retention_days::integer, @batch_size::integer)::integer;

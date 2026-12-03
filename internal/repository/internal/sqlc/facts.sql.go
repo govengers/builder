@@ -22,16 +22,47 @@ func (q *Queries) AttachRunFactDay(ctx context.Context, day pgtype.Date) error {
 	return err
 }
 
-const deleteExpiredDefaultRunFacts = `-- name: DeleteExpiredDefaultRunFacts :execrows
-DELETE FROM run_facts_default WHERE finished_on < (now() AT TIME ZONE 'UTC')::date - $1::integer
+const countDefaultRunFactDay = `-- name: CountDefaultRunFactDay :one
+SELECT count(*)::integer FROM run_facts_default WHERE finished_on = $1::date
 `
 
-func (q *Queries) DeleteExpiredDefaultRunFacts(ctx context.Context, retentionDays int32) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteExpiredDefaultRunFacts, retentionDays)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) CountDefaultRunFactDay(ctx context.Context, day pgtype.Date) (int32, error) {
+	row := q.db.QueryRow(ctx, countDefaultRunFactDay, day)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const deleteExpiredDefaultRunFacts = `-- name: DeleteExpiredDefaultRunFacts :one
+SELECT builder_run_facts_delete_expired($1::integer, $2::integer)::integer
+`
+
+type DeleteExpiredDefaultRunFactsParams struct {
+	RetentionDays int32
+	BatchSize     int32
+}
+
+func (q *Queries) DeleteExpiredDefaultRunFacts(ctx context.Context, arg DeleteExpiredDefaultRunFactsParams) (int32, error) {
+	row := q.db.QueryRow(ctx, deleteExpiredDefaultRunFacts, arg.RetentionDays, arg.BatchSize)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const drainRunFactDay = `-- name: DrainRunFactDay :one
+SELECT builder_run_facts_drain_day($1::date, $2::integer)::integer
+`
+
+type DrainRunFactDayParams struct {
+	Day       pgtype.Date
+	BatchSize int32
+}
+
+func (q *Queries) DrainRunFactDay(ctx context.Context, arg DrainRunFactDayParams) (int32, error) {
+	row := q.db.QueryRow(ctx, drainRunFactDay, arg.Day, arg.BatchSize)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const dropRunFactPartition = `-- name: DropRunFactPartition :exec

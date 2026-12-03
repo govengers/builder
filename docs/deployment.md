@@ -68,8 +68,10 @@ caller key, verdict, whether it was answered from the record, image digest and s
 milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
 finished; the server creates today's partition and the next seven days' at its start and daily, and drops the days
 past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
-Each day it attaches and each partition it drops is a transaction of its own: a maintenance that stops keeps what
-it finished, and the next one resumes there. The facts are written by a writer of their own, never on the
+It works in steps of at most 10 000 rows, each a transaction of its own: the default partition's expired rows go
+first, then each day's rows move from the default partition into the day's table, which is attached under a short
+lock once they are out, then the expired days are dropped. A maintenance that stops keeps what it finished, and the
+next one resumes there; a day that fails leaves the other days to go on. The facts are written by a writer of their own, never on the
 dispatcher's way; a fact it could not write (a failed batch, a stopped server, a lost change) is written by the
 catch-up, which looks for every finished run within the retention without one, at the start, after every
 reconnect to the database's change feed and daily. A run whose fact still fails is skipped and logged

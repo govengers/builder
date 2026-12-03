@@ -75,11 +75,23 @@ CREATE TABLE run_facts (
 CREATE TABLE run_facts_default PARTITION OF run_facts DEFAULT;
 
 -- The maintenance of run_facts, in steps a caller runs one transaction each, committed one after
--- the other, so it is bounded and resumable (FactRepository.Maintain holds one session's advisory
--- lock around them, so one maintenance runs at a time). The partitions are UTC days.
+-- the other, so it is bounded and resumable at any point (FactRepository.Maintain holds one
+-- session's advisory lock around them, so one maintenance runs at a time). The partitions are UTC
+-- days. A day's rows the default partition caught move into the day's table, not attached yet, in
+-- batches; once none is left the table is attached under a short lock. Expired rows of the
+-- default partition go in batches of their own, whatever an attach does.
 
--- builder_run_facts_days_due answers the days that need a partition: today and days_ahead
--- after it, and every retained day whose rows the default partition caught.
+-- builder_run_facts_attached answers whether the day's table is a partition of run_facts.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_attached(partition text) RETURNS boolean
+    LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT FROM pg_inherits WHERE inhparent = 'run_facts'::regclass AND inhrelid = to_regclass(partition))
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_days_due answers the days whose partition is not attached yet: today and
+-- days_ahead after it, every retained day whose rows the default partition caught, and every
+-- retained day whose table a stopped maintenance left unattached.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_days_due(days_ahead integer, retention_days integer) RETURNS SETOF date
     LANGUAGE sql STABLE AS $$
@@ -88,44 +100,102 @@ CREATE FUNCTION builder_run_facts_days_due(days_ahead integer, retention_days in
         WHERE finished_on >= (now() AT TIME ZONE 'UTC')::date - retention_days
         UNION
         SELECT (now() AT TIME ZONE 'UTC')::date + offset_days FROM generate_series(0, days_ahead) AS offset_days
+        UNION
+        SELECT to_date(substring(relname from 11), 'YYYYMMDD') FROM pg_class
+        WHERE relname ~ '^run_facts_[0-9]{8}$' AND relkind = 'r' AND NOT relispartition
+          AND relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'run_facts'::regclass)
     ) AS due
-    WHERE to_regclass('run_facts_' || to_char(due.day, 'YYYYMMDD')) IS NULL
+    WHERE due.day >= (now() AT TIME ZONE 'UTC')::date - retention_days
+      AND NOT builder_run_facts_attached('run_facts_' || to_char(due.day, 'YYYYMMDD'))
     ORDER BY due.day
 $$;
 -- +goose StatementEnd
 
--- builder_run_facts_attach_day creates one day's partition with the rows the default partition
--- caught for it. It locks the parent, then the default partition against writers, so no row of
--- that day arrives between the move and the attach; the order of the locks is an insert's.
+-- builder_run_facts_create_day creates the day's table, not attached, with a constraint that
+-- holds its rows to the day, so the attach needs no scan of it.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_create_day(day date) RETURNS text
+    LANGUAGE plpgsql AS $$
+DECLARE
+    partition text := 'run_facts_' || to_char(day, 'YYYYMMDD');
+BEGIN
+    EXECUTE format('CREATE TABLE IF NOT EXISTS %I (LIKE run_facts INCLUDING ALL, CONSTRAINT %I CHECK (finished_on >= %L AND finished_on < %L))',
+        partition, partition || '_day', day, day + 1);
+    RETURN partition;
+END;
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_drain_day moves at most batch_size of the day's rows from the default
+-- partition into the day's table and answers how many it took. Inserts go on meanwhile: the day's
+-- table is not attached, so they land in the default partition and a later batch takes them.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_drain_day(day date, batch_size integer) RETURNS integer
+    LANGUAGE plpgsql AS $$
+DECLARE
+    partition text := 'run_facts_' || to_char(day, 'YYYYMMDD');
+    taken integer;
+BEGIN
+    IF builder_run_facts_attached(partition) THEN
+        RETURN 0;
+    END IF;
+    PERFORM builder_run_facts_create_day(day);
+    EXECUTE format('WITH batch AS (SELECT ctid FROM run_facts_default WHERE finished_on = %L LIMIT %s), '
+        'moved AS (DELETE FROM run_facts_default WHERE ctid IN (SELECT ctid FROM batch) RETURNING *), '
+        'inserted AS (INSERT INTO %I SELECT * FROM moved ON CONFLICT DO NOTHING) '
+        'SELECT count(*) FROM moved', day, batch_size, partition) INTO taken;
+    RETURN taken;
+END;
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_attach_day attaches the day's table, drained before, as the day's partition.
+-- It locks the parent, then the default partition against writers (an insert's order), moves the
+-- few rows that arrived since the last batch, and attaches: the day's constraint spares the scan
+-- of the table; the default partition, which holds no row of the day then, is scanned.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_attach_day(day date) RETURNS void
     LANGUAGE plpgsql AS $$
 DECLARE
     partition text := 'run_facts_' || to_char(day, 'YYYYMMDD');
 BEGIN
-    IF to_regclass(partition) IS NOT NULL THEN
+    IF builder_run_facts_attached(partition) THEN
         RETURN;
     END IF;
+    PERFORM builder_run_facts_create_day(day);
     LOCK TABLE ONLY run_facts IN SHARE UPDATE EXCLUSIVE MODE;
     LOCK TABLE run_facts_default IN EXCLUSIVE MODE;
-    EXECUTE format('CREATE TABLE %I (LIKE run_facts INCLUDING ALL)', partition);
-    EXECUTE format('WITH moved AS (DELETE FROM run_facts_default WHERE finished_on = %L RETURNING *) INSERT INTO %I SELECT * FROM moved',
-        day, partition);
+    EXECUTE format('WITH moved AS (DELETE FROM run_facts_default WHERE finished_on = %L RETURNING *) '
+        'INSERT INTO %I SELECT * FROM moved ON CONFLICT DO NOTHING', day, partition);
     EXECUTE format('ALTER TABLE run_facts ATTACH PARTITION %I FOR VALUES FROM (%L) TO (%L)', partition, day, day + 1);
 END;
 $$;
 -- +goose StatementEnd
 
--- builder_run_facts_expired answers at most max_drops partitions of days before today minus
--- retention_days, oldest first: a clock that jumped forward costs a few days a run, never the
+-- builder_run_facts_delete_expired deletes at most batch_size rows of the default partition
+-- past the retention and answers how many.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_delete_expired(retention_days integer, batch_size integer) RETURNS integer
+    LANGUAGE sql AS $$
+    WITH deleted AS (
+        DELETE FROM run_facts_default WHERE ctid IN (
+            SELECT ctid FROM run_facts_default
+            WHERE finished_on < (now() AT TIME ZONE 'UTC')::date - retention_days LIMIT batch_size)
+        RETURNING 1)
+    SELECT count(*)::integer FROM deleted
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_expired answers at most max_drops day tables, attached or left unattached, of
+-- days before today minus retention_days, oldest first: a clock that jumped forward costs a few days a run, never the
 -- table.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_expired(retention_days integer, max_drops integer) RETURNS SETOF text
     LANGUAGE sql STABLE AS $$
     SELECT child.relname::text
-    FROM pg_inherits
-    JOIN pg_class AS child ON child.oid = pg_inherits.inhrelid
-    WHERE pg_inherits.inhparent = 'run_facts'::regclass AND child.relname ~ '^run_facts_[0-9]{8}$'
+    FROM pg_class AS child
+    WHERE child.relname ~ '^run_facts_[0-9]{8}$' AND child.relkind = 'r'
+      AND child.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'run_facts'::regclass)
       AND to_date(substring(child.relname from 11), 'YYYYMMDD') < (now() AT TIME ZONE 'UTC')::date - retention_days
     ORDER BY child.relname
     LIMIT max_drops
