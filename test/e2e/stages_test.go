@@ -39,7 +39,6 @@ func requireMonotonic(t *testing.T, admin *apiclient.Client, run string) api.Run
 		{"command ended", stages.CommandEndedAt},
 		{"sandbox removed", stages.SandboxRemovedAt},
 		{"finished", read.FinishedAt},
-		{"cancelled", read.CancelledAt},
 	}
 	previous := boundaries[0]
 	for _, boundary := range boundaries[1:] {
@@ -48,6 +47,17 @@ func requireMonotonic(t *testing.T, admin *apiclient.Client, run string) api.Run
 		}
 		require.False(t, boundary.at.Before(*previous.at), "%s at %s before %s at %s", boundary.name, boundary.at, previous.name, previous.at)
 		previous = boundary
+	}
+	if read.CancelledAt != nil {
+		// A cancel comes from outside the run's way: after its last state, and the stages its
+		// execution passed until it stopped may follow it.
+		last := read.CreatedAt
+		for _, state := range []*time.Time{read.QueuedAt, read.StartedAt} {
+			if state != nil {
+				last = *state
+			}
+		}
+		require.False(t, read.CancelledAt.Before(last), "cancelled at %s before the run's last state at %s", read.CancelledAt, last)
 	}
 	return *read
 }
@@ -100,7 +110,7 @@ func TestTheStagesOfEveryKindOfEndFollowEachOther(t *testing.T) {
 	server.follow(t, long.ID.String())
 	cancelled := requireMonotonic(t, admin, long.ID.String())
 	require.Equal(t, api.RunStateCancelled, cancelled.State)
-	require.NotNil(t, cancelled.Stages.SandboxCreatedAt, "a cancelled run keeps the stages up to its last transition")
+	require.NotNil(t, cancelled.Stages.SandboxCreatedAt, "a cancelled run keeps the stages its execution passed (B8)")
 	awaitFigures(t, figures, func(item api.RunFiguresItem) bool { return item.Running == 0 })
 
 	_, err = admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: new("example.com/missing:1")}, nil)
