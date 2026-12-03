@@ -24,6 +24,7 @@ on:
       - cmd/builder/**
       - justfile
       - .github/sandbox-run.sh
+      - hack/fetch-postgres.sh
       - .github/workflows/sandbox.yml
   push:
     branches: [main]
@@ -37,6 +38,7 @@ on:
       - cmd/builder/**
       - justfile
       - .github/sandbox-run.sh
+      - hack/fetch-postgres.sh
       - .github/workflows/sandbox.yml
 
 permissions:

@@ -16,7 +16,7 @@ on:
       - docker/**
       - test/docker/**
       - .github/workflows/docker.yml
-      - .github/fetch-postgres.sh
+      - hack/fetch-postgres.sh
       - go.mod
       - go.sum
   push:
@@ -58,7 +58,7 @@ jobs:
             !~/.embedded-postgres-go/postgrestest
           key: embedded-postgres-${{ runner.os }}-${{ steps.postgrestest.outputs.version }}
       - name: Fetch PostgreSQL, with retries
-        run: .github/fetch-postgres.sh && go tool postgrestest true
+        run: hack/fetch-postgres.sh
       - name: Docker
         run: docker version
       - name: just test-docker
