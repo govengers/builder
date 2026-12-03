@@ -106,10 +106,14 @@ func TestTheCLIJudgesAWorkingTreeEndToEnd(t *testing.T) {
 	checkout.Git("add", "-A")
 	checkout.Git("commit", "--quiet", "-m", "start")
 	checkout.Write("untracked.txt", "part of the snapshot\n")
+	headBefore, indexBefore := checkout.Git("rev-parse", "HEAD"), checkout.Git("ls-files", "--stage")
 
 	code, events, stderr := server.cli(t, checkout.Directory, "run", "check", "--json")
 	require.Equal(t, 0, code, "green, the untracked file included: %s", stderr)
 	first := runOf(t, events)
+	require.Equal(t, headBefore, checkout.Git("rev-parse", "HEAD"), "the caller's HEAD is untouched (B67)")
+	require.Equal(t, indexBefore, checkout.Git("ls-files", "--stage"), "the caller's index is untouched (B67)")
+	require.Contains(t, checkout.Git("status", "--porcelain"), "?? untracked.txt", "the untracked file stays untracked")
 
 	code, stdout, stderr := server.cli(t, checkout.Directory, "run", "fail")
 	require.Equal(t, 1, code, "red: %s", stderr)

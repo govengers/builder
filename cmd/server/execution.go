@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/jackc/pgx/v5"
 
@@ -52,8 +55,12 @@ func newClients(values executionConfiguration) (*clients, error) {
 	if err := created.remote.Prepare(); err != nil {
 		return nil, err
 	}
+	installation, err := installationOf(values.dataDirectory)
+	if err != nil {
+		return nil, err
+	}
 	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, Instance: instanceOf(values.dataDirectory), CPUs: values.sandboxCPUs,
+		Runner: process.Exec{}, Program: values.dockerProgram, Instance: installation, CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	})
 	if err != nil {
@@ -63,11 +70,47 @@ func newClients(values executionConfiguration) (*clients, error) {
 	return &created, err
 }
 
-// instanceOf names this server among the runtime's users by its data directory: a server owns the
-// sandboxes it labelled, and two servers never share a data directory.
-func instanceOf(dataDirectory string) string {
-	sum := sha256.Sum256([]byte(dataDirectory))
-	return hex.EncodeToString(sum[:8])
+// installationFile holds the installation's id in the data directory.
+const installationFile = "installation-id"
+
+// installationOf names this installation among the runtime's users (docker.InstanceLabel): a UUID
+// kept in the data directory, written once, at the first start, with an exclusive create and
+// synced, so every spelling of the directory's path and every later start name the same
+// installation, and a second server never takes it over (B66).
+func installationOf(dataDirectory string) (string, error) {
+	path := filepath.Join(dataDirectory, installationFile)
+	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
+		return "", fmt.Errorf("create %s: %w", dataDirectory, err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640) //nolint:gosec // G304: the server's own data directory
+	if err == nil {
+		id := uuid.NewString()
+		_, writeError := file.WriteString(id + "\n")
+		if err := errors.Join(writeError, file.Sync(), file.Close(), syncDirectory(dataDirectory)); err != nil {
+			return "", fmt.Errorf("write %s: %w", path, err)
+		}
+		return id, nil
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return "", fmt.Errorf("create %s: %w", path, err)
+	}
+	content, err := os.ReadFile(path) //nolint:gosec // G304: the server's own data directory
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+	id, err := uuid.Parse(strings.TrimSpace(string(content)))
+	if err != nil {
+		return "", fmt.Errorf("%s holds no installation id: %w", path, err)
+	}
+	return id.String(), nil
+}
+
+func syncDirectory(path string) error {
+	directory, err := os.Open(path) //nolint:gosec // G304: the server's own data directory
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 // clients are what the execution reaches outside the process: git, the container runtime and

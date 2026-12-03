@@ -28,8 +28,11 @@ type Sandboxes interface {
 	Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error)
 	Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error)
 	Remove(ctx context.Context, run uuid.UUID) error
-	// Leftovers answers the runs that have a container or a network, whatever their state.
-	Leftovers(ctx context.Context) ([]uuid.UUID, error)
+	// Leftovers answers the containers and networks of this server's runs, whatever their state.
+	Leftovers(ctx context.Context) ([]model.Leftover, error)
+	// RemoveLeftover removes exactly the containers and networks of a leftover; gone ones are
+	// no error.
+	RemoveLeftover(ctx context.Context, leftover model.Leftover) error
 }
 
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
@@ -171,13 +174,17 @@ const (
 // ended by a cancel; server lives as long as the server does.
 func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) string {
 	we := wideevent.FromContext(ctx)
+	if outcome, found := loadOutcome(s.logs.Directory(run.ID)); found {
+		// An earlier attempt decided this run (its setup failed) and the record never got it:
+		// that verdict stands; a run never goes back to queued once decided (B62, B66).
+		we.Bool("run.recovered_verdict", true)
+		return s.finish(ctx, server, run, nil, outcome)
+	}
 	log, err := s.logs.Create(run.ID)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.error", err)
 		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
 	}
-	// A verdict an earlier attempt left belongs to that attempt, not to this one.
-	removeOutcome(s.logs.Directory(run.ID))
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
 	termination, err := s.sandbox(ctx, run, workspace, log)

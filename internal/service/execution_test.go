@@ -443,27 +443,25 @@ func TestAPushInFlightIsNotWaitedFor(t *testing.T) {
 	require.False(t, taken, "no push landed")
 }
 
-func TestAVerdictAnEarlierAttemptLeftIsNotThisAttempts(t *testing.T) {
+// A queued run whose earlier attempt decided a verdict the record never got finishes with that
+// verdict, also when the execution meets it before the startup did (B66).
+func TestAVerdictAnEarlierAttemptKeptIsTheRunsVerdict(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 	directory := application.Execution.Logs.Directory(run)
 	require.NoError(t, os.MkdirAll(directory, 0o750))
-	stale, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "an earlier attempt"})
+	kept, err := json.Marshal(model.Errored("the sandbox did not start: an earlier attempt"))
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), stale, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), kept, 0o600))
 
-	application.Execution.Sandboxes.SetScript(func(context.Context, model.Job, io.Writer) model.Termination {
-		if _, err := os.Stat(filepath.Join(directory, "outcome.json")); err == nil {
-			return model.Termination{Kind: model.TerminationExited, ExitCode: 9} // the stale verdict is still there
-		}
-		return model.Termination{Kind: model.TerminationExited}
-	})
 	application.Execution.Executions.Execute(t.Context(), run)
 	finished, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
-	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Equal(t, model.VerdictErrored, finished.Verdict)
+	require.Equal(t, "the sandbox did not start: an earlier attempt", finished.Summary)
+	require.Empty(t, application.Execution.Sandboxes.Jobs(), "nothing ran again")
 	require.NoFileExists(t, filepath.Join(directory, "outcome.json"))
 }
 

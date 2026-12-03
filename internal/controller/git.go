@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/govengers/auth"
@@ -100,8 +99,10 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	controller := http.NewResponseController(ginContext.Writer)
 	// receive-pack reads the whole request before it reports; full duplex keeps the body
 	// readable once the report starts. A failure leaves the server's own bounds in place.
-	if err := errors.Join(controller.EnableFullDuplex(), controller.SetReadDeadline(time.Now().Add(pushDuration)),
-		controller.SetWriteDeadline(time.Now().Add(pushDuration))); err != nil {
+	// The push's own budget bounds the connection: a stalled client's body read ends with it, so
+	// receive-pack and the run's admission are released (B66).
+	budget := push.Began.Add(pushDuration)
+	if err := errors.Join(controller.EnableFullDuplex(), controller.SetReadDeadline(budget), controller.SetWriteDeadline(budget)); err != nil {
 		we.Err("git.deadline_error", err)
 	}
 	body := &countingReader{reader: http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, c.maximumBytes)}

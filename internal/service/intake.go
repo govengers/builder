@@ -160,16 +160,23 @@ func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writ
 // waiting; its refusal is in the report receive-pack wrote.
 func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
 	we := wideevent.FromContext(ctx)
+	// The push's whole budget bounds the wait for the run's admission too.
+	ctx, cancelBudget := context.WithDeadline(ctx, push.Began.Add(PushDuration))
+	defer cancelBudget()
 	unlock, err := s.admit(ctx, push.Run, true)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	// A push that began before its run's deadline may take PushDuration (B66).
-	receiving, cancel := context.WithDeadline(ctx, push.Began.Add(PushDuration))
-	defer cancel()
+	// Admitted again under the lock: an earlier push of the same token may have queued the run
+	// meanwhile (B62, B66).
+	if current, err := s.runs.ByID(ctx, push.Run); err != nil || current.State != model.RunStateWaiting {
+		s.pushes.WithLabelValues("late").Inc()
+		we.String("git.push", "late")
+		return errors.Join(err, fmt.Errorf("push to run %s, which no longer waits: %w", push.Run, model.ErrConflict))
+	}
 	counted := &countingReader{reader: input}
-	receiveError := s.remote.Receive(receiving, push.Project, push.Run, counted, output)
+	receiveError := s.remote.Receive(ctx, push.Project, push.Run, counted, output)
 	if receiveError == nil && counted.count <= len(flushPacket) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
 		we.String("git.push", "probe")
@@ -342,7 +349,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if !push.Began.IsZero() && (push.Began.After(push.Deadline) || s.clock().After(push.Began.Add(PushDuration))) {
 		// Admitted only if it began before its run's deadline and within its own duration: else
 		// the run is cancelled as its deadline says, the push dropped (B66).
-		_, abortError := s.runs.Abort(ctx, push.Run, model.SummaryNoPush)
+		_, abortError := s.runs.AbortWaiting(ctx, push.Run, model.SummaryNoPush)
 		if abortError != nil && !errors.Is(abortError, model.ErrConflict) {
 			return nil, errors.Join(abortError, s.remote.Discard(ctx, push.Project, push.Run))
 		}

@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
-	"maps"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -179,10 +177,19 @@ func DigestOf(image string) string {
 
 // Leftovers implements service.Sandboxes: the runs whose sandbox was created and not removed
 // since.
-func (s *Sandboxes) Leftovers(context.Context) ([]uuid.UUID, error) {
+func (s *Sandboxes) Leftovers(context.Context) ([]model.Leftover, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return slices.Collect(maps.Keys(s.live)), nil
+	leftovers := make([]model.Leftover, 0, len(s.live))
+	for run := range s.live {
+		leftovers = append(leftovers, model.Leftover{Run: run, Containers: []string{"container-" + run.String()}})
+	}
+	return leftovers, nil
+}
+
+// RemoveLeftover implements service.Sandboxes.
+func (s *Sandboxes) RemoveLeftover(ctx context.Context, leftover model.Leftover) error {
+	return s.Remove(ctx, leftover.Run)
 }
 
 // Execution is the git remote, the executor and the log stream of a test application.

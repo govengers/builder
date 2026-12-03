@@ -132,6 +132,18 @@ func (s *RunService) Abort(ctx context.Context, id uuid.UUID, reason string) (*m
 	})
 }
 
+// AbortWaiting cancels a run that still waits for its push, with the reason as its summary: the
+// waiting deadline's cancel (B66). A run that moved on answers model.ErrConflict, never a cancel
+// of a queued or running run (B62).
+func (s *RunService) AbortWaiting(ctx context.Context, id uuid.UUID, reason string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "abortRun", func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
+		return current.Aborted(reason)
+	})
+}
+
 // AuthenticatePush answers the run a push may write to: the run of that id while it is waiting,
 // if token is its push token (B64, B66). The token stays valid for every try while the run
 // waits. An unknown run or a wrong token is model.ErrNotFound, a run that waits no more

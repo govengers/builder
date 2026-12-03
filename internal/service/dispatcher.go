@@ -213,6 +213,12 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 		return err
 	}
 	failures = append(failures, d.reconcileRunning(ctx, running)...)
+	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	failures = append(failures, d.reconcileQueued(ctx, queued)...)
 	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
 	if err != nil {
 		we.Failure(err)
@@ -237,11 +243,11 @@ func (d *Dispatcher) reconcileSandboxes(ctx context.Context) []error {
 		d.retryLeftovers(ctx, 1)
 	}
 	stuck := 0
-	for _, run := range leftovers {
-		if err := d.sandboxes.Remove(ctx, run); err != nil {
+	for _, leftover := range leftovers {
+		if err := d.sandboxes.RemoveLeftover(ctx, leftover); err != nil {
 			failures = append(failures, err)
 			stuck++
-			d.holdLeftover(ctx, run, 1)
+			d.holdLeftover(ctx, leftover, 1)
 		}
 	}
 	workspaces, err := filepath.Glob(filepath.Join(d.logs.Root(), "*", "workspace"))
@@ -266,14 +272,43 @@ func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) 
 		} else {
 			outcome = model.Errored(model.SummaryServerRestarted)
 		}
-		if _, err := d.runs.Finish(ctx, run.ID, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
+		if err := d.finishRecovered(ctx, run.ID, outcome); err != nil {
 			failures = append(failures, err)
-			d.goOwned(func() { d.finishLater(ctx, run.ID, outcome) })
-			continue
 		}
-		removeOutcome(d.logs.Directory(run.ID))
 	}
 	wideevent.FromContext(ctx).Int("reconcile.running_with_verdict", kept)
+	return failures
+}
+
+// finishRecovered writes a recovered verdict to the record in one bounded attempt and removes its
+// file; a failed write leaves the file and is retried (finishLater).
+func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
+	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	if _, err := d.runs.Finish(attempt, run, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
+		d.goOwned(func() { d.finishLater(ctx, run, outcome) })
+		return err
+	}
+	removeOutcome(d.logs.Directory(run))
+	return nil
+}
+
+// reconcileQueued finishes each queued run whose execution decided a verdict (a setup that
+// failed) that the record never got; the others reach the Scheduler with the first resync.
+func (d *Dispatcher) reconcileQueued(ctx context.Context, queued []model.Run) []error {
+	var failures []error
+	kept := 0
+	for _, run := range queued {
+		outcome, found := loadOutcome(d.logs.Directory(run.ID))
+		if !found {
+			continue
+		}
+		kept++
+		if err := d.finishRecovered(ctx, run.ID, outcome); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	wideevent.FromContext(ctx).Int("reconcile.queued_with_verdict", kept)
 	return failures
 }
 
@@ -322,9 +357,11 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, outcome mod
 const leftoverRetryCap = 5 * time.Minute
 
 // holdLeftover keeps one slot taken for a leftover sandbox the runtime did not remove and tries
-// again after a backoff, a deadline timer each time; the slot is freed once it is gone, so the
-// runs executing and the sandboxes alive never exceed the slots (B71). Readiness reports it.
-func (d *Dispatcher) holdLeftover(ctx context.Context, run uuid.UUID, attempt int) {
+// again after a backoff, a deadline timer each time, on exactly the ids it found; the slot is
+// freed once it is gone, so the runs executing and the sandboxes alive never exceed the slots
+// (B71), and a queued run of that id waits for it. Readiness reports it.
+func (d *Dispatcher) holdLeftover(ctx context.Context, leftover model.Leftover, attempt int) {
+	run := leftover.Run
 	d.mutex.Lock()
 	holder, held := d.stuck[run]
 	if !held {
@@ -341,15 +378,19 @@ func (d *Dispatcher) holdLeftover(ctx context.Context, run uuid.UUID, attempt in
 			we := wideevent.Begin(d.emitter, "startup.leftover")
 			defer we.Emit()
 			we.UUID("run.id", run).Int("leftover.attempt", attempt+1)
-			if err := d.sandboxes.Remove(wideevent.NewContext(ctx, we), run); err != nil {
+			if err := d.sandboxes.RemoveLeftover(wideevent.NewContext(ctx, we), leftover); err != nil {
 				we.Err("leftover.error", err).Bool("degraded", true).Success()
-				d.holdLeftover(ctx, run, attempt+1)
+				d.holdLeftover(ctx, leftover, attempt+1)
 				return
 			}
 			d.mutex.Lock()
 			delete(d.stuck, run)
 			d.mutex.Unlock()
 			d.scheduler.Done(holder)
+			// A queued run of that id waited for its leftover to go; now it may run.
+			if current, err := d.runs.ByID(wideevent.NewContext(ctx, we), run); err == nil {
+				d.dispatch(ctx, *current)
+			}
 			we.Success()
 		})
 	})
@@ -372,9 +413,9 @@ func (d *Dispatcher) retryLeftovers(ctx context.Context, attempt int) {
 				d.retryLeftovers(ctx, attempt+1)
 				return
 			}
-			for _, run := range leftovers {
-				if err := d.sandboxes.Remove(ctx, run); err != nil {
-					d.holdLeftover(ctx, run, 1)
+			for _, leftover := range leftovers {
+				if err := d.sandboxes.RemoveLeftover(ctx, leftover); err != nil {
+					d.holdLeftover(ctx, leftover, 1)
 				}
 			}
 			d.mutex.Lock()
@@ -530,6 +571,13 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.arm(ctx, run)
 	case model.RunStateQueued:
 		d.disarm(run.ID)
+		d.mutex.Lock()
+		_, leftBehind := d.stuck[run.ID]
+		d.mutex.Unlock()
+		if leftBehind {
+			// Its old sandbox is still being removed: a new one would share its labels and name.
+			return
+		}
 		d.scheduler.Offer(run.ID, queuedAt(run))
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
@@ -572,20 +620,22 @@ func (d *Dispatcher) disarm(run uuid.UUID) {
 // expire cancels a run whose push did not arrive in time (a unit of work of its own). A push
 // whose ref landed but was never taken (its client went before the server read it) is taken
 // now instead (B66).
-func (d *Dispatcher) expire(ctx context.Context, run model.Run) {
+func (d *Dispatcher) expire(server context.Context, run model.Run) {
 	d.mutex.Lock()
 	delete(d.deadlines, run.ID)
 	d.mutex.Unlock()
 	we := wideevent.Begin(d.emitter, "run.expire")
 	defer we.Emit()
 	we.UUID("run.id", run.ID)
-	ctx = wideevent.NewContext(context.WithoutCancel(ctx), we)
+	// Bounded, and ended by the server's stop: it may wait on a project's repository.
+	ctx, cancel := context.WithTimeout(wideevent.NewContext(server, we), recoveryTimeout)
+	defer cancel()
 	taken, err := d.intake.Reconcile(ctx, run)
 	if errors.Is(err, ErrPushInFlight) {
 		// A push of the run is being taken; it decides. Its end, not a timer, brings the deadline
 		// back to the run (B1).
 		we.String("run.expire", "a push is in flight; decided when it ends").Success()
-		d.intake.AfterPush(run.ID, func() { d.goOwned(func() { d.expire(ctx, run) }) })
+		d.intake.AfterPush(run.ID, func() { d.goOwned(func() { d.expire(server, run) }) })
 		return
 	}
 	if err != nil {
@@ -595,7 +645,7 @@ func (d *Dispatcher) expire(ctx context.Context, run model.Run) {
 		we.String("run.expire", "its push had arrived; queued").Success()
 		return
 	}
-	_, err = d.runs.Abort(ctx, run.ID, model.SummaryNoPush)
+	_, err = d.runs.AbortWaiting(ctx, run.ID, model.SummaryNoPush)
 	switch {
 	case errors.Is(err, model.ErrConflict):
 		we.String("run.expire", "the run moved on").Success()
