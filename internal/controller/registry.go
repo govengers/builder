@@ -104,7 +104,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.createKey,
 		}),
 		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
-			Description: "Revokes an API key; the last active admin key cannot be revoked.",
+			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
 			Check:       isAdmin, Handle: declarations.revokeKey,
 		}),
 	)
@@ -246,6 +246,8 @@ func responseError(err error) error {
 		return auth.ErrForbidden
 	case errors.Is(err, model.ErrKeyRevoked):
 		return auth.ErrUnauthenticated
+	case errors.Is(err, model.ErrMixedBatch):
+		return livewire.Invalid(map[string]string{"calls": model.ErrMixedBatch.Error() + "; send the other calls in a request of their own"})
 	default:
 		return err
 	}

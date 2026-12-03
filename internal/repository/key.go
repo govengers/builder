@@ -104,6 +104,9 @@ func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(tar
 	// one lock order for every revocation (the active admins, then the acting key, then the
 	// target): the acting admin's key is among the locked admins, so holding it adds no wait
 	err := r.transactions.writeHoldingCallerItself(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		if err := writeKind(ctx, queries, kindRevoke); err != nil {
+			return err
+		}
 		activeAdmins, err := queries.LockActiveAdminKeys(ctx)
 		if err != nil {
 			return err

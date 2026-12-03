@@ -250,3 +250,89 @@ func TestParallelRevocationsByTwoAdminsNeverDeadlock(t *testing.T) {
 	}
 	require.Less(t, time.Since(started), 10*time.Second)
 }
+
+// post sends a JSON body with the key and answers the status.
+func post(t *testing.T, application *testapplication.Application, key, path, body string) int {
+	t.Helper()
+	return send(t, application, browserRequest{method: http.MethodPost, path: path, body: body, headers: map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + key}})
+}
+
+func TestABatchThatRevokesMayOnlyRevoke(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, second := application.IssueKey(t, "second admin", model.RoleAdmin)
+	admins := []string{testapplication.AdminKey, second}
+	for round := range 5 {
+		old := make([]uuid.UUID, 2)
+		for index := range old {
+			old[index], _ = application.IssueKey(t, fmt.Sprintf("old %d.%d", round, index), model.RoleMember)
+		}
+		statuses := make(chan int, 2)
+		var rotating sync.WaitGroup
+		for index, key := range admins {
+			rotating.Go(func() {
+				// a key rotation in one batch: create the new key, revoke the old one
+				body := fmt.Sprintf(`[{"target":"createKey","body":{"name":"new %d.%d","role":"member"}},{"target":"revokeKey","params":{"id":"%s"}}]`, round, index, old[index])
+				statuses <- post(t, application, key, "/api/v1/batch", body)
+			})
+		}
+		rotating.Wait()
+		close(statuses)
+		for status := range statuses {
+			require.Equal(t, http.StatusBadRequest, status, "round %d", round)
+		}
+	}
+	// nothing of a refused batch stays: no new key, every old key still active
+	keys, err := application.Client(t, testapplication.AdminKey).GetKeys(t.Context())
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 2+5*2)
+	for _, key := range keys.Items {
+		require.Nil(t, key.RevokedAt, key.Name)
+	}
+	// the other order is refused too, and a batch of revocations alone runs
+	victims := []uuid.UUID{}
+	for index := range 2 {
+		id, _ := application.IssueKey(t, fmt.Sprintf("victim %d", index), model.RoleMember)
+		victims = append(victims, id)
+	}
+	require.Equal(t, http.StatusBadRequest, post(t, application, testapplication.AdminKey, "/api/v1/batch",
+		fmt.Sprintf(`[{"target":"revokeKey","params":{"id":"%s"}},{"target":"createKey","body":{"name":"after","role":"member"}}]`, victims[0])))
+	require.Equal(t, http.StatusOK, post(t, application, testapplication.AdminKey, "/api/v1/batch",
+		fmt.Sprintf(`[{"target":"revokeKey","params":{"id":"%s"}},{"target":"revokeKey","params":{"id":"%s"}}]`, victims[0], victims[1])))
+}
+
+func TestARevocationRacingWritesAndRevocationsNeverDeadlocks(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, writer := application.IssueKey(t, "writing admin", model.RoleAdmin)
+	_, batcher := application.IssueKey(t, "batch revoking admin", model.RoleAdmin)
+	started := time.Now()
+	for round := range 8 {
+		targets := make([]uuid.UUID, 3)
+		for index := range targets {
+			targets[index], _ = application.IssueKey(t, fmt.Sprintf("target %d.%d", round, index), model.RoleMember)
+		}
+		statuses := make(chan int, 3)
+		var racing sync.WaitGroup
+		// (b) a batch of ordinary writes by one admin
+		racing.Go(func() {
+			statuses <- post(t, application, writer, "/api/v1/batch", fmt.Sprintf(
+				`[{"target":"createProject","body":{"name":"race-%d","image":"sandbox:1"}},{"target":"createKey","body":{"name":"made %d","role":"member"}}]`, round, round))
+		})
+		// a plain revocation by another
+		racing.Go(func() {
+			statuses <- send(t, application, browserRequest{method: http.MethodDelete, path: "/api/v1/keys/" + targets[0].String(), headers: map[string]string{"Authorization": "Bearer " + testapplication.AdminKey}})
+		})
+		// (c) a batch of revocations alone by a third
+		racing.Go(func() {
+			statuses <- post(t, application, batcher, "/api/v1/batch", fmt.Sprintf(
+				`[{"target":"revokeKey","params":{"id":"%s"}},{"target":"revokeKey","params":{"id":"%s"}}]`, targets[1], targets[2]))
+		})
+		racing.Wait()
+		close(statuses)
+		for status := range statuses {
+			require.Less(t, status, 300, "round %d", round)
+		}
+	}
+	require.Less(t, time.Since(started), 15*time.Second)
+}

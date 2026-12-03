@@ -1,8 +1,10 @@
 // The open runs the Live page lists: the oldest first, at most `maximumPages` pages of the live
 // list, each page its own offset-mode subscription (one slot of the engine's bounded set per
 // socket). Pages are added and stopped as the list's total moves, so the number of subscriptions
-// never exceeds the bound, however runs arrive and leave (design B43). A row that moves between
-// two pages while they update shows once (deduplicated by id). W7's rollups replace the cut.
+// never exceeds the bound, however runs arrive and leave (design B43). The pages update one by
+// one: a row that moves between two pages shows once (deduplicated by id), and when an older run
+// ends a row can be missing from both neighbouring pages for one update, accepted until W7's
+// rollups replace these reads (docs/ui.md).
 import { computed, effectScope, onScopeDispose, shallowReactive, watch, type EffectScope, type MaybeRefOrGetter } from 'vue'
 import { live } from '@/api/api'
 import type { ApiError, LiveConnection, NetworkError } from '@/api/runtime'

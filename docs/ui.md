@@ -61,6 +61,11 @@ server's own origin or one of `ALLOWED_ORIGINS` (Sec-Fetch-Site, else Origin aga
 cookie is SameSite=Strict, which keeps other sites out but not a sibling subdomain or another
 port. A script or the CLI sends neither header and passes; the git routes never take the cookie.
 
+Every write holds its acting key until it commits, so a key revoked meanwhile writes nothing (401);
+a revocation locks the active admin keys first. A batch that contains `revokeKey` may therefore
+contain only `revokeKey` calls: a mixed batch answers 400 and nothing of it stays (a key rotation
+is two requests, create, then revoke).
+
 A revocation is pushed (B1): once `revokeKey` committed, the key and every session it signed in
 are refused at once and their open sockets close with 4401. A sign-out closes the sockets of its
 session at once; the key's other sessions stay. As a backstop a session also re-checks its key
@@ -89,8 +94,9 @@ offset pages, each one of the engine's subscriptions, which are bounded per sock
 added and stopped as the total moves, never more than ten, `ui/src/runs/openRuns.ts`) and says "showing the
 1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
 and their totals), exact for any number. Each count is a subscription of its own, so while a run
-changes state it can be counted in both states, or in neither, for a moment: accepted until the
-rollups. The day's figures cover the newest 100 ended runs and say
+changes state it can be counted in both states, or in neither, for a moment. Likewise the pages of
+the open list update one by one, so when an older run ends a row can be missing from both
+neighbouring pages for one update. Both are accepted until the rollups. The day's figures cover the newest 100 ended runs and say
 so past that. W7's server-side rollups replace both cuts. The log stream makes one
 attempt at a time, reconnects after a drop with a backoff and resumes at the bytes it has; a
 route that answers 404 shows "no log yet" until the run's state changes; a 4401 close or a 401

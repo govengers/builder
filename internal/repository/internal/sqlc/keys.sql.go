@@ -229,3 +229,22 @@ func (q *Queries) ShareActiveAPIKey(ctx context.Context, id uuid.UUID) (uuid.UUI
 	err := row.Scan(&id_2)
 	return id_2, err
 }
+
+const swapWriteKind = `-- name: SwapWriteKind :one
+WITH previous AS (SELECT coalesce(current_setting('builder.write_kind', true), '') AS kind)
+SELECT previous.kind::text AS previous, set_config('builder.write_kind', $1::text, true) AS current FROM previous
+`
+
+type SwapWriteKindRow struct {
+	Previous string
+	Current  string
+}
+
+// The kind of the writes this transaction made so far (” for none), set to kind from now on; a
+// setting local to the transaction, so a batch's calls see each other's and nothing outlives it.
+func (q *Queries) SwapWriteKind(ctx context.Context, kind string) (SwapWriteKindRow, error) {
+	row := q.db.QueryRow(ctx, swapWriteKind, kind)
+	var i SwapWriteKindRow
+	err := row.Scan(&i.Previous, &i.Current)
+	return i, err
+}

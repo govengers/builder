@@ -46,3 +46,9 @@ RETURNING *;
 -- name: ListAPIKeys :many
 SELECT *
 FROM api_keys ORDER BY created_at DESC, id DESC LIMIT 1000;
+
+-- name: SwapWriteKind :one
+-- The kind of the writes this transaction made so far ('' for none), set to kind from now on; a
+-- setting local to the transaction, so a batch's calls see each other's and nothing outlives it.
+WITH previous AS (SELECT coalesce(current_setting('builder.write_kind', true), '') AS kind)
+SELECT previous.kind::text AS previous, set_config('builder.write_kind', @kind::text, true) AS current FROM previous;

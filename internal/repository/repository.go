@@ -91,14 +91,40 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 	})
 }
 
-// fenced runs work only while the key the write acts as is still active (holdCaller).
+// fenced runs work only while the key the write acts as is still active (holdCaller), and never
+// in a transaction that revokes a key (writeKind).
 func fenced(work func(ctx context.Context, queries *sqlc.Queries) error) func(ctx context.Context, queries *sqlc.Queries) error {
 	return func(ctx context.Context, queries *sqlc.Queries) error {
+		if err := writeKind(ctx, queries, kindWrite); err != nil {
+			return err
+		}
 		if err := holdCaller(ctx, queries); err != nil {
 			return err
 		}
 		return work(ctx, queries)
 	}
+}
+
+// The kinds of writes a transaction makes.
+const (
+	kindWrite  = "write"
+	kindRevoke = "revoke"
+)
+
+// writeKind records the kind of a write in its transaction and refuses a second kind
+// (model.ErrMixedBatch): a revocation locks every active admin key FOR UPDATE, so in one batch
+// with another write, which holds its acting key FOR SHARE, two such batches at once would each
+// wait for the other. Revocations and other writes therefore never share a transaction; checked
+// before any lock is taken.
+func writeKind(ctx context.Context, queries *sqlc.Queries, kind string) error {
+	swapped, err := queries.SwapWriteKind(ctx, kind)
+	if err != nil {
+		return err
+	}
+	if swapped.Previous != "" && swapped.Previous != kind {
+		return model.ErrMixedBatch
+	}
+	return nil
 }
 
 // holdCaller holds the row of the key the write acts as (FOR SHARE) until the transaction ends,

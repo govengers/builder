@@ -17,6 +17,9 @@ var (
 	ErrConflict         = errors.New("conflict")
 	ErrInvalid          = errors.New("invalid")
 	ErrPermissionDenied = errors.New("permission denied")
+	// ErrMixedBatch is a revocation and another write in one transaction (one batch): a revocation
+	// locks every active admin key, which another write's hold on its acting key would block.
+	ErrMixedBatch = errors.New("a batch that revokes a key may contain only revokeKey calls")
 	// ErrKeyRevoked is a write whose acting key was revoked before the write committed.
 	ErrKeyRevoked = errors.New("the acting key is revoked")
 )

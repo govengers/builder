@@ -2707,7 +2707,7 @@
     },
     "/api/v1/keys/{id}": {
       "delete": {
-        "description": "Revokes an API key; the last active admin key cannot be revoked.",
+        "description": "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
         "operationId": "revokeKey",
         "parameters": [
           {
