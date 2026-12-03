@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -143,17 +142,24 @@ func TestFollowGivesUpASilentConnectionAtTheIdleDeadline(t *testing.T) {
 }
 
 func TestFollowKeepsAConnectionThatPings(t *testing.T) {
-	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
-		// a ping every 40 ms for three idle timeouts of 100 ms: each ping pushes the deadline out
-		ticker := time.NewTicker(40 * time.Millisecond)
+	const idleTimeout = 250 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		// A ping every 25 ms for three idle timeouts: each ping pushes the deadline out. The gap
+		// between pings is a tenth of the deadline, so a runner busy under -race, which can hold
+		// a goroutine back for tens of milliseconds, does not let the deadline pass by accident.
+		ticker := time.NewTicker(idleTimeout / 10)
 		defer ticker.Stop()
-		for silentSince := time.Now(); time.Since(silentSince) < 300*time.Millisecond; <-ticker.C {
-			require.NoError(t, connection.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(time.Second)))
+		for silentSince := time.Now(); time.Since(silentSince) < 3*idleTimeout; <-ticker.C {
+			if connection.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(time.Second)) != nil {
+				return // the follower gave the connection up; the assertions below say so
+			}
 		}
 		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
 	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, MaximumAttempts: 3, InitialBackoff: time.Millisecond, IdleTimeout: idleTimeout})
+	require.NoError(t, err)
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{})
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{})
 
 	require.NoError(t, err)
 	require.Equal(t, []int64{0}, server.offsets(), "one connection: pings kept it alive")
@@ -243,13 +249,21 @@ func TestFollowStopsWhenTheContextEnds(t *testing.T) {
 
 func TestFollowCopiesALogReplayedAsOneLargeFrame(t *testing.T) {
 	const logBytes = 16 << 20 // the largest log B71 keeps
+	// Built before the server runs: building 16 MiB inside the handler kept the connection silent
+	// past the idle deadline on a slow runner under -race, and the follower rightly gave it up.
+	replay := bytes.Repeat([]byte("x"), logBytes)
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
-		sendBinary(t, connection, strings.Repeat("x", logBytes))
+		if connection.WriteMessage(websocket.BinaryMessage, replay) != nil {
+			return // the follower gave the connection up; its own assertions report why
+		}
 		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: logBytes})
 	})
 	counter := &countingWriter{}
+	// The test is about the frame's size, not the idle deadline: a deadline for a busy runner.
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, MaximumAttempts: 1, IdleTimeout: 30 * time.Second})
+	require.NoError(t, err)
 
-	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, counter)
+	end, err := follower.Follow(t.Context(), runID, 0, counter)
 
 	require.NoError(t, err)
 	require.Equal(t, int64(logBytes), counter.written)
