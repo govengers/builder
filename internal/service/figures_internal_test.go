@@ -1,7 +1,6 @@
 package service
 
 import (
-	"math"
 	"testing"
 	"time"
 
@@ -73,21 +72,17 @@ func TestFiguresKeepABoundaryAnOlderReadLacks(t *testing.T) {
 	kept := figures.entries[newer.ID]
 	require.NotNil(t, kept.slotGranted, "a boundary once known is never unset")
 	require.True(t, kept.waitCounted)
-	require.Len(t, figures.scopes[""].waits, 1, "the wait counted once, its sample with it")
+	require.Equal(t, 1, figures.scopes[""].waits.len(), "the wait counted once, its sample with it")
 	require.NotPanics(t, func() { figures.expire(now.Add(2 * queueWaitWindow)) })
-	require.Empty(t, figures.scopes[""].waits, "the wait left the hour")
-	require.Empty(t, figures.scopes["builder"].waits)
+	require.Zero(t, figures.scopes[""].waits.len(), "the wait left the hour")
+	require.Zero(t, figures.scopes["builder"].waits.len())
 }
 
 func TestFiguresStopSamplingAtCapacityAndSaySo(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()
 	figures := newFiguresState(startOfDay(now, time.UTC), time.UTC)
-	full := make(sortedDurations, maximumSamples)
-	for index := range full {
-		full[index] = time.Duration(index) * time.Millisecond
-	}
-	figures.scopesOf("")[0].toVerdict = full
+	figures.scopesOf("")[0].toVerdict = fullSamples(maximumSamples)
 	requested := now.Add(-time.Second)
 	if requested.Before(figures.day) {
 		requested = now
@@ -98,24 +93,25 @@ func TestFiguresStopSamplingAtCapacityAndSaySo(t *testing.T) {
 	figures.apply([]model.Run{run}, now.Add(-queueWaitWindow)) // a second read of it takes no other run's sample
 	require.True(t, figures.truncated, "the figures say their durations leave runs out")
 	require.Equal(t, 1, figures.scopes[""].verdicts[model.VerdictGreen], "the counts stay exact")
-	require.Len(t, figures.scopes[""].toVerdict, maximumSamples, "no sample past the capacity")
-	require.Empty(t, figures.scopes["builder"].toVerdict, "a project's samples are within every project's")
-	require.Equal(t, full[0], figures.scopes[""].toVerdict[0], "none of the samples kept was taken away")
+	require.Equal(t, maximumSamples, figures.scopes[""].toVerdict.len(), "no sample past the capacity")
+	require.Zero(t, figures.scopes["builder"].toVerdict.len(), "a project's samples are within every project's")
+	require.Equal(t, time.Millisecond, figures.scopes[""].toVerdict.at(0), "none of the samples kept was taken away")
 }
 
-// fullSamples is a sample set one short of its capacity.
-func fullSamples() sortedDurations {
-	samples := make(sortedDurations, maximumSamples-1, maximumSamples)
-	for index := range samples {
-		samples[index] = time.Duration(index+1) * time.Millisecond
+// fullSamples is a sample set of that many samples, 1 ms to count ms.
+func fullSamples(count int) sortedDurations {
+	var samples sortedDurations
+	for index := range count {
+		samples.add(time.Duration(index+1)*time.Millisecond, true)
 	}
+	samples.sort()
 	return samples
 }
 
-// BenchmarkFiguresInsertAtCapacity puts a sample at the front of a full sample set, the most an
-// insert moves, and takes it out again: about 0.05 ms, 0.3 ms with -race.
+// BenchmarkFiguresInsertAtCapacity puts a sample at the front of a full sample set and takes it
+// out again: about 0.1 µs (a sorted slice of the same samples took 50 µs, 0.3 ms with -race).
 func BenchmarkFiguresInsertAtCapacity(b *testing.B) {
-	samples := fullSamples()
+	samples := fullSamples(maximumSamples - 1)
 	for b.Loop() {
 		samples.add(0, false)
 		samples.remove(0)
@@ -124,23 +120,19 @@ func BenchmarkFiguresInsertAtCapacity(b *testing.B) {
 
 // insertAtCapacityBound is the stated bound of an insert and a removal at capacity, both under
 // the figures' lock on the Dispatcher's goroutine (BenchmarkFiguresInsertAtCapacity).
-const insertAtCapacityBound = 2 * time.Millisecond
+const insertAtCapacityBound = time.Millisecond
 
-// The test takes the fastest of many trials: the work is fixed, and a busy machine only adds
-// time to some trials, never takes any away.
-//
-//nolint:paralleltest // a timing measurement, alone in its package
 func TestFiguresInsertAtCapacityStaysBounded(t *testing.T) {
-	samples := fullSamples()
-	fastest := time.Duration(math.MaxInt64)
-	for range 200 {
-		started := time.Now()
-		samples.add(0, false)
-		samples.remove(0)
-		fastest = min(fastest, time.Since(started))
-	}
-	require.Len(t, samples, maximumSamples-1)
-	require.Less(t, fastest, insertAtCapacityBound, "%s per insert and removal at capacity", fastest)
+	t.Parallel()
+	samples := fullSamples(maximumSamples - 1)
+	result := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			samples.add(0, false)
+			samples.remove(0)
+		}
+	})
+	require.Equal(t, maximumSamples-1, samples.len())
+	require.Less(t, time.Duration(result.NsPerOp()), insertAtCapacityBound, "%s per insert and removal at capacity", time.Duration(result.NsPerOp()))
 }
 
 func TestFiguresObservedWhileRebuildingKeepTheNewestReadOfARun(t *testing.T) {

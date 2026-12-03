@@ -30,7 +30,7 @@ const (
 	rebuildMaximumBackoff = time.Minute
 	// maximumSamples bounds each sample set of a scope (today's times to verdict, the last hour's
 	// queue waits): past it a run's duration is not sampled and the figures say so (Truncated).
-	// An insert at capacity moves at most this many samples, 1.6 MB (TestFiguresInsertAtCapacity).
+	// An insert searches the chunks of samples and moves at most a chunk (sortedDurations).
 	maximumSamples = 200_000
 )
 
@@ -420,7 +420,7 @@ func (f *figuresState) apply(runs []model.Run, windowStart time.Time) {
 // takes them away (sign -1).
 func (f *figuresState) contribute(run *figureRun, sign int) {
 	finishedToday := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day)
-	sample := sign > 0 && finishedToday && f.hasRoom(func(scope *aggregate) sortedDurations { return scope.toVerdict })
+	sample := sign > 0 && finishedToday && f.hasRoom(func(scope *aggregate) *sortedDurations { return &scope.toVerdict })
 	for _, scope := range f.scopesOf(run.project) {
 		switch run.state {
 		case model.RunStateWaiting:
@@ -449,7 +449,7 @@ func (f *figuresState) contribute(run *figureRun, sign int) {
 
 // addWait samples a run's queue wait, room left, and queues when it leaves the window.
 func (f *figuresState) addWait(run *figureRun) {
-	if !f.hasRoom(func(scope *aggregate) sortedDurations { return scope.waits }) {
+	if !f.hasRoom(func(scope *aggregate) *sortedDurations { return &scope.waits }) {
 		return
 	}
 	for _, scope := range f.scopesOf(run.project) {
@@ -467,8 +467,8 @@ func (f *figuresState) removeWait(run figureRun) {
 
 // hasRoom answers whether every project's sample set (the largest, a superset of each project's)
 // takes another sample, and marks the figures truncated when it does not.
-func (f *figuresState) hasRoom(samples func(scope *aggregate) sortedDurations) bool {
-	if all, found := f.scopes[""]; found && len(samples(all)) >= maximumSamples {
+func (f *figuresState) hasRoom(samples func(scope *aggregate) *sortedDurations) bool {
+	if all, found := f.scopes[""]; found && samples(all).len() >= maximumSamples {
 		f.truncated = true
 		return false
 	}
@@ -534,8 +534,8 @@ func (f *figuresState) startDay(today time.Time) {
 // loaded sorts the samples appended while loading, once, and keeps them sorted from then on.
 func (f *figuresState) loaded() {
 	for _, scope := range f.scopes {
-		slices.Sort(scope.toVerdict)
-		slices.Sort(scope.waits)
+		scope.toVerdict.sort()
+		scope.waits.sort()
 	}
 	f.loading = false
 }
@@ -594,30 +594,6 @@ func toFigureRun(run model.Run) figureRun {
 func timeToVerdict(run figureRun) time.Duration { return max(run.endedAt.Sub(run.requestedAt), 0) }
 
 func queueWait(run figureRun) time.Duration { return max(run.slotGranted.Sub(*run.queuedAt), 0) }
-
-// sortedDurations are samples kept in order, for exact percentiles at any time.
-type sortedDurations []time.Duration
-
-// add inserts a sample in order, or appends it while loading (loaded sorts once).
-func (d *sortedDurations) add(duration time.Duration, loading bool) {
-	if loading {
-		*d = append(*d, duration)
-		return
-	}
-	position, _ := slices.BinarySearch(*d, duration)
-	*d = slices.Insert(*d, position, duration)
-}
-
-func (d *sortedDurations) remove(duration time.Duration) {
-	if position, found := slices.BinarySearch(*d, duration); found {
-		*d = slices.Delete(*d, position, position+1)
-	}
-}
-
-// percentile is the nearest-rank value under which the share of the samples lie; nil without one.
-func (d sortedDurations) percentile(share float64) *time.Duration {
-	return model.PercentileOfSorted(d, share)
-}
 
 // waitExpiry is when a counted queue wait leaves the window.
 type waitExpiry struct {
