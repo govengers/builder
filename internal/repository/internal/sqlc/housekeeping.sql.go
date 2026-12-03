@@ -28,6 +28,18 @@ func (q *Queries) GetOldestRetainedRunAge(ctx context.Context) (float64, error) 
 	return age_seconds, err
 }
 
+const getRunTree = `-- name: GetRunTree :one
+SELECT tree_hash FROM runs WHERE id = $1
+`
+
+// The tree of a run, from which housekeeping writes a base again (B75).
+func (q *Queries) GetRunTree(ctx context.Context, id uuid.UUID) (*string, error) {
+	row := q.db.QueryRow(ctx, getRunTree, id)
+	var tree_hash *string
+	err := row.Scan(&tree_hash)
+	return tree_hash, err
+}
+
 const listProjectIDs = `-- name: ListProjectIDs :many
 SELECT id FROM projects WHERE id = ANY($1::uuid[])
 `

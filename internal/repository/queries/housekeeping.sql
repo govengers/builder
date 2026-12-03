@@ -36,3 +36,7 @@ SELECT extract(epoch FROM now() - ended_at)::float8 AS age_seconds FROM run_file
 WHERE pruned_at IS NULL
 ORDER BY ended_at
 LIMIT 1;
+
+-- name: GetRunTree :one
+-- The tree of a run, from which housekeeping writes a base again (B75).
+SELECT tree_hash FROM runs WHERE id = @id;

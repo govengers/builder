@@ -151,3 +151,30 @@ func (r *HousekeepingRepository) RequestPass(ctx context.Context) (uuid.UUID, er
 	}
 	return id, nil
 }
+
+// RunTree answers the tree of a run; model.ErrNotFound for an unknown run or one without a tree.
+func (r *HousekeepingRepository) RunTree(ctx context.Context, id uuid.UUID) (string, error) {
+	tree, err := sqlc.New(r.transactions.database(ctx)).GetRunTree(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("the tree of run %s: %w", id, mapError(err))
+	}
+	if tree == nil {
+		return "", fmt.Errorf("the tree of run %s: %w", id, model.ErrNotFound)
+	}
+	return *tree, nil
+}
+
+// RequestConsolidation enqueues the consolidation of the project's repository; one that waits
+// to start already takes the request (B75).
+func (r *HousekeepingRepository) RequestConsolidation(ctx context.Context, project uuid.UUID) error {
+	err := r.transactions.write(ctx, Change{Operation: "consolidateRepository", Parameters: map[string]string{"project": project.String()}},
+		func(ctx context.Context, _ *sqlc.Queries) error {
+			job := model.ConsolidationKind.New(model.ConsolidationPayload{ProjectID: project}, &jobs.EnqueueOptions{UniqueKey: model.ConsolidationKey(project)})
+			_, err := r.jobs.Enqueue(ctx, r.transactions.database(ctx), job)
+			return err
+		})
+	if err != nil {
+		return fmt.Errorf("request the consolidation of project %s: %w", project, err)
+	}
+	return nil
+}

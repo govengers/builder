@@ -177,7 +177,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	values := options.Execution
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
 	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords,
+		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords, Consolidations: businessServices.housekeepingRecords,
 		Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
 		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 	})

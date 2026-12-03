@@ -288,3 +288,56 @@ func TestAPinStopsACollectionAndHoldsItsCommit(t *testing.T) {
 	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, runs))
 	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
 }
+
+func TestAStalePackedRefsLockGoesOnlyWhenNoRefWriterRuns(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	stale := filepath.Join(repositories.Path(project), "packed-refs.lock")
+	require.NoError(t, os.WriteFile(stale, nil, 0o600))
+
+	release := repositories.HoldRefWriter(project)
+	_, err := repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
+	require.NoError(t, err)
+	require.FileExists(t, stale, "a push in flight may hold the lock: it stays")
+	release()
+
+	_, err = repositories.Collect(t.Context(), project, time.Now().Add(-24*time.Hour))
+	require.NoError(t, err)
+	require.NoFileExists(t, stale, "with no ref writer running, the lock a killed process left goes")
+}
+
+func TestAConsolidationMergesThePacksAndPrunesNothing(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+	var unreferenced string
+	for index := range 40 {
+		object := gitInput(t, path, "blob "+strings.Repeat("x", index+1), "hash-object", "-w", "--stdin")
+		gitInput(t, path, object+"\n", "pack-objects", "-q", filepath.Join(path, "objects", "pack", "pack"))
+		unreferenced = object
+	}
+	packs, err := repositories.PackCount(project)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, packs, 40)
+
+	require.NoError(t, repositories.Consolidate(t.Context(), project))
+
+	packs, err = repositories.PackCount(project)
+	require.NoError(t, err)
+	require.Less(t, packs, 10, "a geometric progression of packs is left")
+	gitOutput(t, path, "cat-file", "-e", unreferenced) // nothing is pruned, not even what no ref reaches
+}
+
+func gitInput(t *testing.T, repository, input string, arguments ...string) string {
+	t.Helper()
+	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...)
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	command.Stdin = strings.NewReader(input)
+	output, err := command.Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(output))
+}

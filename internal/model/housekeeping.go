@@ -123,6 +123,17 @@ func RefAction(run uuid.UUID, record *RunFiles, now time.Time) (bool, RemovedKin
 	}
 }
 
+// BrokenRef is a base, retired base or pin ref whose object the project's repository lacks
+// (B75).
+type BrokenRef struct {
+	Name   string
+	Object string
+	Run    uuid.UUID
+	// Base: a base or retired base, whose P(T) can be written again from the run's tree; else a
+	// pin, which names a commit nobody can write again.
+	Base bool
+}
+
 // QueueHousekeeping is the job queue of the housekeeping passes: a queue of its own, so a long
 // pass never delays livewire's maintenance.
 const QueueHousekeeping = "housekeeping"
@@ -134,3 +145,17 @@ var HousekeepingPassKind = jobs.NewKind[struct{}]("housekeeping.pass", &jobs.Kin
 
 // HousekeepingPassKey coalesces the requests of a pass while one waits to start.
 const HousekeepingPassKey = "housekeeping.pass"
+
+// ConsolidationPayload names the project whose repository's packs a consolidation merges.
+type ConsolidationPayload struct {
+	ProjectID uuid.UUID `json:"projectId"`
+}
+
+// ConsolidationKind merges the packs of one project's repository without pruning anything (B75),
+// requested by an accept that finds too many.
+var ConsolidationKind = jobs.NewKind[ConsolidationPayload]("housekeeping.consolidate", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 3})
+
+// ConsolidationKey coalesces the requests of one repository's consolidation while one waits.
+func ConsolidationKey(project uuid.UUID) string {
+	return "housekeeping.consolidate:" + project.String()
+}

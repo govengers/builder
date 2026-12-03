@@ -513,3 +513,62 @@ func TestARunWithRefHoldsItsCommitUntilItsFilesArePruned(t *testing.T) {
 	pass(t, application)
 	require.False(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin goes with its run's retention")
 }
+
+func TestABaseWhoseObjectWentIsWrittenAgainAndABrokenPinGoes(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package based\n")
+	repository := application.Execution.Remote.Path(projectID)
+	base := gitOutput(t, repository, "rev-parse", "refs/bases/"+run.String())
+	// A repack that read the objects' times before an accept wrote this base again dropped it.
+	require.NoError(t, os.Remove(filepath.Join(repository, "objects", base[:2], base[2:])))
+	require.False(t, objectExists(t, application, projectID, base))
+	pinned := uuid.Must(uuid.NewV7())
+	lost := gitInputOutput(t, repository, "tree "+gitOutput(t, repository, "rev-parse", "refs/accepted/"+run.String()+"^{tree}")+
+		"\nauthor a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\nlost\n", "hash-object", "-w", "-t", "commit", "--stdin")
+	require.True(t, gitSucceeds(t, repository, "update-ref", "refs/pins/"+pinned.String(), lost))
+	require.NoError(t, os.Remove(filepath.Join(repository, "objects", lost[:2], lost[2:])))
+
+	fields := pass(t, application)
+
+	require.True(t, objectExists(t, application, projectID, base), "P(T) is written again from the run's tree (B67, B75)")
+	require.Equal(t, base, gitOutput(t, repository, "rev-parse", "refs/bases/"+run.String()))
+	housekeeping := fields["housekeeping"].(map[string]any)
+	require.InDelta(t, 1, housekeeping["refs_repaired"], 0)
+	require.InDelta(t, 1, housekeeping["refs_dropped"], 0, "a pin whose commit is gone cannot be mended and goes")
+	require.False(t, refExists(t, application, projectID, "refs/pins/"+pinned.String()))
+	require.InDelta(t, 1, housekeeping["collected"], 0, "the repository could be collected")
+	require.Equal(t, "completed", housekeeping["result"])
+}
+
+func TestAnAcceptAsksForAConsolidationOnceThePacksAreMany(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	repository := application.Execution.Remote.Path(projectID)
+	for index := range 33 {
+		object := gitInputOutput(t, repository, strings.Repeat("y", index+1), "hash-object", "-w", "--stdin")
+		gitInputOutput(t, repository, object+"\n", "pack-objects", "-q", filepath.Join(repository, "objects", "pack", "pack"))
+	}
+	pushedRun(t, application, "package many\n")
+	var waiting int
+	require.NoError(t, application.Pool.QueryRow(t.Context(),
+		"SELECT count(*) FROM govengers_jobs WHERE kind = 'housekeeping.consolidate' AND payload->>'projectId' = $1", projectID.String()).Scan(&waiting))
+	require.Equal(t, 1, waiting, "the accept asked for its repository's packs to be merged (B75)")
+
+	require.NoError(t, application.Execution.Housekeeping.Consolidate(t.Context(), projectID))
+	packs, err := application.Execution.Remote.PackCount(projectID)
+	require.NoError(t, err)
+	require.Less(t, packs, 10)
+}
+
+func gitInputOutput(t *testing.T, repository, input string, arguments ...string) string {
+	t.Helper()
+	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...)
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	command.Stdin = strings.NewReader(input)
+	output, err := command.Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(output))
+}

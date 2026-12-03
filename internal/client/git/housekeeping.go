@@ -123,6 +123,7 @@ func (r *Repositories) ExpireRetired(ctx context.Context, project uuid.UUID, bef
 // packed-refs.lock: intake may hold it, and housekeeping gives way (B75); the next pass tries
 // again.
 func (r *Repositories) updateRefsWithoutWaiting(ctx context.Context, project uuid.UUID, commands string) error {
+	defer r.writingRefs(project)()
 	_, err := r.git(ctx, r.Path(project), gitCall{
 		configuration: []string{"core.packedRefsTimeout=0"}, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands),
 	})
@@ -140,6 +141,7 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 	}
 	resume := r.collections.interrupt(project)
 	defer resume()
+	defer r.writingRefs(project)()
 	path := r.Path(project)
 	if _, err := r.git(ctx, path, gitCall{arguments: []string{"update-ref", pinRefs + run.String(), commit + "^{commit}"}}); err != nil {
 		if process.ExitCode(err) > 0 {
@@ -163,55 +165,191 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 // once, it is never waited for; so does one a pin is being written in, and a pin stops a
 // collection that runs (Pin).
 func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, expire time.Time) (int64, error) {
-	collecting, finish, err := r.collections.begin(ctx, project)
+	var freed int64
+	err := r.exclusively(ctx, project, func(ctx context.Context, path string) error {
+		r.removeStaleRefLock(project)
+		before, err := treeBytes(ctx, path)
+		if err != nil {
+			return err
+		}
+		_, err = r.git(ctx, path, gitCall{
+			// No detaching, no gc of its own afterwards, no ref packing: pack-refs holds
+			// packed-refs.lock, which an accept needs; reflogs are off in a bare repository.
+			configuration: []string{"gc.autoDetach=false", "gc.auto=0", "gc.packRefs=false"},
+			arguments:     []string{"gc", "--quiet", "--prune=" + expire.UTC().Format(pruneDateLayout)}, ownGroup: true,
+		})
+		if err != nil {
+			return err
+		}
+		r.packRefs(ctx, project)
+		now := time.Now()
+		if err := os.Chtimes(filepath.Join(path, collectionLock), now, now); err != nil {
+			return fmt.Errorf("git: record the collection of %s: %w", project, err)
+		}
+		after, err := treeBytes(ctx, path)
+		freed = max(0, before-after)
+		return err
+	})
+	return freed, err
+}
+
+// exclusively runs work on the project's repository as its one collection: none other runs in
+// this process (a pin stops it, and none starts while a pin is written) nor in another (an
+// flock of collectionLock); model.ErrConflict at once when the repository is busy, never a wait.
+// work's processes are gone before the lock is released.
+func (r *Repositories) exclusively(ctx context.Context, project uuid.UUID, work func(ctx context.Context, path string) error) error {
+	running, finish, err := r.collections.begin(ctx, project)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer finish()
 	path := r.Path(project)
 	lock, err := os.OpenFile(filepath.Join(path, collectionLock), os.O_RDWR|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
 	if err != nil {
-		return 0, fmt.Errorf("git: open the collection lock of %s: %w", project, err)
+		return fmt.Errorf("git: open the collection lock of %s: %w", project, err)
 	}
-	defer func() { _ = lock.Close() }() // closing releases the lock, after gc's group is gone
+	defer func() { _ = lock.Close() }() // closing releases the lock
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return 0, fmt.Errorf("git: another collection of %s runs: %w", project, model.ErrConflict)
+			return fmt.Errorf("git: another collection of %s runs: %w", project, model.ErrConflict)
 		}
-		return 0, fmt.Errorf("git: lock the collection of %s: %w", project, err)
+		return fmt.Errorf("git: lock the collection of %s: %w", project, err)
 	}
-	before, err := treeBytes(collecting, path)
-	if err != nil {
-		return 0, err
+	err = work(running, path)
+	if err != nil && running.Err() != nil && ctx.Err() == nil {
+		return fmt.Errorf("git: a pin stopped the collection of %s: %w", project, model.ErrConflict)
 	}
-	_, err = r.git(collecting, path, gitCall{
-		// No detaching, no gc of its own afterwards, no ref packing: pack-refs holds
-		// packed-refs.lock, which an accept needs; reflogs are off in a bare repository.
-		configuration: []string{"gc.autoDetach=false", "gc.auto=0", "gc.packRefs=false"},
-		arguments:     []string{"gc", "--quiet", "--prune=" + expire.UTC().Format(pruneDateLayout)}, ownGroup: true,
-	})
-	if err != nil {
-		if collecting.Err() != nil && ctx.Err() == nil {
-			return 0, fmt.Errorf("git: a pin stopped the collection of %s: %w", project, model.ErrConflict)
-		}
-		return 0, err
-	}
-	r.packRefs(collecting, path)
-	now := time.Now()
-	if err := os.Chtimes(lock.Name(), now, now); err != nil {
-		return 0, fmt.Errorf("git: record the collection of %s: %w", project, err)
-	}
-	after, err := treeBytes(collecting, path)
-	if err != nil {
-		return 0, err
-	}
-	return max(0, before-after), nil
+	return err
 }
 
 // packRefs packs the refs without waiting for packed-refs.lock: intake may hold it, and
-// housekeeping gives way; a pack that did not happen is tried by the next collection.
-func (r *Repositories) packRefs(ctx context.Context, path string) {
-	_, _ = r.git(ctx, path, gitCall{configuration: []string{"core.packedRefsTimeout=0"}, arguments: []string{"pack-refs", "--all", "--prune"}}) // the next collection tries again
+// housekeeping gives way; a pack that did not happen is tried by the next collection. A pack the
+// end of ctx killed may leave packed-refs.lock behind, which is removed once no ref writer runs.
+func (r *Repositories) packRefs(ctx context.Context, project uuid.UUID) {
+	done := r.writingRefs(project)
+	_, err := r.git(ctx, r.Path(project), gitCall{
+		configuration: []string{"core.packedRefsTimeout=0"}, arguments: []string{"pack-refs", "--all", "--prune"}, ownGroup: true,
+	})
+	done()
+	if err != nil && ctx.Err() != nil {
+		r.removeStaleRefLock(project)
+	}
+}
+
+// writingRefs registers a git process of the project that may take packed-refs.lock, until the
+// returned function is called. Writers never wait for each other here: git's own locks order
+// them.
+func (r *Repositories) writingRefs(project uuid.UUID) func() {
+	writers := r.refWritersOf(project)
+	writers.RLock()
+	return writers.RUnlock
+}
+
+func (r *Repositories) refWritersOf(project uuid.UUID) *sync.RWMutex {
+	writers, _ := r.refWriters.LoadOrStore(project, &sync.RWMutex{})
+	return writers.(*sync.RWMutex) //nolint:forcetypeassert // the map holds these mutexes only
+}
+
+// removeStaleRefLock removes a packed-refs.lock that a git process killed with its group left
+// behind, so ref deletions do not fail on it for good (B75). It does so only when no git process
+// of this server that may hold the lock runs: the one server of the data directory is the only
+// writer of its repositories. When one runs, the lock may be its own, and the next collection
+// looks again.
+func (r *Repositories) removeStaleRefLock(project uuid.UUID) {
+	writers := r.refWritersOf(project)
+	if !writers.TryLock() {
+		return
+	}
+	defer writers.Unlock()
+	_ = os.Remove(filepath.Join(r.Path(project), "packed-refs.lock")) // missing: nothing was left
+}
+
+// BrokenRefs answers the base, retired base and pin refs of the project whose objects are missing:
+// a repack that read the objects' times before an accept wrote a base it already held drops it
+// (B75), and a repository with such a ref cannot be collected.
+func (r *Repositories) BrokenRefs(ctx context.Context, project uuid.UUID) ([]model.BrokenRef, error) {
+	path := r.Path(project)
+	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)", baseRefs, retiredRefs, pinRefs}})
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string][]string{}
+	var objects strings.Builder
+	for line := range strings.Lines(string(output)) {
+		object, ref, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if object == "" {
+			continue
+		}
+		refs[object] = append(refs[object], ref)
+		objects.WriteString(object + "\n")
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	checked, err := r.git(ctx, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname) %(objecttype)"}, stdin: strings.NewReader(objects.String())})
+	if err != nil {
+		return nil, err
+	}
+	var broken []model.BrokenRef
+	for line := range strings.Lines(string(checked)) {
+		object, verdict, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if verdict != "missing" {
+			continue
+		}
+		for _, ref := range refs[object] {
+			name := ref[strings.LastIndexByte(ref, '/')+1:]
+			run, err := uuid.Parse(name)
+			if err != nil {
+				run = uuid.Nil
+			}
+			broken = append(broken, model.BrokenRef{Name: ref, Object: object, Run: run, Base: !strings.HasPrefix(ref, pinRefs)})
+		}
+	}
+	return broken, nil
+}
+
+// RewriteBase writes P(T) of tree again for a broken base ref: P(T) is the tree's alone (B67),
+// so the same bytes give the same id. model.ErrNotFound when the tree is gone or its P(T) is not
+// the ref's object.
+func (r *Repositories) RewriteBase(ctx context.Context, project uuid.UUID, broken model.BrokenRef, tree string) error {
+	path := r.Path(project)
+	if _, err := r.git(ctx, path, gitCall{arguments: []string{"cat-file", "-e", tree + "^{tree}"}}); err != nil {
+		return fmt.Errorf("rewrite %s: the tree %s: %w", broken.Name, tree, model.ErrNotFound)
+	}
+	written, err := r.writeBase(ctx, path, tree)
+	if err != nil {
+		return err
+	}
+	if written != broken.Object {
+		return fmt.Errorf("rewrite %s: the tree's P(T) is %s, not %s: %w", broken.Name, written, broken.Object, model.ErrNotFound)
+	}
+	return nil
+}
+
+// DropRef deletes a broken ref that cannot be mended, so the repository can be collected.
+func (r *Repositories) DropRef(ctx context.Context, project uuid.UUID, broken model.BrokenRef) error {
+	return r.updateRefsWithoutWaiting(ctx, project, "start\ndelete "+broken.Name+"\nprepare\ncommit\n")
+}
+
+// PackCount answers how many packs the project's repository holds: every push lands as one
+// (receive.unpackLimit=1, B75).
+func (r *Repositories) PackCount(project uuid.UUID) (int, error) {
+	packs, err := filepath.Glob(filepath.Join(r.Path(project), "objects", "pack", "*.pack"))
+	if err != nil {
+		return 0, fmt.Errorf("git: count the packs of %s: %w", project, err)
+	}
+	return len(packs), nil
+}
+
+// Consolidate merges the project's packs geometrically (git repack -d --geometric=2), without
+// pruning anything, under the same rules as a collection: one at a time per repository across
+// processes, in a process group of its own, stopped by a pin; model.ErrConflict when the
+// repository is busy (B75).
+func (r *Repositories) Consolidate(ctx context.Context, project uuid.UUID) error {
+	return r.exclusively(ctx, project, func(ctx context.Context, path string) error {
+		_, err := r.git(ctx, path, gitCall{arguments: []string{"repack", "-d", "-q", "--geometric=2"}, ownGroup: true})
+		return err
+	})
 }
 
 // collections are the collections and the pins of every project's repository in this process.

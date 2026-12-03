@@ -87,6 +87,8 @@ type Repositories struct {
 	// collections are the running collections of the projects and the pins that hold them off
 	// (B75).
 	collections collections
+	// refWriters are the git processes of each project that may take packed-refs.lock (B75).
+	refWriters sync.Map // uuid.UUID -> *sync.RWMutex
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
@@ -166,6 +168,7 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
+	defer r.writingRefs(project)()
 	_, err := r.git(ctx, "", gitCall{
 		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
@@ -246,6 +249,7 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		return fmt.Errorf("accept the push of run %s: wait for the project's repository: %w", run, ctx.Err())
 	}
 	defer func() { <-held }()
+	defer r.writingRefs(project)()
 	path := r.Path(project)
 	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), baseRefs}})
 	if err != nil {
@@ -305,6 +309,7 @@ func (r *Repositories) writeBase(ctx context.Context, path, tree string) (string
 // Discard drops a push that is not taken (its run no longer waits): the ref of refs/runs, if
 // any; an accepted one stays.
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
+	defer r.writingRefs(project)()
 	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", runRefs + run.String()}})
 	return err
 }

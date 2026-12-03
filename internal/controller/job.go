@@ -91,6 +91,9 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 		})),
 		jobs.Handle(worker, auditMaintainKind, maintenance(c.audit.Maintain)),
 		jobs.Handle(worker, model.HousekeepingPassKind, maintenance(c.housekeeping.Pass)),
+		jobs.Handle(worker, model.ConsolidationKind, func(ctx context.Context, job *jobs.Job[model.ConsolidationPayload]) error {
+			return c.housekeeping.Consolidate(ctx, job.Payload.ProjectID)
+		}),
 	)
 }
 

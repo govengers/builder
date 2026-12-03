@@ -25,6 +25,7 @@ type HousekeepingRecord interface {
 	RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error)
 	ExistingProjects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error)
 	OldestRetainedAge(ctx context.Context) (time.Duration, bool, error)
+	RunTree(ctx context.Context, id uuid.UUID) (string, error)
 	RequestPass(ctx context.Context) (uuid.UUID, error)
 }
 
@@ -35,6 +36,10 @@ type HousekeepingRemote interface {
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Collect(ctx context.Context, project uuid.UUID, expire time.Time) (int64, error)
+	BrokenRefs(ctx context.Context, project uuid.UUID) ([]model.BrokenRef, error)
+	RewriteBase(ctx context.Context, project uuid.UUID, broken model.BrokenRef, tree string) error
+	DropRef(ctx context.Context, project uuid.UUID, broken model.BrokenRef) error
+	Consolidate(ctx context.Context, project uuid.UUID) error
 }
 
 // The bounds of one pass (B75): the runs it marks per transaction and in all, and its time. A
@@ -341,6 +346,11 @@ func (s *HousekeepingService) collect(ctx context.Context, report *passReport) e
 		collecting, cancel := context.WithTimeout(ctx, collectTimeout)
 		freed, err := s.remote.Collect(collecting, project, s.now().Add(-s.grace))
 		cancel()
+		// A repack that read the objects' times before an accept wrote a base it already held drops
+		// that base: it is written again at once, or the ref goes, so the next collection runs.
+		if repairError := s.repairRefs(ctx, project, report); repairError != nil {
+			report.failures = append(report.failures, fmt.Errorf("refs of project %s: %w", project, repairError))
+		}
 		switch {
 		case errors.Is(err, model.ErrConflict):
 			report.busy++
@@ -390,7 +400,78 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, project uuid.UUID,
 	}
 	retired, err := s.remote.ExpireRetired(ctx, project, s.now().Add(-RetiredBaseLife))
 	report.counts[model.RemovedRef] += retired
-	return err
+	if err != nil {
+		return err
+	}
+	// A repository with a ref that names a missing object cannot be collected.
+	return s.repairRefs(ctx, project, report)
+}
+
+// repairRefs mends the base, retired base and pin refs whose objects are missing: a base is
+// written again from its run's tree (P(T) is the tree's alone, B67), a ref that cannot be mended
+// goes (a pin's run is errored when it checks its commit out, B69).
+func (s *HousekeepingService) repairRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
+	broken, err := s.remote.BrokenRefs(ctx, project)
+	if err != nil {
+		return err
+	}
+	for _, ref := range broken {
+		mended, err := s.rewriteBase(ctx, project, ref)
+		if err != nil {
+			return err
+		}
+		if mended {
+			report.repaired++
+			continue
+		}
+		if err := s.remote.DropRef(ctx, project, ref); err != nil {
+			return err
+		}
+		report.counts[model.RemovedRef]++
+		report.dropped++
+	}
+	return nil
+}
+
+// rewriteBase writes a broken base's P(T) again from its run's tree, and says whether it did.
+func (s *HousekeepingService) rewriteBase(ctx context.Context, project uuid.UUID, ref model.BrokenRef) (bool, error) {
+	if !ref.Base || ref.Run == uuid.Nil {
+		return false, nil
+	}
+	tree, err := s.record.RunTree(ctx, ref.Run)
+	if errors.Is(err, model.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	err = s.remote.RewriteBase(ctx, project, ref, tree)
+	if errors.Is(err, model.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Consolidate merges the packs of the project's repository (B75), a unit of work of the
+// housekeeping queue; a repository a collection or another consolidation holds is left to it.
+func (s *HousekeepingService) Consolidate(ctx context.Context, project uuid.UUID) error {
+	we := wideevent.FromContext(ctx)
+	we.UUID("project.id", project)
+	if err := s.reconciled(ctx); err != nil {
+		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
+	}
+	consolidating, cancel := context.WithTimeout(ctx, collectTimeout)
+	defer cancel()
+	err := s.remote.Consolidate(consolidating, project)
+	if errors.Is(err, model.ErrConflict) {
+		we.String("housekeeping.consolidation", "busy")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	we.String("housekeeping.consolidation", "done")
+	return nil
 }
 
 // sweepCaches removes the cache directories of projects the record does not hold.
@@ -476,6 +557,8 @@ type passReport struct {
 	marked      int
 	collected   int
 	busy        int
+	repaired    int
+	dropped     int
 	oldestAge   time.Duration
 	oldestFound bool
 	oldestKnown bool
@@ -501,7 +584,8 @@ func (r *passReport) remove(ctx context.Context, removing remover, parent *os.Ro
 // record writes the pass onto its wide event.
 func (r *passReport) record(we *wideevent.Event, result string, duration time.Duration) {
 	we.String("housekeeping.result", result).Duration("housekeeping.duration", duration).
-		Int("housekeeping.marked", r.marked).Int("housekeeping.collected", r.collected).Int("housekeeping.collections_busy", r.busy)
+		Int("housekeeping.marked", r.marked).Int("housekeeping.collected", r.collected).Int("housekeeping.collections_busy", r.busy).
+		Int("housekeeping.refs_repaired", r.repaired).Int("housekeeping.refs_dropped", r.dropped)
 	for _, kind := range model.RemovedKinds() {
 		we.Int("housekeeping.removed."+string(kind), r.counts[kind]).Int64("housekeeping.removed_bytes."+string(kind), r.bytes[kind])
 	}

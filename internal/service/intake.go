@@ -26,7 +26,18 @@ type Remote interface {
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
+	PackCount(project uuid.UUID) (int, error)
 }
+
+// Consolidations take the request to merge a project's packs (B75): the housekeeping queue.
+type Consolidations interface {
+	RequestConsolidation(ctx context.Context, project uuid.UUID) error
+}
+
+// consolidationPacks is the pack count above which an accept asks for its repository's packs to
+// be merged: every push lands as a pack (B75), and lookups and connectivity checks slow down
+// with their number.
+const consolidationPacks = 32
 
 // Push is a push the git remote authenticated: the project's repository and the run whose ref
 // it may create.
@@ -50,10 +61,11 @@ const PushDuration = 30 * time.Minute
 // by the run's token, lets git's receive-pack take it under the server's hook, reads the commit
 // and tree itself and queues the run.
 type IntakeService struct {
-	runs     *RunService
-	projects *repository.ProjectRepository
-	remote   Remote
-	pushes   *prometheus.CounterVec
+	runs           *RunService
+	projects       *repository.ProjectRepository
+	remote         Remote
+	consolidations Consolidations
+	pushes         *prometheus.CounterVec
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
@@ -82,6 +94,7 @@ type IntakeServiceOptions struct {
 	RunService        *RunService
 	ProjectRepository *repository.ProjectRepository
 	Remote            Remote
+	Consolidations    Consolidations
 	Registerer        prometheus.Registerer
 	Namespace         string
 	WaitingDeadline   time.Duration    // positive: how long a run waits for its push (B66)
@@ -90,8 +103,9 @@ type IntakeServiceOptions struct {
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
 func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
-	if options == nil || options.RunService == nil || options.ProjectRepository == nil || options.Remote == nil || options.Registerer == nil || options.WaitingDeadline <= 0 {
-		return nil, errors.New("intake service: RunService, ProjectRepository, Remote, Registerer and a positive WaitingDeadline are required")
+	if options == nil || options.RunService == nil || options.ProjectRepository == nil || options.Remote == nil || options.Consolidations == nil ||
+		options.Registerer == nil || options.WaitingDeadline <= 0 {
+		return nil, errors.New("intake service: RunService, ProjectRepository, Remote, Consolidations, Registerer and a positive WaitingDeadline are required")
 	}
 	pushes := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Subsystem: "git", Name: "pushes_total",
@@ -102,7 +116,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes,
 	}, nil
 }
 
@@ -417,7 +431,29 @@ func (s *IntakeService) accept(ctx context.Context, project, run uuid.UUID, snap
 	if attempts > 1 {
 		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
 	}
+	if err == nil {
+		s.consolidateIfNeeded(ctx, project)
+	}
 	return err
+}
+
+// consolidateIfNeeded asks for the repository's packs to be merged once they are more than
+// consolidationPacks: an event, the accept, not a timer (B1). The push is taken whatever this
+// answers; a failure is recorded, and the next accept asks again.
+func (s *IntakeService) consolidateIfNeeded(ctx context.Context, project uuid.UUID) {
+	we := wideevent.FromContext(ctx)
+	packs, err := s.remote.PackCount(project)
+	if err != nil {
+		we.Err("git.consolidation_error", err)
+		return
+	}
+	if packs <= consolidationPacks {
+		return
+	}
+	we.Int("git.packs", packs)
+	if err := s.consolidations.RequestConsolidation(ctx, project); err != nil {
+		we.Err("git.consolidation_error", err)
+	}
 }
 
 // Reaccept finishes the accept of a queued run whose push a stopped server took but did not

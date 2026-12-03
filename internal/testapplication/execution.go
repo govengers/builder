@@ -256,7 +256,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: execution.Remote,
+		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: execution.Remote, Consolidations: repositories.Housekeeping,
 		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 	})
 	require.NoError(t, err)
