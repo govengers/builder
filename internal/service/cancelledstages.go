@@ -71,6 +71,7 @@ func (s *ExecutionService) settleCancelled(ctx context.Context) {
 	}
 	we := wideevent.Begin(s.emitter, "run.settle_stages")
 	defer we.Emit()
+	ctx = wideevent.NewContext(ctx, we) // a failed sync of a kept file lands on this settling
 	var failures []error
 	for _, run := range pending {
 		// Either form is a source of stages: a verdict file whose run was cancelled before the

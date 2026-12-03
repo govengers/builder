@@ -105,3 +105,16 @@ func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome
 func (d *Dispatcher) Stop() {
 	d.stop()
 }
+
+// OnSettledIdle calls hook each time a settling of kept stages went idle. Set it before Run.
+func (d *Dispatcher) OnSettledIdle(hook func()) {
+	d.settledIdle = hook
+}
+
+// SettleStages asks for a settling of kept stages, as a run's end in the record does.
+func (d *Dispatcher) SettleStages(ctx context.Context) { d.settleStages(ctx) }
+
+// FailSyncs makes every sync of a saved outcome fail with err. Set it before the service executes.
+func (s *ExecutionService) FailSyncs(err error) {
+	s.syncOutcome = func(string) error { return err }
+}

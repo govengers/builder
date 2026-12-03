@@ -77,6 +77,8 @@ type Dispatcher struct {
 	// settling says a settling of kept stages runs (settleStages); settleAgain that one more was
 	// asked for meanwhile. Both guarded by mutex.
 	settling, settleAgain bool
+	// settledIdle, set by tests only, is called once a settling went idle, outside the mutex.
+	settledIdle func()
 	// reconciled is closed once the reconciliation at the start is done, ended once Run
 	// returned; housekeeping waits for the one or the other (B75).
 	reconciled chan struct{}
@@ -460,7 +462,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered k
 	we.Int("run.finish_attempts", attempts)
 	switch {
 	case errors.Is(err, model.ErrConflict):
-		if err := d.executions.settleKeptStages(ctx, run, recovered); err != nil {
+		if err := d.executions.settleKeptStages(wideevent.NewContext(ctx, we), run, recovered); err != nil {
 			we.Err("run.stages_error", err).Bool("degraded", true)
 		}
 	case err != nil:
@@ -643,20 +645,28 @@ func (d *Dispatcher) settleStages(ctx context.Context) {
 	d.settling = true
 	d.mutex.Unlock()
 	d.goOwned(func() {
+		idle := false
 		defer func() {
-			d.mutex.Lock()
-			d.settling = false
-			d.mutex.Unlock()
-		}()
-		for {
-			d.executions.settleCancelled(ctx)
-			d.mutex.Lock()
-			again := d.settleAgain
-			d.settleAgain = false
-			d.mutex.Unlock()
-			if !again {
+			if idle {
 				return
 			}
+			// A panic ended the settling (goOwned records it): the next request starts another.
+			d.mutex.Lock()
+			d.settling, d.settleAgain = false, false
+			d.mutex.Unlock()
+		}()
+		for !idle {
+			d.executions.settleCancelled(ctx)
+			// The settling looks for more work and goes idle in one critical section: a request
+			// either comes before it and runs another pass, or after it and starts a settling.
+			d.mutex.Lock()
+			idle = !d.settleAgain
+			d.settleAgain = false
+			d.settling = !idle
+			d.mutex.Unlock()
+		}
+		if d.settledIdle != nil {
+			d.settledIdle()
 		}
 	})
 }

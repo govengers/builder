@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -370,4 +371,57 @@ func TestAVerdictNeverWaitsForPendingStages(t *testing.T) {
 	settled, err := application.Runs.ByID(t.Context(), cancelled)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), *settled.Stages.LogBytes)
+}
+
+// A request for a settling that comes the moment the last one went idle starts the next: none is
+// lost between a settling's last look for more work and its end (B8).
+func TestARequestAsTheSettlingGoesIdleStartsTheNext(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		AnswerService: application.Execution.Answers, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour,
+		Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	keep := func() {
+		run := uuid.Must(uuid.NewV7())
+		require.NoError(t, os.MkdirAll(application.Execution.Logs.Directory(run), 0o750))
+		require.NoError(t, application.Execution.Executions.KeepPendingStages(run, model.Stages{LogBytes: new(int64(1))}))
+	}
+	var first sync.Once
+	dispatcher.OnSettledIdle(func() {
+		first.Do(func() {
+			keep() // stages that became pending as the first settling ended
+			dispatcher.SettleStages(t.Context())
+		})
+	})
+	keep()
+
+	dispatcher.SettleStages(t.Context())
+	application.Events.AwaitCount(t, "name", "run.settle_stages", 2)
+	dispatcher.Stop()
+}
+
+// A kept file whose stages the record refuses and whose sync fails says so on the settling's own
+// event, the unit of work that met it (LOG-001).
+func TestAFailedSyncOfAKeptFileIsOnTheSettlingsEvent(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(application.Execution.Logs.Directory(run), 0o750))
+	require.NoError(t, application.Execution.Executions.KeepPendingStages(run, model.Stages{LogBytes: new(int64(1))}))
+	_, err = application.Pool.Exec(t.Context(), "CREATE FUNCTION test_refuse_stages() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+	require.NoError(t, err)
+	_, err = application.Pool.Exec(t.Context(), fmt.Sprintf("CREATE TRIGGER refuse BEFORE UPDATE ON runs FOR EACH ROW WHEN (OLD.id = '%s') EXECUTE FUNCTION test_refuse_stages()", run))
+	require.NoError(t, err)
+	application.Execution.Executions.FailSyncs(errors.New("the disk is gone"))
+
+	application.Execution.Executions.SettleCancelled(t.Context())
+	settling := application.Events.AwaitFields(t, map[string]string{"name": "run.settle_stages"})
+	require.Contains(t, fmt.Sprint(settling), "the disk is gone", "%v", settling)
 }
