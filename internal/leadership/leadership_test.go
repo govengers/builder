@@ -281,6 +281,15 @@ func TestAStatementOfAFormerProcessIsEndedBeforeTheNewLeaderReconciles(t *testin
 	require.NotZero(t, lockSession(t, bystander, leader), "the leader's lock session survives its drain")
 	require.NoError(t, bystander.Ping(t.Context()))
 	require.Equal(t, 1, leader.events.Matching("name", "leadership.acquire")[0]["leadership"].(map[string]any)["drain_ended"])
+	families, err := leader.registry.Gather()
+	require.NoError(t, err)
+	drained := 0.0
+	for _, family := range families {
+		if family.GetName() == "builder_leadership_drained_sessions_total" {
+			drained = family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	require.Equal(t, 1.0, drained, "builder_leadership_drained_sessions_total")
 	stopFirst(t, leader)
 }
 
