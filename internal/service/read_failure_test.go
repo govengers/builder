@@ -300,7 +300,7 @@ func TestACancelFreesTheSlotOfAnExecutionWhoseReadFails(t *testing.T) {
 	_, err := application.Runs.Cancel(asAdmin(t, application), first)
 	require.NoError(t, err)
 	changes <- changed(first)
-	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": first.String(), "run.skipped": "cancelled while its read failed"})
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": first.String(), "run.skipped": "no longer queued", "run.state": "cancelled"})
 	refusing.Refuse.Store(false)
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, second).Verdict, "the second run had the slot")
 }

@@ -178,7 +178,8 @@ func (s *ExecutionService) read(ctx context.Context, id uuid.UUID) (*model.Run, 
 		s.setUnreadable(nil)
 		return run, true
 	case errors.Is(context.Cause(ctx), errRunCancelled):
-		we.String("run.skipped", "cancelled while its read failed").Success()
+		// The cancel may end the read itself: either way the run is no longer queued.
+		we.String("run.skipped", "no longer queued").String("run.state", string(model.RunStateCancelled)).Success()
 	case ctx.Err() != nil:
 		we.String("run.stopped", "the server stopped while its read failed").Success()
 	case !finalError(err):
