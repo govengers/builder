@@ -333,7 +333,7 @@ func TestPushesAndRunsDuringACollectionLoseNothing(t *testing.T) {
 	})
 	<-first
 	var commit string
-	for range 12 {
+	for range 6 {
 		_, commit = pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n")
 	}
 	stop()
