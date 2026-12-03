@@ -168,11 +168,9 @@ func (q *Queries) GetTreeTotals(ctx context.Context, arg GetTreeTotalsParams) (G
 }
 
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
-                  fresh, created_at, queued_at, tree_files, tree_bytes, tree_submodules)
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-        $13, LEAST($14::timestamptz, clock_timestamp()), CASE WHEN $8::text = 'queued' THEN clock_timestamp() END,
-        $15, $16, $17)
+        CASE WHEN $8::text = 'queued' THEN now() END)
 RETURNING id
 `
 
@@ -186,20 +184,11 @@ type InsertRunParams struct {
 	Image          string
 	State          string
 	CommitHash     *string
-	TreeHash       *string
 	PushTokenHash  []byte
 	RequestedBy    uuid.UUID
 	Fresh          bool
-	RequestedAt    time.Time
-	TreeFiles      *int64
-	TreeBytes      *int64
-	TreeSubmodules *int64
 }
 
-// created_at is when the request arrived, before a run with ref's tree was counted (design B92),
-// at most the database's clock, so a skewed server clock never puts it after queued_at; every
-// transition time is the clock's at its statement (clock_timestamp), not its transaction's
-// start, so the times keep their order: requested, queued, finished.
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, insertRun,
 		arg.ID,
@@ -211,14 +200,9 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 		arg.Image,
 		arg.State,
 		arg.CommitHash,
-		arg.TreeHash,
 		arg.PushTokenHash,
 		arg.RequestedBy,
 		arg.Fresh,
-		arg.RequestedAt,
-		arg.TreeFiles,
-		arg.TreeBytes,
-		arg.TreeSubmodules,
 	)
 	var id uuid.UUID
 	err := row.Scan(&id)

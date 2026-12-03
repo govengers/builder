@@ -99,16 +99,6 @@ type NewRunParameters struct {
 	Commit        *string
 	PushTokenHash []byte
 	RequestedBy   uuid.UUID
-	// RequestedAt is when the request arrived, the run's created_at (its intake starts there): at
-	// most the database's clock at the insert.
-	RequestedAt time.Time
-	// Tree and TreeTotals are the commit's tree and its totals, counted at the request (B92); nil
-	// when not counted.
-	Tree       *string
-	TreeTotals *model.TreeTotals
-	// Refusal, when set, finishes the queued run with this outcome in the same transaction, so a
-	// run whose tree is over B71's bounds is never offered (B92).
-	Refusal *model.Outcome
 }
 
 // Create stores a run of the project of that name: it holds the project with its recipes against
@@ -137,26 +127,16 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 				return fmt.Errorf("make a run id: %w", err)
 			}
 		}
-		insert := sqlc.InsertRunParams{
+		id, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
 			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
-			TreeHash: parameters.Tree, RequestedAt: parameters.RequestedAt,
-		}
-		if totals := parameters.TreeTotals; totals != nil {
-			insert.TreeFiles, insert.TreeBytes, insert.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
-		}
-		id, err := queries.InsertRun(ctx, insert)
+		})
 		if err != nil {
 			return err
 		}
-		if created, err = getRun(ctx, queries, id); err != nil || parameters.Refusal == nil {
-			return err
-		}
-		created, err = moveWithin(ctx, queries, id, func(current model.Run) (model.Run, error) {
-			return current.Finished(*parameters.Refusal)
-		})
+		created, err = getRun(ctx, queries, id)
 		return err
 	})
 	if err != nil {

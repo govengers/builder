@@ -321,6 +321,8 @@ func failureOutcome(err error) model.Outcome {
 		return model.Errored(model.ErrSubmodules.Error())
 	case errors.Is(err, model.ErrWorkspaceTooLarge):
 		return model.Errored(err.Error()) // model.TreeBounds.Check names the sentinel first, then the counts
+	case errors.Is(err, model.ErrNotCounted):
+		return model.Errored(err.Error()) // the intake names the sentinel first, then its timeout (B92)
 	case errors.Is(err, model.ErrImageMissing):
 		return model.Errored("the image is missing: " + err.Error())
 	case errors.Is(err, model.ErrSandboxNotStarted):

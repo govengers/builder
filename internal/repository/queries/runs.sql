@@ -1,13 +1,7 @@
 -- name: InsertRun :one
--- created_at is when the request arrived, before a run with ref's tree was counted (design B92),
--- at most the database's clock, so a skewed server clock never puts it after queued_at; every
--- transition time is the clock's at its statement (clock_timestamp), not its transaction's
--- start, so the times keep their order: requested, queued, finished.
-INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
-                  fresh, created_at, queued_at, tree_files, tree_bytes, tree_submodules)
-VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @tree_hash, @push_token_hash, @requested_by,
-        @fresh, LEAST(@requested_at::timestamptz, clock_timestamp()), CASE WHEN @state::text = 'queued' THEN clock_timestamp() END,
-        sqlc.narg(tree_files), sqlc.narg(tree_bytes), sqlc.narg(tree_submodules))
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
+        CASE WHEN @state::text = 'queued' THEN now() END)
 RETURNING id;
 
 -- name: ListRunsByIDs :many

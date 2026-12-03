@@ -467,14 +467,21 @@ func TestWalkCountsEveryEntryOfATree(t *testing.T) {
 	withSubmodule := caller.commit(caller.git("write-tree"))
 	caller.git("push", "--quiet", repositories.Path(project), plain+":refs/bases/plain", withSubmodule+":refs/bases/submodule")
 
-	totals, err := repositories.Walk(t.Context(), project, plain)
+	wide := model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20}
+	totals, err := repositories.Walk(t.Context(), project, plain, wide)
 	require.NoError(t, err)
 	require.Equal(t, model.TreeTotals{Files: 3, Bytes: 600 + 1 + int64(len("small.txt"))}, totals, "a symlink is a file of its target's name")
-	totals, err = repositories.Walk(t.Context(), project, withSubmodule)
+	totals, err = repositories.WalkUncut(t.Context(), project, withSubmodule)
 	require.NoError(t, err)
 	require.Equal(t, model.TreeTotals{Files: 4, Bytes: 600 + 1 + int64(len("small.txt")), Submodules: 1}, totals, "a submodule entry is a file without bytes")
+	_, err = repositories.Walk(t.Context(), project, withSubmodule, wide)
+	require.ErrorIs(t, err, model.ErrSubmodules, "the walk stops at the submodule entry")
+	_, err = repositories.Walk(t.Context(), project, plain, model.TreeBounds{MaximumFiles: 2, MaximumBytes: 1 << 20})
+	require.EqualError(t, err, model.ErrWorkspaceTooLarge.Error()+": more than 2 files, at most 2 files of 1048576 bytes")
+	_, err = repositories.Walk(t.Context(), project, plain, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 600})
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge)
 
-	_, err = repositories.Walk(t.Context(), project, strings.Repeat("b", 40))
+	_, err = repositories.Walk(t.Context(), project, strings.Repeat("b", 40), wide)
 	require.ErrorIs(t, err, model.ErrCommitNotFound)
 }
 
@@ -538,9 +545,8 @@ func TestACheckoutHoldsTheBlobsAsTheyAreAndNoSubmodule(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "$Id$\nline\n", string(content), "no ident, no filter, no end-of-line conversion")
 
-	totals, err := repositories.Walk(t.Context(), project, withSubmodule)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), totals.Submodules, "counted at intake, refused before any checkout (B92)")
+	_, err = repositories.Walk(t.Context(), project, withSubmodule, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20})
+	require.ErrorIs(t, err, model.ErrSubmodules, "counted at intake, refused before any checkout (B92)")
 }
 
 // recordingRunner runs git and keeps the environment of every call.

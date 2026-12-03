@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -40,11 +41,11 @@ func TestTheDifferenceCountsAsTheWalkDoes(t *testing.T) {
 		parent, child := caller.commit(parentTree), caller.commit(childTree)
 		caller.git("push", "--quiet", "--force", repositories.Path(project), parent+":refs/bases/parent", child+":refs/bases/child")
 
-		parentTotals, err := repositories.Walk(t.Context(), project, parentTree)
+		parentTotals, err := repositories.WalkUncut(t.Context(), project, parentTree)
 		require.NoError(t, err)
-		childTotals, err := repositories.Walk(t.Context(), project, childTree)
+		childTotals, err := repositories.WalkUncut(t.Context(), project, childTree)
 		require.NoError(t, err)
-		difference, err := repositories.Difference(t.Context(), project, parentTree, childTree)
+		difference, err := repositories.DifferenceUncut(t.Context(), project, parentTree, childTree)
 		require.NoError(t, err)
 		require.Equal(t, childTotals, parentTotals.Plus(difference), "seed %d", seed)
 		require.Equal(t, expectedTotals(childEntries), childTotals, "seed %d: the walk counts as B71 says", seed)
@@ -203,4 +204,45 @@ func expectedTotals(entries map[string]entry) model.TreeTotals {
 		}
 	}
 	return totals
+}
+
+// repeatedTree writes a tree of levels levels whose every level names the one below 1 000 times:
+// a few kilobytes of objects for 1 000^levels files (Codex's review of W8c).
+func repeatedTree(t *testing.T, caller *checkout, levels int) string {
+	t.Helper()
+	below, err := caller.runInput("x", "hash-object", "-w", "--stdin")
+	require.NoError(t, err, below)
+	mode, kind := "100644", "blob"
+	for range levels {
+		var entries strings.Builder
+		for index := range 1000 {
+			fmt.Fprintf(&entries, "%s %s %s\t%04d\n", mode, kind, strings.TrimSpace(below), index)
+		}
+		below, err = caller.runInput(entries.String(), "mktree")
+		require.NoError(t, err, below)
+		mode, kind = "040000", "tree"
+	}
+	return strings.TrimSpace(below)
+}
+
+// A tree that expands to 10^12 files is refused at the bound by both counts, after reading at most
+// the bound plus one entry: in well under a second (B92).
+func TestACountStopsAtTheBound(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	huge := repeatedTree(t, caller, 4)
+	caller.write("a.txt", "a")
+	small := caller.tree()
+	caller.git("push", "--quiet", repositories.Path(project), caller.commit(huge)+":refs/bases/huge", caller.commit(small)+":refs/bases/small")
+	bounds := model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
+
+	began := time.Now()
+	_, err := repositories.Walk(t.Context(), project, huge, bounds)
+	require.EqualError(t, err, model.ErrWorkspaceTooLarge.Error()+": more than 10000 files, at most 10000 files of 1073741824 bytes")
+	_, err = repositories.Difference(t.Context(), project, small, huge, bounds)
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "the new sides alone pass the bound")
+	require.Less(t, time.Since(began), time.Second, "neither count reads the tree beyond the bound")
 }

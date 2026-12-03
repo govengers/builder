@@ -20,8 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/govengers/builder/internal/client/git"
-
 	"github.com/gin-gonic/gin"
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/config/v2"
@@ -42,6 +40,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
@@ -337,8 +336,8 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The clients before the services that use them (LAY-002): the run service pins bases and
-	// counts trees in the git repositories (B68, B92).
+	// The clients before the services that use them (LAY-002): the run service pins commits and
+	// counts trees in the git repositories (B75, B92).
 	reached, err := newClients(options.Execution, options.Emitter)
 	if err != nil {
 		return nil, err
@@ -413,7 +412,7 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobsp
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: runRepository, ProjectRepository: projectRepository, Pins: remote, Trees: remote, TreeBounds: bounds,
+		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: bounds,
 	})
 	return &created, errors.Join(failures[:]...)
 }

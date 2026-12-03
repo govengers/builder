@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -301,6 +302,18 @@ type ExecutionOptions struct {
 	BeforeOpen func(name string)
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
+	// Trees replaces the git remote the run service counts trees in, for a test that holds or
+	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
+	Trees        func(remote *git.Repositories) service.Trees
+	CountTimeout time.Duration
+}
+
+// trees are the trees the run service counts in: the options' replacement, or the remote.
+func trees(options ExecutionOptions, remote *git.Repositories) service.Trees {
+	if options.Trees != nil {
+		return options.Trees(remote)
+	}
+	return remote
 }
 
 // treeBounds are the options' bounds of a workspace, or the default's.
@@ -312,7 +325,7 @@ func treeBounds(options ExecutionOptions) model.TreeBounds {
 }
 
 // newRemote is the execution of a test application with its data directory and its git remote,
-// which the run service pins with and counts trees in (B92) before the rest exists.
+// which the run service pins with and counts in before the rest exists.
 func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	t.Helper()
 	data := t.TempDir()
@@ -404,4 +417,28 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Metrics, execution.HousekeepingRecords = metrics, repositories.Housekeeping
 	return execution
+}
+
+// AwaitIntake answers a run with ref once its intake decided it (B92): queued, or finished
+// errored. It takes the intake itself when the dispatcher is idle or has not begun it, else
+// awaits the dispatcher's.
+func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
+	t.Helper()
+	current, err := a.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	if current.State != model.RunStateWaiting {
+		return current
+	}
+	_, err = a.Execution.Intake.Reconcile(t.Context(), *current)
+	switch {
+	case errors.Is(err, service.ErrPushInFlight):
+		a.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.String()})
+	case errors.Is(err, model.ErrConflict): // the dispatcher's intake decided it first
+	default:
+		require.NoError(t, err)
+	}
+	decided, err := a.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, decided.State, "its intake decided it")
+	return decided
 }

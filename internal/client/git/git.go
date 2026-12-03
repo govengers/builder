@@ -303,20 +303,24 @@ func (r *Repositories) writeBase(ctx context.Context, path, tree string) (string
 }
 
 // TreeOf answers the tree of a commit the project's repository holds; model.ErrCommitNotFound
-// when it does not hold it, or when commit names another object, a tree too, which a checkout
-// refuses (B69).
+// when it does not hold it, or when commit names another object, a tree or a tag (B69): a run
+// with ref names a commit, nothing that peels to one. One `cat-file --batch-check` reads the
+// object's type and its tree.
 func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", commit + "^{commit}^{tree}"}})
-	if process.ExitCode(err) > 0 {
+	output, err := r.git(ctx, r.Path(project), gitCall{
+		arguments: []string{"cat-file", "--batch-check=%(objectname) %(objecttype)"}, stdin: strings.NewReader(commit + "\n" + commit + "^{tree}\n"),
+	})
+	if err != nil {
+		return "", fmt.Errorf("tree of %s: %w", commit, err)
+	}
+	object, tree, _ := strings.Cut(strings.TrimSpace(string(output)), "\n")
+	if object != commit+" commit" || !strings.HasSuffix(tree, " tree") {
 		return "", fmt.Errorf("tree of %s: %w", commit, model.ErrCommitNotFound)
 	}
-	if err != nil {
-		return "", err
-	}
-	return string(bytes.TrimSpace(output)), nil
+	return strings.TrimSuffix(tree, " tree"), nil
 }
 
 // SnapshotCommit writes P(T) of tree into the project's repository and answers its id: the

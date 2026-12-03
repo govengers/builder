@@ -66,7 +66,7 @@ func (p *answerProject) commit(content string) string {
 	return commit
 }
 
-// request requests a run of recipe for commit: it is queued at once.
+// request requests a run of recipe for commit and answers it once its intake queued it (B92).
 func (p *answerProject) request(recipe, commit string, fresh bool) uuid.UUID {
 	p.t.Helper()
 	request := api.RequestRunRequest{Project: p.name, Recipe: recipe, Ref: &commit}
@@ -75,7 +75,7 @@ func (p *answerProject) request(recipe, commit string, fresh bool) uuid.UUID {
 	}
 	requested, err := p.application.Client(p.t, testapplication.AdminKey).RequestRun(p.t.Context(), request, nil)
 	require.NoError(p.t, err)
-	return requested.ID
+	return p.application.AwaitIntake(p.t, requested.ID).ID
 }
 
 // executed runs recipe on commit and answers the finished run, which a sandbox judged.
@@ -434,11 +434,15 @@ func TestACommitTheRecordCannotCheckOutIsNeverAnswered(t *testing.T) {
 	commit := project.commit("package main\n")
 	source := project.executed("check", commit)
 
-	// a ref that names the commit's tree, not a commit: a checkout refuses it (B69)
-	run := awaitAnswer(t, application, project.request("check", source.Tree, false))
+	// a ref that names the commit's tree, not a commit: its intake refuses it (B69, B92), so no
+	// lookup ever sees it
+	run, err := application.Runs.ByID(t.Context(), project.request("check", source.Tree, false))
+	require.NoError(t, err)
 
 	require.Nil(t, run.AnsweredFrom)
+	require.Equal(t, model.RunStateFinished, run.State)
 	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.Empty(t, run.Tree, "a tree is no commit, so the run has no tree to be answered by")
 }
 
 func TestAnotherExecutionPolicyIsNoSource(t *testing.T) {

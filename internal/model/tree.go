@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 )
 
@@ -19,11 +20,42 @@ func (t TreeTotals) Plus(difference TreeTotals) TreeTotals {
 	return TreeTotals{Files: t.Files + difference.Files, Bytes: t.Bytes + difference.Bytes, Submodules: t.Submodules + difference.Submodules}
 }
 
+// Minus answers the totals with other taken away.
+func (t TreeTotals) Minus(other TreeTotals) TreeTotals {
+	return TreeTotals{Files: t.Files - other.Files, Bytes: t.Bytes - other.Bytes, Submodules: t.Submodules - other.Submodules}
+}
+
 // TreeBounds are B71's bounds of a workspace: at most MaximumFiles files of at most
 // MaximumBytes bytes in all.
 type TreeBounds struct {
 	MaximumFiles int64
 	MaximumBytes int64
+}
+
+// Passed says whether a count that reached totals has passed the bounds for good: a count only
+// grows, so a walk or the new sides of a difference that pass a bound or meet a submodule entry
+// stop there (B92).
+func (b TreeBounds) Passed(totals TreeTotals) bool {
+	return totals.Submodules > 0 || totals.Files > b.MaximumFiles || totals.Bytes > b.MaximumBytes
+}
+
+// Cut answers the refusal of a count that stopped at totals, which Passed: a lower bound of the
+// tree's totals, so it names the bound passed, not the tree's size (B92).
+func (b TreeBounds) Cut(totals TreeTotals) error {
+	switch {
+	case totals.Submodules > 0:
+		return ErrSubmodules
+	case totals.Files > b.MaximumFiles:
+		return fmt.Errorf("%w: more than %d files, at most %d files of %d bytes", ErrWorkspaceTooLarge, b.MaximumFiles, b.MaximumFiles, b.MaximumBytes)
+	default:
+		return fmt.Errorf("%w: more than %d bytes, at most %d files of %d bytes", ErrWorkspaceTooLarge, b.MaximumBytes, b.MaximumFiles, b.MaximumBytes)
+	}
+}
+
+// Refused says whether err is a refusal of Check or Cut: a tree over the bounds or with a
+// submodule.
+func Refused(err error) bool {
+	return errors.Is(err, ErrWorkspaceTooLarge) || errors.Is(err, ErrSubmodules)
 }
 
 // Check answers nil for totals within the bounds and without submodules, ErrSubmodules for a tree

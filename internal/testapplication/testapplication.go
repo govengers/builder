@@ -107,8 +107,8 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	require.NoError(t, err)
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Pins: prepared.Remote, Trees: prepared.Remote,
-		TreeBounds: treeBounds(options),
+		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
+		CountTimeout: options.CountTimeout,
 	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))

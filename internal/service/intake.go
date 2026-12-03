@@ -391,15 +391,20 @@ func (c *countingReader) Read(data []byte) (int, error) {
 	return read, err
 }
 
-// Reconcile queues a waiting run whose push arrived before the server could queue it (B66),
-// and says whether it did. It never waits for a push of the run that is being taken: then it
-// answers ErrPushInFlight and that push decides.
+// Reconcile takes a waiting run's intake (B66, B92) and says whether it decided the run: a run
+// with ref is counted and queued or errored; a run whose push arrived before the server could
+// queue it is taken; a pushed run without its push is left waiting (false). It never waits for
+// another intake of the run: then it answers ErrPushInFlight and that intake decides.
 func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, error) {
 	unlock, err := s.admit(ctx, run.ID, false)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
+	if !run.Pushed {
+		_, err = s.takeRef(ctx, run)
+		return err == nil, err
+	}
 	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
@@ -408,13 +413,14 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 }
 
 // take reads the run's snapshot from the repository, never from the caller (B12), counts its
-// tree (B92), moves the snapshot out of the advertisement into refs/accepted with P(T) of its tree
-// as a base when the tree is within the bounds, then queues the run with the totals;
-// model.ErrNotFound when no push created the run's ref. A tree over B71's bounds or with a
-// submodule is queued and finished errored in one transaction, never offered, and never becomes
-// a base. A push of a client (Began set) that began after its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its
-// ref is dropped and model.ErrConflict answered. A run that no longer waits (cancelled
-// while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
+// tree (B92), accepts it (refs/accepted, and P(T) of its tree as a base for a tree within the
+// bounds, B68) and queues the run with the totals; model.ErrNotFound when no push created the
+// run's ref. A tree over B71's bounds or with a submodule is queued and finished errored in one
+// transaction, never offered, and never becomes a base. A count that runs into its timeout ends
+// the run errored and drops its refs (abandon). A push of a client (Began set) that began after
+// its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its ref is
+// dropped and model.ErrConflict answered. A run that no longer waits (cancelled while its push
+// ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
 func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
@@ -423,19 +429,20 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	totals, err := s.totals(ctx, push, snapshot)
+	counted, err := s.runs.CountPushed(ctx, push.Project, snapshot)
+	if errors.Is(err, model.ErrNotCounted) {
+		return s.abandon(ctx, push.Project, push.Run, snapshot.Commit, err)
+	}
 	if err != nil {
 		return nil, err
 	}
-	refusal := s.runs.CheckTree(totals)
 	// The accept comes after the count and before the queuing (B66, B68, B92): P(T) and the base
 	// ref of a tree within the bounds exist before the run is queued, and no base exists without
-	// its count. The snapshot leaves refs/runs before the run leaves waiting: a server that stops
-	// between them leaves a waiting run, which the next reconciliation takes from refs/accepted.
-	// The accept is tried again with backoff for as long as this taking may take (it is safe to
-	// repeat); one that keeps failing leaves the run waiting with its pushed ref, for the
+	// its count. It is tried again with backoff for as long as this taking may take (it is safe
+	// to repeat); one that keeps failing leaves the run waiting with its pushed ref, for the
 	// deadline's recovery.
-	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, push.Project, push.Run, snapshot, refusal == nil) }, func(error) bool { return false })
+	base := counted.Refusal == nil
+	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, push.Project, push.Run, snapshot, base) }, func(error) bool { return false })
 	if attempts > 1 {
 		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
 	}
@@ -447,18 +454,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	if refusal != nil {
-		refused, err := s.runs.QueueRefused(ctx, push.Run, snapshot, totals, refusal)
-		if errors.Is(err, model.ErrConflict) {
-			return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
-		}
-		if err != nil {
-			return nil, err
-		}
-		wideevent.FromContext(ctx).String("tree.refused", refusal.Error())
-		return refused, nil
-	}
-	queued, err := s.runs.Queue(ctx, push.Run, snapshot, totals)
+	decided, err := s.decide(ctx, push.Run, snapshot, counted)
 	if errors.Is(err, model.ErrConflict) {
 		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
 	}
@@ -466,20 +462,96 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 		return nil, err
 	}
 	s.consolidateIfNeeded(ctx, push.Project)
-	return queued, nil
+	return decided, nil
 }
 
-// totals are the totals of the snapshot's tree: those the run carries when an earlier take of
-// the same push queued it already (a retried accept, B66), else counted now (B92).
-func (s *IntakeService) totals(ctx context.Context, push Push, snapshot model.Snapshot) (model.TreeTotals, error) {
-	current, err := s.runs.ByID(ctx, push.Run)
+// takeRef is the intake of a run with ref (B69, B92), the same step a push takes, started by the
+// change of its request's commit (the dispatcher's feed), never inside the request: it resolves
+// the commit's tree, counts it by one walk within the bounds of counts, and queues the run with
+// its tree and totals, or finishes it errored: a commit the repository lacks or an object that is
+// no commit, a tree over the bounds or with a submodule, a count that ran into its timeout. It
+// pins nothing new: the request pinned the commit. A run that no longer waits is
+// model.ErrConflict.
+func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run, error) {
+	current, err := s.runs.ByID(ctx, run.ID)
 	if err != nil {
-		return model.TreeTotals{}, err
+		return nil, err
 	}
-	if current.TreeTotals != nil && current.Tree == snapshot.Tree {
-		return *current.TreeTotals, nil
+	if current.State != model.RunStateWaiting {
+		return nil, fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict)
 	}
-	return s.runs.CountPushed(ctx, push.Project, snapshot)
+	tree, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
+	if errors.Is(err, model.ErrCommitNotFound) {
+		wideevent.FromContext(ctx).String("tree.refused", err.Error())
+		return s.runs.Refuse(ctx, run.ID, run.Commit, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	counted, err := s.runs.CountTree(ctx, run.ProjectID, tree)
+	if errors.Is(err, model.ErrNotCounted) {
+		return s.abandon(ctx, run.ProjectID, run.ID, run.Commit, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted)
+}
+
+// decide queues a run with its snapshot and its tree's totals, or, for a refused tree, queues and
+// finishes it errored in one transaction.
+func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount) (*model.Run, error) {
+	if counted.Refusal == nil {
+		return s.runs.Queue(ctx, run, snapshot, *counted.Totals)
+	}
+	wideevent.FromContext(ctx).String("tree.refused", counted.Refusal.Error())
+	return s.runs.QueueRefused(ctx, run, snapshot, counted)
+}
+
+// abandon ends a run whose count ran into its timeout errored (B92) and drops what its push left.
+// The record's write is not left to the intake's context, which may be spent: every attempt has a
+// fresh bounded context, tried again with backoff until the record holds the end or the server
+// stops (then the run is still waiting, and the next start's reconciliation takes it again).
+func (s *IntakeService) abandon(ctx context.Context, project, run uuid.UUID, commit string, cause error) (*model.Run, error) {
+	lasting, stop := s.untilStopped(ctx)
+	defer stop()
+	var refused *model.Run
+	attempts, err := retry(lasting, func() error {
+		attempt, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		refused, err = s.runs.Refuse(attempt, run, commit, cause)
+		return err
+	}, finalError)
+	we := wideevent.FromContext(ctx)
+	we.String("tree.refused", cause.Error())
+	if attempts > 1 {
+		we.Int("run.refuse_attempts", attempts)
+	}
+	if err != nil && !errors.Is(err, model.ErrConflict) {
+		return nil, err
+	}
+	dropping, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
+	defer cancel()
+	return refused, errors.Join(err, s.remote.Discard(dropping, project, run))
+}
+
+// untilStopped is a context with ctx's values that ends only with the server (Stop).
+func (s *IntakeService) untilStopped(ctx context.Context) (context.Context, func()) {
+	lasting, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
+		select {
+		case <-s.stopping:
+			cancel()
+		case <-done:
+		}
+	}()
+	return lasting, func() {
+		close(done)
+		cancel()
+	}
 }
 
 // overdue says whether a push of a client (Began set) began after its run's deadline or ran
@@ -523,7 +595,8 @@ func (s *IntakeService) consolidateIfNeeded(ctx context.Context, project uuid.UU
 }
 
 // Reaccept finishes the accept of a queued run whose push a stopped server took but did not
-// accept (B66); a run with nothing to accept is left as it is.
+// accept (B66); a run with nothing to accept (a run with ref has no push) is left as it is. A
+// queued run's tree was counted within the bounds, so its P(T) becomes a base (B92).
 func (s *IntakeService) Reaccept(ctx context.Context, run model.Run) error {
 	if !run.Pushed || run.Commit == "" || run.Tree == "" {
 		return nil

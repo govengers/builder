@@ -129,10 +129,8 @@ func TestARunningRunIsCancelledAndAMissingImageIsErrored(t *testing.T) {
 	require.Equal(t, "errored", *frame.Verdict, "a missing image is the infrastructure's, never red")
 }
 
-// A tree over B71's bounds is counted at intake and errored before it is offered (B92): its
-// log stream ends at once with the verdict, and its run never reached a sandbox.
-// A tree over the bounds or with a submodule passes the remote's hook and is errored at intake,
-// never offered to a sandbox (B92).
+// A tree over B71's bounds or with a submodule passes the remote's hook and is errored at intake
+// (B92), never offered to a sandbox: its log stream ends at once with the verdict.
 func TestATreeOverTheBoundsIsErroredAtIntake(t *testing.T) {
 	t.Parallel()
 	server := start(t, "WORKSPACE_MAXIMUM_FILES=2")
@@ -154,7 +152,7 @@ func TestATreeOverTheBoundsIsErroredAtIntake(t *testing.T) {
 				}
 				caller.Git("add", "-A")
 			},
-			summary: "the tree is larger than a workspace may be: 3 files of 3 bytes, at most 2 files of 2147483648 bytes",
+			summary: "the tree is larger than a workspace may be: more than 2 files, at most 2 files of 2147483648 bytes",
 		},
 		{
 			name: "a submodule",

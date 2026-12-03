@@ -34,6 +34,27 @@ func TestTreeBoundsCheck(t *testing.T) {
 	}
 }
 
+func TestTreeBoundsCutNamesTheBoundPassed(t *testing.T) {
+	t.Parallel()
+	bounds := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 100}
+	require.False(t, bounds.Passed(model.TreeTotals{Files: 10, Bytes: 100}))
+	testCases := []struct {
+		name   string
+		totals model.TreeTotals
+		want   string
+	}{
+		{name: "files", totals: model.TreeTotals{Files: 11}, want: "the tree is larger than a workspace may be: more than 10 files, at most 10 files of 100 bytes"},
+		{name: "bytes", totals: model.TreeTotals{Files: 2, Bytes: 101}, want: "the tree is larger than a workspace may be: more than 100 bytes, at most 10 files of 100 bytes"},
+		{name: "a submodule", totals: model.TreeTotals{Files: 1, Submodules: 1}, want: model.ErrSubmodules.Error()},
+	}
+	for _, testCase := range testCases {
+		require.True(t, bounds.Passed(testCase.totals), testCase.name)
+		err := bounds.Cut(testCase.totals)
+		require.True(t, model.Refused(err), testCase.name)
+		require.EqualError(t, err, testCase.want, testCase.name)
+	}
+}
+
 func TestTreeTotalsPlus(t *testing.T) {
 	base := model.TreeTotals{Files: 5, Bytes: 50, Submodules: 1}
 

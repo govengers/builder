@@ -1,8 +1,10 @@
 package service_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -79,7 +81,7 @@ func (i *intake) base(t *testing.T, run uuid.UUID) string {
 
 func (i *intake) walk(t *testing.T, tree string) model.TreeTotals {
 	t.Helper()
-	totals, err := i.application.Execution.Remote.Walk(t.Context(), i.project, tree)
+	totals, err := i.application.Execution.Remote.Walk(t.Context(), i.project, tree, wideBounds)
 	require.NoError(t, err)
 	return totals
 }
@@ -149,7 +151,7 @@ func TestATreeOverABoundIsErroredBeforeItIsOfferedAndBecomesNoBase(t *testing.T)
 				caller.Write("3", "3")
 				caller.Git("add", "-A")
 			},
-			summary: model.ErrWorkspaceTooLarge.Error() + ": 3 files of 3 bytes, at most 2 files of 1000 bytes",
+			summary: model.ErrWorkspaceTooLarge.Error() + ": more than 2 files, at most 2 files of 1000 bytes",
 		},
 		{
 			name: "too many bytes",
@@ -157,7 +159,7 @@ func TestATreeOverABoundIsErroredBeforeItIsOfferedAndBecomesNoBase(t *testing.T)
 				caller.Write("large", strings.Repeat("l", 1001))
 				caller.Git("add", "-A")
 			},
-			summary: model.ErrWorkspaceTooLarge.Error() + ": 1 files of 1001 bytes, at most 2 files of 1000 bytes",
+			summary: model.ErrWorkspaceTooLarge.Error() + ": more than 1000 bytes, at most 2 files of 1000 bytes",
 		},
 		{
 			name: "a submodule",
@@ -183,7 +185,7 @@ func TestATreeOverABoundIsErroredBeforeItIsOfferedAndBecomesNoBase(t *testing.T)
 			require.Equal(t, model.VerdictErrored, run.Verdict)
 			require.Equal(t, testCase.summary, run.Summary)
 			require.NotNil(t, run.QueuedAt, "the run was queued, so its intake has its time")
-			require.NotNil(t, run.TreeTotals)
+			require.Nil(t, run.TreeTotals, "the walk stopped at the bound: the tree's totals are unknown, none stored")
 			require.Empty(t, intake.base(t, run.ID), "a tree over the bounds never becomes a base")
 			snapshot, err := intake.application.Execution.Remote.Snapshot(t.Context(), intake.project, run.ID)
 			require.NoError(t, err)
@@ -193,7 +195,24 @@ func TestATreeOverABoundIsErroredBeforeItIsOfferedAndBecomesNoBase(t *testing.T)
 	}
 }
 
-func TestARunWithARefIsCountedAtItsRequest(t *testing.T) {
+// takeRef requests a run with ref and takes its intake as the dispatcher would after the
+// request's commit (B92).
+func takeRef(t *testing.T, application *testapplication.Application, ref string) *model.Run {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &ref}, nil)
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateWaiting, requested.Run.State, "the request only inserts the run")
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *waiting)
+	require.NoError(t, err)
+	require.True(t, taken)
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	return run
+}
+
+func TestTheIntakeOfARunWithARefCountsItsCommitsTree(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, TreeBounds: model.TreeBounds{MaximumFiles: 1, MaximumBytes: 1000}})
 	projectID, within := project(t, application)
@@ -203,35 +222,57 @@ func TestARunWithARefIsCountedAtItsRequest(t *testing.T) {
 	over := caller.Snapshot()
 	caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), over+":refs/bases/over")
 
-	queued, err := application.Runs.ByID(t.Context(), requestRef(t, application, within))
-	require.NoError(t, err)
+	queued := takeRef(t, application, within)
 	require.Equal(t, model.RunStateQueued, queued.State)
 	require.Equal(t, &model.TreeTotals{Files: 1, Bytes: int64(len("package main\n"))}, queued.TreeTotals)
 	withinTree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, within)
 	require.NoError(t, err)
-	require.Equal(t, withinTree, queued.Tree, "its tree is stored with its totals, for a child to reuse")
+	require.Equal(t, withinTree, queued.Tree, "its tree is stored with its totals, for a child to reuse and the answer's key (B74)")
 	require.False(t, queued.QueuedAt.Before(queued.CreatedAt))
 
-	refused, err := application.Runs.ByID(t.Context(), requestRef(t, application, over))
-	require.NoError(t, err)
-	require.Equal(t, model.RunStateFinished, refused.State, "refused in the request's transaction, never offered")
+	refused := takeRef(t, application, over)
+	require.Equal(t, model.RunStateFinished, refused.State, "queued and finished in one transaction, never offered")
 	require.Equal(t, model.VerdictErrored, refused.Verdict)
-	require.Contains(t, refused.Summary, model.ErrWorkspaceTooLarge.Error())
+	require.Equal(t, model.ErrWorkspaceTooLarge.Error()+": more than 1 files, at most 1 files of 1000 bytes", refused.Summary)
 	require.NotEmpty(t, refused.Tree)
-	require.False(t, refused.QueuedAt.Before(refused.CreatedAt), "requested, then queued")
 	require.False(t, refused.FinishedAt.Before(*refused.QueuedAt), "queued, then finished")
 
-	lacking, err := application.Runs.ByID(t.Context(), requestRef(t, application, strings.Repeat("c", 40)))
-	require.NoError(t, err)
-	require.Equal(t, model.RunStateQueued, lacking.State, "a commit the repository lacks is the execution's errored (B69)")
+	lacking := takeRef(t, application, strings.Repeat("c", 40))
+	require.Equal(t, model.RunStateFinished, lacking.State, "errored at its intake (B69)")
+	require.Equal(t, model.ErrCommitNotFound.Error(), lacking.Summary)
 	require.Nil(t, lacking.TreeTotals)
-
-	// A tree's id is no commit (B69): uncounted, as a commit the repository lacks.
-	tree, err := application.Runs.ByID(t.Context(), requestRef(t, application, withinTree))
-	require.NoError(t, err)
-	require.Equal(t, model.RunStateQueued, tree.State)
-	require.Nil(t, tree.TreeTotals)
+	tree := takeRef(t, application, withinTree)
+	require.Equal(t, model.ErrCommitNotFound.Error(), tree.Summary, "a tree is no commit")
 	require.Empty(t, tree.Tree)
+	repository := application.Execution.Remote.Path(projectID)
+	caller.Git("-C", repository, "tag", "-a", "-m", "a tag", "v1", within)
+	tag := takeRef(t, application, caller.Git("-C", repository, "rev-parse", "refs/tags/v1"))
+	require.Equal(t, model.ErrCommitNotFound.Error(), tag.Summary, "a tag is no commit, though it names one")
+}
+
+// A pushed tree that repeats a subtree into 10^12 files is refused at the bound in well under a
+// second, and its run ends errored, never waiting (Codex's review of W8c, B92).
+func TestATreeThatExpandsWithoutBoundIsRefusedAtTheBound(t *testing.T) {
+	t.Parallel()
+	intake := newIntake(t, model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30})
+	below := intake.caller.GitInput("x", "hash-object", "-w", "--stdin")
+	mode, kind := "100644", "blob"
+	for range 4 {
+		var entries strings.Builder
+		for index := range 1000 {
+			fmt.Fprintf(&entries, "%s %s %s\t%04d\n", mode, kind, below, index)
+		}
+		below = intake.caller.GitInput(entries.String(), "mktree")
+		mode, kind = "040000", "tree"
+	}
+	commit := intake.caller.Git("commit-tree", "-m", "builder snapshot", below)
+
+	began := time.Now()
+	run, _ := intake.take(t, commit)
+
+	require.Less(t, time.Since(began), 5*time.Second, "the count stops at the bound")
+	require.Equal(t, model.RunStateFinished, run.State)
+	require.Equal(t, model.ErrWorkspaceTooLarge.Error()+": more than 10000 files, at most 10000 files of 1073741824 bytes", run.Summary)
 }
 
 func TestTheIntakeTimesOfARefusedPushKeepTheirOrder(t *testing.T) {
