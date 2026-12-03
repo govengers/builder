@@ -51,7 +51,8 @@ const (
 // Options configures the Sandboxes. Runner, Program and Instance are required, the limits
 // positive; Instance names this server among the runtime's users (InstanceLabel);
 // Labels are added to every container and network (the tests mark theirs); AfterFunc is
-// time.AfterFunc unless a test replaces the clock.
+// time.AfterFunc unless a test replaces the clock; ExitBound is eventsBound unless a test
+// shortens the wait for an exit after the attachment's end (B63).
 type Options struct {
 	Runner      process.Runner
 	Program     string
@@ -61,6 +62,7 @@ type Options struct {
 	Instance    string
 	Labels      map[string]string
 	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
+	ExitBound   time.Duration
 }
 
 // Sandboxes create, run and remove the sandboxes of jobs.
@@ -79,6 +81,9 @@ func New(options *Options) (*Sandboxes, error) {
 	resolved := *options
 	if resolved.AfterFunc == nil {
 		resolved.AfterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+	}
+	if resolved.ExitBound <= 0 {
+		resolved.ExitBound = eventsBound
 	}
 	return &Sandboxes{options: resolved, watches: map[uuid.UUID]*eventWatch{}}, nil
 }
@@ -256,14 +261,24 @@ type ending struct {
 // ended, the exit awaited when the state does not show it yet, a kill for memory, and timed out
 // by the runtime's own exit time against the deadline.
 func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending) (model.Termination, error) {
+	// One bound from the attachment's end for everything that follows, every runtime call in it
+	// included: a runtime that stops answering ends the run errored, never holds it.
+	bounded, cancel := context.WithTimeout(ctx, s.options.ExitBound)
+	defer cancel()
 	var err error
-	end.state, err = s.state(ctx, end.container)
+	end.state, err = s.state(bounded, end.container)
 	if err == nil && classify(end.state, end.timedOut, end.startError).Kind != model.TerminationNotStarted && end.state.Status != exitedStatus {
-		err = s.awaitExit(ctx, events, end)
+		err = s.awaitExit(bounded, events, end)
+	}
+	if err != nil && ctx.Err() != nil && !end.cancelled {
+		end.cancelled = true // the run's cancel or the server's stop came during a runtime call
+		s.removeCancelled(ctx, end.container)
 	}
 	switch {
 	case end.cancelled:
 		return model.Termination{Kind: model.TerminationCancelled}, nil
+	case err != nil && errors.Is(bounded.Err(), context.DeadlineExceeded):
+		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped answering"}, nil
 	case errors.Is(err, errNoSuchObject):
 		return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
 	case err != nil:
@@ -290,25 +305,26 @@ func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending
 const exitedStatus = "exited"
 
 // awaitExit waits for the exit of a container the attachment left before the runtime recorded
-// it (B63), within one bound of eventsBound from now: on the container's die it reads the state,
+// it (B63), until ctx's deadline (the verdict's one bound, every runtime call included): on the container's die it reads the state,
 // which decides; on the stream's end without a die it reads the state and, still not exited,
 // waits on without the stream; at the recipe's deadline, inside the bound, it reads the state,
 // and a container still not exited is stopped and timed out; the context's end removes the
 // container and the run is cancelled. It never polls: every read follows an event, the deadline
 // or the bound.
 func (s *Sandboxes) awaitExit(ctx context.Context, events *eventWatch, end *ending) error {
-	bound := time.Now().Add(eventsBound)
+	bound, _ := ctx.Deadline()
 	streamOpen := true
 	for end.state.Status != exitedStatus && time.Now().Before(bound) {
 		wake := bound
 		if !end.timedOut && end.deadline.Before(wake) {
 			wake = end.deadline
 		}
-		ended, cancelled := events.waitUntil(ctx, wake, streamOpen)
-		if cancelled {
-			if err := s.remove(context.WithoutCancel(ctx), end.container); err != nil {
-				wideevent.FromContext(ctx).Err("sandbox.remove_error", err)
+		ended, done := events.waitUntil(ctx, wake, streamOpen)
+		if done {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil // the bound: the last state read decides
 			}
+			s.removeCancelled(ctx, end.container)
 			end.cancelled = true
 			return nil
 		}
@@ -334,9 +350,20 @@ func (s *Sandboxes) readAndStopAtDeadline(ctx context.Context, end *ending) erro
 		return nil
 	}
 	end.timedOut = true
-	s.stop(ctx, end.container)
+	// ctx, not stop's own cleanup context: the stop is a call inside the verdict's bound.
+	if _, err := s.docker(ctx, nil, "stop", "--time", strconv.Itoa(int(stopGrace/time.Second)), "--", end.container); err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.stop_error", err)
+	}
 	end.state, err = s.state(ctx, end.container)
 	return err
+}
+
+// removeCancelled removes the container of a run whose context ended, as every cancel does; its
+// own bound, the removal's.
+func (s *Sandboxes) removeCancelled(ctx context.Context, container string) {
+	if err := s.remove(context.WithoutCancel(ctx), container); err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.remove_error", err)
+	}
 }
 
 // attachmentGrace is how long an attachment may outlive a stop or a removal of its container

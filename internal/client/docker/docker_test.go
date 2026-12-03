@@ -653,3 +653,34 @@ func TestACancelEndsTheWaitForTheExit(t *testing.T) {
 	require.Less(t, time.Since(began), 5*time.Second, "not the 30 s bound")
 	require.NotEmpty(t, runtime.commandsStartingWith("rm"), "the container is removed")
 }
+
+// The verdict's one bound covers every runtime call in it (B63): an inspect that never returns
+// after the stream closed ends the run errored at the bound, and the run's cleanup goes on.
+func TestARuntimeThatStopsAnsweringEndsTheRunAtTheBound(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	hanging := answer{exit: 1, stderr: "signal: killed", run: func(ctx context.Context, _ process.Invocation) { <-ctx.Done() }}
+	runtime.set("container inspect", answer{
+		stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`),
+		run:    func(context.Context, process.Invocation) { runtime.set("container inspect", hanging) },
+	})
+	runtime.set("events", answer{run: func(_ context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		time.Sleep(50 * time.Millisecond) // the runtime closes the stream without a die
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 300 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	sandbox := created(t, sandboxes)
+	began := time.Now()
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped answering"}, termination)
+	require.Less(t, time.Since(began), 5*time.Second, "the bound, not the hanging inspect, ended it")
+	require.NoError(t, sandboxes.Remove(t.Context(), sandbox.Job.Run), "the cleanup that follows still runs")
+}
