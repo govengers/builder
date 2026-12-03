@@ -91,6 +91,10 @@ type Run struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time
+	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
+	// version of the server that executed it or recorded its end.
+	Stages        Stages
+	ServerVersion string
 }
 
 // The summaries of a run the server ended on its own (B66).

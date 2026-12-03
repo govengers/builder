@@ -243,10 +243,16 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 }
 
 func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
+	stages := run.Stages
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
 		CommitHash: optionalText(run.Commit), TreeHash: optionalText(run.Tree), Verdict: optionalText(string(run.Verdict)),
-		ImageDigest: optionalText(run.ImageDigest),
+		ImageDigest: optionalText(run.ImageDigest), ServerVersion: optionalText(run.ServerVersion),
+		PushBeganAt: stages.PushBegan, PushReceivedAt: stages.PushReceived, PackBytes: stages.PackBytes, PackObjects: stages.PackObjects,
+		SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxCreatedAt: stages.SandboxCreated,
+		CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
+		LogBytes: stages.LogBytes,
 	}
 	if run.ExitCode != nil {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -275,6 +281,16 @@ func toRun(row sqlc.Run, project string) *model.Run {
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
+		Stages: model.Stages{
+			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
+			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
+			CheckoutFiles: row.CheckoutFiles, CheckoutBytes: row.CheckoutBytes, SandboxCreated: row.SandboxCreatedAt,
+			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
+			LogBytes: row.LogBytes,
+		},
+	}
+	if row.ServerVersion != nil {
+		run.ServerVersion = *row.ServerVersion
 	}
 	if row.Verdict != nil {
 		run.Verdict = model.Verdict(*row.Verdict)
@@ -307,4 +323,18 @@ func enumValues[T ~string](values []T) []string {
 		texts = append(texts, string(value))
 	}
 	return texts
+}
+
+// ForFigures answers what the live figures are rebuilt from: the open runs, the runs that ended
+// since endedSince and those that got their slot since slotSince.
+func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince time.Time) ([]model.Run, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunsForFigures(ctx, sqlc.ListRunsForFiguresParams{EndedSince: endedSince, SlotSince: slotSince})
+	if err != nil {
+		return nil, fmt.Errorf("runs for the figures: %w", err)
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *toRun(row.Run, row.Project))
+	}
+	return runs, nil
 }

@@ -390,9 +390,11 @@ func TestCheckoutIsAStandaloneShallowRepository(t *testing.T) {
 	require.NoError(t, err, output)
 
 	workspace := filepath.Join(t.TempDir(), "workspace")
-	tree, err := served.repositories.Checkout(t.Context(), served.project, commit, workspace)
+	checkedOutTree, err := served.repositories.Checkout(t.Context(), served.project, commit, workspace)
 	require.NoError(t, err)
-	require.Equal(t, caller.git("rev-parse", commit+"^{tree}"), tree)
+	require.Equal(t, caller.git("rev-parse", commit+"^{tree}"), checkedOutTree.Tree)
+	require.Positive(t, checkedOutTree.Files, "the files the checkout wrote (B8)")
+	require.Positive(t, checkedOutTree.Bytes)
 	content, err := os.ReadFile(filepath.Join(workspace, "cmd", "main.go")) //nolint:gosec // G304: the test's own workspace
 	require.NoError(t, err)
 	require.Equal(t, "package main\n", string(content))

@@ -259,19 +259,21 @@ func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) erro
 
 // Checkout makes workspace a repository of its own holding commit, fetched shallow from the
 // project's repository, checked out without submodules and with no link back to it (B69). It
-// answers the commit's tree; model.ErrCommitNotFound when the repository lacks the commit.
-func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error) {
+// answers the commit's tree with the files and bytes the checkout wrote (B8, B71);
+// model.ErrCommitNotFound when the repository lacks the commit.
+func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (model.Checkout, error) {
 	if err := r.Ensure(ctx, project); err != nil {
-		return "", err
+		return model.Checkout{}, err
 	}
 	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"cat-file", "-e", commit + "^{commit}"}}); err != nil {
 		if process.ExitCode(err) > 0 {
-			return "", fmt.Errorf("check out %s: %w", commit, model.ErrCommitNotFound)
+			return model.Checkout{}, fmt.Errorf("check out %s: %w", commit, model.ErrCommitNotFound)
 		}
-		return "", err
+		return model.Checkout{}, err
 	}
-	if err := r.boundWorkspace(ctx, project, commit); err != nil {
-		return "", err
+	sizes, err := r.boundWorkspace(ctx, project, commit)
+	if err != nil {
+		return model.Checkout{}, err
 	}
 	steps := []gitCall{
 		{arguments: []string{"init", "--quiet", "--template=", workspace}},
@@ -288,33 +290,33 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 	}
 	for _, step := range steps {
 		if _, err := r.git(ctx, step.directory, step); err != nil {
-			return "", fmt.Errorf("check out %s: %w", commit, err)
+			return model.Checkout{}, fmt.Errorf("check out %s: %w", commit, err)
 		}
 	}
 	tree, err := r.git(ctx, workspace, gitCall{arguments: []string{"rev-parse", "--verify", commit + "^{tree}"}})
 	if err != nil {
-		return "", fmt.Errorf("check out %s: %w", commit, err)
+		return model.Checkout{}, fmt.Errorf("check out %s: %w", commit, err)
 	}
-	return string(bytes.TrimSpace(tree)), nil
+	return model.Checkout{Tree: string(bytes.TrimSpace(tree)), Files: sizes.files, Bytes: sizes.total}, nil
 }
 
 // boundWorkspace refuses a commit with a submodule anywhere (B67, B69; a run with ref was never
 // checked by the hook), and one whose files add up to more than MaximumWorkspaceBytes or that has
 // more than MaximumWorkspaceFiles of them, before
-// anything is written: the sizes come from the repository's index of the tree.
-func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, commit string) error {
+// anything is written: the sizes come from the repository's index of the tree, and it answers them.
+func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, commit string) (*treeSizes, error) {
 	sizes := &treeSizes{}
 	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"ls-tree", "-r", "-l", "-z", "--full-tree", commit}, stdout: sizes}); err != nil {
-		return fmt.Errorf("check out %s: %w", commit, err)
+		return nil, fmt.Errorf("check out %s: %w", commit, err)
 	}
 	if sizes.gitlinks > 0 {
-		return fmt.Errorf("check out %s: %d submodule entries: %w", commit, sizes.gitlinks, model.ErrSubmodules)
+		return nil, fmt.Errorf("check out %s: %d submodule entries: %w", commit, sizes.gitlinks, model.ErrSubmodules)
 	}
 	if sizes.total > r.maximumWorkspace || sizes.files > r.maximumFiles {
-		return fmt.Errorf("check out %s: %d files of %d bytes, at most %d files of %d bytes: %w",
+		return nil, fmt.Errorf("check out %s: %d files of %d bytes, at most %d files of %d bytes: %w",
 			commit, sizes.files, sizes.total, r.maximumFiles, r.maximumWorkspace, model.ErrWorkspaceTooLarge)
 	}
-	return nil
+	return sizes, nil
 }
 
 // treeSizes adds up the blob sizes of `git ls-tree -r -l -z` as it streams by, whatever the

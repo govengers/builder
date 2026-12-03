@@ -1,0 +1,111 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// missingFactsPage bounds one read of the finished runs without a fact.
+const missingFactsPage = 500
+
+// FactRepository writes the fact records of finished runs (design B41) into run_facts, one
+// partition per UTC day, and keeps its partitions.
+type FactRepository struct {
+	pool *pgxpool.Pool
+}
+
+// FactRepositoryOptions are the dependencies of a FactRepository.
+type FactRepositoryOptions struct {
+	Pool *pgxpool.Pool // required
+}
+
+// NewFactRepository fails without the pool.
+func NewFactRepository(options *FactRepositoryOptions) (*FactRepository, error) {
+	if options == nil || options.Pool == nil {
+		return nil, errors.New("fact repository: Pool is required")
+	}
+	return &FactRepository{pool: options.Pool}, nil
+}
+
+// Record writes the facts of the finished runs among runs in one round trip (B5); a run that is
+// not finished gets none, a fact that exists stays. It answers how many runs were finished.
+func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, error) {
+	facts := make([]sqlc.InsertRunFactParams, 0, len(runs))
+	for _, run := range runs {
+		if run.State == model.RunStateFinished && run.FinishedAt != nil {
+			facts = append(facts, toFact(run))
+		}
+	}
+	if len(facts) == 0 {
+		return 0, nil
+	}
+	var failures []error
+	sqlc.New(r.pool).InsertRunFact(ctx, facts).Exec(func(_ int, err error) {
+		if err != nil {
+			failures = append(failures, err)
+		}
+	})
+	if err := errors.Join(failures...); err != nil {
+		return 0, fmt.Errorf("record %d run facts: %w", len(facts), err)
+	}
+	return len(facts), nil
+}
+
+// Missing answers runs that finished since then without a fact, at most a page of them, oldest
+// first.
+func (r *FactRepository) Missing(ctx context.Context, since time.Time) ([]model.Run, error) {
+	rows, err := sqlc.New(r.pool).ListRunsWithoutFacts(ctx, sqlc.ListRunsWithoutFactsParams{Since: since, Maximum: missingFactsPage})
+	if err != nil {
+		return nil, fmt.Errorf("runs without facts since %s: %w", since.Format(time.RFC3339), err)
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *toRun(row.Run, row.Project))
+	}
+	return runs, nil
+}
+
+// Maintain creates the partitions of today and the days ahead and drops the days past the
+// retention (builder_run_facts_maintain).
+func (r *FactRepository) Maintain(ctx context.Context, daysAhead, retentionDays int) error {
+	if err := sqlc.New(r.pool).MaintainRunFacts(ctx, sqlc.MaintainRunFactsParams{
+		DaysAhead: int32(daysAhead), RetentionDays: int32(retentionDays), //nolint:gosec // G115: main bounds both to a few thousand days
+	}); err != nil {
+		return fmt.Errorf("maintain the run facts: %w", err)
+	}
+	return nil
+}
+
+// toFact is the fact of a finished run: its dimensions and the measures of its stages.
+func toFact(run model.Run) sqlc.InsertRunFactParams {
+	finishedAt := *run.FinishedAt
+	fact := sqlc.InsertRunFactParams{
+		RunID: run.ID, FinishedOn: pgtype.Date{Time: finishedAt.UTC(), Valid: true}, FinishedAt: finishedAt,
+		ProjectID: run.ProjectID, Project: run.Project, Recipe: run.Recipe.Name, Kind: string(run.Recipe.Kind),
+		RequestedBy: run.RequestedBy, Verdict: string(run.Verdict), Replayed: false,
+		ImageDigest: optionalText(run.ImageDigest), ServerVersion: optionalText(run.ServerVersion),
+		PackBytes: run.Stages.PackBytes, PackObjects: run.Stages.PackObjects,
+		CheckoutFiles: run.Stages.CheckoutFiles, CheckoutBytes: run.Stages.CheckoutBytes, LogBytes: run.Stages.LogBytes,
+	}
+	measures := map[model.Stage]**int64{
+		model.StagePush: &fact.PushMilliseconds, model.StageIntake: &fact.IntakeMilliseconds, model.StageQueue: &fact.QueueMilliseconds,
+		model.StageCheckout: &fact.CheckoutMilliseconds, model.StageCreate: &fact.CreateMilliseconds, model.StageLaunch: &fact.LaunchMilliseconds,
+		model.StageCommand: &fact.CommandMilliseconds, model.StageRemove: &fact.RemoveMilliseconds, model.StageRecord: &fact.RecordMilliseconds,
+	}
+	for _, stage := range run.StageDurations() {
+		if stage.Stage == model.StageTimeToVerdict {
+			fact.VerdictMilliseconds = stage.Duration.Milliseconds()
+			continue
+		}
+		*measures[stage.Stage] = new(stage.Duration.Milliseconds())
+	}
+	return fact
+}

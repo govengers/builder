@@ -17,10 +17,16 @@ WHERE runs.id = @id;
 -- name: MoveRun :execrows
 -- One guarded statement per transition (design B62): it writes only while the run is still in
 -- the state its move was decided on, so of a cancel and a start that race exactly one wins and a
--- terminal state never changes. The time of the state it enters is the database's.
+-- terminal state never changes. The time of the state it enters is the database's; the stages a
+-- run passed before it (B8) travel with the transition, never in a statement of their own (B5).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
+    push_began_at = @push_began_at, push_received_at = @push_received_at, pack_bytes = @pack_bytes, pack_objects = @pack_objects,
+    slot_granted_at = @slot_granted_at, checkout_began_at = @checkout_began_at, checkout_ended_at = @checkout_ended_at,
+    checkout_files = @checkout_files, checkout_bytes = @checkout_bytes, sandbox_created_at = @sandbox_created_at,
+    command_started_at = @command_started_at, command_ended_at = @command_ended_at, sandbox_removed_at = @sandbox_removed_at,
+    log_bytes = @log_bytes, server_version = @server_version,
     queued_at = CASE WHEN @state::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN now() ELSE started_at END,
     finished_at = CASE WHEN @state::text = 'finished' THEN now() ELSE finished_at END,
@@ -38,3 +44,15 @@ FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
+
+-- name: ListRunsForFigures :many
+-- What the live figures are rebuilt from (internal/service/figures.go): the open runs, the runs
+-- that ended since the start of the day, and those that got their slot since @slot_since. Bounded:
+-- far above what one day of one server holds.
+SELECT sqlc.embed(runs), projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.state IN ('waiting', 'queued', 'running')
+   OR runs.finished_at >= @ended_since::timestamptz
+   OR runs.cancelled_at >= @ended_since::timestamptz
+   OR runs.slot_granted_at >= @slot_since::timestamptz
+LIMIT 100000;
