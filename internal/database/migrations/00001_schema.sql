@@ -30,14 +30,22 @@ CREATE TABLE projects (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- builder_valid_arguments says whether an argument list is one-dimensional and holds no NULL and
+-- no argument over 4096 bytes, as model.Recipe does (DAT-007).
+CREATE FUNCTION builder_valid_arguments(arguments text[]) RETURNS boolean
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    RETURN array_ndims(arguments) = 1 AND NOT EXISTS (
+        SELECT FROM unnest(arguments) AS argument WHERE argument IS NULL OR octet_length(argument) > 4096
+    );
+
 -- recipes are a project's commands (design B13), in the order the project lists them.
 CREATE TABLE recipes (
     project_id      uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
     name            text NOT NULL CHECK (name ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
     -- a position among at most 50 recipes
     -- squawk-ignore prefer-bigint-over-int
-    position        integer NOT NULL CHECK (position >= 0),
-    command         text[] NOT NULL CHECK (cardinality(command) BETWEEN 1 AND 100 AND command[1] <> ''),
+    position        integer NOT NULL CHECK (position BETWEEN 0 AND 49),
+    command         text[] NOT NULL CHECK (cardinality(command) BETWEEN 1 AND 100 AND builder_valid_arguments(command) AND command[1] <> ''),
     -- seconds of at most a day
     -- squawk-ignore prefer-bigint-over-int
     timeout_seconds integer NOT NULL CHECK (timeout_seconds BETWEEN 1 AND 86400),
@@ -53,7 +61,7 @@ CREATE TABLE runs (
     id              uuid PRIMARY KEY DEFAULT uuidv7(),
     project_id      uuid NOT NULL REFERENCES projects (id),
     recipe          text NOT NULL CHECK (recipe <> ''),
-    command         text[] NOT NULL CHECK (cardinality(command) BETWEEN 1 AND 100 AND command[1] <> ''),
+    command         text[] NOT NULL CHECK (cardinality(command) BETWEEN 1 AND 100 AND builder_valid_arguments(command) AND command[1] <> ''),
     -- seconds of at most a day
     -- squawk-ignore prefer-bigint-over-int
     timeout_seconds integer NOT NULL CHECK (timeout_seconds BETWEEN 1 AND 86400),
