@@ -602,7 +602,7 @@ func (s *Sandboxes) RemoveLeftover(ctx context.Context, leftover model.Leftover)
 		failures = append(failures, s.removeGone(removing, "container", []string{"rm", "--force", "--volumes", "--", container}))
 	}
 	for _, network := range leftover.Networks {
-		failures = append(failures, s.removeGone(removing, "network", []string{"network", "rm", "--", network}))
+		failures = append(failures, s.removeGone(removing, "network", []string{"network", "rm", "--force", "--", network}))
 	}
 	if err := errors.Join(failures...); err != nil {
 		return fmt.Errorf("remove the leftover of run %s: %w", leftover.Run, err)
@@ -610,10 +610,16 @@ func (s *Sandboxes) RemoveLeftover(ctx context.Context, leftover model.Leftover)
 	return nil
 }
 
-// removeGone runs a removal; the runtime's "No such <kind>" means it is gone already.
+// removeGone runs a forced removal, which the runtime answers with success for an object that is
+// gone; an older runtime's "No such container" or "network ... not found" means gone too, so a
+// removal whose answer was lost succeeds when it is tried again.
 func (s *Sandboxes) removeGone(ctx context.Context, kind string, arguments []string) error {
 	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: arguments})
-	if err != nil && process.ExitCode(err) == 1 && strings.Contains(string(result.Stderr), "No such "+kind) {
+	if err == nil || process.ExitCode(err) != 1 {
+		return err
+	}
+	stderr := string(result.Stderr)
+	if strings.Contains(stderr, "No such "+kind) || (kind == "network" && strings.Contains(stderr, "not found")) {
 		return nil
 	}
 	return err

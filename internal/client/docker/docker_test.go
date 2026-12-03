@@ -421,7 +421,7 @@ func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T
 	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: No such container: c1"})
 	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), byRun[first]), "a leftover already gone is removed")
 	require.Equal(t, [][]string{{"rm", "--force", "--volumes", "--", "c1"}}, runtime.commandsStartingWith("rm"), "by its id, never by the run's label")
-	require.Equal(t, [][]string{{"network", "rm", "--", "n1"}}, runtime.commandsStartingWith("network", "rm"))
+	require.Equal(t, [][]string{{"network", "rm", "--force", "--", "n1"}}, runtime.commandsStartingWith("network", "rm"))
 	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: permission denied"})
 	require.Error(t, sandboxes.RemoveLeftover(t.Context(), byRun[second]))
 }
@@ -490,4 +490,19 @@ func TestTheEventsOfAnEarlierContainerOfTheSameNameDoNotCount(t *testing.T) {
 	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, model.TerminationExited, termination.Kind, "an oom of another container with that name is not this one's")
+}
+
+// A removal whose answer was lost succeeds when tried again: the runtime then says the object is
+// gone (F3 of the review, B66).
+func TestALeftoverRemovalWhoseAnswerWasLostSucceedsWhenTriedAgain(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	leftover := model.Leftover{Run: uuid.New(), Containers: []string{"c1"}, Networks: []string{"n1"}}
+	runtime.set("rm", answer{exit: 1, stderr: "error during connect: connection reset by peer"})
+	runtime.set("network rm", answer{exit: 1, stderr: "error during connect: connection reset by peer"})
+	sandboxes := newSandboxes(t, runtime, nil)
+	require.Error(t, sandboxes.RemoveLeftover(t.Context(), leftover), "the lost answer")
+	runtime.set("rm", answer{exit: 1, stderr: "Error response from daemon: No such container: c1"})
+	runtime.set("network rm", answer{exit: 1, stderr: "Error response from daemon: network n1 not found"})
+	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), leftover), "gone is removed")
 }

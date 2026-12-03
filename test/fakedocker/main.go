@@ -78,7 +78,7 @@ func run(arguments []string) (int, error) {
 	case "network ls":
 		return 0, fake.list("network", arguments)
 	case "network rm":
-		return 0, fake.remove("network", slices.DeleteFunc(arguments[2:], func(argument string) bool { return argument == "--" }))
+		return 0, fake.remove("network", slices.DeleteFunc(arguments[2:], func(argument string) bool { return strings.HasPrefix(argument, "-") }))
 	}
 	switch arguments[0] {
 	case "pull":
