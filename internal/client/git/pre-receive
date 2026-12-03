@@ -45,6 +45,11 @@ if [ "$(git cat-file -t "$pushed")" != commit ]; then
     echo "builder: $expected must name a commit" >&2
     exit 1
 fi
+# A gitlink (a submodule's commit, mode 160000) anywhere in the tree is refused (B67, B69).
+if git ls-tree -r "$pushed" | grep -q '^160000 '; then
+    echo "builder: a snapshot holds no submodule" >&2
+    exit 1
+fi
 # shellcheck disable=SC2046 # the words are object ids
 set -- $(git rev-list --parents -n 1 "$pushed")
 shift

@@ -39,7 +39,7 @@ type remote struct {
 
 func newRepositories(t *testing.T) *git.Repositories {
 	t.Helper()
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20, MaximumWorkspaceFiles: 10000})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
 	return repositories
@@ -253,6 +253,13 @@ func TestTheHookRefusesEveryPushButTheCreationOfTheRunsRef(t *testing.T) {
 		require.Error(t, err, name)
 		require.Contains(t, output, "pre-receive hook declined", name)
 	}
+	// a real gitlink, deep in the tree
+	caller.git("update-index", "--add", "--cacheinfo", "160000,"+commit+",vendor/module/sub")
+	withGitlink := caller.commit(caller.git("write-tree"))
+	caller.git("update-index", "--force-remove", "vendor/module/sub")
+	output, err = caller.push(served.url(), withGitlink+":refs/runs/"+served.run.String())
+	require.Error(t, err, "a gitlink is refused")
+	require.Contains(t, output, "holds no submodule")
 	output, err = caller.push(served.url(), caller.commit(tree, caller.commit(caller.git("rev-parse", commit+"^{tree}")))+":refs/runs/"+served.run.String())
 	require.NoError(t, err, "a snapshot on an advertised base is taken: %s", output)
 }
@@ -399,7 +406,7 @@ func TestCheckoutIsAStandaloneShallowRepository(t *testing.T) {
 
 func TestACheckoutLargerThanTheBoundIsRefusedBeforeItIsWritten(t *testing.T) {
 	t.Parallel()
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1000})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1000, MaximumWorkspaceFiles: 3})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
 	project := uuid.Must(uuid.NewV7())
@@ -410,6 +417,13 @@ func TestACheckoutLargerThanTheBoundIsRefusedBeforeItIsWritten(t *testing.T) {
 	caller.write("large.txt", strings.Repeat("l", 600))
 	large := caller.commit(caller.tree())
 	caller.git("push", "--quiet", repositories.Path(project), small+":refs/bases/small", large+":refs/bases/large")
+
+	caller.write("a/1", "1")
+	caller.write("a/2", "2")
+	many := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), many+":refs/bases/many")
+	_, err = repositories.Checkout(t.Context(), project, many, filepath.Join(t.TempDir(), "many"))
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "four files over a bound of three")
 
 	_, err = repositories.Checkout(t.Context(), project, small, filepath.Join(t.TempDir(), "small"))
 	require.NoError(t, err)
@@ -423,7 +437,7 @@ func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := git.New(nil)
 	require.Error(t, err)
-	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1, MaximumWorkspaceBytes: 1})
+	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1, MaximumWorkspaceBytes: 1, MaximumWorkspaceFiles: 1})
 	require.Error(t, err)
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
@@ -41,6 +42,17 @@ type IntakeService struct {
 	projects *repository.ProjectRepository
 	remote   Remote
 	pushes   *prometheus.CounterVec
+	// admissions serialises the pushes of one run, receive through take, so of two concurrent
+	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
+	// every push in M1 (B50). An entry lives while someone holds or waits for it.
+	mutex      sync.Mutex
+	admissions map[uuid.UUID]*admission
+}
+
+// admission is the lock of one run's pushes and how many hold or wait for it.
+type admission struct {
+	sync.Mutex
+	users int
 }
 
 // IntakeServiceOptions are the dependencies of an IntakeService; all are required.
@@ -65,7 +77,8 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		return nil, fmt.Errorf("intake service: register metrics: %w", err)
 	}
 	return &IntakeService{
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
+		admissions: map[uuid.UUID]*admission{},
+		runs:       options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
 	}, nil
 }
 
@@ -120,6 +133,8 @@ func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writ
 // waiting; its refusal is in the report receive-pack wrote.
 func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
 	we := wideevent.FromContext(ctx)
+	unlock := s.admit(push.Run)
+	defer unlock()
 	counted := &countingReader{reader: input}
 	receiveError := s.remote.Receive(ctx, push.Project, push.Run, counted, output)
 	if receiveError == nil && counted.count <= len(flushPacket) {
@@ -155,6 +170,27 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	return nil
 }
 
+// admit holds the run's admission until the returned function releases it.
+func (s *IntakeService) admit(run uuid.UUID) func() {
+	s.mutex.Lock()
+	current, found := s.admissions[run]
+	if !found {
+		current = &admission{}
+		s.admissions[run] = current
+	}
+	current.users++
+	s.mutex.Unlock()
+	current.Lock()
+	return func() {
+		current.Unlock()
+		s.mutex.Lock()
+		defer s.mutex.Unlock()
+		if current.users--; current.users == 0 {
+			delete(s.admissions, run)
+		}
+	}
+}
+
 // flushPacket is git's flush-pkt: a request that holds only it carries no command.
 const flushPacket = "0000"
 
@@ -173,6 +209,8 @@ func (c *countingReader) Read(data []byte) (int, error) {
 // Reconcile queues a waiting run whose push arrived before the server could queue it (B66),
 // and says whether it did.
 func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, error) {
+	unlock := s.admit(run.ID)
+	defer unlock()
 	_, err := s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
