@@ -166,7 +166,7 @@ func TestRunCancelsTheRunWhenInterruptedBeforeThePushEnds(t *testing.T) {
 func TestRunFollowsAPushWhoseAnswerWasLost(t *testing.T) {
 	harness := newHarness(t)
 	harness.pushError = errors.New("git push: exit status 1: ! [remote rejected] (the ref exists)")
-	harness.api.run.Commit = commit // the server holds the snapshot: the first attempt arrived
+	harness.api.run.Tree = tree // the server holds the snapshot's tree: the first attempt arrived
 
 	exit := harness.run("run", "check")
 
@@ -175,10 +175,10 @@ func TestRunFollowsAPushWhoseAnswerWasLost(t *testing.T) {
 	require.True(t, harness.follower.called)
 }
 
-func TestRunCancelsWhenTheServerHoldsAnotherCommit(t *testing.T) {
+func TestRunCancelsWhenTheServerHoldsAnotherTree(t *testing.T) {
 	harness := newHarness(t)
 	harness.pushError = errors.New("push refused")
-	harness.api.run.Commit = "3333333333333333333333333333333333333333"
+	harness.api.run.Tree = "3333333333333333333333333333333333333333"
 
 	require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
 	require.Equal(t, []string{runID}, harness.api.cancels)
@@ -485,15 +485,15 @@ func newHarness(t *testing.T) *harness {
 			built.snapshots++
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
-		PushSnapshot: func(ctx context.Context, _, pushed string, target push.Target) error {
+		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {
 			built.pushes = append(built.pushes, target)
-			built.pushedCommit = pushed
+			built.pushedCommit = taken.Commit
 			if built.interruptPush {
 				built.interrupt() // Ctrl-C while the push runs
 				<-ctx.Done()
-				return ctx.Err()
+				return "", ctx.Err()
 			}
-			return built.pushError
+			return taken.Commit, built.pushError
 		},
 	}
 	return built

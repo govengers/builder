@@ -43,9 +43,10 @@ type Options struct {
 	// and files.
 	NewAPI      func(connection Connection) (API, error)
 	NewFollower func(connection Connection) (LogFollower, error)
-	// TakeSnapshot is snapshot.Take (B67), PushSnapshot push.Push (B64).
+	// TakeSnapshot is snapshot.Take (B67), PushSnapshot a push.Pusher's Push (B64, B68), which
+	// answers the commit it pushed.
 	TakeSnapshot func(ctx context.Context, directory string) (snapshot.Snapshot, error)
-	PushSnapshot func(ctx context.Context, directory, commit string, target push.Target) error
+	PushSnapshot func(ctx context.Context, directory string, taken snapshot.Snapshot, target push.Target) (string, error)
 	// APICommands, when set, is mounted as `builder api`: the generated command of every API
 	// route (pkg/command). It gets the arguments after `api`, the program's name first, and
 	// answers its own exit code; the CLI exits 4 for any that is not 0 (B63).

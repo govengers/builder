@@ -17,7 +17,7 @@ import (
 type reporter interface {
 	snapshotTaken(taken snapshot.Snapshot, duration time.Duration)
 	requested(requested RequestedRun)
-	pushed(requested RequestedRun, duration time.Duration)
+	pushed(requested RequestedRun, commit string, duration time.Duration)
 	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
@@ -62,8 +62,8 @@ func (h *humanReporter) requested(requested RequestedRun) {
 	h.line("run %s requested: %s %s", requested.Run.ID, requested.Run.Project, requested.Run.Recipe)
 }
 
-func (h *humanReporter) pushed(requested RequestedRun, duration time.Duration) {
-	h.line("pushed %s in %s", requested.RefName, roundDuration(duration))
+func (h *humanReporter) pushed(requested RequestedRun, commit string, duration time.Duration) {
+	h.line("pushed %s as %s in %s", short(commit), requested.RefName, roundDuration(duration))
 }
 
 func (h *humanReporter) log(string) io.WriteCloser {
@@ -173,8 +173,8 @@ func (j *jsonReporter) requested(requested RequestedRun) {
 	j.emit(map[string]any{"event": "requested", "run": requested.Run.ID, "project": requested.Run.Project, "recipe": requested.Run.Recipe, "state": requested.Run.State})
 }
 
-func (j *jsonReporter) pushed(requested RequestedRun, duration time.Duration) {
-	j.emit(map[string]any{"event": "pushed", "run": requested.Run.ID, "ref": requested.RefName, "durationMs": duration.Milliseconds()})
+func (j *jsonReporter) pushed(requested RequestedRun, commit string, duration time.Duration) {
+	j.emit(map[string]any{"event": "pushed", "run": requested.Run.ID, "ref": requested.RefName, "commit": commit, "durationMs": duration.Milliseconds()})
 }
 
 func (j *jsonReporter) log(runID string) io.WriteCloser {

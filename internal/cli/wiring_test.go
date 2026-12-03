@@ -174,9 +174,10 @@ func (w *wireServer) getRun(writer http.ResponseWriter, _ *http.Request) {
 	require.NoError(w.t, json.Unmarshal([]byte(runJSON), &run))
 	pushed, err := exec.CommandContext(context.WithoutCancel(w.t.Context()), "git", "-C", filepath.Join(w.root, "project.git"), "rev-parse", "--verify", "--quiet", "refs/runs/"+runID).Output()
 	if err != nil {
-		run["state"], run["commit"], run["verdict"] = "waiting", nil, nil
+		run["state"], run["commit"], run["tree"], run["verdict"] = "waiting", nil, nil, nil
 	} else {
 		run["commit"] = strings.TrimSpace(string(pushed))
+		run["tree"] = w.git("rev-parse", "refs/runs/"+runID+"^{tree}")
 	}
 	require.NoError(w.t, json.NewEncoder(writer).Encode(run))
 }

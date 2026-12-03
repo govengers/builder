@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/snapshot"
 )
 
 // Target is where a snapshot goes: the server's git remote of a project and the run it belongs
@@ -77,25 +78,35 @@ func New(options *Options) (*Pusher, error) {
 	return &Pusher{options: resolved}, nil
 }
 
-// Push pushes commit from the repository that holds directory to target as
-// `refs/runs/<run id>`.
-func (p *Pusher) Push(ctx context.Context, directory, commit string, target Target) error {
+// Push pushes the snapshot from the repository that holds directory to target as
+// `refs/runs/<run id>` and answers the commit it pushed. When the server advertises a base that
+// the repository holds, the snapshot's tree is committed onto the newest one first, so the pack
+// carries only the change (B68); otherwise the snapshot's own parentless commit goes.
+func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snapshot, target Target) (string, error) {
 	remote, err := remoteURL(target)
 	if err != nil {
-		return err
+		return "", err
 	}
 	source, err := locateObjects(ctx, directory)
 	if err != nil {
-		return err
+		return "", err
 	}
 	scratch, err := os.MkdirTemp("", "builder-push-")
 	if err != nil {
-		return fmt.Errorf("push: scratch directory: %w", err)
+		return "", fmt.Errorf("push: scratch directory: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(scratch) }() // only our own scratch repository lives there
 
 	if err := borrowObjects(ctx, scratch, source); err != nil {
-		return err
+		return "", err
+	}
+	commit := taken.Commit
+	if parent := newestLocalBase(ctx, remote, scratch, target); parent != "" {
+		// written into the caller's repository, so the next snapshot finds it as a base
+		commit, err = snapshot.CommitOnto(ctx, directory, taken.Tree, parent)
+		if err != nil {
+			return "", err
+		}
 	}
 	invocation := git.Invocation{
 		Directory:   scratch,
@@ -103,9 +114,9 @@ func (p *Pusher) Push(ctx context.Context, directory, commit string, target Targ
 		Environment: pushEnvironment(scratch, target),
 	}
 	if err := p.pushWithRetries(ctx, invocation); err != nil {
-		return fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
+		return commit, fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
 	}
-	return nil
+	return commit, nil
 }
 
 func (p *Pusher) pushWithRetries(ctx context.Context, invocation git.Invocation) error {

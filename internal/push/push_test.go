@@ -1,6 +1,8 @@
 package push_test
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504: the httpoxy issue was fixed in Go 1.6.3; the test serves git's own http-backend
 	"net/http/httptest"
@@ -31,13 +33,14 @@ func TestPushCreatesTheRunRef(t *testing.T) {
 	require.NoError(t, err)
 	refsBefore := caller.git("for-each-ref")
 
-	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target())
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
 	require.NoError(t, err)
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 	require.Equal(t, taken.Tree, remote.git("rev-parse", "refs/runs/"+runID+"^{tree}"))
 	require.Equal(t, refsBefore, caller.git("for-each-ref"), "the caller's refs stay as they were")
-	require.Equal(t, []string{"GET /git/project.git/info/refs", "POST /git/project.git/git-receive-pack"}, remote.authorizedRoutes())
+	// the read of the bases (B68), then git's discovery and the pack
+	require.Equal(t, []string{"GET /git/project.git/info/refs", "GET /git/project.git/info/refs", "POST /git/project.git/git-receive-pack"}, remote.authorizedRoutes())
 }
 
 func TestPushWorksFromASubdirectory(t *testing.T) {
@@ -48,7 +51,7 @@ func TestPushWorksFromASubdirectory(t *testing.T) {
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	require.NoError(t, newPusher(t).Push(t.Context(), filepath.Join(caller.root, "nested"), taken.Commit, remote.target()))
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), filepath.Join(caller.root, "nested"), taken, remote.target())))
 
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
@@ -83,7 +86,7 @@ func TestPushIgnoresTheCallersGitSetup(t *testing.T) {
 	t.Setenv("GIT_TRACE", filepath.Join(trap, "trace"))
 	t.Setenv("GIT_CURL_VERBOSE", "1")
 
-	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target())
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
 	require.NoError(t, err)
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
@@ -104,7 +107,7 @@ func TestPushKeepsTheTokenOutOfArgumentsAndConfiguration(t *testing.T) {
 	require.NoError(t, err)
 	arguments := recordGitArguments(t)
 
-	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target())))
 
 	recorded, err := os.ReadFile(arguments) //nolint:gosec // G304: a file below the test's temporary directory
 	require.NoError(t, err)
@@ -124,7 +127,7 @@ func TestPushFailsOnAWrongTokenWithoutShowingIt(t *testing.T) {
 	target := remote.target()
 	target.PushToken = "a-wrong-token-that-must-not-leak"
 
-	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, target)
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target))
 
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), target.PushToken)
@@ -141,7 +144,7 @@ func TestPushRetriesATransientFailure(t *testing.T) {
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target())))
 
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
@@ -154,10 +157,10 @@ func TestPushGivesUpAfterTheMaximumAttempts(t *testing.T) {
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target())
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
 	require.ErrorContains(t, err, "503")
-	require.Equal(t, 3, remote.unavailable)
+	require.Equal(t, 4, remote.unavailable, "the read of the bases, then three pushes")
 }
 
 func TestPushDoesNotRetryARefusal(t *testing.T) {
@@ -169,8 +172,8 @@ func TestPushDoesNotRetryARefusal(t *testing.T) {
 	target := remote.target()
 	target.PushToken = "wrong"
 
-	require.Error(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, target))
-	require.Equal(t, 1, remote.unauthorized)
+	require.Error(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target)))
+	require.Equal(t, 2, remote.unauthorized, "the read of the bases, then one push")
 }
 
 func TestPushWorksWithSHA256(t *testing.T) {
@@ -181,7 +184,7 @@ func TestPushWorksWithSHA256(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, taken.Commit, 64)
 
-	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target())))
 
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
@@ -193,9 +196,59 @@ func TestPushWorksFromADirectoryWithALineBreak(t *testing.T) {
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target())))
 
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
+}
+
+func TestPushSendsOnlyTheChangeOnTopOfAnAdvertisedBase(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	for index := range 200 {
+		caller.write(fmt.Sprintf("files/%03d.txt", index), strings.Repeat(fmt.Sprintf("line %d of a file that differs\n", index), 40))
+	}
+	first, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, first, remote.target())
+	require.NoError(t, err)
+	require.Equal(t, first.Commit, pushed, "no base advertised: the parentless snapshot goes")
+	wholeTree := remote.receivedBytes()
+	// The server keeps the accepted snapshot as a base (B68) and the run's ref is gone.
+	remote.git("update-ref", "refs/bases/0195f2a4-0000-7000-8000-000000000000", pushed)
+	remote.git("update-ref", "-d", "refs/runs/"+runID)
+	caller.write("files/007.txt", "one changed file\n")
+	second, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	pushed, err = newPusher(t).Push(t.Context(), caller.root, second, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"), "the snapshot sits on the base")
+	require.Equal(t, second.Tree, remote.git("rev-parse", pushed+"^{tree}"))
+	change := remote.receivedBytes() - wholeTree
+	require.Less(t, change*20, wholeTree, "the pack carries the change, not the tree: %d bytes after %d", change, wholeTree)
+}
+
+func TestPushIgnoresABaseTheRepositoryDoesNotHold(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	elsewhere := newCallerRepository(t)
+	foreign, err := snapshot.Take(t.Context(), elsewhere.root)
+	require.NoError(t, err)
+	_, err = newPusher(t).Push(t.Context(), elsewhere.root, foreign, remote.target())
+	require.NoError(t, err)
+	remote.git("update-ref", "refs/bases/0195f2a4-0000-7000-8000-000000000000", foreign.Commit)
+	remote.git("update-ref", "-d", "refs/runs/"+runID)
+	caller := newCallerRepository(t)
+	caller.write("other.txt", "another repository\n")
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, taken.Commit, pushed, "a base the caller lacks cannot be a parent")
 }
 
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
@@ -209,7 +262,7 @@ func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			err := newPusher(t).Push(t.Context(), t.TempDir(), "commit", testCase.target)
+			err := pushOf(newPusher(t).Push(t.Context(), t.TempDir(), snapshot.Snapshot{}, testCase.target))
 
 			require.ErrorContains(t, err, testCase.want)
 		})
@@ -229,6 +282,7 @@ type gitRemote struct {
 	failures     int
 	unavailable  int
 	unauthorized int
+	packBytes    int64
 }
 
 // count increments counter and answers its new value.
@@ -295,6 +349,7 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 	r.mutex.Unlock()
 	request.Header.Del("Authorization")
 	request.URL.Path = strings.TrimPrefix(request.URL.Path, "/git")
+	request.Body = &countingBody{ReadCloser: request.Body, remote: r}
 	backend.ServeHTTP(writer, request)
 }
 
@@ -395,4 +450,28 @@ func newPusher(t *testing.T) *push.Pusher {
 	pusher, err := push.New(&push.Options{InitialBackoff: time.Millisecond})
 	require.NoError(t, err)
 	return pusher
+}
+
+// pushOf drops the pushed commit of a Push for the tests that only check its error.
+func pushOf(_ string, err error) error {
+	return err
+}
+
+type countingBody struct {
+	io.ReadCloser
+	remote *gitRemote
+}
+
+func (c *countingBody) Read(data []byte) (int, error) {
+	read, err := c.ReadCloser.Read(data)
+	c.remote.mutex.Lock()
+	c.remote.packBytes += int64(read)
+	c.remote.mutex.Unlock()
+	return read, err
+}
+
+func (r *gitRemote) receivedBytes() int64 {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.packBytes
 }

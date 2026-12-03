@@ -73,8 +73,10 @@ Judges the working tree with the project's recipe `<recipe>`:
 
 The snapshot holds what `git add -A` would stage from the repository's root: tracked and
 untracked files, deletions, never ignored files. It is built with an index of its own, so `HEAD`,
-the index and the working tree stay untouched. It is a commit without history (fixed author and
-time), so equal trees give equal commits. Refused: a tree with a submodule or an embedded git
+the index and the working tree stay untouched. It is a commit with a fixed author and time,
+committed onto the newest earlier snapshot that the server offers as a base and the repository
+holds, so the push carries only the change; none of the repository's own history is uploaded.
+The tree identifies a snapshot: equal trees on equal bases give equal commits. Refused: a tree with a submodule or an embedded git
 repository. Files kept by an LFS filter arrive as their pointers. The push ignores the caller's
 git configuration (credential helpers, `url.*.insteadOf`, hooks) and keeps the push token out of
 the process list, the configuration files and every output.
@@ -128,9 +130,9 @@ is written to standard output. A command line the CLI cannot parse is an `error`
 
 | `event` | Fields | When |
 |---------|--------|------|
-| `snapshot` | `commit`, `tree`, `durationMs` | the snapshot exists |
+| `snapshot` | `commit` (parentless; `pushed` names the commit that went), `tree`, `durationMs` | the snapshot exists |
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
-| `pushed` | `run`, `ref`, `durationMs` | the snapshot reached the server |
+| `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot's tree on its base), `durationMs` | the snapshot reached the server |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown} | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
@@ -160,7 +162,9 @@ What the CLI sends, for the server's side (design "API of M1", B64, B72):
   optional `ref`), `GET /api/v1/runs/{id}`, `POST /api/v1/runs/{id}/cancel` and
   `GET /api/v1/runs?filter=...&limit=50`; mutations carry an `Idempotency-Key`.
 - Git: `<url>/git/<project>.git`, HTTP basic authentication with the run id as the user and the
-  push token as the password, one ref `refs/runs/<run id>` created.
+  push token as the password, one ref `refs/runs/<run id>` created. Before the push the CLI reads
+  the receive-pack advertisement once more for `refs/bases/<run id>` (B68) and puts the snapshot
+  onto the newest base it holds locally; run ids are UUIDv7, so the greatest is the newest.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A connection silent for 75 s (no data, no
   ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.

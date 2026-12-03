@@ -31,7 +31,8 @@ const (
 const gitlinkMode = "160000"
 
 // Snapshot is the commit of a working tree: a commit without a parent whose tree is the working
-// tree as `git add -A` sees it.
+// tree as `git add -A` sees it. The push may commit the same tree again onto a base the server
+// holds (CommitOnto, B68); the tree is what a run judges.
 type Snapshot struct {
 	Commit string
 	Tree   string
@@ -68,7 +69,7 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	commit, err := index.commitTree(ctx, tree)
+	commit, err := CommitOnto(ctx, repository.root, tree, "")
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -251,14 +252,36 @@ func (i privateIndex) writeTree(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// commitTree writes the parentless commit of tree. Signing is switched off and the encoding
-// fixed because either would make equal trees give different commits.
-func (i privateIndex) commitTree(ctx context.Context, tree string) (string, error) {
-	output, err := i.git(ctx, "-c", "i18n.commitEncoding=UTF-8", "commit-tree", "--no-gpg-sign", "-m", snapshotMessage, tree)
+// CommitOnto writes the snapshot commit of tree into the object database of the repository that
+// holds directory and answers its id: fixed author, committer, date and message, so equal trees
+// on equal parents give equal commits (B67). parent is a base the server advertises (B68), or
+// empty for none. Signing is switched off and the encoding fixed, because either would change
+// the commit.
+func CommitOnto(ctx context.Context, directory, tree, parent string) (string, error) {
+	arguments := []string{"-c", "i18n.commitEncoding=UTF-8", "commit-tree", "--no-gpg-sign", "-m", snapshotMessage}
+	if parent != "" {
+		arguments = append(arguments, "-p", parent)
+	}
+	output, err := git.Run(ctx, git.Invocation{
+		Directory:   directory,
+		Arguments:   append(arguments, tree),
+		Environment: append(git.WithoutRepositoryOverrides(os.Environ()), identityEnvironment()...),
+	})
 	if err != nil {
 		return "", fmt.Errorf("snapshot: commit the tree: %w", err)
 	}
 	return strings.TrimSpace(string(output)), nil
+}
+
+func identityEnvironment() []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + snapshotIdentity,
+		"GIT_AUTHOR_EMAIL=" + snapshotEmail,
+		"GIT_AUTHOR_DATE=" + snapshotDate,
+		"GIT_COMMITTER_NAME=" + snapshotIdentity,
+		"GIT_COMMITTER_EMAIL=" + snapshotEmail,
+		"GIT_COMMITTER_DATE=" + snapshotDate,
+	}
 }
 
 func (i privateIndex) git(ctx context.Context, arguments ...string) ([]byte, error) {
@@ -269,15 +292,7 @@ func (i privateIndex) git(ctx context.Context, arguments ...string) ([]byte, err
 // into the caller's repository and a hook of the caller could change the working tree, so both
 // are switched off.
 func (i privateIndex) gitWithInput(ctx context.Context, input io.Reader, arguments ...string) ([]byte, error) {
-	environment := append(git.WithoutRepositoryOverrides(os.Environ()),
-		"GIT_INDEX_FILE="+i.path,
-		"GIT_AUTHOR_NAME="+snapshotIdentity,
-		"GIT_AUTHOR_EMAIL="+snapshotEmail,
-		"GIT_AUTHOR_DATE="+snapshotDate,
-		"GIT_COMMITTER_NAME="+snapshotIdentity,
-		"GIT_COMMITTER_EMAIL="+snapshotEmail,
-		"GIT_COMMITTER_DATE="+snapshotDate,
-	)
+	environment := append(git.WithoutRepositoryOverrides(os.Environ()), "GIT_INDEX_FILE="+i.path)
 	isolated := append([]string{"-c", "core.splitIndex=false", "-c", "core.hooksPath=" + i.hooks}, arguments...)
 	return git.Run(ctx, git.Invocation{Directory: i.repository.root, Arguments: isolated, Environment: environment, Stdin: input})
 }
