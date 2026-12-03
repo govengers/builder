@@ -17,11 +17,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/govengers/builder/internal/git"
 )
@@ -39,14 +42,49 @@ type Target struct {
 
 const redacted = "[redacted]"
 
+// Options configure a Pusher; zero values take the defaults.
+type Options struct {
+	// MaximumAttempts bounds the pushes of one snapshot (default 3). Only a transient failure
+	// (HTTP 5xx or 429, a refused or reset connection) is tried again; B66 keeps the push token
+	// valid for a retried push.
+	MaximumAttempts int
+	// InitialBackoff is the wait before the second attempt (default 500 ms); it doubles.
+	InitialBackoff time.Duration
+}
+
+const (
+	defaultMaximumAttempts = 3
+	defaultInitialBackoff  = 500 * time.Millisecond
+)
+
+// Pusher pushes snapshots.
+type Pusher struct {
+	options Options
+}
+
+// New answers a Pusher.
+func New(options *Options) (*Pusher, error) {
+	if options == nil {
+		return nil, errors.New("push: options are required")
+	}
+	resolved := *options
+	if resolved.MaximumAttempts <= 0 {
+		resolved.MaximumAttempts = defaultMaximumAttempts
+	}
+	if resolved.InitialBackoff <= 0 {
+		resolved.InitialBackoff = defaultInitialBackoff
+	}
+	return &Pusher{options: resolved}, nil
+}
+
 // Push pushes commit from the repository that holds directory to target as
 // `refs/runs/<run id>`.
-func Push(ctx context.Context, directory, commit string, target Target) error {
+func (p *Pusher) Push(ctx context.Context, directory, commit string, target Target) error {
 	remote, err := remoteURL(target)
 	if err != nil {
 		return err
 	}
-	objects, err := objectDirectory(ctx, directory)
+	source, err := locateObjects(ctx, directory)
 	if err != nil {
 		return err
 	}
@@ -56,18 +94,56 @@ func Push(ctx context.Context, directory, commit string, target Target) error {
 	}
 	defer func() { _ = os.RemoveAll(scratch) }() // only our own scratch repository lives there
 
-	if err := borrowObjects(ctx, scratch, objects); err != nil {
+	if err := borrowObjects(ctx, scratch, source); err != nil {
 		return err
 	}
-	_, err = git.Run(ctx, git.Invocation{
+	invocation := git.Invocation{
 		Directory:   scratch,
 		Arguments:   []string{"push", "--quiet", "--no-verify", remote, commit + ":refs/runs/" + target.RunID},
 		Environment: pushEnvironment(scratch, target),
-	})
-	if err != nil {
+	}
+	if err := p.pushWithRetries(ctx, invocation); err != nil {
 		return fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
 	}
 	return nil
+}
+
+func (p *Pusher) pushWithRetries(ctx context.Context, invocation git.Invocation) error {
+	var err error
+	for attempt := range p.options.MaximumAttempts {
+		if attempt > 0 {
+			if waitError := wait(ctx, p.options.InitialBackoff<<(attempt-1)); waitError != nil {
+				return err
+			}
+		}
+		_, err = git.Run(ctx, invocation)
+		if err == nil || !transient(err) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+func wait(ctx context.Context, backoff time.Duration) error {
+	backoff += rand.N(backoff/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// transientFailure matches what git and curl write for a failure that a new attempt may not
+// meet. git reports the HTTP status and the transport error only as text, so the text is all
+// there is to tell them by (RES-002).
+var transientFailure = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)|Failed to connect|Connection reset|Recv failure|Send failure|Empty reply from server`)
+
+func transient(err error) bool {
+	var exitError *git.ExitError
+	return errors.As(err, &exitError) && transientFailure.MatchString(exitError.Stderr)
 }
 
 func remoteURL(target Target) (string, error) {
@@ -84,24 +160,46 @@ func remoteURL(target Target) (string, error) {
 	return server.JoinPath("git", target.Project+".git").String(), nil
 }
 
-func objectDirectory(ctx context.Context, directory string) (string, error) {
+// objectSource is where the snapshot's objects are and how they are named.
+type objectSource struct {
+	directory string
+	// format is the repository's object format, sha1 or sha256; the scratch repository must
+	// match it.
+	format string
+}
+
+func locateObjects(ctx context.Context, directory string) (objectSource, error) {
+	objects, err := revParse(ctx, directory, "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return objectSource{}, fmt.Errorf("push: %s is not inside a git repository: %w", directory, err)
+	}
+	format, err := revParse(ctx, directory, "--show-object-format")
+	if err != nil {
+		return objectSource{}, fmt.Errorf("push: the object format of %s: %w", directory, err)
+	}
+	return objectSource{directory: objects, format: format}, nil
+}
+
+// revParse answers one value of `git rev-parse`, cut only at its last line break, so a path
+// that holds a line break stays whole.
+func revParse(ctx context.Context, directory string, arguments ...string) (string, error) {
 	output, err := git.Run(ctx, git.Invocation{
 		Directory:   directory,
-		Arguments:   []string{"rev-parse", "--path-format=absolute", "--git-path", "objects"},
+		Arguments:   append([]string{"rev-parse"}, arguments...),
 		Environment: git.WithoutRepositoryOverrides(os.Environ()),
 	})
 	if err != nil {
-		return "", fmt.Errorf("push: %s is not inside a git repository: %w", directory, err)
+		return "", err
 	}
-	return strings.TrimSpace(string(output)), nil
+	return strings.TrimSuffix(string(output), "\n"), nil
 }
 
-// borrowObjects makes scratch a bare repository without hooks whose object database reads the
-// caller's (gitrepository-layout: objects/info/alternates).
-func borrowObjects(ctx context.Context, scratch, objects string) error {
+// borrowObjects makes scratch a bare repository without hooks, in the caller's object format,
+// whose object database reads the caller's (gitrepository-layout: objects/info/alternates).
+func borrowObjects(ctx context.Context, scratch string, source objectSource) error {
 	_, err := git.Run(ctx, git.Invocation{
 		Directory:   scratch,
-		Arguments:   []string{"init", "--quiet", "--bare", "--template=", "."},
+		Arguments:   []string{"init", "--quiet", "--bare", "--template=", "--object-format=" + source.format, "."},
 		Environment: isolatedEnvironment(),
 	})
 	if err != nil {
@@ -111,10 +209,20 @@ func borrowObjects(ctx context.Context, scratch, objects string) error {
 	if err := os.MkdirAll(information, 0o700); err != nil {
 		return fmt.Errorf("push: scratch repository: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(information, "alternates"), []byte(objects+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(information, "alternates"), []byte(alternatesLine(source.directory)), 0o600); err != nil {
 		return fmt.Errorf("push: scratch repository: %w", err)
 	}
 	return nil
+}
+
+// alternatesLine is one line of an alternates file. A path with a line break, a tab, a
+// backslash or a leading double quote is written C-quoted, which git reads back.
+func alternatesLine(path string) string {
+	if !strings.ContainsAny(path, "\n\t\\") && !strings.HasPrefix(path, `"`) {
+		return path + "\n"
+	}
+	quoted := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\t", `\t`).Replace(path)
+	return `"` + quoted + "\"\n"
 }
 
 // pushEnvironment is isolatedEnvironment plus the configuration of this push, given through
@@ -124,6 +232,9 @@ func pushEnvironment(scratch string, target Target) []string {
 		{"http.extraHeader", "Authorization: Basic " + basicCredential(target)},
 		// A redirect could carry the header to another host.
 		{"http.followRedirects", "false"},
+		// A connection that moves less than 1 KiB/s for 30 s is given up instead of hanging.
+		{"http.lowSpeedLimit", "1024"},
+		{"http.lowSpeedTime", "30"},
 	}
 	environment := append(isolatedEnvironment(), "GIT_DIR="+scratch, "GIT_CONFIG_COUNT="+strconv.Itoa(len(configuration)))
 	for index, entry := range configuration {

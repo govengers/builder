@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -30,7 +31,7 @@ func TestPushCreatesTheRunRef(t *testing.T) {
 	require.NoError(t, err)
 	refsBefore := caller.git("for-each-ref")
 
-	err = push.Push(t.Context(), caller.root, taken.Commit, remote.target())
+	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target())
 
 	require.NoError(t, err)
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
@@ -47,7 +48,7 @@ func TestPushWorksFromASubdirectory(t *testing.T) {
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	require.NoError(t, push.Push(t.Context(), filepath.Join(caller.root, "nested"), taken.Commit, remote.target()))
+	require.NoError(t, newPusher(t).Push(t.Context(), filepath.Join(caller.root, "nested"), taken.Commit, remote.target()))
 
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
@@ -82,7 +83,7 @@ func TestPushIgnoresTheCallersGitSetup(t *testing.T) {
 	t.Setenv("GIT_TRACE", filepath.Join(trap, "trace"))
 	t.Setenv("GIT_CURL_VERBOSE", "1")
 
-	err = push.Push(t.Context(), caller.root, taken.Commit, remote.target())
+	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target())
 
 	require.NoError(t, err)
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
@@ -103,7 +104,7 @@ func TestPushKeepsTheTokenOutOfArgumentsAndConfiguration(t *testing.T) {
 	require.NoError(t, err)
 	arguments := recordGitArguments(t)
 
-	require.NoError(t, push.Push(t.Context(), caller.root, taken.Commit, remote.target()))
+	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
 
 	recorded, err := os.ReadFile(arguments) //nolint:gosec // G304: a file below the test's temporary directory
 	require.NoError(t, err)
@@ -123,13 +124,78 @@ func TestPushFailsOnAWrongTokenWithoutShowingIt(t *testing.T) {
 	target := remote.target()
 	target.PushToken = "a-wrong-token-that-must-not-leak"
 
-	err = push.Push(t.Context(), caller.root, taken.Commit, target)
+	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, target)
 
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), target.PushToken)
 	require.NotContains(t, err.Error(), "YS13cm9uZy10b2tlbi10aGF0LW11c3Qtbm90LWxlYWs")
 	require.Contains(t, err.Error(), runID)
 	require.Empty(t, remote.git("for-each-ref"))
+}
+
+func TestPushRetriesATransientFailure(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.failures = 2
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+
+	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
+}
+
+func TestPushGivesUpAfterTheMaximumAttempts(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.failures = 100
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	err = newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target())
+
+	require.ErrorContains(t, err, "503")
+	require.Equal(t, 3, remote.unavailable)
+}
+
+func TestPushDoesNotRetryARefusal(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	target := remote.target()
+	target.PushToken = "wrong"
+
+	require.Error(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, target))
+	require.Equal(t, 1, remote.unauthorized)
+}
+
+func TestPushWorksWithSHA256(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemoteIn(t, "sha256")
+	caller := newCallerRepositoryAt(t, t.TempDir(), "sha256")
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	require.Len(t, taken.Commit, 64)
+
+	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+
+	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
+}
+
+func TestPushWorksFromADirectoryWithALineBreak(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepositoryAt(t, filepath.Join(t.TempDir(), "line\nbreak \"quoted\""), "sha1")
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	require.NoError(t, newPusher(t).Push(t.Context(), caller.root, taken.Commit, remote.target()))
+
+	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
 
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
@@ -143,7 +209,7 @@ func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			err := push.Push(t.Context(), t.TempDir(), "commit", testCase.target)
+			err := newPusher(t).Push(t.Context(), t.TempDir(), "commit", testCase.target)
 
 			require.ErrorContains(t, err, testCase.want)
 		})
@@ -159,13 +225,30 @@ type gitRemote struct {
 	mutex   sync.Mutex
 	routes  []string
 	hostile []string
+	// failures is how many authorized requests answer 503 before the remote works.
+	failures     int
+	unavailable  int
+	unauthorized int
+}
+
+// count increments counter and answers its new value.
+func (r *gitRemote) count(counter *int) int {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	*counter++
+	return *counter
 }
 
 func newGitRemote(t *testing.T) *gitRemote {
 	t.Helper()
+	return newGitRemoteIn(t, "sha1")
+}
+
+func newGitRemoteIn(t *testing.T, objectFormat string) *gitRemote {
+	t.Helper()
 	root := t.TempDir()
 	remote := &gitRemote{t: t, root: root}
-	runGit(t, root, "init", "-q", "--bare", "project.git")
+	runGit(t, root, "init", "-q", "--bare", "--object-format="+objectFormat, "project.git")
 	execPath := strings.TrimSpace(runGit(t, "", "--exec-path"))
 	backend := &cgi.Handler{
 		Path: filepath.Join(execPath, "git-http-backend"),
@@ -195,8 +278,13 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 	}
 	user, password, ok := request.BasicAuth()
 	if !ok || user != runID || password != pushToken {
+		r.count(&r.unauthorized)
 		writer.Header().Set("WWW-Authenticate", `Basic realm="builder"`)
 		writer.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.count(&r.unavailable) <= r.failures {
+		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	r.mutex.Lock()
@@ -238,8 +326,14 @@ type callerRepository struct {
 
 func newCallerRepository(t *testing.T) callerRepository {
 	t.Helper()
-	repository := callerRepository{t: t, root: t.TempDir()}
-	repository.git("init", "-q", "-b", "main")
+	return newCallerRepositoryAt(t, t.TempDir(), "sha1")
+}
+
+func newCallerRepositoryAt(t *testing.T, root, objectFormat string) callerRepository {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(root, 0o750))
+	repository := callerRepository{t: t, root: root}
+	repository.git("init", "-q", "-b", "main", "--object-format="+objectFormat)
 	repository.write("file.txt", "committed\n")
 	repository.git("add", "--all")
 	repository.git("commit", "-q", "--no-verify", "--no-gpg-sign", "-m", "first")
@@ -294,4 +388,11 @@ func writeExecutable(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o700)) //nolint:gosec // G306: a test script must be executable
+}
+
+func newPusher(t *testing.T) *push.Pusher {
+	t.Helper()
+	pusher, err := push.New(&push.Options{InitialBackoff: time.Millisecond})
+	require.NoError(t, err)
+	return pusher
 }
