@@ -208,13 +208,16 @@ func (r *Repositories) exclusively(ctx context.Context, project uuid.UUID, work 
 	if err != nil {
 		return fmt.Errorf("git: open the collection lock of %s: %w", project, err)
 	}
-	defer func() { _ = lock.Close() }() // closing releases the lock
+	defer func() { _ = lock.Close() }() // the lock is released before, explicitly
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return fmt.Errorf("git: another collection of %s runs: %w", project, model.ErrConflict)
 		}
 		return fmt.Errorf("git: lock the collection of %s: %w", project, err)
 	}
+	// An explicit unlock, not the close alone: a process forked meanwhile holds a copy of the
+	// descriptor until it executes its program, and the lock would live on with that copy.
+	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }() // a closed descriptor's lock is gone anyway
 	err = work(running, path)
 	if err != nil && running.Err() != nil && ctx.Err() == nil {
 		return fmt.Errorf("git: a pin stopped the collection of %s: %w", project, model.ErrConflict)

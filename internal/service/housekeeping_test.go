@@ -2,7 +2,6 @@ package service_test
 
 import (
 	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -320,12 +319,7 @@ func TestPushesAndRunsDuringACollectionLoseNothing(t *testing.T) {
 	collecting.Go(func() {
 		for ctx.Err() == nil {
 			_, err := application.Execution.Remote.Collect(ctx, projectID, time.Now().Add(-24*time.Hour))
-			switch {
-			case errors.Is(err, model.ErrConflict):
-				// A git process forked meanwhile held the lock's descriptor for a moment; a pass
-				// leaves such a repository to the next one.
-				continue
-			case err != nil && ctx.Err() == nil:
+			if err != nil && ctx.Err() == nil {
 				failure.Store(err)
 			}
 			if collections.Add(1) == 1 {
