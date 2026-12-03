@@ -1,0 +1,110 @@
+// Package repository persists builder's data (DAT-001): sqlc queries for rows and livewire's
+// postgresadapter for the filterable reads. Every method runs on the engine's transaction when
+// ctx carries one, so a mutation's writes and its audit row commit together; a write outside
+// the engine (the bootstrap key, a run's move its executor reports) runs in a transaction of its
+// own that writes the audit row itself (INT-001).
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/govengers/auth"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/postgresadapter"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// Auditor writes an audit row in the transaction of ctx: livewire's AuditStore.
+type Auditor interface {
+	Write(ctx context.Context, entry *livewire.AuditEntry) error
+}
+
+// Change names a write for its audit row: the operation and its parameters. The identity is
+// the one in ctx, or builder's own (actor.System).
+type Change struct {
+	Operation  string
+	Parameters any
+}
+
+// transactions runs the writes of a repository.
+type transactions struct {
+	pool    *pgxpool.Pool
+	auditor Auditor
+}
+
+// database is the engine's transaction in ctx, or the pool outside an engine unit of work.
+func (t transactions) database(ctx context.Context) postgresadapter.DBTX {
+	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
+		return transaction
+	}
+	return t.pool
+}
+
+// write runs work in the engine's transaction in ctx, which audits the call itself, or else in
+// a transaction of its own that also writes the change's audit row.
+func (t transactions) write(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
+		return work(ctx, sqlc.New(transaction))
+	}
+	started := time.Now()
+	return pgx.BeginFunc(ctx, t.pool, func(transaction pgx.Tx) error {
+		transactionContext := livewire.WithTransaction(ctx, transaction)
+		if err := work(transactionContext, sqlc.New(transaction)); err != nil {
+			return err
+		}
+		return t.auditor.Write(transactionContext, &livewire.AuditEntry{
+			Identity: identityOf(ctx), Mutation: change.Operation, Parameters: change.Parameters,
+			Status: statusOK, Duration: time.Since(started),
+		})
+	})
+}
+
+// identityOf is who a write outside the engine acts as.
+func identityOf(ctx context.Context) *auth.Identity {
+	if identity := auth.IdentityFrom(ctx); identity != nil {
+		return identity
+	}
+	return actor.System()
+}
+
+// statusOK is the status an audit row of a committed write outside the engine records.
+const statusOK = 200
+
+// newTransactions checks the dependencies every repository has.
+func newTransactions(pool *pgxpool.Pool, auditor Auditor) (transactions, error) {
+	if pool == nil || auditor == nil {
+		return transactions{}, errors.New("repository: the Pool and the Auditor are required")
+	}
+	return transactions{pool: pool, auditor: auditor}, nil
+}
+
+// The SQLSTATEs the repositories map.
+const (
+	uniqueViolation     = "23505"
+	foreignKeyViolation = "23503"
+	checkViolation      = "23514"
+)
+
+// mapError maps the driver's errors to the domain's once (DAT-004).
+func mapError(err error) error {
+	var postgresError *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return model.ErrNotFound
+	case errors.As(err, &postgresError) && postgresError.Code == uniqueViolation:
+		return model.ErrConflict
+	case errors.As(err, &postgresError) && (postgresError.Code == checkViolation || postgresError.Code == foreignKeyViolation):
+		return fmt.Errorf("%s: %w", postgresError.ConstraintName, model.ErrInvalid)
+	default:
+		return err
+	}
+}
