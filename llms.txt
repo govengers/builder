@@ -1,0 +1,8 @@
+# builder
+
+> A specialised build and test server for Go, TypeScript on Bun and Playwright projects. It answers one question as fast as possible: is this tree green? `builder run <recipe>` snapshots the working tree, pushes it to the server and follows the run to its verdict.
+
+- Using the CLI (verbs, flags, environment, exit codes, JSON events): [docs/cli.md](docs/cli.md)
+- Quick start for a coding agent: set `BUILDER_URL` and `BUILDER_API_KEY`, name the project in `.builder.toml` (`project = "..."`) or `BUILDER_PROJECT`, run `builder run check --json`, decide on the exit code: 0 green, 1 red, 2 errored (retry), 3 cancelled, 4 the CLI failed.
+- Design and decisions (B1, B2, ...): [docs/design.md](docs/design.md)
+- What exists: [docs/plan.md](docs/plan.md)
