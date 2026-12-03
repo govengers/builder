@@ -14,6 +14,9 @@ import (
 // ErrClosed is a write to a log whose writer was closed.
 var ErrClosed = errors.New("runlog: the log is closed")
 
+// ErrWriting is a second writer of one run's log: a log has one writer at a time (B72).
+var ErrWriting = errors.New("runlog: the log has a writer")
+
 // Writer appends to one run's log: the first fifteen mebibytes at once, the rest through the
 // window of the last mebibyte when the writer closes (package comment). It is safe for concurrent use.
 type Writer struct {

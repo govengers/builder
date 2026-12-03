@@ -786,3 +786,62 @@ func TestAnUnsettledPruneStaysClosedUntilTheRecordAnswers(t *testing.T) {
 	_, err = application.Execution.LogService.Follow(t.Context(), run)
 	require.ErrorIs(t, err, model.ErrFilesPruned)
 }
+
+// answeredRun pushes the same tree as an earlier green run and waits until the record answers it
+// (B74); it answers the run.
+func answeredRun(t *testing.T, application *testapplication.Application, content string) *model.Run {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", content)
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	application.Events.AwaitFields(t, map[string]string{"run.id": requested.ID.String(), "answer.found": "true"})
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	return run
+}
+
+func TestASourceKeepsItsFilesWhileARunItAnsweredIsWithinTheRetention(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	source, _ := pushedRun(t, application, "package answered\n")
+	answered := answeredRun(t, application, "package answered\n")
+	require.Equal(t, source, *answered.AnsweredFrom)
+	endedAgo(t, application, source, 31*24*time.Hour)
+
+	pass(t, application)
+
+	kept, err := application.Runs.ByID(t.Context(), source)
+	require.NoError(t, err)
+	require.Nil(t, kept.FilesPrunedAt, "its answer's readers follow its log (B74)")
+	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - interval '31 days' WHERE id = $1", answered.ID)
+	require.NoError(t, err)
+	endedAgo(t, application, answered.ID, 31*24*time.Hour)
+
+	pass(t, application)
+
+	pruned, err := application.Runs.ByID(t.Context(), source)
+	require.NoError(t, err)
+	require.NotNil(t, pruned.FilesPrunedAt, "once its answers are past the retention too")
+}
+
+func TestARunWhoseFilesAreMarkedNeverAnswersAnother(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	source, _ := pushedRun(t, application, "package marked\n")
+	endedAgo(t, application, source, 31*24*time.Hour)
+	// Marked, its files not yet removed: the log is still on disk.
+	marked, err := application.Execution.HousekeepingRecords.MarkPruned(t.Context(), 30*24*time.Hour, 10, func([]uuid.UUID) {})
+	require.NoError(t, err)
+	require.Len(t, marked, 1)
+
+	again, _ := pushedRun(t, application, "package marked\n")
+
+	run, err := application.Runs.ByID(t.Context(), again)
+	require.NoError(t, err)
+	require.Nil(t, run.AnsweredFrom, "the answer holds its source's files and finds them taken: the run executes")
+}

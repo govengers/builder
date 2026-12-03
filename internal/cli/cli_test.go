@@ -29,8 +29,10 @@ import (
 const (
 	runID     = "0195f2a4-7c1e-7b8a-9d3f-2a1b3c4d5e6f"
 	pushToken = "push-token"
-	commit    = "1111111111111111111111111111111111111111"
-	tree      = "2222222222222222222222222222222222222222"
+	// sourceRunID is the run that answered runID from the record, when the harness says so.
+	sourceRunID = "0195f2a3-0000-7000-8000-000000000001"
+	commit      = "1111111111111111111111111111111111111111"
+	tree        = "2222222222222222222222222222222222222222"
 )
 
 func TestRunSnapshotsPushesAndFollowsToGreen(t *testing.T) {
@@ -341,6 +343,82 @@ func TestLogFollowsFromTheOffsetAndExitsWithTheVerdict(t *testing.T) {
 	require.Contains(t, harness.stderr.String(), "total 1m2s", "the run's own total, request to finish")
 }
 
+// answered makes the harness's run one answered from the record by sourceRunID (design B74).
+func (h *harness) answered() {
+	h.api.run.StartedAt, h.api.run.Replayed, h.api.run.SourceRun, h.api.run.SavedSeconds = nil, true, sourceRunID, new(83)
+	h.api.run.Summary = "answered from run " + sourceRunID + ", green 3 min ago"
+	h.follower.log = "[builder] answered from run " + sourceRunID + "\n"
+}
+
+func TestRunPrintsWhereAnAnsweredVerdictComesFrom(t *testing.T) {
+	harness := newHarness(t)
+	harness.answered()
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	summary := lastLine(harness.stderr.String())
+	require.Contains(t, summary, "green  exit 0  run "+runID)
+	require.Contains(t, summary, "saved 1m23s  answered from run "+sourceRunID+", green 3 min ago")
+	require.NotContains(t, summary, "  run 1m", "an answered run did not run")
+}
+
+func TestRunWritesWhereAnAnsweredVerdictComesFromAsJSON(t *testing.T) {
+	harness := newHarness(t)
+	harness.answered()
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--json"))
+
+	events := decodeEvents(t, harness.stdout.String())
+	end := events[len(events)-1]
+	require.Equal(t, "end", end["event"])
+	require.Equal(t, true, end["replayed"])
+	require.Equal(t, sourceRunID, end["sourceRun"])
+	require.InDelta(t, 83, end["savedSeconds"], 0)
+}
+
+func TestAnExecutedRunCarriesNoSourceInItsJSON(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--json"))
+
+	events := decodeEvents(t, harness.stdout.String())
+	end := events[len(events)-1]
+	require.Equal(t, false, end["replayed"])
+	require.Nil(t, end["sourceRun"])
+	require.Nil(t, end["savedSeconds"])
+}
+
+func TestRunFreshAsksForAnExecution(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--fresh"))
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--fresh", "--ref", commit))
+
+	require.Equal(t, []cli.RunRequest{
+		{Project: "project", Recipe: "check", Fresh: true},
+		{Project: "project", Recipe: "check", Ref: commit, Fresh: true},
+	}, harness.api.requests)
+}
+
+func TestLogSourceFollowsTheRunThatAnswered(t *testing.T) {
+	harness := newHarness(t)
+	harness.answered()
+
+	require.Equal(t, cli.ExitGreen, harness.run("log", "--source", runID))
+
+	require.Equal(t, sourceRunID, harness.follower.followed)
+}
+
+func TestLogSourceRefusesARunThatExecuted(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", "--source", runID))
+
+	require.False(t, harness.follower.called)
+	require.Contains(t, harness.stderr.String(), "run "+runID+" was not answered from the record")
+}
+
 func TestLogDetachesOnInterrupt(t *testing.T) {
 	harness := newHarness(t)
 	harness.follower.interrupt = true
@@ -618,14 +696,15 @@ type fakeFollower struct {
 	interruptWith context.CancelFunc
 	called        bool
 	offset        int64
+	followed      string
 }
 
 func (f *fakeFollower) reset() {
 	f.called, f.offset = false, 0
 }
 
-func (f *fakeFollower) Follow(ctx context.Context, _ string, offset int64, output io.Writer) (follow.End, error) {
-	f.called, f.offset = true, offset
+func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, output io.Writer) (follow.End, error) {
+	f.called, f.offset, f.followed = true, offset, id
 	if _, err := io.WriteString(output, f.log); err != nil {
 		return follow.End{}, err
 	}

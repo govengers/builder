@@ -255,7 +255,8 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
 		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
@@ -402,7 +403,8 @@ func TestADispatcherStopsWhileItOffersAQueuedRun(t *testing.T) {
 	for range 20 {
 		dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 			RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-			Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: changeThenStop{run: run},
+			AnswerService: application.Execution.Answers,
+			Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: changeThenStop{run: run},
 			Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
 		})
 		require.NoError(t, err)
@@ -478,7 +480,8 @@ func TestALeftoverThatCannotBeRemovedHoldsASlot(t *testing.T) {
 
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
 		Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
 	})
 	require.NoError(t, err)
@@ -593,7 +596,8 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	timer := newClock()
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
 		Emitter: application.Events, Slots: 2, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
 	})
 	require.NoError(t, err)
@@ -632,7 +636,8 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 	}
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
 		Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: fireAtOnce,
 	})
 	require.NoError(t, err)

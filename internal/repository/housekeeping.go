@@ -66,7 +66,7 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.
 		if len(locked) == 0 {
 			return errNoChange
 		}
-		rows, err := queries.MarkRunFilesPruned(ctx, locked)
+		rows, err := queries.MarkRunFilesPruned(ctx, sqlc.MarkRunFilesPrunedParams{Ids: locked, RetentionSeconds: retention.Seconds()})
 		if err != nil {
 			return err
 		}

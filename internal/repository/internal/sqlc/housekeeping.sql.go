@@ -151,6 +151,11 @@ WHERE run_files.pruned_at IS NULL AND run_files.ended_at < now() - make_interval
       SELECT FROM runs AS open
       WHERE open.state IN ('waiting', 'queued', 'running') AND open.project_id = runs.project_id AND open.commit_hash = runs.commit_hash
   )
+  AND NOT EXISTS (
+      SELECT FROM runs AS answered
+      WHERE answered.answered_from = run_files.run_id
+        AND answered.finished_at >= now() - make_interval(secs => $1::float8)
+  )
 ORDER BY run_files.ended_at, run_files.run_id
 LIMIT $2
 FOR UPDATE OF run_files SKIP LOCKED
@@ -163,8 +168,10 @@ type LockPrunableRunsParams struct {
 
 // The oldest runs whose files housekeeping may take (design B75): ended longer ago than the
 // retention by the database's clock, not taken yet, oldest end first, locked against a second
-// pass. A run whose commit an open run of its project will check out keeps its ref, so it waits
-// for a later pass whole.
+// pass and against an answer that names one as its source (B74), which holds the row FOR SHARE:
+// such a row is skipped. A run whose commit an open run of its project will check out keeps its
+// ref, and a run that answered another within the retention keeps its log for that answer's
+// readers: both wait for a later pass whole.
 func (q *Queries) LockPrunableRuns(ctx context.Context, arg LockPrunableRunsParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, lockPrunableRuns, arg.RetentionSeconds, arg.Maximum)
 	if err != nil {
@@ -188,17 +195,30 @@ func (q *Queries) LockPrunableRuns(ctx context.Context, arg LockPrunableRunsPara
 const markRunFilesPruned = `-- name: MarkRunFilesPruned :many
 UPDATE run_files SET pruned_at = now()
 WHERE run_id = ANY($1::uuid[]) AND pruned_at IS NULL
+  AND NOT EXISTS (
+      SELECT FROM runs AS answered
+      WHERE answered.answered_from = run_files.run_id
+        AND answered.finished_at >= now() - make_interval(secs => $2::float8)
+  )
 RETURNING run_id, pruned_at
 `
+
+type MarkRunFilesPrunedParams struct {
+	Ids              []uuid.UUID
+	RetentionSeconds float64
+}
 
 type MarkRunFilesPrunedRow struct {
 	RunID    uuid.UUID
 	PrunedAt *time.Time
 }
 
-// Marks the locked runs before any of their files goes (B75); a run marked already is left out.
-func (q *Queries) MarkRunFilesPruned(ctx context.Context, ids []uuid.UUID) ([]MarkRunFilesPrunedRow, error) {
-	rows, err := q.db.Query(ctx, markRunFilesPruned, ids)
+// Marks the locked runs before any of their files goes (B75); a run marked already is left out,
+// and so is one that answered another within the retention: this statement's snapshot follows the
+// locks, so an answer committed before them is seen, and one after them waits for this commit and
+// then finds its source marked (B74).
+func (q *Queries) MarkRunFilesPruned(ctx context.Context, arg MarkRunFilesPrunedParams) ([]MarkRunFilesPrunedRow, error) {
+	rows, err := q.db.Query(ctx, markRunFilesPruned, arg.Ids, arg.RetentionSeconds)
 	if err != nil {
 		return nil, err
 	}

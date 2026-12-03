@@ -1,22 +1,37 @@
 -- name: LockPrunableRuns :many
 -- The oldest runs whose files housekeeping may take (design B75): ended longer ago than the
 -- retention by the database's clock, not taken yet, oldest end first, locked against a second
--- pass. A run whose commit an open run of its project will check out keeps its ref, so it waits
--- for a later pass whole.
+-- pass and against an answer that names one as its source (B74), which holds the row FOR SHARE:
+-- such a row is skipped. A run whose commit an open run of its project will check out keeps its
+-- ref, and a run that answered another within the retention keeps its log for that answer's
+-- readers: both wait for a later pass whole.
 SELECT run_files.run_id FROM run_files JOIN runs ON runs.id = run_files.run_id
 WHERE run_files.pruned_at IS NULL AND run_files.ended_at < now() - make_interval(secs => @retention_seconds::float8)
   AND NOT EXISTS (
       SELECT FROM runs AS open
       WHERE open.state IN ('waiting', 'queued', 'running') AND open.project_id = runs.project_id AND open.commit_hash = runs.commit_hash
   )
+  AND NOT EXISTS (
+      SELECT FROM runs AS answered
+      WHERE answered.answered_from = run_files.run_id
+        AND answered.finished_at >= now() - make_interval(secs => @retention_seconds::float8)
+  )
 ORDER BY run_files.ended_at, run_files.run_id
 LIMIT @maximum
 FOR UPDATE OF run_files SKIP LOCKED;
 
 -- name: MarkRunFilesPruned :many
--- Marks the locked runs before any of their files goes (B75); a run marked already is left out.
+-- Marks the locked runs before any of their files goes (B75); a run marked already is left out,
+-- and so is one that answered another within the retention: this statement's snapshot follows the
+-- locks, so an answer committed before them is seen, and one after them waits for this commit and
+-- then finds its source marked (B74).
 UPDATE run_files SET pruned_at = now()
 WHERE run_id = ANY(@ids::uuid[]) AND pruned_at IS NULL
+  AND NOT EXISTS (
+      SELECT FROM runs AS answered
+      WHERE answered.answered_from = run_files.run_id
+        AND answered.finished_at >= now() - make_interval(secs => @retention_seconds::float8)
+  )
 RETURNING run_id, pruned_at;
 
 -- name: ListRunFiles :many

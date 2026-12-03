@@ -27,6 +27,8 @@ type Remote interface {
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
+	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
 	PackCount(project uuid.UUID) (int, error)
 }
 
