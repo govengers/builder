@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -90,10 +91,11 @@ func TestARunningRunSurvivesARestartOfTheDatabase(t *testing.T) {
 	// The database restarts under the running run: every session ends, the leader pauses.
 	database.Stop(t)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	// The command ends while the database is away; its verdict waits for the record, not the run.
-	close(command.release)
 	database.Start(t)
 	close(resumes) // every attempt to resume may go now
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	// The leader reconciled while the command still ran; it ends now, with its verdict.
+	close(command.release)
 
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.RunStateFinished, finished.State, "the run kept its execution across the restart")
@@ -198,4 +200,42 @@ func readLog(t *testing.T, application *testapplication.Application, run uuid.UU
 	content, err := os.ReadFile(application.Execution.Logs.Path(run))
 	require.NoError(t, err)
 	return string(content)
+}
+
+func TestAnAssignmentWhoseCommitWasLostIsReadBackNotRunTwice(t *testing.T) {
+	t.Parallel()
+	var mutex sync.Mutex
+	armed := false
+	resumes := make(gate)
+	close(resumes)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: postgres.Database(t), Events: &testapplication.Events{}, Wait: resumes.wait,
+		BeforeStatement: func(connection *pgx.Conn, statement string) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			if statement == "commit" && armed {
+				// The move to running commits in the database, and its answer is lost: the socket
+				// reads nothing more, as when the database's host goes after the commit.
+				armed = false
+				require.NoError(t, connection.PgConn().Conn().SetReadDeadline(time.Now()))
+			}
+		},
+	})
+	command := newHeldCommand()
+	application.Execution.Sandboxes.SetScript(command.script)
+	application.Execution.Sandboxes.OnCreate(func(model.Job) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		armed = true // the next commit is the assignment's
+	})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+
+	require.Equal(t, run, <-command.started, "the assignment that committed is read back once the leader leads again")
+	close(command.release)
+	finished := awaitExecution(t, application, run)
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Equal(t, int32(1), command.executed.Load(), "executed once")
+	require.Len(t, application.Execution.Sandboxes.Jobs(), 1)
+	application.Events.Await(t, "name", "leadership.lost") // the lost answer paused the server (B81: any write)
 }
