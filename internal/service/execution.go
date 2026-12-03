@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -25,9 +26,6 @@ type Sandboxes interface {
 	Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error)
 	Remove(ctx context.Context, run uuid.UUID) error
 }
-
-// CacheNames are the caches every sandbox mounts, at /cache/<name> (B21, B70).
-var CacheNames = []string{"go-build", "go-mod", "bun"}
 
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
 var errRunCancelled = errors.New("the run was cancelled")
@@ -228,13 +226,13 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 // ensureCaches creates the project's cache directories, owned by the server's user, which is
 // the sandbox's (B70).
 func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error) {
-	caches := make([]model.Cache, 0, len(CacheNames))
-	for _, name := range CacheNames {
-		path := filepath.Join(s.caches, project.String(), name)
-		if err := os.MkdirAll(path, 0o750); err != nil {
-			return nil, fmt.Errorf("create the cache %s: %w", name, err)
+	caches := make([]model.Cache, 0, len(model.SandboxCaches))
+	for _, cache := range model.SandboxCaches {
+		cache.Path = filepath.Join(s.caches, project.String(), cache.Name)
+		if err := os.MkdirAll(cache.Path, 0o750); err != nil {
+			return nil, fmt.Errorf("create the cache %s: %w", cache.Name, err)
 		}
-		caches = append(caches, model.Cache{Name: name, Path: path})
+		caches = append(caches, cache)
 	}
 	return caches, nil
 }
@@ -284,7 +282,35 @@ func closeLog(ctx context.Context, log *runlog.Writer) {
 }
 
 func (s *ExecutionService) removeWorkspace(ctx context.Context, workspace string) {
-	if err := os.RemoveAll(workspace); err != nil {
+	if err := removeTree(workspace); err != nil {
 		wideevent.FromContext(ctx).Err("workspace.remove_error", err).Bool("degraded", true)
 	}
+}
+
+// removeTree removes a workspace the sandbox wrote, read-only directories included (Go's module
+// cache makes its files and directories read-only): it gives the owner write permission on every
+// directory first, inside the tree only (os.Root: a symlink the sandbox left cannot lead out),
+// then removes the tree. A missing tree is no error.
+func removeTree(path string) error {
+	root, err := os.OpenRoot(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	walkError := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return nil //nolint:nilerr // what cannot be walked, RemoveAll reports
+		}
+		information, err := entry.Info()
+		if err != nil {
+			return nil //nolint:nilerr // the same
+		}
+		return root.Chmod(name, information.Mode().Perm()|0o700)
+	})
+	if err := errors.Join(walkError, root.Close()); err != nil {
+		return fmt.Errorf("make %s writable: %w", path, err)
+	}
+	return os.RemoveAll(path)
 }

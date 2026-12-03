@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -49,12 +48,14 @@ func newSandboxes(t *testing.T, memoryBytes int64) *docker.Sandboxes {
 	return sandboxes
 }
 
-// job is a job of a fresh run whose workspace the sandbox's user may enter.
+// job is a job of a fresh run whose workspace the sandbox's user 1000 may enter, whatever user
+// runs the suite: a directory of its own right under the system's temporary directory.
 func job(t *testing.T, timeout time.Duration, command ...string) model.Job {
 	t.Helper()
-	workspace := filepath.Join(t.TempDir(), "workspace")
-	require.NoError(t, os.MkdirAll(workspace, 0o755))            //nolint:gosec // G301: the sandbox's user 1000 enters it
-	require.NoError(t, os.Chmod(filepath.Dir(workspace), 0o755)) //nolint:gosec // G302: the same
+	workspace, err := os.MkdirTemp("", "builder-docker-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(workspace)) })
+	require.NoError(t, os.Chmod(workspace, 0o755)) //nolint:gosec // G302: the sandbox's user enters it
 	return model.Job{Run: uuid.Must(uuid.NewV7()), Image: image, Command: command, Timeout: timeout, Workspace: workspace}
 }
 

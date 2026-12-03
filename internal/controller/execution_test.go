@@ -73,7 +73,7 @@ func TestAPushedSnapshotIsQueuedRunAndJudged(t *testing.T) {
 	require.Contains(t, application.Execution.Sandboxes.Removed(), requested.ID, "the sandbox is removed after the run")
 	job := application.Execution.Sandboxes.Jobs()[0]
 	require.NoDirExists(t, job.Workspace, "the workspace is removed after the run")
-	require.Len(t, job.Caches, 3)
+	require.Len(t, job.Caches, len(model.SandboxCaches))
 
 	output, err = caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":refs/runs/"+uuid.NewString())
 	require.Error(t, err, "the token is valid only while its run waits")

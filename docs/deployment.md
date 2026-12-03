@@ -51,7 +51,7 @@ under goose's lock; `cmd/migrate` does the same without serving.
   hooks/pre-receive            the hook the server writes at every start (design B65)
   runs/<run id>/log            the log, kept
   runs/<run id>/workspace      the checkout, removed after the run
-  cache/<project id>/<name>    the caches go-build, go-mod and bun, mounted at /cache/<name>
+  cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
   ```
 
 - **Egress of the sandboxes is open** in M1 (design B70): do not publish PostgreSQL or another private service on

@@ -2,7 +2,10 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -263,4 +266,27 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	require.Contains(t, application.Execution.Sandboxes.Removed(), running, "its container was removed")
 	green := awaitExecution(t, application, pushed.ID)
 	require.Equal(t, model.VerdictGreen, green.Verdict, "the waiting run whose push arrived was queued and ran")
+}
+
+func TestAWorkspaceWithReadOnlyFilesIsRemoved(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	application.Execution.Sandboxes.SetScript(func(_ context.Context, job model.Job, _ io.Writer) model.Termination {
+		// as Go's module cache leaves its files: read-only files in read-only directories
+		module := filepath.Join(job.Workspace, "mod", "example.com", "module@v1.0.0")
+		written := errors.Join(
+			os.MkdirAll(module, 0o750),
+			os.WriteFile(filepath.Join(module, "go.mod"), []byte("module example.com/module\n"), 0o400),
+			os.Chmod(module, 0o500),               //nolint:gosec // G302: read-only on purpose, as the module cache leaves it
+			os.Chmod(filepath.Dir(module), 0o500), //nolint:gosec // G302: the same
+		)
+		if written != nil {
+			return model.Termination{Kind: model.TerminationExited, ExitCode: 1}
+		}
+		return model.Termination{Kind: model.TerminationExited}
+	})
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.NoDirExists(t, application.Execution.Sandboxes.Jobs()[0].Workspace)
 }

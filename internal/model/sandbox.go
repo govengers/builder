@@ -29,10 +29,21 @@ type Job struct {
 	Caches    []Cache // each mounted at /cache/<name>
 }
 
-// Cache is one cache directory of a project, mounted at /cache/<Name> (B21).
+// Cache is one cache directory of a project, mounted at /cache/<Name> (B21) and named to the
+// tool that fills it by the environment variable Variable (B70).
 type Cache struct {
-	Name string
-	Path string
+	Name     string
+	Variable string
+	Path     string // the directory on the host; empty in SandboxCaches
+}
+
+// SandboxCaches are the caches every sandbox mounts (B70), the one list of them: a later package
+// makes it a setting of the project.
+var SandboxCaches = []Cache{
+	{Name: "go-build", Variable: "GOCACHE"},
+	{Name: "go-mod", Variable: "GOMODCACHE"},
+	{Name: "bun", Variable: "BUN_INSTALL_CACHE_DIR"},
+	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE"},
 }
 
 // Sandbox is a created sandbox of a job, ready to start.

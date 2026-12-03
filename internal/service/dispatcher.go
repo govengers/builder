@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sync"
@@ -196,7 +195,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 		if err := d.sandboxes.Remove(ctx, run.ID); err != nil {
 			failures = append(failures, err)
 		}
-		if err := os.RemoveAll(filepath.Join(d.logs.Directory(run.ID), "workspace")); err != nil {
+		if err := removeTree(filepath.Join(d.logs.Directory(run.ID), "workspace")); err != nil {
 			failures = append(failures, err)
 		}
 		if _, err := d.runs.Finish(ctx, run.ID, model.Errored(model.SummaryServerRestarted)); err != nil && !errors.Is(err, model.ErrConflict) {

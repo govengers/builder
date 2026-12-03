@@ -124,8 +124,18 @@ func newSandboxes(t *testing.T, runtime *fakeRuntime, timer *clock) *docker.Sand
 func newJob() model.Job {
 	return model.Job{
 		Run: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"just", "check"}, Timeout: time.Minute,
-		Workspace: "/var/lib/builder/runs/x/workspace", Caches: []model.Cache{{Name: "go-build", Path: "/var/lib/builder/cache/p/go-build"}},
+		Workspace: "/var/lib/builder/runs/x/workspace", Caches: caches(),
 	}
+}
+
+// caches are the sandbox caches of project p.
+func caches() []model.Cache {
+	found := make([]model.Cache, 0, len(model.SandboxCaches))
+	for _, cache := range model.SandboxCaches {
+		cache.Path = "/var/lib/builder/cache/p/" + cache.Name
+		found = append(found, cache)
+	}
+	return found
 }
 
 func TestCreateAppliesTheSandboxRules(t *testing.T) {
@@ -146,12 +156,14 @@ func TestCreateAppliesTheSandboxRules(t *testing.T) {
 		"--mount type=bind,source=/var/lib/builder/runs/x/workspace,target=/workspace",
 		"--mount type=bind,source=/var/lib/builder/cache/p/go-build,target=/cache/go-build",
 		"--env HOME=/home/builder", "--env GOCACHE=/cache/go-build", "--env GOMODCACHE=/cache/go-mod",
-		"--env BUN_INSTALL_CACHE_DIR=/cache/bun", "--env CI=true", "--env BUILDER_RUN_ID=" + job.Run.String(),
+		"--env BUN_INSTALL_CACHE_DIR=/cache/bun", "--env GOLANGCI_LINT_CACHE=/cache/golangci-lint", "--env CI=true",
+		"--mount type=bind,source=/var/lib/builder/cache/p/golangci-lint,target=/cache/golangci-lint", "--env BUILDER_RUN_ID=" + job.Run.String(),
 		"--label builder.run=" + job.Run.String(), "--label builder.test=1",
 	} {
 		require.Contains(t, arguments, flag)
 	}
 	require.True(t, strings.HasSuffix(arguments, "--entrypoint just sha256:feed check"), "the image's entry point is replaced by the recipe's command: %s", arguments)
+	require.Contains(t, arguments, "--init")
 	require.NotContains(t, arguments, "docker.sock")
 	require.NotContains(t, arguments, "--privileged")
 	require.Len(t, runtime.commandsStartingWith("network", "create"), 1)
@@ -207,6 +219,14 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 			start:    answer{exit: 1, stderr: "failed to create task"},
 			expected: model.Termination{Kind: model.TerminationNotStarted, ExitCode: 127, Detail: "exec: \"just\": executable file not found in $PATH"},
 		},
+		{
+			name: "a command the init could not execute", state: `{"Status":"exited","ExitCode":127,"StartedAt":"2026-12-03T01:00:00Z"}`,
+			start: answer{exit: 127, run: func(_ context.Context, invocation process.Invocation) {
+				_, _ = io.WriteString(invocation.Stdout, "[FATAL tini (7)] exec just failed: No such file or directory\n")
+			}},
+			expected: model.Termination{Kind: model.TerminationNotStarted, ExitCode: 127, Detail: "[FATAL tini (7)] exec just failed: No such file or directory"},
+		},
+		{name: "a script whose command is missing", state: `{"Status":"exited","ExitCode":127,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationExited, ExitCode: 127}},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
 		{name: "removed underneath", inspect: answer{exit: 1, stderr: "Error: No such container: container-id"}, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
 		{name: "timed out", state: `{"Status":"exited","ExitCode":143,"StartedAt":"2026-12-03T01:00:00Z"}`, timedOut: true, expected: model.Termination{Kind: model.TerminationTimedOut, ExitCode: 143}},
@@ -223,7 +243,12 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 			}
 			runtime.set("inspect", inspect)
 			start := testCase.start
-			start.run = func(_ context.Context, invocation process.Invocation) {
+			own := start.run
+			start.run = func(ctx context.Context, invocation process.Invocation) {
+				if own != nil {
+					own(ctx, invocation)
+					return
+				}
 				_, _ = io.WriteString(invocation.Stdout, "output\n")
 				if testCase.timedOut {
 					timer.fire()
@@ -235,7 +260,9 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 			termination, err := sandboxes.Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, &log)
 			require.NoError(t, err)
 			require.Equal(t, testCase.expected, termination)
-			require.Equal(t, "output\n", log.String())
+			if testCase.start.run == nil {
+				require.Equal(t, "output\n", log.String())
+			}
 			if testCase.timedOut {
 				require.Len(t, runtime.commandsStartingWith("stop"), 1, "the server stops a command at its timeout")
 			}

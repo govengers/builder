@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -137,17 +138,16 @@ func (s *Sandboxes) createArguments(job model.Job, network, digest string) []str
 		"--pids-limit", strconv.Itoa(s.options.Processes),
 		"--cpus", strconv.Itoa(s.options.CPUs),
 		"--memory", strconv.FormatInt(s.options.MemoryBytes, 10), "--memory-swap", strconv.FormatInt(s.options.MemoryBytes, 10),
-		// No --init: with an init process a command missing from the image is an exit status of
-		// the init, not the runtime's error that tells a sandbox that did not start (B63).
-		"--user", user, "--workdir", workspace,
+		// --init: a recipe's command as PID 1 (just, a shell) does not reap its children (B70).
+		"--user", user, "--workdir", workspace, "--init",
 		"--mount", "type=bind,source=" + job.Workspace + ",target=" + workspace,
 	}
 	for _, cache := range job.Caches {
 		arguments = append(arguments, "--mount", "type=bind,source="+cache.Path+",target=/cache/"+cache.Name)
 	}
-	environment := []string{
-		"HOME=" + home, "GOCACHE=/cache/go-build", "GOMODCACHE=/cache/go-mod", "BUN_INSTALL_CACHE_DIR=/cache/bun", "CI=true",
-		"BUILDER_RUN_ID=" + job.Run.String(),
+	environment := []string{"HOME=" + home, "CI=true", "BUILDER_RUN_ID=" + job.Run.String()}
+	for _, cache := range job.Caches {
+		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
 	for _, variable := range environment {
 		arguments = append(arguments, "--env", variable)
@@ -172,7 +172,8 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	started := time.Now()
 	// The attached start ends with the container: a timeout or a cancel stops the container, so
 	// the start itself runs on a context that ends only for the server's shutdown.
-	_, startError := s.docker(context.WithoutCancel(ctx), log, "start", "--attach", sandbox.Container)
+	watched := &initWatch{log: log}
+	_, startError := s.docker(context.WithoutCancel(ctx), watched, "start", "--attach", sandbox.Container)
 	wideevent.FromContext(ctx).Duration("sandbox.duration", time.Since(started))
 	if ctx.Err() != nil {
 		return model.Termination{Kind: model.TerminationCancelled}, nil
@@ -184,7 +185,48 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	if err != nil {
 		return model.Termination{}, errors.Join(err, startError)
 	}
+	if failure := watched.failure(); failure != "" && (state.ExitCode == commandNotFound || state.ExitCode == commandNotExecutable) {
+		// --init ran, the recipe's command did not: the sandbox did not start (B63).
+		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: state.ExitCode, Detail: failure}, nil
+	}
 	return classify(state, timedOut.Load(), startError), nil
+}
+
+// The exit statuses of an init process that could not execute the command.
+const (
+	commandNotFound      = 127
+	commandNotExecutable = 126
+)
+
+// initFailurePrefix starts the line docker-init (tini) prints when it cannot execute the command.
+const initFailurePrefix = "[FATAL tini ("
+
+// initWatch passes the sandbox's output to log and keeps its first line when the init process
+// reported that it could not execute the command: with --init that is an exit status, not the
+// runtime's error.
+type initWatch struct {
+	log   io.Writer
+	mutex sync.Mutex
+	head  []byte
+}
+
+func (w *initWatch) Write(data []byte) (int, error) {
+	w.mutex.Lock()
+	if room := 512 - len(w.head); room > 0 {
+		w.head = append(w.head, data[:min(room, len(data))]...)
+	}
+	w.mutex.Unlock()
+	return w.log.Write(data)
+}
+
+func (w *initWatch) failure() string {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	line, _, _ := strings.Cut(string(w.head), "\n")
+	if strings.HasPrefix(line, initFailurePrefix) {
+		return line
+	}
+	return ""
 }
 
 // containerState is the part of `docker inspect` that says how the command ended.
