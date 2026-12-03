@@ -10,9 +10,12 @@
 #
 # Bound: the whole script runs under one deadline of 600 s (10 s more to end). The download tries again
 # after a transport error, a 408, 429 or 5xx: first after 5 s, doubling up to 120 s, and after a 429 or
-# 503 at least as long as the server's Retry-After asks (in seconds, up to 120 s); it gives up when the next
-# wait would end later than 480 s after the script's start, so a failure is reported inside the deadline.
-# Each try is bounded to 120 s, its connection to 10 s.
+# 503 at least as long as the server's Retry-After asks (decimal seconds, up to 120 s; a date or anything
+# else counts as no header); it gives up when the next wait and one whole try would end later than 480 s
+# after the script's start, so a failure is reported inside the deadline, before the extraction. Each try
+# is bounded to 120 s, its connection to 10 s.
+#
+# hack/fetch-postgres_test.sh sources this file: then only the functions are defined, nothing runs.
 #
 # FETCH_POSTGRES_FROM names a directory that may hold the pinned archive already (a CI cache handed into an
 # image build): it is copied into the launcher's cache and verified like any other; without it, or without
@@ -25,7 +28,7 @@
 set -euo pipefail
 
 deadline_seconds=600
-if [ "${FETCH_POSTGRES_UNDER_DEADLINE:-}" != 1 ]; then
+if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${FETCH_POSTGRES_UNDER_DEADLINE:-}" != 1 ]; then
     exec env FETCH_POSTGRES_UNDER_DEADLINE=1 timeout --kill-after=10s "${deadline_seconds}s" "$0" "$@"
 fi
 
@@ -74,6 +77,8 @@ fetch() {
     seed_from "${FETCH_POSTGRES_FROM:-}"
     if [ -f "$archive" ]; then
         if [ "$(sha256 "$archive")" = "$expected_archive" ]; then
+            # readable for every user, as a fetched one: a seeded copy keeps its source's mode
+            chmod 0644 "$archive"
             echo "PostgreSQL $version ($platform) is cached and verified"
             return 0
         fi
@@ -148,12 +153,13 @@ seed_from() {
 download_budget_seconds=480
 first_wait_seconds=5
 longest_wait_seconds=120
+try_seconds=120
 
 # download fetches url into output, again after a transient failure, within the download budget.
 download() {
     local url="$1" output="$2" code wait="$first_wait_seconds" asked
     while :; do
-        code="$(curl --silent --show-error --location --connect-timeout 10 --max-time 120 \
+        code="$(curl --silent --show-error --location --connect-timeout 10 --max-time "$try_seconds" \
             --dump-header "$work/headers" --output "$output" --write-out '%{http_code}' "$url")" || code=000
         case "$code" in
             200) return 0 ;;
@@ -166,10 +172,10 @@ download() {
         if [ "$code" = 429 ] || [ "$code" = 503 ]; then
             asked="$(retry_after "$work/headers")"
             if [ -n "$asked" ] && [ "$asked" -gt "$wait" ]; then
-                wait="$((asked < longest_wait_seconds ? asked : longest_wait_seconds))"
+                wait="$asked"
             fi
         fi
-        if [ $((SECONDS + wait)) -gt "$download_budget_seconds" ]; then
+        if ! try_fits "$wait"; then
             echo "fetch-postgres: $url answered $code; no try left within $download_budget_seconds s" >&2
             exit 1
         fi
@@ -179,9 +185,43 @@ download() {
     done
 }
 
-# retry_after answers the seconds of the last response's Retry-After header, or nothing (a date, or none).
+# try_fits says whether a try after waiting that many seconds ends within the download budget, so the
+# script fails by itself, never by the deadline's kill.
+try_fits() {
+    [ $((SECONDS + $1 + try_seconds)) -le "$download_budget_seconds" ]
+}
+
+# retry_after answers the seconds the last response's Retry-After header asks, at most longest_wait_seconds,
+# or nothing: no header, a date, or anything but decimal digits. The header's name is matched whole and in
+# any case; the value is read as text and clamped by its length before any arithmetic, so a leading zero is
+# no octal and a long number no overflow.
 retry_after() {
-    sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$1" | tail -n 1
+    local line name value=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            HTTP/*) value="" ;; # a later response of a redirect: only the last one counts
+            *:*)
+                name="${line%%:*}"
+                case "$name" in
+                    [Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr])
+                        value="${line#*:}"
+                        value="${value#"${value%%[![:space:]]*}"}"
+                        value="${value%"${value##*[![:space:]]}"}"
+                        ;;
+                esac
+                ;;
+        esac
+    done < "$1"
+    case "$value" in
+        "" | *[!0-9]*) return 0 ;;
+    esac
+    value="${value#"${value%%[!0]*}"}" # no leading zero
+    if [ "${#value}" -gt "${#longest_wait_seconds}" ]; then
+        echo "$longest_wait_seconds"
+        return 0
+    fi
+    echo "$((10#${value:-0} < longest_wait_seconds ? 10#${value:-0} : longest_wait_seconds))"
 }
 
 # cleanup removes the download directory and an archive staged beside the cache's but not yet renamed,
@@ -219,4 +259,6 @@ sha256() {
     sha256sum "$1" | awk '{print $1}'
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
