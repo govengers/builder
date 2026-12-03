@@ -5,7 +5,7 @@
 # tag (DEP-004); Dependabot proposes the bumps.
 
 # The builder runs on the build platform and cross-compiles, so the arm64 image needs no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26@sha256:670bb5aa5349ae03b8516764718486f4f16399134bdc9acd0c46a23f043ab05c AS build
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62 AS build
 WORKDIR /src
 # Dependencies in their own layer, before the source (DEP-002): a code change does not download them again.
 # A layer, not a cache mount: it serves local builds, Docker's layer cache keeps it between them.
