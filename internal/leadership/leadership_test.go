@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -614,4 +616,25 @@ func TestATransactionBorrowedBeforeAPauseCommitsNothingAfterIt(t *testing.T) {
 	var rows int
 	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM api_keys WHERE name = 'borrowed'").Scan(&rows))
 	require.Zero(t, rows)
+}
+
+// The lock session runs with exactly the settings host proof 13 measured (B81): a lost leader's
+// session ends within 10 s, also while it is inside a query; other values are not covered.
+func TestTheLockSessionRunsWithTheProvenSettings(t *testing.T) {
+	t.Parallel()
+	url := testdatabase.NewRestartable(t).URL() // over TCP: on a Unix socket the database ignores the TCP settings
+	shown, err := leadership.LockSessionSettings(t.Context(), url, []string{
+		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout", "client_connection_check_interval",
+	})
+	require.NoError(t, err)
+	userTimeout := "8s"
+	if runtime.GOOS != "linux" {
+		userTimeout = "0" // PostgreSQL applies TCP_USER_TIMEOUT on Linux only, where the servers run
+	}
+	require.Equal(t, map[string]string{
+		"tcp_keepalives_idle": "5", "tcp_keepalives_interval": "1", "tcp_keepalives_count": "3",
+		"tcp_user_timeout": userTimeout, "client_connection_check_interval": "1s",
+	}, shown, "as the database applies them to the session")
+	require.Equal(t, net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: time.Second, Count: 3}, leadership.LockKeepAlive(),
+		"the client's socket probes alike")
 }

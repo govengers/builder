@@ -61,11 +61,16 @@ func lockConfiguration(databaseURL, applicationName string) (*pgx.ConnConfig, er
 	for name, value := range lockSettings {
 		configuration.RuntimeParams[name] = value
 	}
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAliveConfig: net.KeepAliveConfig{
-		Enable: true, Idle: keepaliveIdle, Interval: keepaliveInterval, Count: keepaliveCount,
-	}}
+	dialer := lockDialer()
 	configuration.DialFunc = dialer.DialContext
 	return configuration, nil
+}
+
+// lockDialer dials the lock session's socket with the keepalive probes of the database's side.
+func lockDialer() *net.Dialer {
+	return &net.Dialer{Timeout: dialTimeout, KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: keepaliveIdle, Interval: keepaliveInterval, Count: keepaliveCount,
+	}}
 }
 
 // openLockSession connects the lock session; the connection is opened by the first use.
