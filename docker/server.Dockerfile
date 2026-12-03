@@ -9,7 +9,7 @@
 # The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go
 # build. The Alpine variant: CI's builder is empty at every run, so the base is pulled every time, and this one is
 # 68 MiB to the Debian one's 298 MiB (a static binary does not care which C library the builder has).
-FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 WORKDIR /src
 # A deviation from DEP-002 (should): no `go mod download` layer and no COPY of the source. `go mod download`
 # fetches every module of go.mod, the tools' included (sqlc, oasdiff, govulncheck: 1.1 GB), while the server
