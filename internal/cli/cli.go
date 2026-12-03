@@ -94,7 +94,7 @@ const (
 )
 
 func (c *CLI) command() *cli.Command {
-	return &cli.Command{
+	root := &cli.Command{
 		Name:  "builder",
 		Usage: "ask a builder server whether a tree is green (docs/cli.md)",
 		Flags: []cli.Flag{
@@ -112,6 +112,12 @@ func (c *CLI) command() *cli.Command {
 			c.versionCommand(),
 		},
 	}
+	// A wrong command line is reported as the error alone, never with the help on standard
+	// output, which --json keeps for events.
+	for _, command := range append([]*cli.Command{root}, root.Commands...) {
+		command.OnUsageError = func(_ context.Context, _ *cli.Command, err error, _ bool) error { return err }
+	}
+	return root
 }
 
 func (c *CLI) versionCommand() *cli.Command {
