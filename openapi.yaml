@@ -1134,6 +1134,9 @@
           "timeZone": {
             "type": "string"
           },
+          "truncated": {
+            "type": "boolean"
+          },
           "waiting": {
             "format": "int64",
             "type": "integer"
@@ -1155,7 +1158,8 @@
           "slotsTotal",
           "day",
           "timeZone",
-          "rebuilding"
+          "rebuilding",
+          "truncated"
         ],
         "type": "object"
       },

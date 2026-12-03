@@ -18,6 +18,7 @@ type RunFigures struct {
 	Saved                     time.Duration  // by runs answered from the record today (B3; none until it exists)
 	SlotsInUse, SlotsTotal    int
 	Rebuilding                bool   // the figures are being rebuilt from the record and may lag it
+	Truncated                 bool   // a sample set reached its capacity: the durations leave out runs past it
 	Day                       string // today, YYYY-MM-DD in the figures' time zone
 	TimeZone                  string
 }

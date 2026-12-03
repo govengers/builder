@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"errors"
@@ -21,11 +22,16 @@ import (
 // of the record, a name the FiguresService's own changes carry (Feed).
 const FiguresTable = "run_figures"
 
-// The figures' windows and the bounds of a failed rebuild's retries.
+// The figures' windows, the bounds of a rebuild and its retries, and the samples' capacity.
 const (
 	queueWaitWindow       = time.Hour
+	rebuildTimeout        = 30 * time.Second
 	rebuildFirstRetry     = time.Second
 	rebuildMaximumBackoff = time.Minute
+	// maximumSamples bounds each sample set of a scope (today's times to verdict, the last hour's
+	// queue waits): past it a run's duration is not sampled and the figures say so (Truncated).
+	// An insert at capacity moves at most this many samples, 1.6 MB (TestFiguresInsertAtCapacity).
+	maximumSamples = 200_000
 )
 
 // FiguresService keeps the figures of the Live page (B43) in memory: incremental aggregates per
@@ -35,14 +41,16 @@ const (
 // every run the figures hold. Every batch is applied under one lock and announced once, so a
 // snapshot never counts a run in two states. "Today" is the day in the configured time zone.
 //
-// The figures are rebuilt from the record (one consistent snapshot, paged) at the start and after
-// every reconnect of the change feed, on the service's own goroutine (Run), never on the
-// Dispatcher's; until a rebuild succeeds they say so (Rebuilding) and it is retried with backoff.
+// The figures are rebuilt from the record (one consistent snapshot, paged, bounded in time) at
+// the start, after every reconnect of the change feed and after the clock went back a day, on a
+// goroutine of the service's own (Run), never on the Dispatcher's, and outside the lock: the
+// rebuild builds new figures, sorts their samples once and swaps them in, applying what was
+// observed meanwhile (one newest read per run). Until a rebuild succeeds the figures say so
+// (Rebuilding) and it is retried with backoff; the waits keep leaving the hour meanwhile.
 //
 // Capacity: one entry per open run and per run that ended today or yesterday (about 200 bytes),
-// one sample per run finished today and per queue wait of the last hour; the figures of a day of
-// 100 000 runs take about 30 MB. Keeping a sample sorted moves the samples after it, a memmove
-// of 8 bytes each, which stays well below a millisecond up to a million samples a day.
+// one sample per run finished today and per queue wait of the last hour, at most maximumSamples
+// per sample set of a scope; the figures of a day of 100 000 runs take about 30 MB.
 //
 // Each replica keeps its own aggregate from the shared record, which keeps the counts right; the
 // slots are the replica's own and move to the agents' registry with several replicas (B50).
@@ -54,38 +62,15 @@ type FiguresService struct {
 	emitter wideevent.Emitter
 
 	mutex         sync.Mutex
-	day           time.Time // the start of today
-	entries       map[uuid.UUID]figureRun
-	scopes        map[string]*aggregate // by project; "" is every project
-	expiries      waitExpiries          // the counted queue waits by when they leave the window
-	rebuilding    bool
-	rebuildDue    bool
-	rebuildRetry  time.Time     // when a failed rebuild is tried again; zero while none failed
-	backoff       time.Duration // the wait after the next failure
-	duringRebuild []model.Run   // what was observed while a rebuild read the record
+	state         *figuresState
+	rebuilding    bool                    // the figures may lag the record until a rebuild succeeds
+	rebuildDue    bool                    // Run starts a rebuild once rebuildRetry passed
+	rebuildRetry  time.Time               // when a failed rebuild is tried again; zero while none failed
+	backoff       time.Duration           // the wait after the next failure
+	duringRebuild map[uuid.UUID]model.Run // the newest read of each run observed while a rebuild reads; nil otherwise
 
 	changed chan struct{} // an announcement for the engine's feed (Feed)
 	wake    chan struct{} // Run recomputes its deadline or rebuilds
-}
-
-// figureRun is what the figures need of one run, and whether its queue wait is counted.
-type figureRun struct {
-	project     string
-	state       model.RunState
-	verdict     model.Verdict
-	requestedAt time.Time
-	endedAt     *time.Time
-	queuedAt    *time.Time
-	slotGranted *time.Time
-	waitCounted bool
-}
-
-// aggregate are the figures of one scope.
-type aggregate struct {
-	waiting, queued, running int
-	verdicts                 map[model.Verdict]int
-	toVerdict                sortedDurations // of today's finished runs
-	waits                    sortedDurations // of the queue waits of the last hour
 }
 
 // FiguresServiceOptions are the dependencies of a FiguresService. RunRepository, Slots, TimeZone
@@ -107,29 +92,31 @@ func NewFiguresService(options *FiguresServiceOptions) (*FiguresService, error) 
 	if now == nil {
 		now = time.Now
 	}
-	service := &FiguresService{
+	return &FiguresService{
 		runs: options.RunRepository, slots: options.Slots, zone: options.TimeZone, now: now, emitter: options.Emitter,
+		state:   newFiguresState(startOfDay(now(), options.TimeZone), options.TimeZone),
 		changed: make(chan struct{}, 1), wake: make(chan struct{}, 1), backoff: rebuildFirstRetry,
-	}
-	service.reset(startOfDay(now(), options.TimeZone))
-	return service, nil
+	}, nil
 }
 
 // Observe applies the runs the Dispatcher read after a batch of changes and announces the new
 // figures once. A run read older than what the figures hold (a state it already left) is
-// ignored: a state never goes back (B62).
+// ignored: a state never goes back (B62), and a boundary once known stays.
 func (s *FiguresService) Observe(_ context.Context, runs []model.Run) {
 	if len(runs) == 0 {
 		return
 	}
 	s.mutex.Lock()
-	s.apply(runs)
-	if s.rebuilding {
-		s.duringRebuild = append(s.duringRebuild, runs...)
+	s.state.apply(runs, s.now().Add(-queueWaitWindow))
+	if s.duringRebuild != nil {
+		for _, run := range runs {
+			if known, found := s.duringRebuild[run.ID]; !found || stateRank(run.State) >= stateRank(known.State) {
+				s.duringRebuild[run.ID] = run
+			}
+		}
 	}
 	s.mutex.Unlock()
 	s.announce()
-	s.signal()
 }
 
 // Resync asks Run for a rebuild from the record: at the start, and whenever the change feed
@@ -137,10 +124,15 @@ func (s *FiguresService) Observe(_ context.Context, runs []model.Run) {
 // rebuilding until the rebuild succeeded.
 func (s *FiguresService) Resync(context.Context) {
 	s.mutex.Lock()
-	s.rebuilding, s.rebuildDue = true, true
+	s.askRebuild()
 	s.mutex.Unlock()
 	s.announce()
 	s.signal()
+}
+
+// askRebuild marks a rebuild due now. Call it with the mutex held.
+func (s *FiguresService) askRebuild() {
+	s.rebuilding, s.rebuildDue, s.rebuildRetry = true, true, time.Time{}
 }
 
 // SlotsChanged announces the figures when the slots in use changed (the Scheduler's Changed).
@@ -148,18 +140,29 @@ func (s *FiguresService) SlotsChanged() { s.announce() }
 
 // Run rebuilds the figures when asked and moves them along while no run changes: at midnight a
 // new day starts, and a queue wait leaves the last hour. Each is a deadline, never a poll (B1);
-// a boundary that is due is handled before the next deadline is set. It returns when ctx ends.
+// a boundary that is due is handled before the next deadline is set, also while a rebuild reads
+// on its own goroutine. It returns when ctx ends and the rebuild it started returned.
 func (s *FiguresService) Run(ctx context.Context) error {
+	var rebuilt chan struct{} // closed when the running rebuild returned; nil while none runs
+	defer func() {
+		if rebuilt != nil {
+			<-rebuilt
+		}
+	}()
 	for {
 		s.expire()
-		if s.rebuildIsDue() {
-			s.rebuild(ctx)
+		if rebuilt == nil && s.rebuildIsDue() {
+			rebuilt = make(chan struct{})
+			go s.rebuild(ctx, rebuilt)
 		}
 		timer := time.NewTimer(max(s.nextDeadline().Sub(s.now()), 0))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil
+		case <-rebuilt:
+			rebuilt = nil
+			timer.Stop()
 		case <-s.wake:
 			timer.Stop()
 		case <-timer.C:
@@ -172,8 +175,8 @@ func (s *FiguresService) Snapshot(project string) model.RunFigures {
 	now := s.now()
 	figures := model.RunFigures{Day: now.In(s.zone).Format(time.DateOnly), TimeZone: s.zone.String()}
 	s.mutex.Lock()
-	figures.Rebuilding = s.rebuilding
-	if scope, found := s.scopes[project]; found {
+	figures.Rebuilding, figures.Truncated = s.rebuilding, s.state.truncated
+	if scope, found := s.state.scopes[project]; found {
 		figures.Waiting, figures.Queued, figures.Running = scope.waiting, scope.queued, scope.running
 		figures.Green, figures.Red, figures.Errored = scope.verdicts[model.VerdictGreen], scope.verdicts[model.VerdictRed], scope.verdicts[model.VerdictErrored]
 		figures.TimeToVerdictMedian = scope.toVerdict.percentile(0.5)
@@ -246,34 +249,179 @@ func (s *FiguresService) signal() {
 	}
 }
 
-// apply puts each run's newest state into the aggregates. Call it with the mutex held.
-func (s *FiguresService) apply(runs []model.Run) {
-	windowStart := s.now().Add(-queueWaitWindow)
+// expire moves the figures past every boundary that is due: the waits that left the last hour
+// and the start of a new day, announced once. A clock that went back before today's start asks
+// for a rebuild: the waits that left the hour and yesterday's verdicts are not kept to restore.
+func (s *FiguresService) expire() {
+	now := s.now()
+	today := startOfDay(now, s.zone)
+	s.mutex.Lock()
+	changed := s.state.expire(now)
+	if today.After(s.state.day) {
+		s.state.startDay(today)
+		changed = true
+	} else if today.Before(s.state.day) && !s.rebuildDue {
+		s.askRebuild()
+		changed = true
+	}
+	s.mutex.Unlock()
+	if changed {
+		s.announce()
+	}
+}
+
+func (s *FiguresService) rebuildIsDue() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.rebuildDue && !s.now().Before(s.rebuildRetry)
+}
+
+// rebuild reads the figures from the record, a unit of work of its own bounded by
+// rebuildTimeout, into new figures outside the lock, then swaps them in with what was observed
+// meanwhile applied again; a failure keeps the figures as they were, marked rebuilding, and
+// retries after a backoff. It closes done when it returns.
+func (s *FiguresService) rebuild(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+	we := wideevent.Begin(s.emitter, "figures.rebuild")
+	defer we.Emit()
+	defer func() {
+		if recovered := recover(); recovered != nil { // CON-001
+			s.rebuildFailed(we, fmt.Errorf("the rebuild panicked: %v", recovered))
+		}
+	}()
+	s.mutex.Lock()
+	s.rebuildDue, s.duringRebuild = false, map[uuid.UUID]model.Run{}
+	s.mutex.Unlock()
+	attempt, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), rebuildTimeout)
+	defer cancel()
+	now := s.now()
+	fresh := newFiguresState(startOfDay(now, s.zone), s.zone)
+	fresh.loading = true
+	read := 0
+	err := s.runs.ForFigures(attempt, startOfDay(fresh.day.Add(-time.Hour), s.zone), now.Add(-queueWaitWindow),
+		func(page []model.Run) error {
+			fresh.apply(page, now.Add(-queueWaitWindow))
+			read += len(page)
+			return nil
+		})
+	if err != nil {
+		s.rebuildFailed(we, err)
+		return
+	}
+	fresh.loaded()
+	s.mutex.Lock()
+	observed := make([]model.Run, 0, len(s.duringRebuild))
+	for _, run := range s.duringRebuild {
+		observed = append(observed, run)
+	}
+	fresh.apply(observed, s.now().Add(-queueWaitWindow))
+	s.state, s.duringRebuild = fresh, nil
+	s.rebuilding = s.rebuildDue // a resync during the rebuild asks for another
+	s.rebuildRetry, s.backoff = time.Time{}, rebuildFirstRetry
+	s.mutex.Unlock()
+	s.announce()
+	we.Int("figures.runs", read).Int("figures.observed_meanwhile", len(observed)).Success()
+}
+
+// rebuildFailed keeps the figures, marked rebuilding, and sets the retry after the backoff.
+func (s *FiguresService) rebuildFailed(we *wideevent.Event, err error) {
+	s.mutex.Lock()
+	s.duringRebuild = nil
+	s.rebuildDue, s.rebuildRetry = true, s.now().Add(s.backoff)
+	s.backoff = min(2*s.backoff, rebuildMaximumBackoff)
+	s.mutex.Unlock()
+	we.Failure(err)
+}
+
+// nextDeadline is the next moment the figures change without a change of the record: the next
+// midnight, the first queue wait to leave the last hour, or a failed rebuild's retry.
+func (s *FiguresService) nextDeadline() time.Time {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	next := nextStartOfDay(s.state.day, s.zone)
+	if s.state.expiries.Len() > 0 && s.state.expiries[0].leaves.Before(next) {
+		next = s.state.expiries[0].leaves
+	}
+	if s.rebuildDue && s.rebuildRetry.Before(next) {
+		next = s.rebuildRetry
+	}
+	return next
+}
+
+// figuresState are the figures of one day: an entry per run they know, the aggregates per scope
+// and the counted queue waits by when they leave the window. The service guards the one it
+// shows with its mutex; a rebuild builds a new one alone and swaps it in.
+type figuresState struct {
+	zone      *time.Location
+	day       time.Time // the start of today
+	entries   map[uuid.UUID]figureRun
+	scopes    map[string]*aggregate // by project; "" is every project
+	expiries  waitExpiries          // the counted queue waits by when they leave the window
+	truncated bool                  // a sample was left out at capacity since the day or the rebuild began
+	loading   bool                  // samples are appended unsorted until loaded sorts them once
+}
+
+// figureRun is what the figures need of one run, and which of its durations are sampled.
+type figureRun struct {
+	id             uuid.UUID
+	project        string
+	state          model.RunState
+	verdict        model.Verdict
+	requestedAt    time.Time
+	endedAt        *time.Time
+	queuedAt       *time.Time
+	slotGranted    *time.Time
+	verdictSampled bool // its time to verdict is a sample of today's
+	waitCounted    bool // its queue wait is a sample of the last hour's
+}
+
+// aggregate are the figures of one scope.
+type aggregate struct {
+	waiting, queued, running int
+	verdicts                 map[model.Verdict]int
+	toVerdict                sortedDurations // of today's finished runs
+	waits                    sortedDurations // of the queue waits of the last hour
+}
+
+func newFiguresState(today time.Time, zone *time.Location) *figuresState {
+	return &figuresState{zone: zone, day: today, entries: map[uuid.UUID]figureRun{}, scopes: map[string]*aggregate{}}
+}
+
+// apply puts each run's newest state into the aggregates, merged with what is known of it: a
+// boundary once known stays (an older read lacks it), and a run's samples leave and join with
+// its counts, in one step.
+func (f *figuresState) apply(runs []model.Run, windowStart time.Time) {
 	for _, run := range runs {
-		known, found := s.entries[run.ID]
+		known, found := f.entries[run.ID]
 		if found && stateRank(run.State) < stateRank(known.state) {
 			continue
 		}
 		next := toFigureRun(run)
 		if found {
-			s.contribute(known, -1)
-			next.waitCounted = known.waitCounted
+			next.endedAt = cmp.Or(next.endedAt, known.endedAt)
+			next.queuedAt = cmp.Or(next.queuedAt, known.queuedAt)
+			next.slotGranted = cmp.Or(next.slotGranted, known.slotGranted)
+			f.contribute(&known, -1)
+			sameWait := known.waitCounted && known.slotGranted.Equal(*next.slotGranted) && known.queuedAt.Equal(*next.queuedAt)
+			if known.waitCounted && !sameWait {
+				f.removeWait(known) // its expiry stays queued and is skipped as stale (expire)
+			}
+			next.waitCounted = sameWait
 		}
 		if !next.waitCounted && next.slotGranted != nil && next.queuedAt != nil && next.slotGranted.After(windowStart) {
-			next.waitCounted = true
-			s.addWait(next)
-			heap.Push(&s.expiries, waitExpiry{run: run.ID, leaves: next.slotGranted.Add(queueWaitWindow)})
+			f.addWait(&next)
 		}
-		s.contribute(next, 1)
-		s.entries[run.ID] = next
+		f.contribute(&next, 1)
+		f.entries[run.ID] = next
 	}
 }
 
 // contribute adds a run's state and its verdict of today to the aggregates of its scopes, or
-// takes them away (sign -1). Call it with the mutex held.
-func (s *FiguresService) contribute(run figureRun, sign int) {
-	finishedToday := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(s.day)
-	for _, scope := range s.scopesOf(run.project) {
+// takes them away (sign -1).
+func (f *figuresState) contribute(run *figureRun, sign int) {
+	finishedToday := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day)
+	sample := sign > 0 && finishedToday && f.hasRoom(func(scope *aggregate) sortedDurations { return scope.toVerdict })
+	for _, scope := range f.scopesOf(run.project) {
 		switch run.state {
 		case model.RunStateWaiting:
 			scope.waiting += sign
@@ -287,149 +435,109 @@ func (s *FiguresService) contribute(run figureRun, sign int) {
 			continue
 		}
 		scope.verdicts[run.verdict] += sign
-		if sign > 0 {
-			scope.toVerdict.add(timeToVerdict(run))
-		} else {
-			scope.toVerdict.remove(timeToVerdict(run))
+		switch {
+		case sample:
+			scope.toVerdict.add(timeToVerdict(*run), f.loading)
+		case sign < 0 && run.verdictSampled:
+			scope.toVerdict.remove(timeToVerdict(*run))
 		}
 	}
-}
-
-func (s *FiguresService) addWait(run figureRun) {
-	for _, scope := range s.scopesOf(run.project) {
-		scope.waits.add(queueWait(run))
+	if sign > 0 {
+		run.verdictSampled = sample
 	}
 }
 
-func (s *FiguresService) removeWait(run figureRun) {
-	for _, scope := range s.scopesOf(run.project) {
+// addWait samples a run's queue wait, room left, and queues when it leaves the window.
+func (f *figuresState) addWait(run *figureRun) {
+	if !f.hasRoom(func(scope *aggregate) sortedDurations { return scope.waits }) {
+		return
+	}
+	for _, scope := range f.scopesOf(run.project) {
+		scope.waits.add(queueWait(*run), f.loading)
+	}
+	run.waitCounted = true
+	heap.Push(&f.expiries, waitExpiry{run: run.id, leaves: run.slotGranted.Add(queueWaitWindow)})
+}
+
+func (f *figuresState) removeWait(run figureRun) {
+	for _, scope := range f.scopesOf(run.project) {
 		scope.waits.remove(queueWait(run))
 	}
 }
 
+// hasRoom answers whether every project's sample set (the largest, a superset of each project's)
+// takes another sample, and marks the figures truncated when it does not.
+func (f *figuresState) hasRoom(samples func(scope *aggregate) sortedDurations) bool {
+	if all, found := f.scopes[""]; found && len(samples(all)) >= maximumSamples {
+		f.truncated = true
+		return false
+	}
+	return true
+}
+
 // scopesOf answers the aggregates a run of the project counts in: every project's and its own.
-func (s *FiguresService) scopesOf(project string) []*aggregate {
+func (f *figuresState) scopesOf(project string) []*aggregate {
 	scopes := make([]*aggregate, 0, 2)
 	for _, name := range []string{"", project} {
-		scope, found := s.scopes[name]
+		scope, found := f.scopes[name]
 		if !found {
 			scope = &aggregate{verdicts: map[model.Verdict]int{}}
-			s.scopes[name] = scope
+			f.scopes[name] = scope
 		}
 		scopes = append(scopes, scope)
 	}
 	return scopes
 }
 
-// expire moves the figures past every boundary that is due: the waits that left the last hour
-// and the start of a new day, announced once.
-func (s *FiguresService) expire() {
-	now := s.now()
-	s.mutex.Lock()
+// expire takes out the queue waits that left the window by now and answers whether any did. An
+// expiry of a wait no longer counted with that boundary is stale and skipped.
+func (f *figuresState) expire(now time.Time) bool {
 	changed := false
-	for s.expiries.Len() > 0 && !s.expiries[0].leaves.After(now) {
-		due, _ := heap.Pop(&s.expiries).(waitExpiry)
-		run, found := s.entries[due.run]
-		if found && run.waitCounted {
-			s.removeWait(run)
-			run.waitCounted = false
-			s.entries[due.run] = run
-			changed = true
+	for f.expiries.Len() > 0 && !f.expiries[0].leaves.After(now) {
+		due, _ := heap.Pop(&f.expiries).(waitExpiry)
+		run, found := f.entries[due.run]
+		if !found || !run.waitCounted || !run.slotGranted.Add(queueWaitWindow).Equal(due.leaves) {
+			continue
 		}
-	}
-	if today := startOfDay(now, s.zone); today.After(s.day) {
-		s.startDay(today)
+		f.removeWait(run)
+		run.waitCounted = false
+		f.entries[due.run] = run
 		changed = true
 	}
-	s.mutex.Unlock()
-	if changed {
-		s.announce()
-	}
+	return changed
 }
 
 // startDay begins a new day: today's verdicts start from none, and the runs that ended before
 // yesterday leave (yesterday's stay a day, so a late read of one is still known as ended). Once a
-// day, so it may walk the runs. Call it with the mutex held.
-func (s *FiguresService) startDay(today time.Time) {
-	entries := s.entries
-	s.reset(today)
-	yesterday := startOfDay(today.Add(-time.Hour), s.zone)
+// day, so it may walk the runs.
+func (f *figuresState) startDay(today time.Time) {
+	entries, expiries := f.entries, f.expiries
+	*f = *newFiguresState(today, f.zone)
+	f.loading = true
+	yesterday := startOfDay(today.Add(-time.Hour), f.zone)
 	for id, run := range entries {
 		if run.endedAt != nil && run.endedAt.Before(yesterday) && !run.waitCounted {
 			continue
 		}
-		s.entries[id] = run
-		s.contribute(run, 1)
+		f.contribute(&run, 1)
 		if run.waitCounted {
-			s.addWait(run)
+			for _, scope := range f.scopesOf(run.project) {
+				scope.waits.add(queueWait(run), true)
+			}
 		}
+		f.entries[id] = run
 	}
+	f.expiries = expiries
+	f.loaded()
 }
 
-// reset empties the aggregates for the day. Call it with the mutex held, or before the service
-// is shared.
-func (s *FiguresService) reset(today time.Time) {
-	s.day = today
-	s.entries = map[uuid.UUID]figureRun{}
-	s.scopes = map[string]*aggregate{}
-}
-
-func (s *FiguresService) rebuildIsDue() bool {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	return s.rebuildDue && !s.now().Before(s.rebuildRetry)
-}
-
-// rebuild reads the figures from the record, a unit of work of its own, and installs them with
-// what was observed meanwhile applied again; a failure keeps the figures as they were, marked
-// rebuilding, and retries after a backoff.
-func (s *FiguresService) rebuild(ctx context.Context) {
-	we := wideevent.Begin(s.emitter, "figures.rebuild")
-	defer we.Emit()
-	s.mutex.Lock()
-	s.rebuildDue, s.duringRebuild = false, nil
-	s.mutex.Unlock()
-	now := s.now()
-	today := startOfDay(now, s.zone)
-	var runs []model.Run
-	err := s.runs.ForFigures(wideevent.NewContext(ctx, we), startOfDay(today.Add(-time.Hour), s.zone), now.Add(-queueWaitWindow),
-		func(page []model.Run) error {
-			runs = append(runs, page...)
-			return nil
-		})
-	s.mutex.Lock()
-	if err != nil {
-		s.rebuildDue, s.rebuildRetry = true, s.now().Add(s.backoff)
-		s.backoff = min(2*s.backoff, rebuildMaximumBackoff)
-		s.mutex.Unlock()
-		we.Failure(err)
-		return
+// loaded sorts the samples appended while loading, once, and keeps them sorted from then on.
+func (f *figuresState) loaded() {
+	for _, scope := range f.scopes {
+		slices.Sort(scope.toVerdict)
+		slices.Sort(scope.waits)
 	}
-	observed := s.duringRebuild
-	s.reset(today)
-	s.expiries = nil
-	s.apply(runs)
-	s.apply(observed)
-	s.rebuilding = s.rebuildDue // a resync during the rebuild asks for another
-	s.duringRebuild, s.rebuildRetry, s.backoff = nil, time.Time{}, rebuildFirstRetry
-	s.mutex.Unlock()
-	s.announce()
-	we.Int("figures.runs", len(runs)).Success()
-}
-
-// nextDeadline is the next moment the figures change without a change of the record: the next
-// midnight, the first queue wait to leave the last hour, or a failed rebuild's retry.
-func (s *FiguresService) nextDeadline() time.Time {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	next := nextStartOfDay(s.day, s.zone)
-	if s.expiries.Len() > 0 && s.expiries[0].leaves.Before(next) {
-		next = s.expiries[0].leaves
-	}
-	if s.rebuildDue && s.rebuildRetry.Before(next) {
-		next = s.rebuildRetry
-	}
-	return next
+	f.loading = false
 }
 
 // startOfDay is the first moment of the day of now in zone: its midnight, or, on a day whose clock
@@ -478,7 +586,7 @@ func toFigureRun(run model.Run) figureRun {
 		ended = run.CancelledAt
 	}
 	return figureRun{
-		project: run.Project, state: run.State, verdict: run.Verdict, requestedAt: run.CreatedAt, endedAt: ended,
+		id: run.ID, project: run.Project, state: run.State, verdict: run.Verdict, requestedAt: run.CreatedAt, endedAt: ended,
 		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted,
 	}
 }
@@ -490,7 +598,12 @@ func queueWait(run figureRun) time.Duration { return max(run.slotGranted.Sub(*ru
 // sortedDurations are samples kept in order, for exact percentiles at any time.
 type sortedDurations []time.Duration
 
-func (d *sortedDurations) add(duration time.Duration) {
+// add inserts a sample in order, or appends it while loading (loaded sorts once).
+func (d *sortedDurations) add(duration time.Duration, loading bool) {
+	if loading {
+		*d = append(*d, duration)
+		return
+	}
 	position, _ := slices.BinarySearch(*d, duration)
 	*d = slices.Insert(*d, position, duration)
 }

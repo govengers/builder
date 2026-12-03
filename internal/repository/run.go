@@ -369,18 +369,31 @@ func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince ti
 }
 
 // RecordCancelledStages writes the stages a cancelled run's execution passed (B8), guarded on the
-// run being cancelled: no state changes (B62), and a stage the record holds stays. It answers
-// whether the run was cancelled.
+// run being cancelled: no state changes (B62), and a stage the record holds stays. Outside the
+// engine it writes its own audit row (INT-001); a run that is not cancelled, or whose stages were
+// all known, is no change and writes none. It answers whether it wrote.
 func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID, stages model.Stages) (bool, error) {
-	written, err := sqlc.New(r.transactions.database(ctx)).RecordCancelledRunStages(ctx, sqlc.RecordCancelledRunStagesParams{
-		ID: id, SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
-		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
-		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
-		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded,
-		SandboxRemovedAt: stages.SandboxRemoved, LogBytes: stages.LogBytes,
+	written := false
+	change := Change{Operation: "recordCancelledStages", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		rows, err := queries.RecordCancelledRunStages(ctx, sqlc.RecordCancelledRunStagesParams{
+			ID: id, SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+			CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+			ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+			SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded,
+			SandboxRemovedAt: stages.SandboxRemoved, LogBytes: stages.LogBytes,
+		})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return errNoChange
+		}
+		written = true
+		return nil
 	})
 	if err != nil {
 		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
 	}
-	return written == 1, nil
+	return written, nil
 }

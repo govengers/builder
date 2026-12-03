@@ -97,6 +97,7 @@ export interface RunFiguresItem {
   day: string
   timeZone: string
   rebuilding: boolean
+  truncated: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.RunItem */

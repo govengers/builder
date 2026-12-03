@@ -229,6 +229,9 @@ type RunFiguresItem struct {
 	// Rebuilding says the server is rebuilding the figures from the record (at its start, after a
 	// lost connection to it): they may lag the runs until the next push says false.
 	Rebuilding bool `json:"rebuilding"`
+	// Truncated says a sample set of the durations reached the server's capacity today: the counts
+	// stay exact, the medians and percentiles leave out the runs past it.
+	Truncated bool `json:"truncated"`
 }
 
 // RunFiguresParameters narrow the figures to one project.
