@@ -350,8 +350,10 @@ func (r Run) Answered(source Run, key AnswerKey, now time.Time) (Run, error) {
 // maximumSavedSeconds bounds the time an answer saved, as the database does: a day.
 const maximumSavedSeconds = 86400
 
-// roughAge says a duration in its largest unit, for a person.
+// roughAge says a duration in its largest unit, for a person; a negative one, from clocks that
+// differ, is none.
 func roughAge(age time.Duration) string {
+	age = max(age, 0)
 	switch {
 	case age < time.Minute:
 		return fmt.Sprintf("%d s", int(age/time.Second))

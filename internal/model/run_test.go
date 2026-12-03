@@ -228,6 +228,10 @@ func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
 	require.Equal(t, new(83), answered.SavedSeconds)
 	require.Equal(t, "answered from run "+source.ID.String()+", green 3 h ago", answered.Summary)
 
+	early, err := queued.Answered(source, key, finished.Add(-time.Second))
+	require.NoError(t, err)
+	require.Equal(t, "answered from run "+source.ID.String()+", green 0 s ago", early.Summary, "a clock behind the database's")
+
 	long := started.Add(-48 * time.Hour)
 	longSource := source
 	longSource.StartedAt = &long
