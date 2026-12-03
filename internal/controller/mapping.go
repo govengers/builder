@@ -55,7 +55,9 @@ func toRunStages(stages model.Stages) api.RunStages {
 	return api.RunStages{
 		PushBeganAt: stages.PushBegan, PushReceivedAt: stages.PushReceived, PackBytes: stages.PackBytes, PackObjects: stages.PackObjects,
 		SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
-		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxCreatedAt: stages.SandboxCreated,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+		SandboxCreatedAt: stages.SandboxCreated,
 		CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
 		LogBytes: stages.LogBytes,
 	}

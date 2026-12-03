@@ -253,6 +253,14 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 // now is the server's clock as a stage's time (B8).
 func now() *time.Time { return new(time.Now()) }
 
+// reported is a time the runtime client reported, nil for one it did not.
+func reported(moment time.Time) *time.Time {
+	if moment.IsZero() {
+		return nil
+	}
+	return &moment
+}
+
 // removeSandbox removes the run's container and network, retrying until it succeeds or the
 // server stops: the run keeps its slot meanwhile, so a sandbox the runtime cannot remove never
 // lets more sandboxes run than RUNS_AT_ONCE. What a stopping server could not remove, the next
@@ -290,10 +298,12 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
 		return model.Termination{}, err
 	}
+	stages.SandboxPrepared = now()
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
 	if err != nil {
 		return model.Termination{}, err
 	}
+	stages.ImageReady, stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.ImageReady), reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
 	stages.SandboxCreated = now()
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
 	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest, *stages); err != nil {

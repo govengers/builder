@@ -23,4 +23,6 @@ every run transition, at midnight, and when a queue wait leaves the last hour; n
 
 The Run page shows a run's stages (design B8) from the run itself: `stages` holds the times of the
 boundaries it passed and the sizes measured on the way, `stageDurations` how long each stage took, in the
-order a run passes them, `verdict` last (request to verdict).
+order a run passes them, each from the previous boundary the run reached to its own, so they add up to
+`verdict`, last (request to verdict). Between queued and the command they are fine-grained: queue, slot,
+checkout, prepare, image, network, container, events, start, launch.

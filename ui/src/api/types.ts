@@ -137,6 +137,10 @@ export interface RunStages {
   checkoutEndedAt: string | null
   checkoutFiles: number | null
   checkoutBytes: number | null
+  sandboxPreparedAt: string | null
+  imageReadyAt: string | null
+  networkCreatedAt: string | null
+  containerCreatedAt: string | null
   sandboxCreatedAt: string | null
   commandStartedAt: string | null
   commandEndedAt: string | null
@@ -148,7 +152,7 @@ export interface RunStages {
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
 
 /** github.com/govengers/builder/pkg/api.Stage */
-export type Stage = 'push' | 'intake' | 'queue' | 'checkout' | 'sandbox_create' | 'launch' | 'command' | 'sandbox_remove' | 'record' | 'verdict'
+export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'record' | 'verdict'
 
 /** github.com/govengers/builder/pkg/api.StageDuration */
 export interface StageDuration {

@@ -75,7 +75,15 @@ func TestTheStagesOfEveryKindOfEndFollowEachOther(t *testing.T) {
 	require.Positive(t, *read.Stages.PackBytes)
 	require.Positive(t, *read.Stages.PackObjects)
 	require.Equal(t, int64(len("ok\n")), *read.Stages.LogBytes)
+	require.NotNil(t, read.Stages.ImageReadyAt, "the runtime client reports the steps of the sandbox's creation")
+	require.NotNil(t, read.Stages.ContainerCreatedAt)
 	require.Equal(t, api.StageVerdict, read.StageDurations[len(read.StageDurations)-1].Stage)
+	var stageSum int64
+	for _, stage := range read.StageDurations[:len(read.StageDurations)-1] {
+		stageSum += stage.Milliseconds
+	}
+	require.InDelta(t, read.StageDurations[len(read.StageDurations)-1].Milliseconds, stageSum, float64(len(read.StageDurations)),
+		"the stages add up to the time to verdict, up to a millisecond each of rounding")
 	awaitFigures(t, figures, func(item api.RunFiguresItem) bool {
 		return item.Green == 1 && item.Waiting+item.Queued+item.Running == 0 && item.TimeToVerdictMedianMs != nil
 	})

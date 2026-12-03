@@ -96,9 +96,12 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 		CheckoutFiles: run.Stages.CheckoutFiles, CheckoutBytes: run.Stages.CheckoutBytes, LogBytes: run.Stages.LogBytes,
 	}
 	measures := map[model.Stage]**int64{
-		model.StagePush: &fact.PushMilliseconds, model.StageIntake: &fact.IntakeMilliseconds, model.StageQueue: &fact.QueueMilliseconds,
-		model.StageCheckout: &fact.CheckoutMilliseconds, model.StageCreate: &fact.CreateMilliseconds, model.StageLaunch: &fact.LaunchMilliseconds,
-		model.StageCommand: &fact.CommandMilliseconds, model.StageRemove: &fact.RemoveMilliseconds, model.StageRecord: &fact.RecordMilliseconds,
+		model.StageRequest: &fact.RequestMilliseconds, model.StagePush: &fact.PushMilliseconds, model.StageIntake: &fact.IntakeMilliseconds,
+		model.StageQueue: &fact.QueueMilliseconds, model.StageSlot: &fact.SlotMilliseconds, model.StageCheckout: &fact.CheckoutMilliseconds,
+		model.StagePrepare: &fact.PrepareMilliseconds, model.StageImage: &fact.ImageMilliseconds, model.StageNetwork: &fact.NetworkMilliseconds,
+		model.StageContainer: &fact.ContainerMilliseconds, model.StageEvents: &fact.EventsMilliseconds, model.StageStart: &fact.StartMilliseconds,
+		model.StageLaunch: &fact.LaunchMilliseconds, model.StageCommand: &fact.CommandMilliseconds, model.StageRemove: &fact.RemoveMilliseconds,
+		model.StageRecord: &fact.RecordMilliseconds,
 	}
 	for _, stage := range run.StageDurations() {
 		if stage.Stage == model.StageTimeToVerdict {

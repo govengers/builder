@@ -3,16 +3,18 @@
 -- exists already (a second replica, a catch-up) is kept as it is.
 INSERT INTO run_facts (
     run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed,
-    image_digest, server_version, push_milliseconds, intake_milliseconds, queue_milliseconds,
-    checkout_milliseconds, create_milliseconds, launch_milliseconds, command_milliseconds,
+    image_digest, server_version, request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds,
+    slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
+    container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
     remove_milliseconds, record_milliseconds, verdict_milliseconds, pack_bytes, pack_objects,
     checkout_files, checkout_bytes, log_bytes
 ) VALUES (
     @run_id, @finished_on, @finished_at, @project_id, @project, @recipe, @kind,
-    @requested_by, @verdict, @replayed, @image_digest, @server_version, @push_milliseconds, @intake_milliseconds,
-    @queue_milliseconds, @checkout_milliseconds, @create_milliseconds, @launch_milliseconds, @command_milliseconds,
-    @remove_milliseconds, @record_milliseconds, @verdict_milliseconds, @pack_bytes, @pack_objects,
-    @checkout_files, @checkout_bytes, @log_bytes
+    @requested_by, @verdict, @replayed, @image_digest, @server_version, @request_milliseconds, @push_milliseconds,
+    @intake_milliseconds, @queue_milliseconds, @slot_milliseconds, @checkout_milliseconds, @prepare_milliseconds,
+    @image_milliseconds, @network_milliseconds, @container_milliseconds, @events_milliseconds, @start_milliseconds,
+    @launch_milliseconds, @command_milliseconds, @remove_milliseconds, @record_milliseconds, @verdict_milliseconds,
+    @pack_bytes, @pack_objects, @checkout_files, @checkout_bytes, @log_bytes
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING;
 

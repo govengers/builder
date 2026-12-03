@@ -11,7 +11,7 @@ import (
 )
 
 const listRunsWithoutFacts = `-- name: ListRunsWithoutFacts :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = 'finished' AND runs.finished_at >= $1::timestamptz
   AND NOT EXISTS (
@@ -75,6 +75,10 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 			&i.Run.CheckoutEndedAt,
 			&i.Run.CheckoutFiles,
 			&i.Run.CheckoutBytes,
+			&i.Run.SandboxPreparedAt,
+			&i.Run.ImageReadyAt,
+			&i.Run.NetworkCreatedAt,
+			&i.Run.ContainerCreatedAt,
 			&i.Run.SandboxCreatedAt,
 			&i.Run.CommandStartedAt,
 			&i.Run.CommandEndedAt,

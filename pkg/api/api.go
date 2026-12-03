@@ -141,47 +141,63 @@ type RunItem struct {
 	StageDurations []StageDuration `json:"stageDurations"`
 }
 
-// Stage names one timed stretch of a run (design B8).
+// Stage names one timed stretch of a run (design B8), named by the step that ends it.
 type Stage string
 
 // The stages of a run, in the order a run passes them; verdict spans them all, from the request
 // to the verdict.
 const (
-	StagePush          Stage = "push"
-	StageIntake        Stage = "intake"
-	StageQueue         Stage = "queue"
-	StageCheckout      Stage = "checkout"
-	StageSandboxCreate Stage = "sandbox_create"
-	StageLaunch        Stage = "launch"
-	StageCommand       Stage = "command"
-	StageSandboxRemove Stage = "sandbox_remove"
-	StageRecord        Stage = "record"
-	StageVerdict       Stage = "verdict"
+	StageRequest   Stage = "request"
+	StagePush      Stage = "push"
+	StageIntake    Stage = "intake"
+	StageQueue     Stage = "queue"
+	StageSlot      Stage = "slot"
+	StageCheckout  Stage = "checkout"
+	StagePrepare   Stage = "prepare"
+	StageImage     Stage = "image"
+	StageNetwork   Stage = "network"
+	StageContainer Stage = "container"
+	StageEvents    Stage = "events"
+	StageStart     Stage = "start"
+	StageLaunch    Stage = "launch"
+	StageCommand   Stage = "command"
+	StageRemove    Stage = "remove"
+	StageRecord    Stage = "record"
+	StageVerdict   Stage = "verdict"
 )
 
 // Stages are every stage, in the order a run passes them.
 func Stages() []Stage {
-	return []Stage{StagePush, StageIntake, StageQueue, StageCheckout, StageSandboxCreate, StageLaunch, StageCommand, StageSandboxRemove, StageRecord, StageVerdict}
+	return []Stage{
+		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageRecord, StageVerdict,
+	}
 }
 
 // RunStages are the boundaries a run passed between its states, null for one it did not reach:
 // its push (with the request's bytes and the pack's objects), its slot, its checkout (with the
-// files and bytes written), its sandbox and command, and its log's size.
+// files and bytes written), the steps of its sandbox's creation (prepared, image ready, network,
+// container, its creation seen on the runtime's events), its command, the sandbox's removal, and
+// its log's size.
 type RunStages struct {
-	PushBeganAt      *time.Time `json:"pushBeganAt"`
-	PushReceivedAt   *time.Time `json:"pushReceivedAt"`
-	PackBytes        *int64     `json:"packBytes"`
-	PackObjects      *int64     `json:"packObjects"`
-	SlotGrantedAt    *time.Time `json:"slotGrantedAt"`
-	CheckoutBeganAt  *time.Time `json:"checkoutBeganAt"`
-	CheckoutEndedAt  *time.Time `json:"checkoutEndedAt"`
-	CheckoutFiles    *int64     `json:"checkoutFiles"`
-	CheckoutBytes    *int64     `json:"checkoutBytes"`
-	SandboxCreatedAt *time.Time `json:"sandboxCreatedAt"`
-	CommandStartedAt *time.Time `json:"commandStartedAt"`
-	CommandEndedAt   *time.Time `json:"commandEndedAt"`
-	SandboxRemovedAt *time.Time `json:"sandboxRemovedAt"`
-	LogBytes         *int64     `json:"logBytes"`
+	PushBeganAt        *time.Time `json:"pushBeganAt"`
+	PushReceivedAt     *time.Time `json:"pushReceivedAt"`
+	PackBytes          *int64     `json:"packBytes"`
+	PackObjects        *int64     `json:"packObjects"`
+	SlotGrantedAt      *time.Time `json:"slotGrantedAt"`
+	CheckoutBeganAt    *time.Time `json:"checkoutBeganAt"`
+	CheckoutEndedAt    *time.Time `json:"checkoutEndedAt"`
+	CheckoutFiles      *int64     `json:"checkoutFiles"`
+	CheckoutBytes      *int64     `json:"checkoutBytes"`
+	SandboxPreparedAt  *time.Time `json:"sandboxPreparedAt"`
+	ImageReadyAt       *time.Time `json:"imageReadyAt"`
+	NetworkCreatedAt   *time.Time `json:"networkCreatedAt"`
+	ContainerCreatedAt *time.Time `json:"containerCreatedAt"`
+	SandboxCreatedAt   *time.Time `json:"sandboxCreatedAt"`
+	CommandStartedAt   *time.Time `json:"commandStartedAt"`
+	CommandEndedAt     *time.Time `json:"commandEndedAt"`
+	SandboxRemovedAt   *time.Time `json:"sandboxRemovedAt"`
+	LogBytes           *int64     `json:"logBytes"`
 }
 
 // StageDuration is how long a run spent in one stage, in milliseconds.

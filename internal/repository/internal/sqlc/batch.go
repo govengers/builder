@@ -22,8 +22,9 @@ var (
 const insertRunFact = `-- name: InsertRunFact :batchexec
 INSERT INTO run_facts (
     run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed,
-    image_digest, server_version, push_milliseconds, intake_milliseconds, queue_milliseconds,
-    checkout_milliseconds, create_milliseconds, launch_milliseconds, command_milliseconds,
+    image_digest, server_version, request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds,
+    slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
+    container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
     remove_milliseconds, record_milliseconds, verdict_milliseconds, pack_bytes, pack_objects,
     checkout_files, checkout_bytes, log_bytes
 ) VALUES (
@@ -31,7 +32,8 @@ INSERT INTO run_facts (
     $8, $9, $10, $11, $12, $13, $14,
     $15, $16, $17, $18, $19,
     $20, $21, $22, $23, $24,
-    $25, $26, $27
+    $25, $26, $27, $28, $29,
+    $30, $31, $32, $33, $34
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING
 `
@@ -43,33 +45,40 @@ type InsertRunFactBatchResults struct {
 }
 
 type InsertRunFactParams struct {
-	RunID                uuid.UUID
-	FinishedOn           pgtype.Date
-	FinishedAt           time.Time
-	ProjectID            uuid.UUID
-	Project              string
-	Recipe               string
-	Kind                 string
-	RequestedBy          uuid.UUID
-	Verdict              string
-	Replayed             bool
-	ImageDigest          *string
-	ServerVersion        *string
-	PushMilliseconds     *int64
-	IntakeMilliseconds   *int64
-	QueueMilliseconds    *int64
-	CheckoutMilliseconds *int64
-	CreateMilliseconds   *int64
-	LaunchMilliseconds   *int64
-	CommandMilliseconds  *int64
-	RemoveMilliseconds   *int64
-	RecordMilliseconds   *int64
-	VerdictMilliseconds  int64
-	PackBytes            *int64
-	PackObjects          *int64
-	CheckoutFiles        *int64
-	CheckoutBytes        *int64
-	LogBytes             *int64
+	RunID                 uuid.UUID
+	FinishedOn            pgtype.Date
+	FinishedAt            time.Time
+	ProjectID             uuid.UUID
+	Project               string
+	Recipe                string
+	Kind                  string
+	RequestedBy           uuid.UUID
+	Verdict               string
+	Replayed              bool
+	ImageDigest           *string
+	ServerVersion         *string
+	RequestMilliseconds   *int64
+	PushMilliseconds      *int64
+	IntakeMilliseconds    *int64
+	QueueMilliseconds     *int64
+	SlotMilliseconds      *int64
+	CheckoutMilliseconds  *int64
+	PrepareMilliseconds   *int64
+	ImageMilliseconds     *int64
+	NetworkMilliseconds   *int64
+	ContainerMilliseconds *int64
+	EventsMilliseconds    *int64
+	StartMilliseconds     *int64
+	LaunchMilliseconds    *int64
+	CommandMilliseconds   *int64
+	RemoveMilliseconds    *int64
+	RecordMilliseconds    *int64
+	VerdictMilliseconds   int64
+	PackBytes             *int64
+	PackObjects           *int64
+	CheckoutFiles         *int64
+	CheckoutBytes         *int64
+	LogBytes              *int64
 }
 
 // One fact per finished run (design B41), written after its verdict was committed; a fact that
@@ -90,11 +99,18 @@ func (q *Queries) InsertRunFact(ctx context.Context, arg []InsertRunFactParams) 
 			a.Replayed,
 			a.ImageDigest,
 			a.ServerVersion,
+			a.RequestMilliseconds,
 			a.PushMilliseconds,
 			a.IntakeMilliseconds,
 			a.QueueMilliseconds,
+			a.SlotMilliseconds,
 			a.CheckoutMilliseconds,
-			a.CreateMilliseconds,
+			a.PrepareMilliseconds,
+			a.ImageMilliseconds,
+			a.NetworkMilliseconds,
+			a.ContainerMilliseconds,
+			a.EventsMilliseconds,
+			a.StartMilliseconds,
 			a.LaunchMilliseconds,
 			a.CommandMilliseconds,
 			a.RemoveMilliseconds,

@@ -250,8 +250,9 @@ func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunPar
 		ImageDigest: optionalText(run.ImageDigest), ServerVersion: optionalText(run.ServerVersion),
 		PushBeganAt: stages.PushBegan, PushReceivedAt: stages.PushReceived, PackBytes: stages.PackBytes, PackObjects: stages.PackObjects,
 		SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
-		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxCreatedAt: stages.SandboxCreated,
-		CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
 		LogBytes: stages.LogBytes,
 	}
 	if run.ExitCode != nil {
@@ -284,7 +285,9 @@ func toRun(row sqlc.Run, project string) *model.Run {
 		Stages: model.Stages{
 			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
 			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
-			CheckoutFiles: row.CheckoutFiles, CheckoutBytes: row.CheckoutBytes, SandboxCreated: row.SandboxCreatedAt,
+			CheckoutFiles: row.CheckoutFiles, CheckoutBytes: row.CheckoutBytes, SandboxPrepared: row.SandboxPreparedAt,
+			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
+			SandboxCreated: row.SandboxCreatedAt,
 			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
 			LogBytes: row.LogBytes,
 		},

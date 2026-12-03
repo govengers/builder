@@ -31,10 +31,11 @@ func TestStageDurations(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	finished := model.Run{
-		CreatedAt: base, QueuedAt: at(base, 3), FinishedAt: at(base, 30),
+		CreatedAt: base, QueuedAt: at(base, 3), StartedAt: at(base, 13), FinishedAt: at(base, 40),
 		Stages: model.Stages{
-			PushBegan: at(base, 1), PushReceived: at(base, 2), SlotGranted: at(base, 5), CheckoutBegan: at(base, 5), CheckoutEnded: at(base, 7),
-			SandboxCreated: at(base, 9), CommandStarted: at(base, 10), CommandEnded: at(base, 25), SandboxRemoved: at(base, 28),
+			PushBegan: at(base, 1), PushReceived: at(base, 2), SlotGranted: at(base, 5), CheckoutBegan: at(base, 6), CheckoutEnded: at(base, 7),
+			SandboxPrepared: at(base, 8), ImageReady: at(base, 9), NetworkCreated: at(base, 10), ContainerCreated: at(base, 11),
+			SandboxCreated: at(base, 12), CommandStarted: at(base, 14), CommandEnded: at(base, 30), SandboxRemoved: at(base, 35),
 		},
 	}
 	durations := finished.StageDurations()
@@ -46,13 +47,29 @@ func TestStageDurations(t *testing.T) {
 	}
 	require.Equal(t, model.AllStages(), stages, "every stage, in the order a run passes them")
 	require.Equal(t, map[model.Stage]time.Duration{
-		model.StagePush: time.Second, model.StageIntake: time.Second, model.StageQueue: 2 * time.Second, model.StageCheckout: 2 * time.Second,
-		model.StageCreate: 2 * time.Second, model.StageLaunch: time.Second, model.StageCommand: 15 * time.Second,
-		model.StageRemove: 3 * time.Second, model.StageRecord: 2 * time.Second, model.StageTimeToVerdict: 30 * time.Second,
+		model.StageRequest: time.Second, model.StagePush: time.Second, model.StageIntake: time.Second, model.StageQueue: 2 * time.Second,
+		model.StageSlot: time.Second, model.StageCheckout: time.Second, model.StagePrepare: time.Second, model.StageImage: time.Second,
+		model.StageNetwork: time.Second, model.StageContainer: time.Second, model.StageEvents: time.Second, model.StageStart: time.Second,
+		model.StageLaunch: time.Second, model.StageCommand: 16 * time.Second, model.StageRemove: 5 * time.Second, model.StageRecord: 5 * time.Second,
+		model.StageTimeToVerdict: 40 * time.Second,
 	}, byStage)
+	var sum time.Duration
+	for _, duration := range durations[:len(durations)-1] {
+		sum += duration.Duration
+	}
+	require.Equal(t, byStage[model.StageTimeToVerdict], sum, "the stages add up to the time to verdict")
 
-	cancelled := model.Run{CreatedAt: base, QueuedAt: at(base, 3), Stages: model.Stages{SlotGranted: at(base, 2)}}
-	require.Equal(t, []model.StageDuration{{Stage: model.StageQueue, Duration: 0}}, cancelled.StageDurations(),
+	withRef := model.Run{CreatedAt: base, QueuedAt: at(base, 2), FinishedAt: at(base, 9), Stages: model.Stages{SlotGranted: at(base, 4), SandboxCreated: at(base, 7)}}
+	require.Equal(t, []model.StageDuration{
+		{Stage: model.StageIntake, Duration: 2 * time.Second},
+		{Stage: model.StageQueue, Duration: 2 * time.Second},
+		{Stage: model.StageEvents, Duration: 3 * time.Second},
+		{Stage: model.StageRecord, Duration: 2 * time.Second},
+		{Stage: model.StageTimeToVerdict, Duration: 9 * time.Second},
+	}, withRef.StageDurations(), "a boundary the run skipped or a runtime did not report adds its time to the next stage")
+
+	skewed := model.Run{CreatedAt: base, QueuedAt: at(base, 3), Stages: model.Stages{SlotGranted: at(base, 2)}}
+	require.Equal(t, []model.StageDuration{{Stage: model.StageIntake, Duration: 3 * time.Second}, {Stage: model.StageQueue, Duration: 0}}, skewed.StageDurations(),
 		"a stage whose ends two clocks put in the wrong order is zero, and a run without a verdict has no time to verdict")
 }
 

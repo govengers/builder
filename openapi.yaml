@@ -1357,10 +1357,25 @@
             "nullable": true,
             "type": "string"
           },
+          "containerCreatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "imageReadyAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "logBytes": {
             "format": "int64",
             "nullable": true,
             "type": "integer"
+          },
+          "networkCreatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
           },
           "packBytes": {
             "format": "int64",
@@ -1387,6 +1402,11 @@
             "nullable": true,
             "type": "string"
           },
+          "sandboxPreparedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "sandboxRemovedAt": {
             "format": "date-time",
             "nullable": true,
@@ -1408,6 +1428,10 @@
           "checkoutEndedAt",
           "checkoutFiles",
           "checkoutBytes",
+          "sandboxPreparedAt",
+          "imageReadyAt",
+          "networkCreatedAt",
+          "containerCreatedAt",
           "sandboxCreatedAt",
           "commandStartedAt",
           "commandEndedAt",
@@ -2435,14 +2459,21 @@
       },
       "Stage": {
         "enum": [
+          "request",
           "push",
           "intake",
           "queue",
+          "slot",
           "checkout",
-          "sandbox_create",
+          "prepare",
+          "image",
+          "network",
+          "container",
+          "events",
+          "start",
           "launch",
           "command",
-          "sandbox_remove",
+          "remove",
           "record",
           "verdict"
         ],
