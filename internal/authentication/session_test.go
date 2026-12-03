@@ -167,3 +167,38 @@ func TestARevocationMarkRetiresAtItsDeadline(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, browser.login(t, issued.Secret).StatusCode, "a session is never issued for a marked key")
 	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, time.Second, 5*time.Millisecond)
 }
+
+func TestASignInThatRacedTheRevocationEndsTheSessionItIssued(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	issued, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "racing", Role: model.RoleMember})
+	require.NoError(t, err)
+	identity := actor.IdentityOf(issued.APIKey)
+	// the key was read as active; its revocation's mark lands before the session is checked
+	browser.auth.KeyRevoked(issued.ID)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, authentication.LoginPath, nil)
+	require.ErrorIs(t, browser.auth.StartSession(recorder, request, identity), auth.ErrUnauthenticated)
+	cookies := recorder.Result().Cookies()
+	require.NotEmpty(t, cookies)
+	// the issued session is gone from the store, not only refused by the mark
+	browser.auth.ForgetMark(issued.ID)
+	replay := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/socket", nil)
+	replay.AddCookie(cookies[0])
+	_, err = browser.auth.Identify(t.Context(), replay)
+	require.ErrorIs(t, err, auth.ErrUnauthenticated)
+	require.Equal(t, -1, cookies[len(cookies)-1].MaxAge, "the cookie is expired too")
+}
+
+func TestARepeatedRevocationKeepsOneMark(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	browser.auth.SetMarkLifetime(30 * time.Millisecond)
+	issued, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "twice", Role: model.RoleMember})
+	require.NoError(t, err)
+	browser.auth.KeyRevoked(issued.ID)
+	browser.auth.SetMarkLifetime(time.Hour) // a second timer would hold the mark for an hour
+	browser.auth.KeyRevoked(issued.ID)
+	require.Equal(t, 1, browser.auth.Marks())
+	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, time.Second, 5*time.Millisecond)
+}

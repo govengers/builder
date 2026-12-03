@@ -21,10 +21,10 @@ type Sockets interface {
 // moment, and the engine, whose sockets of the identity re-validate at once and close with 4401.
 // govengers/auth cannot end the sessions of one identity (docs/dependencies.md): a revoked key's
 // sessions stay in the store and are refused here until they expire. A mark lives as long as a
-// session of the key can (markLifetime), then a deadline retires it: the marks do not pile up.
+// session of the key can (markLifetime), then its one timer retires it: the marks do not pile up.
 type revocations struct {
 	mutex   sync.RWMutex
-	revoked map[uuid.UUID]time.Time // the key and when its mark retires
+	revoked map[uuid.UUID]struct{}
 	sockets Sockets
 	// lifetime is how long a mark lives; markLifetime outside tests.
 	lifetime time.Duration
@@ -47,29 +47,34 @@ func (a *Authentication) AttachSockets(sockets Sockets) {
 // signed in are refused, and its open sockets close. The server learns of it after the commit
 // of revokeKey (server.NewObserver); in version 1 one process serves every request (B50).
 func (a *Authentication) KeyRevoked(id uuid.UUID) {
+	a.mark(id)
+	a.revalidate(id)
+}
+
+// mark marks the key revoked once, with one deadline that retires the mark (B1: a deadline, not a
+// sweep); a key marked already keeps its mark and its timer.
+func (a *Authentication) mark(id uuid.UUID) {
 	lifetime := a.revocations.lifetime
 	if lifetime == 0 {
 		lifetime = markLifetime
 	}
-	retires := time.Now().Add(lifetime)
-	a.revocations.mutex.Lock()
-	if a.revocations.revoked == nil {
-		a.revocations.revoked = map[uuid.UUID]time.Time{}
-	}
-	a.revocations.revoked[id] = retires
-	a.revocations.mutex.Unlock()
-	// a deadline, not a sweep (B1); a later mark of the same key keeps its own deadline
-	time.AfterFunc(lifetime, func() { a.retire(id, retires) })
-	a.revalidate(id)
-}
-
-// retire drops the key's mark set to retire at retires; a newer mark stays.
-func (a *Authentication) retire(id uuid.UUID, retires time.Time) {
 	a.revocations.mutex.Lock()
 	defer a.revocations.mutex.Unlock()
-	if a.revocations.revoked[id].Equal(retires) {
-		delete(a.revocations.revoked, id)
+	if _, marked := a.revocations.revoked[id]; marked {
+		return
 	}
+	if a.revocations.revoked == nil {
+		a.revocations.revoked = map[uuid.UUID]struct{}{}
+	}
+	a.revocations.revoked[id] = struct{}{}
+	time.AfterFunc(lifetime, func() { a.retire(id) })
+}
+
+// retire drops the key's mark.
+func (a *Authentication) retire(id uuid.UUID) {
+	a.revocations.mutex.Lock()
+	defer a.revocations.mutex.Unlock()
+	delete(a.revocations.revoked, id)
 }
 
 // marks is how many keys are marked revoked now.

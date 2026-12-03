@@ -3,7 +3,7 @@
 // W7's rollups replace these once the server keeps them.
 import type { RunItem, Verdict } from '@/api/types'
 import { statusOf, type Status } from './status'
-import { between, endedAt, median, startOfNextDay, timeToVerdict } from './time'
+import { endedAt, median, startOfNextDay, timeToVerdict } from './time'
 
 export interface DayFigures {
   /** The median time to verdict of the day's finished runs, in milliseconds. */
@@ -29,16 +29,18 @@ export function dayFigures(ended: readonly RunItem[], dayStart: number, now: num
     const status = statusOf(run)
     if (status in byStatus) byStatus[status as keyof typeof byStatus]++
   }
-  // hours of elapsed time since midnight: 23 on the day the clocks spring forward, 25 when they
-  // fall back; each is labelled with the clock time it starts at
-  const hours = Math.min(Math.ceil((startOfNextDay(dayStart) - dayStart) / 3_600_000), Math.floor(between(dayStart, now) / 3_600_000) + 1)
-  const hourOf = (at: number | string): number => Math.floor(between(dayStart, at) / 3_600_000)
-  const endedPerHour = Array.from({ length: Math.max(1, hours) }, () => 0)
+  // the day's hours as calendar instants, each local clock hour's start: a day the clocks change
+  // has fewer or longer hours, and a shift of 30 minutes gives a bucket that starts at :30
+  const starts = hourStarts(dayStart, now)
+  const endedPerHour = starts.map(() => 0)
   for (const run of ended) {
-    const hour = hourOf(endedAt(run) ?? now)
-    if (hour < endedPerHour.length) endedPerHour[hour]!++
+    const at = Date.parse(endedAt(run) ?? new Date(now).toISOString())
+    let hour = starts.length - 1
+    while (hour >= 0 && starts[hour]! > at) hour--
+    if (hour !== -1) endedPerHour[hour]!++
   }
-  const hourLabels = endedPerHour.map((_, index) => `${clockHour(dayStart + index * 3_600_000)} to ${clockHour(dayStart + (index + 1) * 3_600_000)}`)
+  const nextDay = startOfNextDay(dayStart)
+  const hourLabels = starts.map((start, index) => `${clockTime(start)} to ${clockTime(starts[index + 1] ?? Math.min(nextDay, nextClockHour(start)))}`)
   const verdicts = finished
     .map((run) => ({ run, milliseconds: timeToVerdict(run)! }))
     .sort((a, b) => Date.parse(a.run.finishedAt!) - Date.parse(b.run.finishedAt!))
@@ -53,9 +55,27 @@ export function dayFigures(ended: readonly RunItem[], dayStart: number, now: num
   }
 }
 
-/** The local clock time of an instant at the full hour, "03:00". */
-function clockHour(at: number): string {
-  return `${String(new Date(at).getHours()).padStart(2, '0')}:00`
+/** The starts of the local clock hours from dayStart up to now, distinct instants in order. */
+function hourStarts(dayStart: number, now: number): number[] {
+  const starts: number[] = []
+  const nextDay = startOfNextDay(dayStart)
+  for (let start = dayStart; start < nextDay && start <= now; start = nextClockHour(start)) starts.push(start)
+  return starts.length === 0 ? [dayStart] : starts
+}
+
+/** The start of the local clock hour after the one at holds, from the calendar. */
+function nextClockHour(at: number): number {
+  const date = new Date(at)
+  let next = new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours() + 1).getTime()
+  // a skipped hour maps onto the one after it: step on until the instant moves forward
+  for (let hours = 2; next <= at; hours++) next = new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours() + hours).getTime()
+  return next
+}
+
+/** The local clock time of an instant, "03:00" or "02:30". */
+function clockTime(at: number): string {
+  const date = new Date(at)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
 /** The verdicts in the order the Live page lists them, with cancelled runs last. */

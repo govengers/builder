@@ -125,21 +125,45 @@ describe('figures', () => {
     expect(figures.verdicts.map((verdict) => verdict.milliseconds)).toEqual([10_000, 20_000, 30_000])
   })
 
-  test('the hours follow the calendar on the day the clocks spring forward', () => {
-    const zone = process.env['TZ']
-    process.env['TZ'] = 'Europe/Berlin'
+  /** Runs body in the time zone. */
+  const inZone = (zone: string, body: () => void): void => {
+    const before = process.env['TZ']
+    process.env['TZ'] = zone
     try {
-      const day = startOfDay(Date.parse('2026-03-29T12:00:00+02:00'))
-      const ended = [run({ state: 'finished', verdict: 'green', createdAt: '2026-03-29T03:29:00+02:00', finishedAt: '2026-03-29T03:30:00+02:00' })]
-      const figures = dayFigures(ended, day, Date.parse('2026-03-29T23:59:00+02:00'))
-      expect(figures.endedPerHour).toHaveLength(23)
-      const bucket = figures.endedPerHour.findIndex((count) => count === 1)
-      expect(figures.hourLabels[bucket]).toBe('03:00 to 04:00')
-      expect(figures.hourLabels[1]).toBe('01:00 to 03:00')
+      body()
     } finally {
-      if (zone === undefined) delete process.env['TZ']
-      else process.env['TZ'] = zone
+      if (before === undefined) delete process.env['TZ']
+      else process.env['TZ'] = before
     }
+  }
+  const endedAtTime = (finishedAt: string) => [run({ state: 'finished', verdict: 'green', createdAt: finishedAt, finishedAt })]
+
+  test('the hours follow the calendar on the day the clocks spring forward', () => {
+    inZone('Europe/Berlin', () => {
+      const day = startOfDay(Date.parse('2026-03-29T12:00:00+02:00'))
+      const figures = dayFigures(endedAtTime('2026-03-29T03:30:00+02:00'), day, Date.parse('2026-03-29T23:59:00+02:00'))
+      expect(figures.endedPerHour).toHaveLength(23)
+      expect(figures.hourLabels[figures.endedPerHour.indexOf(1)]).toBe('03:00 to 04:00')
+      expect(figures.hourLabels[1]).toBe('01:00 to 03:00')
+    })
+  })
+
+  test('a shift of 30 minutes gives a bucket that starts at the half hour', () => {
+    inZone('Australia/Lord_Howe', () => {
+      const day = startOfDay(Date.parse('2026-10-04T12:00:00+11:00'))
+      const figures = dayFigures(endedAtTime('2026-10-04T03:10:00+11:00'), day, Date.parse('2026-10-04T23:00:00+11:00'))
+      expect(figures.hourLabels[figures.endedPerHour.indexOf(1)]).toBe('03:00 to 04:00')
+      expect(figures.hourLabels).toContain('02:30 to 03:00')
+    })
+  })
+
+  test('the day the clocks fall back has its long hour once', () => {
+    inZone('Europe/Berlin', () => {
+      const day = startOfDay(Date.parse('2026-10-25T12:00:00+01:00'))
+      const figures = dayFigures(endedAtTime('2026-10-25T02:30:00+01:00'), day, Date.parse('2026-10-25T23:59:00+01:00'))
+      expect(new Set(figures.hourLabels).size).toBe(figures.hourLabels.length)
+      expect(figures.hourLabels[figures.endedPerHour.indexOf(1)]).toBe('02:00 to 03:00')
+    })
   })
 
   test('no runs: no median', () => {

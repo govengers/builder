@@ -6,16 +6,17 @@
 // server-side rollups exist.
 // The only timers are the clock that redraws the elapsed times and the deadline at midnight,
 // which moves the day's filter; neither fetches.
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref } from 'vue'
 import { live } from '@/api/api'
 import type { RunsFilter } from '@/api/filters'
-import { useLiveList } from '@/api/vue'
+import { useLiveConnection, useLiveList } from '@/api/vue'
 import { useNow } from '@/clock'
 import Sparkline from '@/charts/Sparkline.vue'
 import StatTile from '@/charts/StatTile.vue'
 import type { TipContent } from '@/charts/tip'
 import VerdictBar from '@/charts/VerdictBar.vue'
 import { dayFigures } from '@/runs/figures'
+import { useOpenRuns } from '@/runs/openRuns'
 import { formatClock, startOfDay, startOfNextDay } from '@/runs/time'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
@@ -32,15 +33,13 @@ const now = useNow()
 const dayStart = ref(startOfDay(Date.now()))
 const todayFilter = (start: number): RunsFilter => ({ where: { field: 'endedAt', op: 'gte', value: new Date(start).toISOString() } })
 
-// The open runs, oldest first, at most `openPages` pages of the live list: each page is one of the
-// engine's subscriptions, which are bounded per socket. The figures of now come from a count of
-// each state (a list of one row and its total), so they stay exact for any number of open runs;
-// past the cap the page says how many it shows. W7's rollups replace this.
+// The open runs, oldest first, at most ten pages, each one subscription (runs/openRuns.ts). The
+// figures of now come from a count of each state (a list of one row and its total), exact for any
+// number of open runs; past the cap the page says how many it shows. Each count is a subscription
+// of its own, so a run changing state can be counted in both states, or neither, for a moment:
+// accepted until W7's rollups replace these reads (docs/ui.md).
 const openPages = 10
-const open = useLiveList(live.runs, { filter: { where: { field: 'state', op: 'in', value: ['waiting', 'queued', 'running'] } }, sort: ['createdAt'], limit, mode: 'cursor' })
-watch([open.hasMore, () => open.items.value.length], ([more, loaded]) => {
-  if (more && loaded < openPages * limit) open.loadMore()
-}, { immediate: true })
+const open = useOpenRuns(useLiveConnection(), limit, openPages)
 const counted = (state: 'waiting' | 'queued' | 'running') => useLiveList(live.runs, { filter: { where: { field: 'state', op: 'eq', value: state } }, sort: ['createdAt'], limit: 1 })
 const running = counted('running')
 const waiting = counted('waiting')

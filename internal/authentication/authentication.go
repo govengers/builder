@@ -203,9 +203,23 @@ func (a *Authentication) startSession(writer http.ResponseWriter, request *http.
 		return err
 	}
 	if a.isRevoked(identity) {
-		return errors.Join(auth.ErrUnauthenticated, a.sessions.End(request.Context(), writer, request))
+		return errors.Join(auth.ErrUnauthenticated, a.endIssued(writer, request))
 	}
 	return nil
+}
+
+// endIssued ends the session this response just issued: session.Store ends a session only by a
+// request's cookie (docs/dependencies.md), so the request is replayed with the new cookie, which
+// the response set last; ending it also expires that cookie.
+func (a *Authentication) endIssued(writer http.ResponseWriter, request *http.Request) error {
+	issued := (&http.Response{Header: writer.Header()}).Cookies()
+	if len(issued) == 0 {
+		return errors.New("authentication: the issued session's cookie is missing")
+	}
+	replayed := request.Clone(request.Context())
+	replayed.Header.Del("Cookie")
+	replayed.AddCookie(issued[len(issued)-1])
+	return a.sessions.End(request.Context(), writer, replayed)
 }
 
 // logout ends the request's session and expires its cookie (without one it only expires it),

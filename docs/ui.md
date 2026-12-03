@@ -85,11 +85,12 @@ change ends the live pair before the request that changes the cookie and builds 
 
 No page polls (B43). The only timers redraw the ticking clocks and move the Live page's day at
 the next local midnight; neither fetches. Live loads at most the 1 000 oldest open runs (ten
-pages, each one of the engine's subscriptions, which are bounded per socket) and says "showing the
+offset pages, each one of the engine's subscriptions, which are bounded per socket; pages are
+added and stopped as the total moves, never more than ten, `ui/src/runs/openRuns.ts`) and says "showing the
 1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
 and their totals), exact for any number. Each count is a subscription of its own, so while a run
-changes state one count may move a moment before the other: off by one for that moment, accepted
-until the rollups. The day's figures cover the newest 100 ended runs and say
+changes state it can be counted in both states, or in neither, for a moment: accepted until the
+rollups. The day's figures cover the newest 100 ended runs and say
 so past that. W7's server-side rollups replace both cuts. The log stream makes one
 attempt at a time, reconnects after a drop with a backoff and resumes at the bytes it has; a
 route that answers 404 shows "no log yet" until the run's state changes; a 4401 close or a 401
