@@ -54,6 +54,11 @@ type Run struct {
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
 	// StageDurations are the server's times of the stages the run passed (design B8).
 	StageDurations []StageDuration `json:"stageDurations,omitempty"`
+	// Replayed is a run answered from the record (design B74): green from SourceRun, which saved
+	// SavedSeconds of execution.
+	Replayed     bool   `json:"replayed"`
+	SourceRun    string `json:"sourceRun,omitempty"`
+	SavedSeconds *int   `json:"savedSeconds,omitempty"`
 }
 
 // StageDuration is how long a run spent in one stage on the server (design B8).
@@ -63,11 +68,13 @@ type StageDuration struct {
 }
 
 // RunRequest asks for a run of a project's recipe; Ref is a commit on the project's origin, or
-// empty for a run that waits for its snapshot (B11).
+// empty for a run that waits for its snapshot (B11). Fresh executes the run even when the record
+// could answer it (B74).
 type RunRequest struct {
 	Project string
 	Recipe  string
 	Ref     string
+	Fresh   bool
 }
 
 // RequestedRun is a run just requested: the ref its snapshot goes to and the push token, which

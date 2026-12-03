@@ -194,6 +194,7 @@ func (s *FiguresService) Snapshot(project string) model.RunFigures {
 		figures.TimeToVerdictMedian = scope.toVerdict.percentile(0.5)
 		figures.TimeToVerdictPercentile90 = scope.toVerdict.percentile(0.9)
 		figures.QueueWaitMedian = scope.waits.percentile(0.5)
+		figures.Saved = scope.saved
 	}
 	s.mutex.Unlock()
 	figures.SlotsInUse, figures.SlotsTotal = s.slots()
@@ -394,14 +395,16 @@ type figureRun struct {
 	endedAt        *time.Time
 	queuedAt       *time.Time
 	slotGranted    *time.Time
-	verdictSampled bool // its time to verdict is a sample of today's
-	waitCounted    bool // its queue wait is a sample of the last hour's
+	saved          time.Duration // the execution an answer from the record saved (B74)
+	verdictSampled bool          // its time to verdict is a sample of today's
+	waitCounted    bool          // its queue wait is a sample of the last hour's
 }
 
 // aggregate are the figures of one scope.
 type aggregate struct {
 	waiting, queued, running int
 	verdicts                 map[model.Verdict]int
+	saved                    time.Duration   // by today's runs answered from the record (B74)
 	toVerdict                sortedDurations // of today's finished runs
 	waits                    sortedDurations // of the queue waits of the last hour
 }
@@ -464,6 +467,7 @@ func (f *figuresState) contribute(run *figureRun, sign int) {
 			continue
 		}
 		scope.verdicts[run.verdict] += sign
+		scope.saved += time.Duration(sign) * run.saved
 		switch {
 		case sample:
 			scope.toVerdict.add(timeToVerdict(*run), f.loading)
@@ -615,9 +619,13 @@ func toFigureRun(run model.Run) figureRun {
 	if ended == nil {
 		ended = run.CancelledAt
 	}
+	saved := time.Duration(0)
+	if run.SavedSeconds != nil {
+		saved = time.Duration(*run.SavedSeconds) * time.Second
+	}
 	return figureRun{
 		id: run.ID, project: run.Project, state: run.State, verdict: run.Verdict, requestedAt: run.CreatedAt, endedAt: ended,
-		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted,
+		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted, saved: saved,
 	}
 }
 

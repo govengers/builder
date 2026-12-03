@@ -65,6 +65,12 @@ type Run struct {
 	StartedAt          *time.Time
 	FinishedAt         *time.Time
 	CancelledAt        *time.Time
+	Fresh              bool
+	AnsweredFrom       *uuid.UUID
+	SavedSeconds       *int32
+	WorkspaceCommit    *string
+	ExecutionPolicy    *string
+	JudgedOrder        *int64
 	PushBeganAt        *time.Time
 	PushReceivedAt     *time.Time
 	PackBytes          *int64
@@ -97,6 +103,8 @@ type RunFact struct {
 	RequestedBy           uuid.UUID
 	Verdict               string
 	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
 	ImageDigest           *string
 	ServerVersion         *string
 	RequestMilliseconds   *int64
@@ -134,6 +142,8 @@ type RunFactsDefault struct {
 	RequestedBy           uuid.UUID
 	Verdict               string
 	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
 	ImageDigest           *string
 	ServerVersion         *string
 	RequestMilliseconds   *int64

@@ -13,6 +13,7 @@ import (
 
 const (
 	flagOffset = "offset"
+	flagSource = "source"
 	flagState  = "state"
 )
 
@@ -23,6 +24,7 @@ func (c *CLI) logCommand() *cli.Command {
 		ArgsUsage: "<run>",
 		Flags: []cli.Flag{
 			&cli.Int64Flag{Name: flagOffset, Usage: "start at this byte of the log"},
+			&cli.BoolFlag{Name: flagSource, Usage: "of a run answered from the record, the log of the run that answered it"},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
 			runID, err := requireArgument(command, "run id")
@@ -42,6 +44,11 @@ func (c *CLI) logCommand() *cli.Command {
 				return err
 			}
 			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command)}
+			if command.Bool(flagSource) {
+				if runID, err = verb.source(ctx, runID); err != nil {
+					return err
+				}
+			}
 			return verb.follow(ctx, runID, offset)
 		},
 	}
@@ -52,6 +59,18 @@ type logVerb struct {
 	api      API
 	follower LogFollower
 	reporter reporter
+}
+
+// source answers the run that answered runID from the record (design B74).
+func (l logVerb) source(ctx context.Context, runID string) (string, error) {
+	run, err := l.api.Run(ctx, runID)
+	if err != nil {
+		return "", fmt.Errorf("read run %s: %w", runID, err)
+	}
+	if run.SourceRun == "" {
+		return "", fmt.Errorf("run %s was not answered from the record; its own log is: %s", runID, reattachCommand(runID))
+	}
+	return run.SourceRun, nil
 }
 
 // follow writes the log, then the summary; its durations are the run's own.

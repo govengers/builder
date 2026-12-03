@@ -3,9 +3,13 @@ package controller_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -302,6 +306,48 @@ func TestTheEndFrameCarriesTheVerdict(t *testing.T) {
 	require.Equal(t, int64(len(log)), frame.Offset, "a reader at the end gets the end frame alone")
 }
 
+// smallSendBuffers hands out the server's connections with a send buffer of a few KiB, so a reader
+// that takes nothing blocks the server's writes whatever the host's limits are.
+type smallSendBuffers struct{ net.Listener }
+
+func (s smallSendBuffers) Accept() (net.Conn, error) {
+	connection, err := s.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if tcp, isTCP := connection.(*net.TCPConn); isTCP {
+		if err := tcp.SetWriteBuffer(4096); err != nil {
+			return nil, errors.Join(err, connection.Close())
+		}
+	}
+	return connection, nil
+}
+
+// dialSlowLog follows the run's log from its start through a server of the application's whose
+// send buffers are small, with a receive buffer of a few KiB, which it never reads: the server's
+// writes block within a few KiB, on any host.
+func dialSlowLog(t *testing.T, application *testapplication.Application, run uuid.UUID) *logStream {
+	t.Helper()
+	server := httptest.NewUnstartedServer(application.Server.Config.Handler)
+	server.Listener = smallSendBuffers{server.Listener}
+	server.Start()
+	t.Cleanup(server.Close)
+	small := &net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
+		var socketError error
+		err := raw.Control(func(descriptor uintptr) {
+			socketError = syscall.SetsockoptInt(int(descriptor), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+		})
+		return errors.Join(err, socketError)
+	}}
+	dialer := websocket.Dialer{NetDialContext: small.DialContext}
+	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/runs/" + run.String() + "/log?offset=0"
+	connection, response, err := dialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	t.Cleanup(func() { _ = connection.Close() })
+	return &logStream{connection: connection}
+}
+
 func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
@@ -309,19 +355,21 @@ func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
 	})
 	newProject(t, application, "builder")
 	requested := requestRun(t, application, "builder")
-	application.Execution.Sandboxes.SetScript(testapplication.Exits(strings.Repeat("x", 48<<20), 0))
+	// Far more than the slow reader's server and client buffers hold (dialSlowLog), on any host;
+	// far below the 48 MiB that starved a two-core CI runner under -race for a minute.
+	application.Execution.Sandboxes.SetScript(testapplication.Exits(strings.Repeat("x", 1<<20), 0))
 	caller := testapplication.NewCheckout(t)
 	caller.Write("a.txt", "a")
 	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
 	awaitVerdict(t, application, requested.ID, "green")
 
-	slow := dialLog(t, application, requested.ID, 0)
+	slow := dialSlowLog(t, application, requested.ID)
 	dropped := application.Events.AwaitFields(t, map[string]string{"run.id": requested.ID.String(), "log.offset": "0", "name": "http.request"})
 	require.NotNil(t, dropped["log"].(map[string]any)["stream_error"], "the reader that took nothing was dropped")
 	require.NoError(t, slow.connection.Close())
 
-	beyond := dialLog(t, application, requested.ID, 49<<20)
+	beyond := dialLog(t, application, requested.ID, 2<<20)
 	_, _, err = beyond.connection.ReadMessage()
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed)
@@ -397,4 +445,45 @@ func TestAShutdownClosesTheLogStreamsWithGoingAway(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode, "a closing server takes no new stream")
 	require.NoError(t, response.Body.Close())
+}
+
+// The log of a run answered from the record is its one line, made from the record: no file, the
+// same bytes for every reader, offsets as in any log (B72, B74).
+func TestTheLogOfAnAnsweredRunIsServedFromTheRecord(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	commit := caller.Snapshot()
+	push := func(requested *api.RequestedRunItem) {
+		output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+		require.NoError(t, err, output)
+	}
+	source := requestRun(t, application, "builder")
+	push(source)
+	awaitVerdict(t, application, source.ID, "green")
+
+	answered := requestRun(t, application, "builder")
+	before := dialLog(t, application, answered.ID, 0) // a follower that waits for the answer
+	push(answered)
+	log, frame := before.readToEnd(t)
+	run, err := application.Runs.ByID(t.Context(), answered.ID)
+	require.NoError(t, err)
+	require.Equal(t, &source.ID, run.AnsweredFrom)
+	line := run.AnswerLine()
+	require.Equal(t, line, log)
+	require.Equal(t, end{Type: "end", State: "finished", Verdict: new("green"), ExitCode: new(0), Offset: int64(len(line))}, frame)
+	require.NoFileExists(t, application.Execution.Logs.Path(answered.ID), "an answered run has no log file: nothing to repair after a crash")
+
+	after, frame := dialLog(t, application, answered.ID, 0).readToEnd(t)
+	require.Equal(t, line, after, "the same bytes after the answer")
+	require.Equal(t, int64(len(line)), frame.Offset)
+	inside, _ := dialLog(t, application, answered.ID, 10).readToEnd(t)
+	require.Equal(t, line[10:], inside)
+	beyond := dialLog(t, application, answered.ID, int64(len(line))+1)
+	_, _, err = beyond.connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.ClosePolicyViolation, closed.Code, "an offset beyond the line, as beyond any log")
 }

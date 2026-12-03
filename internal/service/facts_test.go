@@ -62,7 +62,9 @@ func (f *factFixture) finished(t *testing.T) *model.Run {
 	requested, err := f.runs.Request(f.admin(t), model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)})
 	require.NoError(t, err)
 	granted := time.Now()
-	_, err = f.runs.Start(t.Context(), requested.ID, imageDigest, model.Stages{SlotGranted: &granted, CheckoutFiles: new(int64(3))})
+	_, err = f.runs.Start(t.Context(), requested.ID, model.Start{
+		ImageDigest: imageDigest, Tree: commitHash, WorkspaceCommit: commitHash, ExecutionPolicy: "sha256:" + strings.Repeat("a", 64),
+	}, model.Stages{SlotGranted: &granted, CheckoutFiles: new(int64(3))})
 	require.NoError(t, err)
 	finished, err := f.runs.Finish(t.Context(), requested.ID, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, model.Stages{LogBytes: new(int64(120))})
 	require.NoError(t, err)

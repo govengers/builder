@@ -31,7 +31,8 @@ type waitingRun struct {
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start
 // is called once per run that got a slot and must not block; Changed, when set, after every
-// change of the slots in use, outside the Scheduler's lock, and must not block either.
+// change of the slots in use or of the runs waiting for one, outside the Scheduler's lock, and
+// must not block either.
 type SchedulerOptions struct {
 	Slots   int
 	Start   func(run uuid.UUID)
@@ -68,6 +69,7 @@ func (s *Scheduler) Offer(run uuid.UUID, queuedAt time.Time) {
 	position, _ := slices.BinarySearchFunc(s.waiting, waitingRun{run: run, queuedAt: queuedAt}, compareWaiting)
 	s.waiting = slices.Insert(s.waiting, position, waitingRun{run: run, queuedAt: queuedAt})
 	s.mutex.Unlock()
+	s.changed()
 }
 
 // Reserve takes a slot for something that is not a run but occupies the runtime: a leftover

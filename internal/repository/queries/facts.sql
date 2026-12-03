@@ -2,7 +2,7 @@
 -- One fact per finished run (design B41), written after its verdict was committed; a fact that
 -- exists already (a second replica, a catch-up) is kept as it is.
 INSERT INTO run_facts (
-    run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed,
+    run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, answered_from, saved_seconds,
     image_digest, server_version, request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds,
     slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
     container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
@@ -10,7 +10,7 @@ INSERT INTO run_facts (
     checkout_files, checkout_bytes, log_bytes
 ) VALUES (
     @run_id, @finished_on, @finished_at, @project_id, @project, @recipe, @kind,
-    @requested_by, @verdict, @replayed, @image_digest, @server_version, @request_milliseconds, @push_milliseconds,
+    @requested_by, @verdict, @replayed, @answered_from, @saved_seconds, @image_digest, @server_version, @request_milliseconds, @push_milliseconds,
     @intake_milliseconds, @queue_milliseconds, @slot_milliseconds, @checkout_milliseconds, @prepare_milliseconds,
     @image_milliseconds, @network_milliseconds, @container_milliseconds, @events_milliseconds, @start_milliseconds,
     @launch_milliseconds, @command_milliseconds, @remove_milliseconds, @record_milliseconds, @verdict_milliseconds,

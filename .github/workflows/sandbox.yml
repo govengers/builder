@@ -10,7 +10,8 @@ name: Sandbox and compose
 #   hardened as the file says; then one run end to end inside that hardened server: a project, a run, its
 #   snapshot pushed through the real git route, a sandbox on the host's Docker, the verdict green; and the
 #   real `builder` CLI judging a working tree green (exit 0) and red (exit 1) and re-attaching to a log by
-#   offset: the acceptance of milestone M1.
+#   offset: the acceptance of milestone M1. Then the same tree twice: the second run answered from the record
+#   without a sandbox (B74), both times in the job summary.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
   pull_request:
@@ -199,6 +200,42 @@ jobs:
           first="$(head -n 1 green.log | wc -c)"
           "$RUNNER_TEMP/builder" log "$run" --offset "$first" > tail.log
           test "$(cat tail.log)" = "second line"
+      - name: The same tree twice, the second answered from the record (B74)
+        env:
+          BUILDER_URL: http://127.0.0.1:8080
+          BUILDER_PROJECT: m1
+        run: |
+          set -euo pipefail
+          export BUILDER_API_KEY="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' deploy/compose/.env)"
+          tree="$RUNNER_TEMP/answered"
+          git init --quiet "$tree"
+          echo 'module example.com/answered' > "$tree/go.mod"
+          cd "$tree"
+          # the outputs go outside the tree, so both runs judge the same tree
+          milliseconds() { echo $(( $(date +%s%N) / 1000000 )); }
+          began="$(milliseconds)"
+          "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/executed.json"
+          executed=$(( $(milliseconds) - began ))
+          jq -e 'select(.event == "end") | .replayed == false' "$RUNNER_TEMP/executed.json" > /dev/null
+          source="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/executed.json")"
+          began="$(milliseconds)"
+          "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/answered.json"
+          answered=$(( $(milliseconds) - began ))
+          jq -e --arg source "$source" 'select(.event == "end") | .replayed == true and .sourceRun == $source and .exit == 0' "$RUNNER_TEMP/answered.json" > /dev/null
+          run="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/answered.json")"
+          # no sandbox: the run never started
+          curl -sf -H "Authorization: Bearer $BUILDER_API_KEY" "$BUILDER_URL/api/v1/runs/$run" | jq -e '.startedAt == null and .replayed == true' > /dev/null
+          "$RUNNER_TEMP/builder" log --source "$run" | grep -q "green from $source"
+          {
+            echo "### Answered from the record (B74)"
+            echo ""
+            echo "| builder run check | ms |"
+            echo "|---|---|"
+            echo "| executed | $executed |"
+            echo "| the same tree again, answered | $answered |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "executed in $executed ms, answered in $answered ms"
+          test "$answered" -lt 1000
       - name: Logs
         if: failure()
         working-directory: deploy/compose

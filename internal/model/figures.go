@@ -15,7 +15,7 @@ type RunFigures struct {
 	TimeToVerdictMedian       *time.Duration
 	TimeToVerdictPercentile90 *time.Duration
 	QueueWaitMedian           *time.Duration // of the runs that got their slot in the last hour
-	Saved                     time.Duration  // by runs answered from the record today (B3; none until it exists)
+	Saved                     time.Duration  // the execution today's runs answered from the record saved (B74)
 	SlotsInUse, SlotsTotal    int
 	Rebuilding                bool   // the figures are being rebuilt from the record and may lag it
 	Truncated                 bool   // a sample set reached its capacity: the durations leave out runs past it

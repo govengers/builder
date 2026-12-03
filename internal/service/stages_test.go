@@ -19,7 +19,6 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // metricFamily is the family of that name the registry gathers, or fails the test.
@@ -181,7 +180,13 @@ func TestACancelThatWinsAgainstTheVerdictKeepsTheStages(t *testing.T) {
 
 func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Slots: 1})
+	changes := make(chan struct{}, 1)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Slots: 1, SlotsChanged: func() {
+		select {
+		case changes <- struct{}{}:
+		default: // one pending wake-up says it all
+		}
+	}})
 	_, commit := project(t, application)
 	started := make(chan uuid.UUID, 2)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
@@ -190,23 +195,22 @@ func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
 	}
 	first := requestRef(t, application, commit)
 	<-started
-	figures, err := application.Client(t, testapplication.AdminKey).SubscribeRunFigures(t.Context(), apiclient.RunFiguresParameters{})
-	require.NoError(t, err)
-	second := requestRef(t, application, commit)
-	// The figures see the queued run after the dispatcher offered it to the scheduler.
-	for pushed := range figures {
-		require.NoError(t, pushed.Err)
-		if pushed.Data.Queued == 1 && pushed.Data.Running == 1 {
-			break
+	requestRef(t, application, commit)
+	// The scheduler announces the run that joins its queue, after the lookup of its answer (B74).
+	for gauge("builder_runs_waiting_for_slot") != 1 {
+		select {
+		case <-changes:
+		case <-t.Context().Done():
+			t.Fatal("the second run never waited for a slot")
 		}
 	}
 	require.InDelta(t, 1, gauge("builder_runs_executing"), 0, "every slot taken")
 	require.InDelta(t, 1, gauge("builder_runs_slots"), 0)
-	require.InDelta(t, 1, gauge("builder_runs_waiting_for_slot"), 0, "and a run waiting for one: the backlog alert's condition")
 
-	_, err = application.Runs.Cancel(asAdmin(t, application), first)
+	_, err := application.Runs.Cancel(asAdmin(t, application), first)
 	require.NoError(t, err)
-	require.Equal(t, second, <-started, "the freed slot went to the waiting run")
+	second := <-started
+	require.NotEqual(t, first, second, "the freed slot went to the waiting run")
 	require.InDelta(t, 0, gauge("builder_runs_waiting_for_slot"), 0, "the backlog is gone")
 	require.InDelta(t, 1, gauge("builder_runs_executing"), 0)
 }
@@ -226,7 +230,8 @@ func TestTheStagesOfACancelOutlastAnOutageAndARestart(t *testing.T) {
 	require.NoError(t, err)
 	stopping, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: brokenRuns, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
-		DataDirectory: application.Execution.DataDirectory, Emitter: application.Events, Registerer: prometheus.NewRegistry(),
+		DataDirectory: application.Execution.DataDirectory, ExecutionPolicy: application.Execution.Policy, Emitter: application.Events,
+		Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	directory := application.Execution.Logs.Directory(run)
@@ -245,7 +250,8 @@ func TestTheStagesOfACancelOutlastAnOutageAndARestart(t *testing.T) {
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{ // the next start, the record back
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
-		Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+		AnswerService: application.Execution.Answers, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour,
+		Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())

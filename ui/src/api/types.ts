@@ -66,6 +66,7 @@ export interface RequestRunRequest {
   project: string
   recipe: string
   ref?: string
+  fresh?: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */
@@ -126,6 +127,10 @@ export interface RunItem {
   serverVersion: string | null
   stages: RunStages
   stageDurations: StageDuration[] | null
+  fresh: boolean
+  replayed: boolean
+  sourceRun: string | null
+  savedSeconds: number | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */

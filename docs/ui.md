@@ -13,7 +13,7 @@ scope and renders what each push carries; it computes nothing itself and polls n
 | `green`, `red`, `errored` | today's finished runs by verdict |
 | `timeToVerdictMedianMs`, `timeToVerdictPercentile90Ms` | median and 90th percentile from request to verdict of today's finished runs; null without one |
 | `queueWaitMedianMs` | median wait for a slot of the runs that got one in the last hour; null without one |
-| `savedSeconds` | time saved today by runs answered from the record (design B3); 0 until that package lands |
+| `savedSeconds` | execution time saved today by runs answered from the record (design B74): the sum of their `savedSeconds` |
 | `slotsInUse`, `slotsTotal` | the server's slots (`RUNS_AT_ONCE`) |
 | `day`, `timeZone` | the day "today" means, in the server's `TIME_ZONE` |
 | `rebuilding` | the server rebuilds the figures from the record (at its start, after a lost connection); show them as possibly behind |

@@ -154,6 +154,19 @@ func (s *Sandboxes) image(ctx context.Context, image string, log io.Writer) (str
 	return digest, err
 }
 
+// LocalImageDigest answers the id of an image the runtime holds, without pulling it: present is
+// false for an image the runtime does not hold (B74: such a run is not answered from the record).
+func (s *Sandboxes) LocalImageDigest(ctx context.Context, image string) (string, bool, error) {
+	digest, err := s.imageID(ctx, image)
+	if errors.Is(err, errNoSuchObject) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return digest, true, nil
+}
+
 func (s *Sandboxes) imageID(ctx context.Context, image string) (string, error) {
 	var inspected struct {
 		ID string `json:"Id"`
@@ -167,8 +180,23 @@ func (s *Sandboxes) imageID(ctx context.Context, image string) (string, error) {
 // createArguments are the flags of B70; the container runs the image by its id, so the digest
 // recorded is the image that ran.
 func (s *Sandboxes) createArguments(job model.Job, network, digest string) []string {
+	arguments := []string{"create", "--name", name(job.Run), "--network", network}
+	arguments = append(arguments, s.Policy()...)
+	arguments = append(arguments, "--mount", "type=bind,source="+job.Workspace+",target="+workspace)
+	for _, cache := range job.Caches {
+		arguments = append(arguments, "--mount", "type=bind,source="+cache.Path+",target=/cache/"+cache.Name)
+	}
+	arguments = append(arguments, "--env", "BUILDER_RUN_ID="+job.Run.String())
+	arguments = append(arguments, s.labels(job.Run)...)
+	arguments = append(arguments, "--entrypoint", job.Command[0], digest)
+	return append(arguments, job.Command[1:]...)
+}
+
+// Policy is every argument of a sandbox's create that is the same for every run: its limits, its
+// user and its fixed environment (B70). It goes into the execution policy's fingerprint (B74), so
+// a change of any of them makes the record's earlier verdicts no answer.
+func (s *Sandboxes) Policy() []string {
 	arguments := []string{
-		"create", "--name", name(job.Run), "--network", network,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--pids-limit", strconv.Itoa(s.options.Processes),
 		"--cpus", strconv.Itoa(s.options.CPUs),
@@ -176,21 +204,12 @@ func (s *Sandboxes) createArguments(job model.Job, network, digest string) []str
 		// No --init (B70): the runtime's own error and the container's state are what says a
 		// command did not start or was killed for memory, never the sandbox's output.
 		"--user", user, "--workdir", workspace,
-		"--mount", "type=bind,source=" + job.Workspace + ",target=" + workspace,
+		"--env", "HOME=" + home, "--env", "CI=true",
 	}
-	for _, cache := range job.Caches {
-		arguments = append(arguments, "--mount", "type=bind,source="+cache.Path+",target=/cache/"+cache.Name)
+	for _, cache := range model.SandboxCaches {
+		arguments = append(arguments, "--env", cache.Variable+"=/cache/"+cache.Name)
 	}
-	environment := []string{"HOME=" + home, "CI=true", "BUILDER_RUN_ID=" + job.Run.String()}
-	for _, cache := range job.Caches {
-		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
-	}
-	for _, variable := range environment {
-		arguments = append(arguments, "--env", variable)
-	}
-	arguments = append(arguments, s.labels(job.Run)...)
-	arguments = append(arguments, "--entrypoint", job.Command[0], digest)
-	return append(arguments, job.Command[1:]...)
+	return arguments
 }
 
 // Run starts the sandbox's command with its output in log and waits for its end. The job's

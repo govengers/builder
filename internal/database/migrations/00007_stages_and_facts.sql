@@ -42,7 +42,12 @@ CREATE TABLE run_facts (
     kind                    text NOT NULL CHECK (kind IN ('check', 'full')),
     requested_by            uuid NOT NULL,
     verdict                 text NOT NULL CHECK (verdict IN ('green', 'red', 'errored')),
-    replayed                boolean NOT NULL, -- answered from the record (B3) instead of executed
+    -- An answered run (B74) was not executed: answered_from is the executed run whose verdict it
+    -- took, saved_seconds that run's execution time; it has no slot, checkout, sandbox or command
+    -- stage, and its record stage runs from its queue to the answer.
+    replayed                boolean NOT NULL,
+    answered_from           uuid,
+    saved_seconds           bigint,
     image_digest            text,
     server_version          text,
     -- the milliseconds of each stage of design B8 (model.AllStages); NULL for a stage the run did not end

@@ -79,6 +79,7 @@ services:
       WAITING_DEADLINE_SECONDS: ${WAITING_DEADLINE_SECONDS:-600}
       TIME_ZONE: ${TIME_ZONE:-UTC}
       FACT_RETENTION_DAYS: ${FACT_RETENTION_DAYS:-365}
+      ANSWER_MAXIMUM_AGE_HOURS: ${ANSWER_MAXIMUM_AGE_HOURS:-168}
       GOMEMLIMIT: ${GOMEMLIMIT:-920MiB}
     ports:
       # The API and the WebSocket in plain HTTP, on loopback unless BUILDER_BIND names the address a TLS proxy

@@ -69,6 +69,9 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	if request.Ref != "" {
 		body.Ref = &request.Ref
 	}
+	if request.Fresh {
+		body.Fresh = &request.Fresh
+	}
 	requested, err := c.client.RequestRun(ctx, body, nil)
 	if err != nil {
 		return RequestedRun{}, err
@@ -143,13 +146,18 @@ func runsFilter(filter RunFilter) *apiclient.RunsFilter {
 }
 
 func toRun(item api.RunItem) Run {
-	return Run{
+	run := Run{
 		ID: item.ID.String(), Project: item.Project, Recipe: item.Recipe, State: RunState(item.State),
 		Verdict: Verdict(valueOf(item.Verdict)), Commit: valueOf(item.Commit), Tree: valueOf(item.Tree),
 		ExitCode: item.ExitCode, Summary: item.Summary, CreatedAt: item.CreatedAt, QueuedAt: item.QueuedAt,
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
+		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds,
 	}
+	if item.SourceRun != nil {
+		run.SourceRun = item.SourceRun.String()
+	}
+	return run
 }
 
 func toStageDurations(durations []api.StageDuration) []StageDuration {

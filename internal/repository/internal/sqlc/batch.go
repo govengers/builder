@@ -21,7 +21,7 @@ var (
 
 const insertRunFact = `-- name: InsertRunFact :batchexec
 INSERT INTO run_facts (
-    run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed,
+    run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, answered_from, saved_seconds,
     image_digest, server_version, request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds,
     slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
     container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
@@ -29,11 +29,11 @@ INSERT INTO run_facts (
     checkout_files, checkout_bytes, log_bytes
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7,
-    $8, $9, $10, $11, $12, $13, $14,
-    $15, $16, $17, $18, $19,
-    $20, $21, $22, $23, $24,
-    $25, $26, $27, $28, $29,
-    $30, $31, $32, $33, $34
+    $8, $9, $10, $11, $12, $13, $14, $15, $16,
+    $17, $18, $19, $20, $21,
+    $22, $23, $24, $25, $26,
+    $27, $28, $29, $30, $31,
+    $32, $33, $34, $35, $36
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING
 `
@@ -55,6 +55,8 @@ type InsertRunFactParams struct {
 	RequestedBy           uuid.UUID
 	Verdict               string
 	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
 	ImageDigest           *string
 	ServerVersion         *string
 	RequestMilliseconds   *int64
@@ -97,6 +99,8 @@ func (q *Queries) InsertRunFact(ctx context.Context, arg []InsertRunFactParams) 
 			a.RequestedBy,
 			a.Verdict,
 			a.Replayed,
+			a.AnsweredFrom,
+			a.SavedSeconds,
 			a.ImageDigest,
 			a.ServerVersion,
 			a.RequestMilliseconds,

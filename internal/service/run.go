@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
@@ -78,7 +79,8 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
 		return repository.NewRunParameters{
-			Recipe: recipe, Image: project.Image, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash, RequestedBy: caller.KeyID,
+			Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
+			RequestedBy: caller.KeyID,
 		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
@@ -127,12 +129,12 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 	})
 }
 
-// Start marks a queued run running: a sandbox of the image with that digest took it (B61), after
+// Start marks a queued run running: a sandbox took it as start says (model.Run.Started), after
 // the stages its launch passed (B8). A run cancelled meanwhile answers model.ErrConflict: the
 // launch removes what it created (B62).
-func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest string, stages model.Stages) (*model.Run, error) {
+func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "startRun", func(current model.Run) (model.Run, error) {
-		started, err := current.Started(imageDigest)
+		started, err := current.Started(start)
 		started.Stages, started.ServerVersion = current.Stages.With(stages), s.version
 		return started, err
 	})
@@ -178,6 +180,26 @@ func (s *RunService) AuthenticatePush(ctx context.Context, id uuid.UUID, token s
 		return nil, fmt.Errorf("push to run %s, which is %s: %w", id, run.State, model.ErrConflict)
 	}
 	return run, nil
+}
+
+// Answer is an answer from the record (B74): the run's key, its source, the age a source may
+// have, and the answer's time for its summary.
+type Answer struct {
+	Key        model.AnswerKey
+	Source     model.Run
+	MaximumAge time.Duration
+	Now        time.Time
+}
+
+// Answer finishes a queued run green with the verdict of answer's source in one guarded
+// statement that re-checks, by the database's clock, that the source still is the newest judged
+// run of the key, green, within the age; otherwise model.ErrConflict and nothing changes.
+func (s *RunService) Answer(ctx context.Context, id uuid.UUID, answer Answer) (*model.Run, error) {
+	return s.runs.Answer(ctx, id, answer.Key, answer.MaximumAge, func(current model.Run) (model.Run, error) {
+		answered, err := current.Answered(answer.Source, answer.Key, answer.Now)
+		answered.ServerVersion = s.version // the server that answered it; no stage past its queue (B8)
+		return answered, err
+	})
 }
 
 // Finish finishes a run with its outcome (B63): verdict, exit code and one summary line, cut with
