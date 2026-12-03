@@ -1,0 +1,133 @@
+// Package runnertest plays the agent's side of the runner's socket (design B87) in tests: it
+// listens, accepts the first connection only and removes the socket, then sends and receives
+// frames through the protocol package.
+package runnertest
+
+import (
+	"net"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/runner/protocol"
+)
+
+// patience only ends a test that would otherwise hang; nothing waits for it to pass.
+const patience = 30 * time.Second
+
+// Agent is one runner's peer.
+type Agent struct {
+	t          testing.TB
+	listener   *net.UnixListener
+	connection net.Conn
+}
+
+// Listen creates the socket at path, open to every user: the runner may run under another uid.
+func Listen(tb testing.TB, path string) *Agent {
+	tb.Helper()
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	require.NoError(tb, err)
+	require.NoError(tb, os.Chmod(path, 0o666)) //nolint:gosec // G302: the sandbox's user connects to it
+	agent := &Agent{t: tb, listener: listener}
+	tb.Cleanup(func() {
+		_ = listener.Close() // already closed after Accept
+		if agent.connection != nil {
+			_ = agent.connection.Close() // may be closed by the test
+		}
+	})
+	return agent
+}
+
+// Accept takes the runner's connection, closes the listener, which removes the socket's file,
+// and returns the runner's hello (B87: the agent accepts the first connection only).
+func (a *Agent) Accept() protocol.Hello {
+	a.t.Helper()
+	require.NoError(a.t, a.listener.SetDeadline(time.Now().Add(patience)))
+	connection, err := a.listener.Accept()
+	require.NoError(a.t, err)
+	require.NoError(a.t, a.listener.Close())
+	a.connection = connection
+	hello := Expect[protocol.Hello](a)
+	require.Equal(a.t, protocol.Version, hello.Version)
+	return hello
+}
+
+// Close ends the connection, as a lost agent would.
+func (a *Agent) Close() {
+	a.t.Helper()
+	require.NoError(a.t, a.connection.Close())
+}
+
+// Send writes one message.
+func (a *Agent) Send(message protocol.Message) {
+	a.t.Helper()
+	frame, err := protocol.Encode(message)
+	require.NoError(a.t, err)
+	require.NoError(a.t, protocol.WriteFrame(a.connection, frame))
+}
+
+// SendFrame writes a frame as it is, a broken one included.
+func (a *Agent) SendFrame(frame protocol.Frame) {
+	a.t.Helper()
+	require.NoError(a.t, protocol.WriteFrame(a.connection, frame))
+}
+
+// Receive reads the runner's next message.
+func (a *Agent) Receive() protocol.Message {
+	a.t.Helper()
+	require.NoError(a.t, a.connection.SetReadDeadline(time.Now().Add(patience)))
+	frame, err := protocol.ReadFrame(a.connection)
+	require.NoError(a.t, err)
+	message, err := protocol.DecodeFromRunner(frame)
+	require.NoError(a.t, err)
+	return message
+}
+
+// Expect reads the next message and fails the test unless it is an M.
+func Expect[M protocol.Message](agent *Agent) M {
+	agent.t.Helper()
+	message := agent.Receive()
+	typed, ok := message.(M)
+	require.True(agent.t, ok, "expected %T, got %#v", typed, message)
+	return typed
+}
+
+// Run sends the job and reads up to `exited`.
+func (a *Agent) Run(job protocol.Job) (protocol.Started, string, protocol.Exited) {
+	a.t.Helper()
+	a.Send(job)
+	started := Expect[protocol.Started](a)
+	output, exited := a.Collect()
+	return started, output, exited
+}
+
+// Collect reads the command's output up to `exited`.
+func (a *Agent) Collect() (string, protocol.Exited) {
+	a.t.Helper()
+	var output strings.Builder
+	for {
+		switch message := a.Receive().(type) {
+		case protocol.Output:
+			output.Write(message)
+		case protocol.Exited:
+			return output.String(), message
+		default:
+			a.t.Fatalf("unexpected %#v before exited", message)
+		}
+	}
+}
+
+// Probe sends a probe and requires its echo next.
+func (a *Agent) Probe(nonce uint64) {
+	a.t.Helper()
+	a.Send(protocol.Probe{Nonce: nonce})
+	require.Equal(a.t, protocol.Echo{Nonce: nonce}, Expect[protocol.Echo](a))
+}
+
+// Shell is a job of one shell script.
+func Shell(script string) protocol.Job {
+	return protocol.Job{Command: []string{"sh", "-c", script}}
+}

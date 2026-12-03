@@ -1,0 +1,384 @@
+//go:build linux
+
+package runner_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/runner"
+	"github.com/govengers/builder/internal/runner/protocol"
+	"github.com/govengers/builder/internal/runner/runnertest"
+)
+
+// The runner under test is this test binary started again as a child process: a subreaper
+// (PR_SET_CHILD_SUBREAPER), so the job's orphans become its children as they would become PID
+// 1's, with an Others that kills its descendants instead of kill(-1), which outside a pid
+// namespace would reach every process of the user. The test plays the agent on a real unix
+// socket. PID 1's own semantics (signals the kernel drops for a namespace's init, kill(-1)) are
+// proved by the container tests (test/docker, runner_test.go).
+const (
+	variableSocket = "BUILDER_RUNNER_TEST_SOCKET"
+	variableDrain  = "BUILDER_RUNNER_TEST_DRAIN"
+	variableSpare  = "BUILDER_RUNNER_TEST_SPARE"
+)
+
+func TestMain(m *testing.M) {
+	if socket := os.Getenv(variableSocket); socket != "" {
+		os.Exit(runAsRunner(socket))
+	}
+	os.Exit(m.Run())
+}
+
+const prSetChildSubreaper = 36
+
+func runAsRunner(socket string) int {
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0); errno != 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "subreaper:", errno)
+		return 2
+	}
+	if err := runner.Harden(); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "harden:", err)
+		return 2
+	}
+	connection, err := (&net.Dialer{}).DialContext(context.Background(), "unix", socket)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "dial:", err)
+		return 2
+	}
+	drain, _ := strconv.Atoi(os.Getenv(variableDrain))
+	workspace, _ := os.Getwd()
+	sandboxRunner, err := runner.New(&runner.Options{
+		Connection:  connection,
+		Directory:   workspace,
+		Environment: append(os.Environ(), "CONTAINER=fixed", "SHARED=container"),
+		Others:      descendantKiller{root: os.Getpid(), spared: os.Getenv(variableSpare)},
+		DrainBound:  time.Duration(drain) * time.Millisecond,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "new:", err)
+		return 2
+	}
+	if err := sandboxRunner.Run(context.Background()); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "run:", err)
+		return 1
+	}
+	return 0
+}
+
+// descendantKiller kills every descendant of root, as kill(-1) does for PID 1. A process whose
+// command name is spared plays one in uninterruptible sleep: it is counted, never killed.
+type descendantKiller struct {
+	root   int
+	spared string
+}
+
+func (k descendantKiller) Kill() (bool, error) {
+	found := false
+	for _, process := range descendants(k.root) {
+		found = true
+		if process.name != k.spared {
+			_ = syscall.Kill(process.pid, syscall.SIGKILL) // ESRCH: it ended meanwhile
+		}
+	}
+	return found, nil
+}
+
+type processEntry struct {
+	pid, parent int
+	name, state string
+}
+
+// descendants reads /proc for every process below root, zombies included.
+func descendants(root int) []processEntry {
+	entries, _ := os.ReadDir("/proc")
+	byParent := map[int][]processEntry{}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		stat, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		open, closing := bytes.IndexByte(stat, '('), bytes.LastIndexByte(stat, ')')
+		if open < 0 || closing < open {
+			continue
+		}
+		fields := strings.Fields(string(stat[closing+1:]))
+		if len(fields) < 2 {
+			continue
+		}
+		parent, _ := strconv.Atoi(fields[1])
+		byParent[parent] = append(byParent[parent], processEntry{pid: pid, parent: parent, name: string(stat[open+1 : closing]), state: fields[0]})
+	}
+	var found []processEntry
+	queue := []int{root}
+	for len(queue) > 0 {
+		for _, child := range byParent[queue[0]] {
+			found = append(found, child)
+			queue = append(queue, child.pid)
+		}
+		queue = queue[1:]
+	}
+	return found
+}
+
+// testAgent is the test's side of the socket and the runner's process.
+type testAgent struct {
+	*runnertest.Agent
+	t       *testing.T
+	process *exec.Cmd
+	exited  chan error
+}
+
+type runnerSettings struct {
+	drain  time.Duration
+	spared string
+}
+
+func startRunner(t *testing.T, settings runnerSettings) *testAgent {
+	t.Helper()
+	directory, err := os.MkdirTemp("", "runner") // short: a socket's path has at most 107 bytes
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(directory)) })
+	socket := filepath.Join(directory, "agent.sock")
+	peer := runnertest.Listen(t, socket)
+	process := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary, started again as the runner
+	process.Dir = directory
+	// GORACE: a binary built with -race sleeps 1 s before it exits unless told otherwise
+	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared)
+	process.Stderr = os.Stderr
+	require.NoError(t, process.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- process.Wait() }()
+	t.Cleanup(func() {
+		_ = process.Process.Kill() // a runner a failed test left behind
+		err := <-exited            // killed or ended, the test is over
+		t.Log("the runner ended:", err)
+	})
+	hello := peer.Accept()
+	require.Equal(t, process.Process.Pid, hello.PID)
+	return &testAgent{Agent: peer, t: t, process: process, exited: exited}
+}
+
+// waitForExit is the runner's own exit status, after the release or the connection's end.
+func (a *testAgent) waitForExit() int {
+	a.t.Helper()
+	select {
+	case err := <-a.exited:
+		a.exited <- err // the cleanup waits again
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			return exitError.ExitCode()
+		}
+		require.NoError(a.t, err)
+		return 0
+	case <-time.After(20 * time.Second):
+		a.t.Fatal("the runner did not exit")
+		return -1
+	}
+}
+
+func TestTheRunnerReportsTheCommandsOutputAndStatusThenWaitsForRelease(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	started, output, exited := agent.Run(runnertest.Shell(`echo out; echo err >&2; exit 3`))
+	require.Positive(t, started.PID)
+	require.False(t, started.At.IsZero())
+	require.Equal(t, "out\nerr\n", output, "standard output and error share one pipe, in order")
+	require.Equal(t, protocol.Exited{Status: 3, At: exited.At}, exited)
+	require.False(t, exited.At.Before(started.At))
+
+	agent.Send(protocol.Probe{Nonce: 7})
+	require.Equal(t, protocol.Echo{Nonce: 7}, runnertest.Expect[protocol.Echo](agent.Agent), "B88: the probe is answered after exited")
+	agent.Send(protocol.Stop{GraceSeconds: 1})
+	agent.Send(protocol.Probe{Nonce: 8})
+	require.Equal(t, protocol.Echo{Nonce: 8}, runnertest.Expect[protocol.Echo](agent.Agent), "a late stop changes nothing")
+	agent.Send(protocol.Release{})
+	require.Equal(t, 0, agent.waitForExit())
+}
+
+func TestACommandEndedByASignalReportsIt(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	_, _, exited := agent.Run(runnertest.Shell(`kill -9 $$`))
+	require.Equal(t, 137, exited.Status)
+	require.Equal(t, 9, exited.Signal)
+}
+
+func TestTheJobsEnvironmentIsAddedForTheCommandAlone(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	agent.Send(protocol.Probe{Nonce: 1})
+	require.Equal(t, protocol.Echo{Nonce: 1}, runnertest.Expect[protocol.Echo](agent.Agent), "a probe before the job is answered")
+	job := runnertest.Shell(`echo "$CONTAINER $SHARED $BUILDER_RUN_ID $(pwd)"`)
+	job.Environment = []string{"BUILDER_RUN_ID=0193", "SHARED=job"}
+	_, output, exited := agent.Run(job)
+	require.Equal(t, 0, exited.Status)
+	require.Equal(t, "fixed job 0193 "+agent.process.Dir+"\n", output, "the job's variable wins over the container's of the same name")
+}
+
+func TestACommandThatCannotStartIsFailedAndNothingRuns(t *testing.T) {
+	t.Parallel()
+	for _, command := range [][]string{{"builder-no-such-program"}, {"/etc/hostname"}, {"./missing"}} {
+		agent := startRunner(t, runnerSettings{})
+		agent.Send(protocol.Job{Command: command})
+		failed := runnertest.Expect[protocol.Failed](agent.Agent)
+		require.NotEmpty(t, failed.Reason)
+		agent.Send(protocol.Probe{Nonce: 2})
+		require.Equal(t, protocol.Echo{Nonce: 2}, runnertest.Expect[protocol.Echo](agent.Agent))
+		agent.Send(protocol.Release{})
+		require.Equal(t, 0, agent.waitForExit())
+	}
+}
+
+func TestOrphansAndZombiesAreReapedAndADescendantHoldingThePipeIsKilled(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	begun := time.Now()
+	// Orphans that end at once (zombies for their new parent, the runner), and a sleeper that
+	// keeps the pipe open long after the command's end.
+	_, output, exited := agent.Run(runnertest.Shell(`for i in 1 2 3 4 5; do (sh -c 'exit 0' &); done; (sleep 300 &); echo done`))
+	require.Equal(t, "done\n", output)
+	require.False(t, exited.Cut, "every writer was killed, so the drain reached the pipe's end")
+	require.Less(t, time.Since(begun), 5*time.Second, "B87: kill, reap and drain within the bound")
+	require.Empty(t, descendants(agent.process.Process.Pid), "nothing is left, no zombie either")
+	agent.Send(protocol.Release{})
+	require.Equal(t, 0, agent.waitForExit())
+}
+
+func TestAWriterThatOutlivesTheBoundCutsTheOutput(t *testing.T) {
+	t.Parallel()
+	spared := sparedSleep(t)
+	agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, spared: filepath.Base(spared)})
+	// The command ends only once the sleeper has become sparedsleep: before its execve it is a
+	// shell the killer would rightly kill.
+	_, output, exited := agent.Run(runnertest.Shell(`("` + spared + `" 3 & echo $! > sleeper); ` +
+		`until [ "$(cat /proc/$(cat sleeper)/comm 2>/dev/null)" = sparedsleep ]; do sleep 0.01; done; echo before`))
+	require.True(t, exited.Cut)
+	require.Equal(t, 0, exited.Status)
+	require.Contains(t, output, "before\n")
+	require.Contains(t, output, "builder runner: the output was cut 300ms after the command's end")
+}
+
+// sparedSleep is sleep under a name the test's killer spares, as if it slept uninterruptibly.
+func sparedSleep(t *testing.T) string {
+	t.Helper()
+	sleep, err := exec.LookPath("sleep")
+	require.NoError(t, err)
+	directory := t.TempDir()
+	spared := filepath.Join(directory, "sparedsleep")
+	require.NoError(t, os.Symlink(sleep, spared))
+	return spared
+}
+
+func TestStopTerminatesTheCommandAndKillsItAfterTheGrace(t *testing.T) {
+	t.Parallel()
+	polite := startRunner(t, runnerSettings{})
+	polite.Send(runnertest.Shell(`echo ready; exec sleep 300`))
+	runnertest.Expect[protocol.Started](polite.Agent)
+	require.Equal(t, protocol.Output("ready\n"), runnertest.Expect[protocol.Output](polite.Agent))
+	polite.Send(protocol.Stop{GraceSeconds: 30})
+	_, exited := polite.Collect()
+	require.Equal(t, 15, exited.Signal)
+	require.Equal(t, 143, exited.Status)
+
+	stubborn := startRunner(t, runnerSettings{})
+	stubborn.Send(runnertest.Shell(`trap '' TERM; echo ready; while :; do sleep 1; done`))
+	runnertest.Expect[protocol.Started](stubborn.Agent)
+	require.Equal(t, protocol.Output("ready\n"), runnertest.Expect[protocol.Output](stubborn.Agent))
+	begun := time.Now()
+	stubborn.Send(protocol.Stop{GraceSeconds: 1})
+	_, exited = stubborn.Collect()
+	require.Equal(t, 9, exited.Signal, "SIGTERM was ignored, SIGKILL after the grace ended it")
+	require.GreaterOrEqual(t, time.Since(begun), time.Second)
+}
+
+func TestReleaseOrTheConnectionsEndBeforeExitedKillsTheJob(t *testing.T) {
+	t.Parallel()
+	for _, end := range []string{"release", "close"} {
+		agent := startRunner(t, runnerSettings{})
+		agent.Send(runnertest.Shell(`sleep 300`))
+		started := runnertest.Expect[protocol.Started](agent.Agent)
+		if end == "release" {
+			agent.Send(protocol.Release{})
+			require.Equal(t, 0, agent.waitForExit(), end)
+		} else {
+			agent.Close()
+			require.Equal(t, 1, agent.waitForExit(), end)
+		}
+		require.ErrorIs(t, syscall.Kill(started.PID, 0), syscall.ESRCH, "%s: the command was killed and reaped", end)
+	}
+}
+
+func TestAFrameThatBreaksTheProtocolEndsTheRunner(t *testing.T) {
+	t.Parallel()
+	secondJob := startRunner(t, runnerSettings{})
+	secondJob.Run(runnertest.Shell(`true`))
+	secondJob.Send(runnertest.Shell(`echo again`))
+	require.Equal(t, 1, secondJob.waitForExit(), "B87: one job")
+
+	unknown := startRunner(t, runnerSettings{})
+	unknown.Send(runnertest.Shell(`sleep 300`))
+	started := runnertest.Expect[protocol.Started](unknown.Agent)
+	unknown.SendFrame(protocol.Frame{Type: protocol.TypeHello, Payload: []byte(`{}`)})
+	require.Equal(t, 1, unknown.waitForExit())
+	require.ErrorIs(t, syscall.Kill(started.PID, 0), syscall.ESRCH)
+}
+
+// TestEveryCatchableSignalIsTakenAndReapingGoesOn sends each signal the runner can catch, by
+// kill and queued with a forged si_code (SI_QUEUE), while its command runs. Outside a pid
+// namespace the kernel delivers 32 to 34, which Go leaves at their default, so they are left to
+// the container test, where PID 1 never receives them.
+func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	gate := filepath.Join(agent.process.Dir, "gate")
+	require.NoError(t, syscall.Mkfifo(gate, 0o600))
+	agent.Send(runnertest.Shell(`echo ready; read line < gate; for i in 1 2 3; do (sh -c 'exit 0' &); done; exit 4`))
+	runnertest.Expect[protocol.Started](agent.Agent)
+	require.Equal(t, protocol.Output("ready\n"), runnertest.Expect[protocol.Output](agent.Agent))
+	pid := agent.process.Process.Pid
+	for number := 1; number <= 64; number++ {
+		if number == int(syscall.SIGKILL) || number == int(syscall.SIGSTOP) || (number >= 32 && number <= 34) {
+			continue
+		}
+		require.NoError(t, syscall.Kill(pid, syscall.Signal(number)), "signal %d", number)
+		require.NoError(t, queueSignal(pid, number), "queued signal %d", number)
+		agent.Send(protocol.Probe{Nonce: uint64(number)})
+		require.Equal(t, protocol.Echo{Nonce: uint64(number)}, runnertest.Expect[protocol.Echo](agent.Agent), "alive after signal %d", number)
+	}
+	// The command waits on the gate until every signal was sent; its end and its orphans' must
+	// still be reaped.
+	require.NoError(t, os.WriteFile(gate, []byte("go\n"), 0o600))
+	_, exited := agent.Collect()
+	require.Equal(t, 4, exited.Status)
+	require.Empty(t, descendants(pid))
+}
+
+// queueSignal is rt_sigqueueinfo with SI_QUEUE, which an unprivileged process may send.
+func queueSignal(pid, number int) error {
+	var information [128]byte
+	*(*int32)(unsafe.Pointer(&information[0])) = int32(number)                                                                                               //nolint:gosec // G115: 1 to 64
+	*(*int32)(unsafe.Pointer(&information[8])) = -1                                                                                                          //nolint:gosec // G103: siginfo's si_code, SI_QUEUE
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_RT_SIGQUEUEINFO, uintptr(pid), uintptr(number), uintptr(unsafe.Pointer(&information[0]))); errno != 0 { //nolint:gosec // G103: the siginfo above
+		return errno
+	}
+	return nil
+}
