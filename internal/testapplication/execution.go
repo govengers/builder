@@ -236,7 +236,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: application.Runs, Remote: execution.Remote, Sandboxes: execution.Sandboxes, Logs: execution.Logs,
-		DataDirectory: execution.DataDirectory, Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
+		DataDirectory: execution.DataDirectory, Leadership: application.leadership(), Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
@@ -257,7 +257,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	}
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, Sandboxes: execution.Sandboxes,
-		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
+		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
 	})
 	require.NoError(t, err)
