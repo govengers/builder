@@ -58,6 +58,10 @@ health check of the compose deployment.
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
   ```
 
+A restored or copied data directory carries the original's `installation-id`: before a copy is started beside
+the original on the same Docker daemon, delete its `installation-id`, so it gets an id of its own. Two servers with
+one id remove each other's sandboxes at their starts.
+
 - **Egress of the sandboxes is open** in M1 (design B70): do not publish PostgreSQL or another private service on
   a network the sandboxes reach.
 - The images the projects name, or access to their registry: a missing image is pulled once, a run whose image

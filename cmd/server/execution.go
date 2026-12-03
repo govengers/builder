@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire/postgresadapter"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/govengers/builder/internal/client/docker"
@@ -43,7 +44,7 @@ func (c executionConfiguration) validate() error {
 
 // newClients builds the git repositories, with their hook directory written before anything
 // serves, the container runtime's client and the run logs.
-func newClients(values executionConfiguration) (*clients, error) {
+func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clients, error) {
 	var created clients
 	var err error
 	created.remote, err = git.New(&git.Options{
@@ -56,7 +57,7 @@ func newClients(values executionConfiguration) (*clients, error) {
 	if err := created.remote.Prepare(); err != nil {
 		return nil, err
 	}
-	installation, err := installationOf(values.dataDirectory)
+	installation, err := installationOf(values.dataDirectory, emitter)
 	if err != nil {
 		return nil, err
 	}
@@ -75,36 +76,50 @@ func newClients(values executionConfiguration) (*clients, error) {
 const installationFile = "installation-id"
 
 // installationOf names this installation among the runtime's users (docker.InstanceLabel): a UUID
-// kept in the data directory, written once, at the first start, with an exclusive create and
-// synced, so every spelling of the directory's path and every later start name the same
-// installation. That a second server never uses the same directory at the same time is the data
-// directory's lock (lockDataDirectory), not this id.
-func installationOf(dataDirectory string) (string, error) {
+// kept in the data directory, published once, at the first start, so every spelling of the
+// directory's path and every later start name the same installation. It is written to a
+// temporary file, synced, and linked into place, which never replaces an id already there; a
+// crash leaves either no id or a whole one. An empty or broken id file (from a copy, a hand edit)
+// is replaced with a new id and a loud event: no container can carry an id that never was. The
+// caller holds the data directory's lock (lockDataDirectory), so no other server reads it meanwhile.
+func installationOf(dataDirectory string, emitter wideevent.Emitter) (string, error) {
 	path := filepath.Join(dataDirectory, installationFile)
-	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
-		return "", fmt.Errorf("create %s: %w", dataDirectory, err)
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640) //nolint:gosec // G304: the server's own data directory
-	if err == nil {
-		id := uuid.NewString()
-		_, writeError := file.WriteString(id + "\n")
-		if err := errors.Join(writeError, file.Sync(), file.Close(), syncDirectory(dataDirectory)); err != nil {
-			return "", fmt.Errorf("write %s: %w", path, err)
-		}
-		return id, nil
-	}
-	if !errors.Is(err, fs.ErrExist) {
-		return "", fmt.Errorf("create %s: %w", path, err)
-	}
 	content, err := os.ReadFile(path) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
+	if err == nil {
+		if id, parseError := uuid.Parse(strings.TrimSpace(string(content))); parseError == nil {
+			return id.String(), nil
+		}
+		we := wideevent.Begin(emitter, "startup.installation")
+		we.String("installation.file", path).Bool("degraded", true).Failure(errors.New("the installation id file holds no id; a new one replaces it"))
+		we.Emit()
+		if err := os.Remove(path); err != nil {
+			return "", fmt.Errorf("replace %s: %w", path, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("read %s: %w", path, err)
 	}
-	id, err := uuid.Parse(strings.TrimSpace(string(content)))
-	if err != nil {
-		return "", fmt.Errorf("%s holds no installation id: %w", path, err)
+	id := uuid.NewString()
+	staged := path + ".new"
+	if err := writeSynced(staged, []byte(id+"\n")); err != nil {
+		return "", fmt.Errorf("write %s: %w", staged, err)
 	}
-	return id.String(), nil
+	defer func() { _ = os.Remove(staged) }() // the link holds the id now, or the start fails
+	if err := os.Link(staged, path); err != nil {
+		return "", fmt.Errorf("publish %s: %w", path, err)
+	}
+	if err := syncDirectory(dataDirectory); err != nil {
+		return "", fmt.Errorf("sync %s: %w", dataDirectory, err)
+	}
+	return id, nil
+}
+
+func writeSynced(path string, content []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640) //nolint:gosec // G304: the server's own data directory
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(content)
+	return errors.Join(err, file.Sync(), file.Close())
 }
 
 // lockFile is the data directory's lock, held by the one server that uses it.
@@ -159,7 +174,7 @@ type execution struct {
 // runs, and their controllers, in this order (LAY-002).
 func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution
-	reached, err := newClients(values)
+	reached, err := newClients(values, options.Emitter)
 	if err != nil {
 		return nil, err
 	}

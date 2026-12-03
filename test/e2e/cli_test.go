@@ -89,7 +89,9 @@ func TestTheCLIJudgesAWorkingTreeEndToEnd(t *testing.T) {
 	server := start(t)
 	admin := server.client(t, adminKey)
 	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
-		recipe("check", 60, "sh", "-c", "test -f go.mod && test -f untracked.txt && echo first line && echo second line"),
+		// The snapshot's files, compared with what the test wrote: the untracked one's content in
+		// the recipe, a tracked one's first line in the log.
+		recipe("check", 60, "sh", "-c", `test -f go.mod && test "$(cat untracked.txt)" = "part of the snapshot" && echo first line && head -n 1 package7/file.txt`),
 		recipe("fail", 60, "sh", "-c", "echo FAIL: TestSomething; exit 3"),
 		recipe("long", 600, "sh", "-c", "echo started; sleep 60"),
 	}}, nil)
@@ -103,19 +105,23 @@ func TestTheCLIJudgesAWorkingTreeEndToEnd(t *testing.T) {
 	for index := range 40 {
 		checkout.Write(fmt.Sprintf("package%d/file.txt", index), strings.Repeat(fmt.Sprintf("%d-%x\n", index, sha256.Sum256([]byte{byte(index)})), 256))
 	}
+	tracked := strings.Repeat(fmt.Sprintf("%d-%x\n", 7, sha256.Sum256([]byte{7})), 256)
 	checkout.Git("add", "-A")
 	checkout.Git("commit", "--quiet", "-m", "start")
 	checkout.Write("untracked.txt", "part of the snapshot\n")
 	headBefore, indexBefore := checkout.Git("rev-parse", "HEAD"), checkout.Git("ls-files", "--stage")
 
 	code, events, stderr := server.cli(t, checkout.Directory, "run", "check", "--json")
-	require.Equal(t, 0, code, "green, the untracked file included: %s", stderr)
+	require.Equal(t, 0, code, "green, the untracked file's content included: %s", stderr)
 	first := runOf(t, events)
+	code, stdout, _ := server.cli(t, checkout.Directory, "log", first)
+	require.Equal(t, 0, code)
+	require.Equal(t, "first line\n"+strings.SplitN(tracked, "\n", 2)[0]+"\n", stdout, "the tracked file's content as committed")
 	require.Equal(t, headBefore, checkout.Git("rev-parse", "HEAD"), "the caller's HEAD is untouched (B67)")
 	require.Equal(t, indexBefore, checkout.Git("ls-files", "--stage"), "the caller's index is untouched (B67)")
 	require.Contains(t, checkout.Git("status", "--porcelain"), "?? untracked.txt", "the untracked file stays untracked")
 
-	code, stdout, stderr := server.cli(t, checkout.Directory, "run", "fail")
+	code, stdout, stderr = server.cli(t, checkout.Directory, "run", "fail")
 	require.Equal(t, 1, code, "red: %s", stderr)
 	require.Contains(t, stdout, "FAIL: TestSomething")
 
@@ -125,6 +131,8 @@ func TestTheCLIJudgesAWorkingTreeEndToEnd(t *testing.T) {
 	code, events, stderr = server.cli(t, checkout.Directory, "run", "check", "--json")
 	require.Equal(t, 0, code, stderr)
 	second := runOf(t, events)
+	require.Equal(t, headBefore, checkout.Git("rev-parse", "HEAD"), "HEAD untouched after the modified push too")
+	require.Equal(t, indexBefore, checkout.Git("ls-files", "--stage"), "the index untouched after the modified push too")
 	firstRun, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: uuid.MustParse(first)})
 	require.NoError(t, err)
 	secondRun, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: uuid.MustParse(second)})
@@ -140,7 +148,7 @@ func TestTheCLIJudgesAWorkingTreeEndToEnd(t *testing.T) {
 
 	code, stdout, stderr = server.cli(t, checkout.Directory, "log", second, "--offset", strconv.Itoa(len("first line\n")))
 	require.Equal(t, 0, code, "the log of an ended run re-attaches with its verdict: %s", stderr)
-	require.Equal(t, "second line\n", stdout, "from the offset on")
+	require.Equal(t, "changed\n", stdout, "from the offset on: the modified file's content, not the committed one")
 
 	code, _, stderr = server.cli(t, checkout.Directory, "run", "check", "--project", "broken")
 	require.Equal(t, 2, code, "a missing image is errored: %s", stderr)
