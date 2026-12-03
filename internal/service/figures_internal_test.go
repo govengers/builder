@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -102,35 +103,44 @@ func TestFiguresStopSamplingAtCapacityAndSaySo(t *testing.T) {
 	require.Equal(t, full[0], figures.scopes[""].toVerdict[0], "none of the samples kept was taken away")
 }
 
-// insertAtCapacity puts a sample at the front of a full sample set, the most it moves, and takes
-// it out again.
-func insertAtCapacity(b *testing.B) {
-	b.Helper()
-	samples := make(sortedDurations, maximumSamples-1)
+// fullSamples is a sample set one short of its capacity.
+func fullSamples() sortedDurations {
+	samples := make(sortedDurations, maximumSamples-1, maximumSamples)
 	for index := range samples {
 		samples[index] = time.Duration(index+1) * time.Millisecond
 	}
-	b.ResetTimer()
+	return samples
+}
+
+// BenchmarkFiguresInsertAtCapacity puts a sample at the front of a full sample set, the most an
+// insert moves, and takes it out again: about 0.05 ms, 0.3 ms with -race.
+func BenchmarkFiguresInsertAtCapacity(b *testing.B) {
+	samples := fullSamples()
 	for b.Loop() {
 		samples.add(0, false)
 		samples.remove(0)
 	}
 }
 
-func BenchmarkFiguresInsertAtCapacity(b *testing.B) { insertAtCapacity(b) }
-
 // insertAtCapacityBound is the stated bound of an insert and a removal at capacity, both under
-// the figures' lock on the Dispatcher's goroutine: measured at about 0.05 ms, 0.3 ms with -race,
-// the rest is room for a loaded runner.
-const insertAtCapacityBound = 5 * time.Millisecond
+// the figures' lock on the Dispatcher's goroutine (BenchmarkFiguresInsertAtCapacity).
+const insertAtCapacityBound = 2 * time.Millisecond
 
-// Not parallel: it measures time, so it runs before this package's parallel tests.
+// The test takes the fastest of many trials: the work is fixed, and a busy machine only adds
+// time to some trials, never takes any away.
 //
 //nolint:paralleltest // a timing measurement, alone in its package
 func TestFiguresInsertAtCapacityStaysBounded(t *testing.T) {
-	result := testing.Benchmark(insertAtCapacity)
-	require.Positive(t, result.N)
-	require.Less(t, time.Duration(result.NsPerOp()), insertAtCapacityBound, "%s per insert and removal at capacity", time.Duration(result.NsPerOp()))
+	samples := fullSamples()
+	fastest := time.Duration(math.MaxInt64)
+	for range 200 {
+		started := time.Now()
+		samples.add(0, false)
+		samples.remove(0)
+		fastest = min(fastest, time.Since(started))
+	}
+	require.Len(t, samples, maximumSamples-1)
+	require.Less(t, fastest, insertAtCapacityBound, "%s per insert and removal at capacity", fastest)
 }
 
 func TestFiguresObservedWhileRebuildingKeepTheNewestReadOfARun(t *testing.T) {
