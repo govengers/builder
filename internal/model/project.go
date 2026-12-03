@@ -34,8 +34,8 @@ const (
 )
 
 var (
-	// projectNamePattern keeps a name a safe path segment: it becomes /git/<name>.git (B10).
-	projectNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	// projectNamePattern is the slug of a project (B60): its git URL and its API name.
+	projectNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	recipeNamePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	// reservedProjectNames are the words livewire serves beside a resource's item route.
 	reservedProjectNames = []string{"distinct", "export", "presence", "history"}
@@ -51,8 +51,8 @@ type Recipe struct {
 	Kind    RecipeKind
 }
 
-// Project is a repository builder runs recipes for. Its name never changes: it is the path of
-// its git remote.
+// Project is a repository builder runs recipes for. Its name is a slug that never changes; it
+// appears only in the git URL and the API, storage uses the id (B60).
 type Project struct {
 	ID        uuid.UUID
 	Name      string
@@ -76,8 +76,34 @@ func (p Project) Recipe(name string) (Recipe, bool) {
 
 // SameSettings says whether two projects have the same image, origin and recipes.
 func (p Project) SameSettings(other Project) bool {
-	sameOrigin := (p.OriginURL == nil) == (other.OriginURL == nil) && (p.OriginURL == nil || *p.OriginURL == *other.OriginURL)
-	return p.Image == other.Image && sameOrigin && slices.EqualFunc(p.Recipes, other.Recipes, sameRecipe)
+	return len(p.Changes(other)) == 0
+}
+
+// FieldChange is one changed field of a project, with its value before and after, for the
+// audit (INT-002).
+type FieldChange struct {
+	Field  string
+	Before any
+	After  any
+}
+
+// Changes answers the fields that differ from before to p: image, origin URL and recipes.
+func (p Project) Changes(before Project) []FieldChange {
+	var changes []FieldChange
+	if p.Image != before.Image {
+		changes = append(changes, FieldChange{Field: "image", Before: before.Image, After: p.Image})
+	}
+	if !sameOrigin(p.OriginURL, before.OriginURL) {
+		changes = append(changes, FieldChange{Field: "originUrl", Before: before.OriginURL, After: p.OriginURL})
+	}
+	if !slices.EqualFunc(p.Recipes, before.Recipes, sameRecipe) {
+		changes = append(changes, FieldChange{Field: "recipes", Before: before.Recipes, After: p.Recipes})
+	}
+	return changes
+}
+
+func sameOrigin(left, right *string) bool {
+	return (left == nil) == (right == nil) && (left == nil || *left == *right)
 }
 
 func sameRecipe(left, right Recipe) bool {
@@ -95,8 +121,8 @@ type NewProject struct {
 // Validate names the fields of the project that break a rule.
 func (p NewProject) Validate() error {
 	broken := violations{}
-	if !projectNamePattern.MatchString(p.Name) || strings.HasSuffix(p.Name, ".git") || slices.Contains(reservedProjectNames, p.Name) {
-		broken.add("name", "lower-case letters, digits, '.', '_' and '-', at most 63, starting with a letter or digit, not ending in .git")
+	if !projectNamePattern.MatchString(p.Name) || slices.Contains(reservedProjectNames, p.Name) {
+		broken.add("name", "a slug: lower-case letters, digits and '-', at most 63, starting with a letter or digit")
 	}
 	validateSettings(broken, p.Image, p.OriginURL, p.Recipes)
 	return broken.err()
@@ -136,11 +162,11 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 }
 
 func validateSettings(broken violations, image string, originURL *string, recipes []Recipe) {
-	if image == "" || len(image) > maximumImageLength || strings.ContainsFunc(image, isSpace) {
-		broken.add("image", "an image reference without spaces, at most 255 bytes")
+	if image == "" || len(image) > maximumImageLength || !storableText(image) || strings.ContainsFunc(image, isSpace) {
+		broken.add("image", "an image reference of valid UTF-8 without spaces, at most 255 bytes")
 	}
 	if originURL != nil && !validOriginURL(*originURL) {
-		broken.add("originUrl", "an https, http, ssh or git URL with a host")
+		broken.add("originUrl", "an https, http, ssh or git URL with a host and without credentials")
 	}
 	validateRecipes(broken, recipes)
 }
@@ -149,8 +175,12 @@ func validOriginURL(text string) bool {
 	if len(text) > maximumOriginURLLength {
 		return false
 	}
+	if !storableText(text) {
+		return false
+	}
 	parsed, err := url.Parse(text)
-	return err == nil && slices.Contains(originSchemes, parsed.Scheme) && parsed.Host != ""
+	// No user info: a credential in the URL would be stored in clear and readable by every key.
+	return err == nil && slices.Contains(originSchemes, parsed.Scheme) && parsed.Host != "" && parsed.User == nil
 }
 
 func validateRecipes(broken violations, recipes []Recipe) {
@@ -165,7 +195,7 @@ func validateRecipes(broken violations, recipes []Recipe) {
 		}
 		seen[recipe.Name] = true
 		if !validCommand(recipe.Command) {
-			broken.add(field+".command", "1 to 100 arguments, the first not empty, each at most 4096 bytes")
+			broken.add(field+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes")
 		}
 		if recipe.Timeout < time.Second || recipe.Timeout > maximumRecipeTimeout || recipe.Timeout%time.Second != 0 {
 			broken.add(field+".timeoutSeconds", "1 to 86400")
@@ -180,7 +210,9 @@ func validCommand(command []string) bool {
 	if len(command) == 0 || len(command) > maximumArguments || command[0] == "" {
 		return false
 	}
-	return !slices.ContainsFunc(command, func(argument string) bool { return len(argument) > maximumArgumentLength })
+	return !slices.ContainsFunc(command, func(argument string) bool {
+		return len(argument) > maximumArgumentLength || !storableText(argument)
+	})
 }
 
 func isSpace(character rune) bool {

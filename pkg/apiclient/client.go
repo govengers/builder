@@ -153,7 +153,7 @@ type RunsListQuery struct {
 	Filter *RunsFilter
 	// FilterID: the id of a stored filter (D13).
 	FilterID string
-	// Sort: sort terms, a leading - descending (id, project, recipe, state, verdict, createdAt, finishedAt).
+	// Sort: sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt).
 	Sort []RunsSortTerm
 	// Limit: the page size, clamped to the maximum (D14).
 	Limit int

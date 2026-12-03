@@ -2,9 +2,12 @@ package database_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -74,4 +77,50 @@ func gaugeValue(t *testing.T, registry *prometheus.Registry, name string) float6
 	}
 	t.Fatalf("no metric %s", name)
 	return 0
+}
+
+func TestTheSchemaChecksRecipes(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	ctx := t.Context()
+	var keyID, projectID string
+	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO api_keys (name, role, key_hash) VALUES ('admin', 'admin', decode(repeat('ab', 32), 'hex')) RETURNING id").Scan(&keyID))
+	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO projects (name, image, created_by, updated_by) VALUES ('builder', 'sandbox:1', $1, $1) RETURNING id", keyID).Scan(&projectID))
+	insert := func(name string, position int, command any) error {
+		_, err := pool.Exec(ctx, "INSERT INTO recipes (project_id, name, position, command, timeout_seconds, kind) VALUES ($1, $2, $3, $4::text[], 60, 'check')",
+			projectID, name, position, command)
+		return err
+	}
+	long := strings.Repeat("x", 4097)
+	require.NoError(t, insert("check", 0, []*string{new("just"), new("check")}))
+	testCases := []struct {
+		name     string
+		position int
+		command  any
+	}{
+		{name: "a NULL executable", command: []*string{nil, new("check")}},
+		{name: "a NULL argument", command: []*string{new("just"), nil}},
+		{name: "an argument over 4096 bytes", command: []*string{new("just"), &long}},
+		{name: "a 51st recipe", position: 50, command: []*string{new("just")}},
+		{name: "an empty executable at a shifted index", command: `[2:2]={""}`},
+	}
+	for index, testCase := range testCases {
+		err := insert(fmt.Sprintf("recipe-%d", index), testCase.position, testCase.command)
+		var postgresError *pgconn.PgError
+		require.ErrorAs(t, err, &postgresError, testCase.name)
+		require.Equal(t, "23514", postgresError.Code, "%s: a check violation (DAT-007)", testCase.name)
+	}
+}
+
+func TestGoMigrationsSetTheirLockTimeout(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	transaction, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = transaction.Rollback(context.Background()) }() // read-only probe
+	_, err = transaction.Exec(t.Context(), database.MigrationTimeouts)
+	require.NoError(t, err)
+	var timeout string
+	require.NoError(t, transaction.QueryRow(t.Context(), "SHOW lock_timeout").Scan(&timeout))
+	require.Equal(t, "5s", timeout)
 }

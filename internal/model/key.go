@@ -61,8 +61,8 @@ type NewAPIKey struct {
 // Validate names the fields of the key that break a rule.
 func (k NewAPIKey) Validate() error {
 	broken := violations{}
-	if k.Name == "" || utf8.RuneCountInString(k.Name) > maximumKeyNameLength {
-		broken.add("name", "1 to 100 characters")
+	if k.Name == "" || !storableText(k.Name) || utf8.RuneCountInString(k.Name) > maximumKeyNameLength {
+		broken.add("name", "1 to 100 characters of valid UTF-8 without NUL")
 	}
 	if !k.Role.Valid() {
 		broken.add("role", "admin or member")

@@ -43,7 +43,12 @@ func get(t *testing.T, application *testapplication.Application, path, key strin
 
 func TestRoutes(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	gitRemote := func(options *server.Options) {
+		options.Public = func(router gin.IRouter) {
+			router.GET("/git/:repository/info/refs", func(ginContext *gin.Context) { ginContext.Status(http.StatusNoContent) })
+		}
+	}
+	application := testapplication.New(t, postgres, gitRemote)
 	testCases := []struct {
 		name       string
 		path       string
@@ -57,6 +62,8 @@ func TestRoutes(t *testing.T) {
 		{name: "every API route needs a key", path: "/api/v1/runs", wantStatus: http.StatusUnauthorized, wantBody: `"unauthenticated"`},
 		{name: "a wrong key is refused", path: "/api/v1/runs", key: "bld_wrong", wantStatus: http.StatusUnauthorized, wantBody: `"invalid_api_key"`},
 		{name: "the key in X-API-Key", path: "/api/v1/runs", key: testapplication.AdminKey, wantStatus: http.StatusOK, wantBody: `"items":[]`},
+		{name: "the git routes are outside the API key (B64)", path: "/git/builder.git/info/refs", wantStatus: http.StatusNoContent},
+		{name: "an unknown git path is 404", path: "/git/builder.git/git-upload-pack", wantStatus: http.StatusNotFound, wantBody: `"not_found"`},
 		{name: "an unknown path answers the error body", path: "/api/v1/nothing", key: testapplication.AdminKey, wantStatus: http.StatusNotFound, wantBody: `"not_found"`},
 	}
 	for _, testCase := range testCases {

@@ -63,15 +63,19 @@ func (r *KeyRepository) CountActiveAdmins(ctx context.Context) (int, error) {
 	return int(count), nil
 }
 
-// Create stores a key by its hash.
+// Create stores a key by its hash; outside the engine with an audit row of its own (INT-001).
 func (r *KeyRepository) Create(ctx context.Context, key model.NewAPIKey, keyHash []byte) (*model.APIKey, error) {
-	row, err := sqlc.New(r.transactions.database(ctx)).InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{
-		Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx),
+	var created *model.APIKey
+	change := Change{Operation: "createKey", Parameters: map[string]string{"name": key.Name, "role": string(key.Role)}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
+		created = toAPIKey(row)
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create key %q: %w", key.Name, mapError(err))
 	}
-	return toAPIKey(row), nil
+	return created, nil
 }
 
 // ActiveByHash answers the active key of a presented key's hash, or model.ErrNotFound.
@@ -103,7 +107,7 @@ func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(tar
 		}
 		if !target.Active() {
 			revoked = target
-			return nil
+			return errNoChange
 		}
 		row, err := queries.RevokeAPIKey(ctx, sqlc.RevokeAPIKeyParams{ID: id, RevokedBy: callerKeyID(ctx)})
 		if err != nil {

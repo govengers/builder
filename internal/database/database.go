@@ -27,6 +27,10 @@ const (
 	jobsSchemaVersion     = 3
 )
 
+// migrationTimeouts bound a Go migration's waits for a lock and its statements, inside its own
+// transaction, as every SQL migration does (DAT-006).
+const migrationTimeouts = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'"
+
 // LiveTables are the tables whose changes reach the live reads (livewire's change feed).
 var LiveTables = []string{"projects", "recipes", "runs", "api_keys"}
 
@@ -61,7 +65,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, goose.WithSessionLocker(locker), goose.WithGoMigrations(
 		goose.NewGoMigration(livewireSchemaVersion, &goose.GoFunc{RunTx: livewireSchema}, nil),
-		goose.NewGoMigration(jobsSchemaVersion, &goose.GoFunc{RunTx: execute(jobspostgres.MigrationV1)}, nil),
+		goose.NewGoMigration(jobsSchemaVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, jobspostgres.MigrationV1)}, nil),
 	))
 	if err != nil {
 		return fmt.Errorf("migrations: %w", err)
@@ -75,7 +79,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 // livewireSchema is livewire's SQL: the trigger function, a notify trigger per live table and
 // the tables of the stored filters, the idempotency records and the audit.
 func livewireSchema(ctx context.Context, transaction *sql.Tx) error {
-	statements := []string{livewirepostgres.TriggerFunctionSQL}
+	statements := []string{migrationTimeouts, livewirepostgres.TriggerFunctionSQL}
 	for _, table := range LiveTables {
 		statements = append(statements, livewirepostgres.TriggerSQL(table))
 	}

@@ -37,7 +37,9 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required.
+// Options configures the router; every field is required but Public. Public mounts routes on the
+// router's root outside the API key, with the wide events and the request metrics of every route:
+// the git remote, which takes HTTP basic authentication with a run's push token (design B64).
 type Options struct {
 	Engine         *livewire.Engine
 	Authentication *authentication.Authentication
@@ -45,6 +47,7 @@ type Options struct {
 	Metrics        prometheus.Registerer
 	Health         *health.Health
 	Version        string
+	Public         func(router gin.IRouter)
 }
 
 // version is the body of VersionPath.
@@ -81,6 +84,9 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	router.NoRoute(func(ginContext *gin.Context) { writeError(ginContext, livewire.NotFound()) })
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
+	if options.Public != nil {
+		options.Public(router)
+	}
 	api := router.Group("", authginadapter.Middleware(options.Authentication.Middleware))
 	if err := ginadapter.RegisterRoutes(api, &ginadapter.Options{Engine: options.Engine}); err != nil {
 		return nil, err

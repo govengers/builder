@@ -31,9 +31,11 @@ func RunStates() []RunState {
 
 // runTransitions are the legal moves of a run, the one place that decides them. A finished or
 // cancelled run moves no more.
+// A queued run finishes without running only as errored (Finished): its image or commit was
+// missing, its container did not start (B63, B69).
 var runTransitions = map[RunState][]RunState{
 	RunStateWaiting: {RunStateQueued, RunStateCancelled},
-	RunStateQueued:  {RunStateRunning, RunStateCancelled},
+	RunStateQueued:  {RunStateRunning, RunStateFinished, RunStateCancelled},
 	RunStateRunning: {RunStateFinished, RunStateCancelled},
 }
 
@@ -59,16 +61,23 @@ func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictEr
 // maximumSummaryLength bounds a run's summary line, in bytes, as the database does.
 const maximumSummaryLength = 500
 
-// objectIDPattern is a git object id, SHA-1 or SHA-256, as git prints it.
-var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+var (
+	// objectIDPattern is a git object id, SHA-1 or SHA-256, as git prints it.
+	objectIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+	// imageDigestPattern is a content digest of an image, as the runtime reports it.
+	imageDigestPattern = regexp.MustCompile(`^[a-z0-9]+:[0-9a-f]{32,128}$`)
+)
 
-// Run is one request to judge a tree with a project's recipe. The times say when it entered
-// each state; Verdict is empty until it finished.
+// Run is one request to judge a tree with a project's recipe. Recipe and Image are copies taken
+// when it was requested (B61); ImageDigest is what the executor started. The times say when it
+// entered each state, CreatedAt when it was requested; Verdict is empty unless it finished.
 type Run struct {
 	ID          uuid.UUID
 	ProjectID   uuid.UUID
 	Project     string
-	Recipe      string
+	Recipe      Recipe
+	Image       string
+	ImageDigest string
 	State       RunState
 	Verdict     Verdict
 	Commit      string
@@ -101,8 +110,13 @@ type Outcome struct {
 	Summary  string
 }
 
-// Queued answers the run queued with its snapshot: its push arrived.
+// Queued answers the run queued with its snapshot: its push arrived. Queueing a run that is
+// queued with the same snapshot answers it as it is (B66: the move is idempotent); another
+// snapshot is model.ErrConflict.
 func (r Run) Queued(snapshot Snapshot) (Run, error) {
+	if r.State == RunStateQueued && r.Commit == snapshot.Commit && r.Tree == snapshot.Tree {
+		return r, nil
+	}
 	broken := violations{}
 	if !objectIDPattern.MatchString(snapshot.Commit) {
 		broken.add("commit", "a git object id")
@@ -118,16 +132,25 @@ func (r Run) Queued(snapshot Snapshot) (Run, error) {
 	return moved, err
 }
 
-// Started answers the run running: a sandbox took it.
-func (r Run) Started() (Run, error) {
-	return r.moved(RunStateRunning)
+// Started answers the run running: a sandbox of the image with that digest took it (B61).
+func (r Run) Started(imageDigest string) (Run, error) {
+	if !imageDigestPattern.MatchString(imageDigest) {
+		return Run{}, &ValidationError{Fields: map[string]string{"imageDigest": "an image digest such as sha256:<hex>"}}
+	}
+	moved, err := r.moved(RunStateRunning)
+	moved.ImageDigest = imageDigest
+	return moved, err
 }
 
-// Finished answers the run finished with its outcome. A green run exited 0 and a red one
-// exited otherwise (B14); an errored one may not have exited at all.
+// Finished answers the run finished with its outcome (B63): green exited 0; red exited otherwise
+// or ran into its timeout; errored is the infrastructure's and may not have run at all, so only
+// an errored run finishes from queued.
 func (r Run) Finished(outcome Outcome) (Run, error) {
 	if err := outcome.validate(); err != nil {
 		return Run{}, err
+	}
+	if r.State == RunStateQueued && outcome.Verdict != VerdictErrored {
+		return Run{}, fmt.Errorf("run %s never ran, it can only be errored: %w", r.ID, ErrConflict)
 	}
 	moved, err := r.moved(RunStateFinished)
 	moved.Verdict, moved.ExitCode, moved.Summary = outcome.Verdict, outcome.ExitCode, outcome.Summary
@@ -141,6 +164,17 @@ func (r Run) Cancelled(caller Caller) (Run, error) {
 	}
 	moved, err := r.moved(RunStateCancelled)
 	moved.CancelledBy = &caller.KeyID
+	return moved, err
+}
+
+// Aborted answers the run cancelled by the server itself, with the reason as its summary: a run
+// that waited too long for its push (B66). It names no one as canceller and has no verdict.
+func (r Run) Aborted(reason string) (Run, error) {
+	if reason == "" || reason != SummaryLine(reason) {
+		return Run{}, &ValidationError{Fields: map[string]string{"summary": "one line of valid UTF-8, at most 500 bytes"}}
+	}
+	moved, err := r.moved(RunStateCancelled)
+	moved.Summary = reason
 	return moved, err
 }
 
@@ -166,7 +200,7 @@ func (o Outcome) validate() error {
 			broken.add("exitCode", "0 for a green run")
 		}
 	case VerdictRed:
-		if o.ExitCode == nil || *o.ExitCode == 0 {
+		if o.ExitCode != nil && *o.ExitCode == 0 {
 			broken.add("exitCode", "not 0 for a red run")
 		}
 	case VerdictErrored:
@@ -179,10 +213,16 @@ func (o Outcome) validate() error {
 	return broken.err()
 }
 
+// TimedOut is the outcome of a recipe that ran into its timeout: red, without an exit code
+// (B63).
+func TimedOut(timeout time.Duration) Outcome {
+	return Outcome{Verdict: VerdictRed, Summary: fmt.Sprintf("timed out after %d s", int(timeout/time.Second))}
+}
+
 // SummaryLine cuts text to what a run's summary holds: its first line, at most 500 bytes of
-// valid UTF-8, never splitting a character.
+// valid UTF-8 without NUL, never splitting a character.
 func SummaryLine(text string) string {
-	line, _, _ := strings.Cut(strings.ToValidUTF8(text, "�"), "\n")
+	line, _, _ := strings.Cut(strings.ReplaceAll(strings.ToValidUTF8(text, "�"), "\x00", ""), "\n")
 	line = strings.TrimSuffix(line, "\r")
 	if len(line) <= maximumSummaryLength {
 		return line
@@ -217,8 +257,8 @@ func (r NewRun) Validate() error {
 	return broken.err()
 }
 
-// InitialState is the state a requested run starts in: queued when its commit is given, else
-// waiting for its push.
+// InitialState is the state a requested run starts in: queued when its commit is given (B69),
+// else waiting for its push.
 func (r NewRun) InitialState() RunState {
 	if r.Ref != nil {
 		return RunStateQueued

@@ -1085,6 +1085,13 @@
             "nullable": true,
             "type": "string"
           },
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "commit": {
             "nullable": true,
             "type": "string"
@@ -1106,6 +1113,16 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "imageDigest": {
+            "nullable": true,
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RecipeKind"
           },
           "project": {
             "type": "string"
@@ -1133,6 +1150,10 @@
           "summary": {
             "type": "string"
           },
+          "timeoutSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
           "tree": {
             "nullable": true,
             "type": "string"
@@ -1151,6 +1172,11 @@
           "id",
           "project",
           "recipe",
+          "command",
+          "timeoutSeconds",
+          "kind",
+          "image",
+          "imageDigest",
           "state",
           "verdict",
           "commit",
@@ -1457,6 +1483,99 @@
               "field": {
                 "enum": [
                   "recipe"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "kind"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "enum": [
+                  "check",
+                  "full"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "kind"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "enum": [
+                    "check",
+                    "full"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "kind"
                 ],
                 "type": "string"
               },
@@ -2637,7 +2756,7 @@
         }
       },
       "post": {
-        "description": "Creates a project with its recipes; the name becomes the path of its git remote, /git/\u003cname\u003e.git, and never changes.",
+        "description": "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/\u003cname\u003e.git and in the API.",
         "operationId": "createProject",
         "parameters": [
           {
@@ -2854,7 +2973,7 @@
             }
           },
           {
-            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, state, verdict, createdAt, finishedAt.",
+            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, kind, state, verdict, createdAt, finishedAt.",
             "in": "query",
             "name": "sort",
             "required": false,

@@ -47,10 +47,16 @@ import (
 // version is set at build time with -ldflags "-X main.version=<version>" (DEP-005).
 var version = "dev"
 
-// The bounds of the shutdown, within a 30 s termination grace period (LAY-003).
+// The bounds of the shutdown (LAY-003): from SIGTERM to exit at most shutdownLimit, below a 30 s
+// termination grace period. The API waits the readiness delay, at most maximumReadinessDelay,
+// then drains within what is left; the job worker drains side by side from SIGTERM.
 const (
-	shutdownBudget    = 20 * time.Second
-	maintenanceWorker = 1
+	shutdownLimit         = 25 * time.Second
+	maximumReadinessDelay = 10 * time.Second
+	workerDrainTimeout    = 20 * time.Second
+	// maximumConnections bounds DATABASE_MAXIMUM_CONNECTIONS, far below PostgreSQL's limits.
+	maximumConnections = 1000
+	maintenanceWorker  = 1
 	// maintenancePoll is how often the idle maintenance queue looks for due jobs: govengers/jobs
 	// polls an idle queue (docs/dependencies.md), so the one queue that polls polls rarely.
 	maintenancePoll = time.Minute
@@ -67,6 +73,11 @@ type configuration struct {
 	allowedOrigins        []string
 	developmentLogs       bool
 	readinessDelaySeconds int
+}
+
+// readinessDelay is READINESS_DELAY_SECONDS as a duration; loadConfiguration bounded it first.
+func (c *configuration) readinessDelay() time.Duration {
+	return time.Duration(c.readinessDelaySeconds) * time.Second
 }
 
 func main() {
@@ -123,8 +134,12 @@ func loadConfiguration() (*configuration, error) {
 	if err != nil {
 		return nil, err
 	}
-	if values.maximumConnections < 1 || values.readinessDelaySeconds < 0 {
-		return nil, errors.New("DATABASE_MAXIMUM_CONNECTIONS must be at least 1 and READINESS_DELAY_SECONDS not negative")
+	if values.maximumConnections < 1 || values.maximumConnections > maximumConnections {
+		return nil, fmt.Errorf("DATABASE_MAXIMUM_CONNECTIONS must be 1 to %d", maximumConnections)
+	}
+	// the seconds against the bound before they become a duration, which a large value overflows
+	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
+		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
 	}
 	return values, nil
 }
@@ -210,7 +225,11 @@ type services struct {
 // newApplication wires stores, repositories, services, the registry and the engine, the job
 // worker and the router, in this order (LAY-002).
 func newApplication(options *applicationOptions) (*application, error) {
-	livewireStores, err := newStores(options.Pool)
+	feedErrors, err := server.NewChangeFeedErrors(options.Emitter, options.Metrics)
+	if err != nil {
+		return nil, err
+	}
+	livewireStores, err := newStores(options.Pool, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +265,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}, nil
 }
 
-func newStores(pool *pgxpool.Pool) (*stores, error) {
+func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) {
 	var created stores
 	var failures [5]error
 	created.transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
@@ -258,6 +277,7 @@ func newStores(pool *pgxpool.Pool) (*stores, error) {
 		Connect: func(ctx context.Context) (*pgx.Conn, error) {
 			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
 		},
+		OnError: feedErrors, // LOG-002: a retried connection or a dropped notification is recorded and counted
 	})
 	return &created, errors.Join(failures[:]...)
 }
@@ -273,7 +293,7 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor) (*services, err
 	var created services
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, ProjectRepository: projectRepository})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository})
 	return &created, errors.Join(failures[:]...)
 }
 
@@ -316,7 +336,7 @@ func newWorker(options *applicationOptions, livewireStores *stores) (*jobs.Worke
 	}
 	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
 		Store:        jobStore,
-		DrainTimeout: shutdownBudget,
+		DrainTimeout: workerDrainTimeout,
 		Queues:       map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll}},
 		Middleware:   []jobs.Middleware{wideEvents},
 		Observer:     jobMetrics,
@@ -344,8 +364,9 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 }
 
 // serve runs the engine, the job worker, the API and the metrics listener until ctx ends, then
-// drains (LAY-003): the API within shutdownBudget, the worker within its DrainTimeout, side by
-// side, so both fit a 30 s termination grace period.
+// drains (LAY-003): the API within shutdownLimit, readiness delay included, the worker within its
+// DrainTimeout, side by side, so both fit a 30 s termination grace period; the engine stops once
+// the API drained.
 func serve(ctx context.Context, application *application, values *configuration) error {
 	apiServer := newServer(values.listenAddress, application.router)
 	metricsServer, err := telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: application.metrics, Address: values.metricsAddress})
@@ -357,20 +378,24 @@ func serve(ctx context.Context, application *application, values *configuration)
 		return err
 	}
 	group, groupContext := errgroup.WithContext(ctx)
-	group.Go(recovering(func() error { return application.engine.Run(groupContext) }))
+	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
+	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
+	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
+	group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
 	group.Go(recovering(func() error { return application.worker.Run(groupContext) }))
 	group.Go(recovering(func() error {
+		defer stopEngine()
 		if err := listen(groupContext, apiServer, apiListener); err != nil {
 			return err
 		}
-		api := drainer{health: application.health, readinessDelay: time.Duration(values.readinessDelaySeconds) * time.Second, budget: shutdownBudget, wait: wait}
+		api := drainer{health: application.health, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
 		return api.drain(context.WithoutCancel(groupContext), apiServer, application.engine)
 	}))
 	group.Go(recovering(func() error {
 		if err := listen(groupContext, metricsServer, metricsListener); err != nil {
 			return err
 		}
-		metrics := drainer{budget: shutdownBudget, wait: wait}
+		metrics := drainer{budget: shutdownLimit, wait: wait}
 		return metrics.drain(context.WithoutCancel(groupContext), metricsServer, nil)
 	}))
 	return group.Wait()

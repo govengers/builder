@@ -67,12 +67,12 @@ func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictEr
 type Recipe struct {
 	Name           string     `json:"name" validate:"required"`
 	Command        []string   `json:"command" validate:"required,min=1"`
-	TimeoutSeconds int        `json:"timeoutSeconds" validate:"required"`
+	TimeoutSeconds int        `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
 	Kind           RecipeKind `json:"kind" validate:"required,oneof=check full"`
 }
 
-// ProjectItem is a project as every read answers it; Name is the path of its git remote,
-// /git/<name>.git.
+// ProjectItem is a project as every read answers it; Name is a slug that never changes, the
+// project's name in its git URL /git/<name>.git and in the API (design B60).
 type ProjectItem struct {
 	ID        uuid.UUID `json:"id"`
 	Name      string    `json:"name"`
@@ -107,25 +107,32 @@ type ProjectParameters struct {
 	Name string `path:"name"`
 }
 
-// RunItem is a run as every read answers it. Verdict and the times of the states it has not
-// reached are null; exitCode is null until the recipe exited.
+// RunItem is a run as every read answers it. Command, timeoutSeconds, kind and image are what the
+// run copied when it was requested (design B61); imageDigest is null until a sandbox started.
+// Verdict and the times of the states it has not reached are null; exitCode is null until the
+// recipe exited; createdAt is the request's time.
 type RunItem struct {
-	ID          uuid.UUID  `json:"id"`
-	Project     string     `json:"project"`
-	Recipe      string     `json:"recipe"`
-	State       RunState   `json:"state"`
-	Verdict     *Verdict   `json:"verdict"`
-	Commit      *string    `json:"commit"`
-	Tree        *string    `json:"tree"`
-	ExitCode    *int       `json:"exitCode"`
-	Summary     string     `json:"summary"`
-	RequestedBy uuid.UUID  `json:"requestedBy"`
-	CancelledBy *uuid.UUID `json:"cancelledBy"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	QueuedAt    *time.Time `json:"queuedAt"`
-	StartedAt   *time.Time `json:"startedAt"`
-	FinishedAt  *time.Time `json:"finishedAt"`
-	CancelledAt *time.Time `json:"cancelledAt"`
+	ID             uuid.UUID  `json:"id"`
+	Project        string     `json:"project"`
+	Recipe         string     `json:"recipe"`
+	Command        []string   `json:"command"`
+	TimeoutSeconds int        `json:"timeoutSeconds"`
+	Kind           RecipeKind `json:"kind"`
+	Image          string     `json:"image"`
+	ImageDigest    *string    `json:"imageDigest"`
+	State          RunState   `json:"state"`
+	Verdict        *Verdict   `json:"verdict"`
+	Commit         *string    `json:"commit"`
+	Tree           *string    `json:"tree"`
+	ExitCode       *int       `json:"exitCode"`
+	Summary        string     `json:"summary"`
+	RequestedBy    uuid.UUID  `json:"requestedBy"`
+	CancelledBy    *uuid.UUID `json:"cancelledBy"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	QueuedAt       *time.Time `json:"queuedAt"`
+	StartedAt      *time.Time `json:"startedAt"`
+	FinishedAt     *time.Time `json:"finishedAt"`
+	CancelledAt    *time.Time `json:"cancelledAt"`
 }
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's

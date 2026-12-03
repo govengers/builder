@@ -26,3 +26,8 @@ VALUES (@project_id, @name, @position, @command, @timeout_seconds, @kind);
 
 -- name: ListRecipesByProjectIDs :many
 SELECT * FROM recipes WHERE project_id = ANY(@project_ids::uuid[]) ORDER BY project_id, position;
+
+-- name: ShareProjectByName :one
+-- Holds the project against an update until the transaction ends, so a run copies an image and
+-- recipes of one version of the project (B61).
+SELECT * FROM projects WHERE name = @name FOR SHARE;

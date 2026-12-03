@@ -49,9 +49,22 @@ func (t transactions) database(ctx context.Context) postgresadapter.DBTX {
 	return t.pool
 }
 
+// errNoChange is a write that found nothing to change: its own transaction rolls back without an
+// audit row and the write succeeds (INT-003).
+var errNoChange = errors.New("nothing to change")
+
 // write runs work in the engine's transaction in ctx, which audits the call itself, or else in
-// a transaction of its own that also writes the change's audit row.
+// a transaction of its own that also writes the change's audit row. Work that returns
+// errNoChange succeeds without an audit row of its own.
 func (t transactions) write(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	err := t.writeAudited(ctx, change, work)
+	if errors.Is(err, errNoChange) {
+		return nil
+	}
+	return err
+}
+
+func (t transactions) writeAudited(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
 	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
 		return work(ctx, sqlc.New(transaction))
 	}
@@ -66,6 +79,12 @@ func (t transactions) write(ctx context.Context, change Change, work func(ctx co
 			Status: statusOK, Duration: time.Since(started),
 		})
 	})
+}
+
+// record writes an audit row of what a write changed, field by field (INT-002), in the
+// transaction of ctx: the engine's or the write's own.
+func (t transactions) record(ctx context.Context, operation string, parameters any) error {
+	return t.auditor.Write(ctx, &livewire.AuditEntry{Identity: identityOf(ctx), Mutation: operation, Parameters: parameters, Status: statusOK})
 }
 
 // identityOf is who a write outside the engine acts as.
@@ -92,6 +111,8 @@ const (
 	uniqueViolation     = "23505"
 	foreignKeyViolation = "23503"
 	checkViolation      = "23514"
+	// characterNotInRepertoire is text PostgreSQL cannot store: invalid UTF-8 or U+0000.
+	characterNotInRepertoire = "22021"
 )
 
 // mapError maps the driver's errors to the domain's once (DAT-004).
@@ -104,6 +125,8 @@ func mapError(err error) error {
 		return model.ErrConflict
 	case errors.As(err, &postgresError) && (postgresError.Code == checkViolation || postgresError.Code == foreignKeyViolation):
 		return fmt.Errorf("%s: %w", postgresError.ConstraintName, model.ErrInvalid)
+	case errors.As(err, &postgresError) && postgresError.Code == characterNotInRepertoire:
+		return fmt.Errorf("text the database cannot store: %w", model.ErrInvalid)
 	default:
 		return err
 	}
