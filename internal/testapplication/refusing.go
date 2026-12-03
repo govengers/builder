@@ -47,7 +47,7 @@ func (a *Application) NewRefusingRuns(t *testing.T) *RefusingRuns {
 	t.Cleanup(pool.Close)
 	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: a.Audit})
 	require.NoError(t, err)
-	refusing.Service, err = service.NewRunService(&service.RunServiceOptions{RunRepository: runs})
+	refusing.Service, err = service.NewRunService(&service.RunServiceOptions{RunRepository: runs, Pins: a.Execution.Remote})
 	require.NoError(t, err)
 	return refusing
 }
