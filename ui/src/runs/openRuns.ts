@@ -91,9 +91,14 @@ export class OpenRunPages {
     return this.pages.filter(holdsSlot).length
   }
 
-  /** Asks to subscribe the refused pages again; the machine does it one page at a time. */
+  /**
+   * Asks to subscribe the refused pages again; the machine does it one page at a time. With an
+   * unanswered page, Retry replaces the socket, as its deadline did, in case that replacement has
+   * not come back yet: its reservation stays until the socket is gone.
+   */
   retry(): void {
     for (const page of this.pages) if (page.state === 'refused') page.state = 'retrying'
+    if (this.pages.some((page) => page.state === 'unanswered')) this.replaceSocket()
     this.step()
     this.changed()
   }

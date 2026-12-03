@@ -121,14 +121,24 @@ class Server {
     for (const id of [...this.subscriptions.keys()]) this.push(id)
   }
 
-  /** The socket is lost: its subscriptions and held subscribes go with it. */
+  /** The socket is lost under the client: its subscriptions and held subscribes go with it. */
   lose(): void {
     const socket = this.sockets.find((open) => open.readyState === 1)
     if (socket === undefined) return
+    this.drop(socket)
     socket.readyState = 3
+    socket.onclose?.({ code: 1006, reason: 'lost' })
+  }
+
+  /** The server ends what a socket that went held, as the engine does. */
+  drop(socket: ServerSocket): void {
     for (const [id, subscription] of this.subscriptions) if (subscription.socket === socket) this.subscriptions.delete(id)
     for (let index = this.held.length - 1; index >= 0; index--) if (this.held[index]!.socket === socket) this.held.splice(index, 1)
-    socket.onclose?.({ code: 1006, reason: 'lost' })
+  }
+
+  /** What socket.ts's replaceSockets does: the client closes its open socket. */
+  replace(): void {
+    for (const socket of this.sockets) if (socket.readyState === 1) socket.close(4000)
   }
 
   /** Subscribes in flight now: held ones of open sockets. */
@@ -157,8 +167,13 @@ class ServerSocket implements WebSocketLike {
   reply(frame: unknown): void {
     if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(frame) })
   }
-  close(): void {
+  /** The client closes the socket (it replaces it, socket.ts): as in a browser, its close event follows. */
+  close(code = 1000): void {
+    if (this.readyState === 3) return
+    this.server.drop(this)
     this.readyState = 3
+    const onclose = this.onclose
+    if (onclose !== null) setTimeout(() => onclose({ code, reason: 'closed by the client' }), 0)
   }
 }
 
@@ -186,8 +201,8 @@ async function model(seed: number, steps: number): Promise<void> {
     },
   })
   const scope = effectScope()
-  // replacing the socket is a loss the client initiates: the server ends the socket's subscriptions
-  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.lose()))!
+  // the client replaces its socket as socket.ts does; the server ends what that socket held
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace()))!
   const check = (step: string): void => {
     expect(server.subscriptions.size, `seed ${seed}, ${step}: subscriptions`).toBeLessThanOrEqual(10)
     expect(server.inFlight, `seed ${seed}, ${step}: subscribes in flight`).toBeLessThanOrEqual(1)
@@ -258,7 +273,7 @@ test('a first page whose subscribe runs into the deadline on a healthy socket re
   })
   server.total = 150
   const scope = effectScope()
-  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.lose()))!
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace()))!
   await tick()
   expect(server.held).toHaveLength(1)
   const socketsBefore = server.sockets.length
@@ -274,6 +289,44 @@ test('a first page whose subscribe runs into the deadline on a healthy socket re
   expect(server.sockets.length, 'the socket was replaced').toBe(socketsBefore + 1)
   expect(server.subscriptions.size).toBe(2)
   expect(open.items.value).toHaveLength(150)
+  expect(open.error.value).toBeUndefined()
+  scope.stop()
+  connection.end()
+})
+
+test('a deadline, a late success and 120 retries leave the list recovered within the bounds', async () => {
+  const server = new Server(() => 0.5)
+  const clock = new ManualClock()
+  const connection = new LiveConnection({
+    url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
+    requestTimeout: deadline, clock,
+    WebSocket: class extends ServerSocket {
+      constructor() {
+        super(server)
+      }
+    },
+  })
+  server.total = 250
+  const scope = effectScope()
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace()))!
+  await tick()
+  clock.advance(deadline + 1) // the first subscribe runs into the deadline on a healthy socket
+  if (server.held.length > 0) server.answer(0) // and succeeds late, which the client unsubscribes
+  for (let retry = 0; retry < 120; retry++) {
+    open.retry()
+    clock.advance(1)
+    await tick()
+    expect(server.subscriptions.size).toBeLessThanOrEqual(10)
+    expect(server.inFlight).toBeLessThanOrEqual(1)
+    if (server.held.length > 0 && retry % 3 === 0) server.answer(0)
+  }
+  for (let round = 0; round < 20; round++) {
+    clock.advance(5)
+    await tick()
+    if (server.held.length > 0) server.answer(0)
+  }
+  expect(server.subscriptions.size).toBe(3)
+  expect(open.items.value).toHaveLength(250)
   expect(open.error.value).toBeUndefined()
   scope.stop()
   connection.end()
