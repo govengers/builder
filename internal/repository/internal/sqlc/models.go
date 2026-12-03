@@ -69,4 +69,5 @@ type Run struct {
 	SavedSeconds    *int32
 	WorkspaceCommit *string
 	ExecutionPolicy *string
+	JudgedOrder     *int64
 }

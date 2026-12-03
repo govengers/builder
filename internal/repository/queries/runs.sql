@@ -29,6 +29,9 @@ UPDATE runs SET
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
     finished_at = CASE WHEN @state::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
+    -- an executed run the recipe judged takes its place in the key's order while it holds the
+    -- key's lock (design B74)
+    judged_order = CASE WHEN @judged::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN @state::text = 'cancelled' THEN now() ELSE cancelled_at END
 WHERE id = @id AND state = @expected_state;
 
@@ -46,23 +49,26 @@ LIMIT @maximum;
 
 -- name: NewestJudgedRun :one
 -- The newest executed run of the key of design B74 that the recipe judged (green or red; errored
--- is the infrastructure's), finished at most maximum_age_seconds ago by the database's clock: the
--- one read that answers a run from the record, on the index runs_answer. Only a green one answers.
-SELECT sqlc.embed(runs), projects.name AS project
+-- is the infrastructure's): newest by judged_order, never by a clock, which can step back. Whether
+-- it finished at most maximum_age_seconds ago by the database's clock comes beside it. The one read
+-- that answers a run from the record, on the index runs_answer; only a green one within the age
+-- answers.
+SELECT sqlc.embed(runs), projects.name AS project,
+    (runs.finished_at >= now() - make_interval(secs => @maximum_age_seconds::double precision))::boolean AS within_age
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
   AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
   AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
-  AND runs.finished_at >= now() - make_interval(secs => @maximum_age_seconds::double precision)
-ORDER BY runs.finished_at DESC
+  AND runs.judged_order IS NOT NULL
+ORDER BY runs.judged_order DESC
 LIMIT 1;
 
 -- name: AnswerRun :execrows
--- The answer from the record (design B74), one guarded statement (B62) after LockAnswerKey: the
--- run is still queued, and its source is still, by the database's clock now (clock_timestamp(),
--- not the transaction's start: the lock may have been waited for), the newest judged run of the
--- key, green, within the age. A red that finished since, or a source grown too old, writes
+-- The answer from the record (design B74), one guarded statement (B62) after LockAnswerKey and
+-- LockQueuedRun: the run is still queued, and its source is still the newest judged run of the key
+-- by judged_order, green, and within the age by the database's clock now (clock_timestamp(), not
+-- the transaction's start: the locks may have been waited for). A red that finished since, or a source grown too old, writes
 -- nothing, and the run executes.
 UPDATE runs SET
     state = 'finished', verdict = 'green', exit_code = 0, summary = @summary,
@@ -76,10 +82,12 @@ WHERE runs.id = @id AND runs.state = 'queued'
       AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
       AND judged.command = @command::text[] AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
-      AND judged.finished_at >= clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision)
-    ORDER BY judged.finished_at DESC
+      AND judged.judged_order IS NOT NULL
+    ORDER BY judged.judged_order DESC
     LIMIT 1)
-  AND EXISTS (SELECT 1 FROM runs AS green WHERE green.id = @answered_from AND green.verdict = 'green');
+  AND EXISTS (
+    SELECT 1 FROM runs AS green WHERE green.id = @answered_from AND green.verdict = 'green'
+      AND green.finished_at >= clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision));
 
 
 -- name: LockAnswerKey :exec

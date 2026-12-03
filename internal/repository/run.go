@@ -154,7 +154,9 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 			moved = current // a repeated move, idempotent where the model allows it (B66)
 			return errNoChange
 		}
-		written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+		parameters := toMoveRunParameters(next, current.State)
+		parameters.Judged = judgesItsKey(*current, next)
+		written, err := queries.MoveRun(ctx, parameters)
 		if err != nil {
 			return err
 		}
@@ -248,9 +250,9 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 	}
 }
 
-// NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red
-// and that finished at most maximumAge ago by the database's clock (B74), or model.ErrNotFound:
-// one indexed read.
+// NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red,
+// newest by its judged order (B74), or model.ErrNotFound when there is none or it finished more
+// than maximumAge ago by the database's clock: one indexed read.
 func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, maximumAge time.Duration) (*model.Run, error) {
 	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
 		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest,
@@ -260,6 +262,9 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 	})
 	if err != nil {
 		return nil, fmt.Errorf("read the newest judged run of tree %s: %w", key.Tree, mapError(err))
+	}
+	if !row.WithinAge {
+		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
 	}
 	return toRun(row.Run, row.Project), nil
 }

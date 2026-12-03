@@ -15,7 +15,7 @@ SET statement_timeout = '600s';
 DROP INDEX CONCURRENTLY IF EXISTS runs_answer;
 -- squawk-ignore ban-concurrent-index-creation-in-transaction
 CREATE INDEX CONCURRENTLY IF NOT EXISTS runs_answer
-    ON runs (project_id, tree_hash, image_digest, workspace_commit, execution_policy, finished_at DESC)
-    WHERE state = 'finished' AND verdict IN ('green', 'red') AND answered_from IS NULL;
+    ON runs (project_id, tree_hash, image_digest, workspace_commit, execution_policy, judged_order DESC)
+    WHERE state = 'finished' AND verdict IN ('green', 'red') AND answered_from IS NULL AND judged_order IS NOT NULL;
 RESET lock_timeout;
 RESET statement_timeout;

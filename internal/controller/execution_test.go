@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"syscall"
@@ -291,10 +292,32 @@ func TestTheEndFrameCarriesTheVerdict(t *testing.T) {
 	require.Equal(t, int64(len(log)), frame.Offset, "a reader at the end gets the end frame alone")
 }
 
-// dialSlowLog follows the run's log from its start with a receive buffer of a few KiB, which it
-// never reads: the server's writes block once its own send buffer is full.
+// smallSendBuffers hands out the server's connections with a send buffer of a few KiB, so a reader
+// that takes nothing blocks the server's writes whatever the host's limits are.
+type smallSendBuffers struct{ net.Listener }
+
+func (s smallSendBuffers) Accept() (net.Conn, error) {
+	connection, err := s.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if tcp, isTCP := connection.(*net.TCPConn); isTCP {
+		if err := tcp.SetWriteBuffer(4096); err != nil {
+			return nil, errors.Join(err, connection.Close())
+		}
+	}
+	return connection, nil
+}
+
+// dialSlowLog follows the run's log from its start through a server of the application's whose
+// send buffers are small, with a receive buffer of a few KiB, which it never reads: the server's
+// writes block within a few KiB, on any host.
 func dialSlowLog(t *testing.T, application *testapplication.Application, run uuid.UUID) *logStream {
 	t.Helper()
+	server := httptest.NewUnstartedServer(application.Server.Config.Handler)
+	server.Listener = smallSendBuffers{server.Listener}
+	server.Start()
+	t.Cleanup(server.Close)
 	small := &net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
 		var socketError error
 		err := raw.Control(func(descriptor uintptr) {
@@ -303,7 +326,7 @@ func dialSlowLog(t *testing.T, application *testapplication.Application, run uui
 		return errors.Join(err, socketError)
 	}}
 	dialer := websocket.Dialer{NetDialContext: small.DialContext}
-	address := "ws" + strings.TrimPrefix(application.Server.URL, "http") + "/api/v1/runs/" + run.String() + "/log?offset=0"
+	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/runs/" + run.String() + "/log?offset=0"
 	connection, response, err := dialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
@@ -318,10 +341,9 @@ func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
 	})
 	newProject(t, application, "builder")
 	requested := requestRun(t, application, "builder")
-	// More than the server's socket can hold (Linux's send buffer grows to 4 MiB) before a reader
-	// whose own buffer is small (slowReader): it stays far below 48 MiB, which starved a two-core
-	// CI runner under -race for a minute.
-	application.Execution.Sandboxes.SetScript(testapplication.Exits(strings.Repeat("x", 8<<20), 0))
+	// Far more than the slow reader's server and client buffers hold (dialSlowLog), on any host;
+	// far below the 48 MiB that starved a two-core CI runner under -race for a minute.
+	application.Execution.Sandboxes.SetScript(testapplication.Exits(strings.Repeat("x", 1<<20), 0))
 	caller := testapplication.NewCheckout(t)
 	caller.Write("a.txt", "a")
 	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
@@ -333,7 +355,7 @@ func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
 	require.NotNil(t, dropped["log"].(map[string]any)["stream_error"], "the reader that took nothing was dropped")
 	require.NoError(t, slow.connection.Close())
 
-	beyond := dialLog(t, application, requested.ID, 9<<20)
+	beyond := dialLog(t, application, requested.ID, 2<<20)
 	_, _, err = beyond.connection.ReadMessage()
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed)

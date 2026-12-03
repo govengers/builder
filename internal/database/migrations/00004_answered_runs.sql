@@ -15,7 +15,14 @@ ALTER TABLE runs
     -- squawk-ignore prefer-bigint-over-int
     ADD COLUMN saved_seconds integer,
     ADD COLUMN workspace_commit text,
-    ADD COLUMN execution_policy text;
+    ADD COLUMN execution_policy text,
+    -- the order of the recipe's verdicts of executed runs (judged_order, below)
+    ADD COLUMN judged_order bigint;
+
+-- An executed run that the recipe judged green or red takes the next value while it holds its
+-- key's lock (design B74): "newest" is this order, never a clock, which can step back. Runs
+-- judged before it have none and are no source.
+CREATE SEQUENCE runs_judged_order AS bigint;
 
 -- NOT VALID: no scan of runs under this migration's lock; every existing row has none of the new
 -- values, and 00006 validates them without blocking writes.
