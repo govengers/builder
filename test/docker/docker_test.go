@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,11 +104,13 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 
 // A kill for memory is out_of_memory (B63), whether the victim is PID 1 or a child, at once or
 // later in the sandbox's life. The evidence is the engine's: an engine of at least
-// docker.MinimumReliableEngine reports every kill, and the test requires out_of_memory there. An
-// older engine (CI's runners) loses some kills without a trace: no oom event, State.OOMKilled
-// false, exit 137, which Run reports as an exit with 137. There the test takes that signature as
-// the measured precondition of such an engine, logs which one it saw, and fails on anything else.
-// It is not a retry and not a longer wait.
+// docker.MinimumReliableEngine reports every kill, and the test requires out_of_memory in every
+// case there (proven on the deployed host). An older engine (CI's runners) loses some kills
+// without a trace: no oom event, State.OOMKilled false, exit 137, which Run reports as an exit
+// with 137. There each case must be out_of_memory or exactly that signature, and at least one of
+// the four must be out_of_memory, so a broken evidence path still fails: at the measured loss of
+// 15 to 27 % all four are lost about once in 200 runs. Each case's reading is logged. This is the
+// measured behaviour of such an engine, not a retry and not a longer wait.
 func TestAKillForMemoryIsReported(t *testing.T) {
 	t.Parallel()
 	version, err := newSandboxes(t, 16<<20).EngineVersion(t.Context())
@@ -121,20 +124,25 @@ func TestAKillForMemoryIsReported(t *testing.T) {
 		"pid 1 after 1 s":   "sleep 1; " + shellHog,
 		"a child after 1 s": "sleep 1; " + childHog,
 	}
-	for name, hog := range hogs {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			termination, _, err := execute(t.Context(), t, newSandboxes(t, 16<<20), job(t, time.Minute, "sh", "-c", hog))
-			require.NoError(t, err)
-			if reliable || termination.Kind == model.TerminationOutOfMemory {
-				require.Equal(t, model.TerminationOutOfMemory, termination.Kind, "engine %s reports every kill", version)
-				return
-			}
-			require.Equal(t, model.Termination{Kind: model.TerminationExited, ExitCode: 137}, termination,
-				"engine %s below %s: out_of_memory or the lost kill's signature, nothing else", version, docker.MinimumReliableEngine)
-			t.Logf("engine %s lost this kill: exit 137 without an oom event or State.OOMKilled", version)
-		})
-	}
+	var reported atomic.Int32
+	t.Run("kills", func(t *testing.T) {
+		for name, hog := range hogs {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				termination, _, err := execute(t.Context(), t, newSandboxes(t, 16<<20), job(t, time.Minute, "sh", "-c", hog))
+				require.NoError(t, err)
+				t.Logf("engine %s: %s exit %d", version, termination.Kind, termination.ExitCode)
+				if termination.Kind == model.TerminationOutOfMemory {
+					reported.Add(1)
+					return
+				}
+				require.False(t, reliable, "engine %s reports every kill", version)
+				require.Equal(t, model.Termination{Kind: model.TerminationExited, ExitCode: 137}, termination,
+					"engine %s below %s: out_of_memory or the lost kill's signature, nothing else", version, docker.MinimumReliableEngine)
+			})
+		}
+	})
+	require.Positive(t, reported.Load(), "engine %s reported none of the four kills: the evidence path is broken", version)
 }
 
 func TestAMissingImageIsMissing(t *testing.T) {

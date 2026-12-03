@@ -276,6 +276,8 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
 		{name: "removed underneath", inspect: missingContainer, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
 		{name: "timed out", state: `{"Status":"exited","ExitCode":143,"StartedAt":"2026-12-03T01:00:00Z"}`, timedOut: true, expected: model.Termination{Kind: model.TerminationTimedOut, ExitCode: 143}},
+		{name: "removing", state: `{"Status":"removing","Running":false,"ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container is removing, not exited"}},
+		{name: "dead", state: `{"Status":"dead","Running":false,"ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container is dead, not exited"}},
 		{name: "still running", state: `{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}},
 	}
 	for _, testCase := range cases {
@@ -531,8 +533,10 @@ func TestALeftoverRemovalWhoseAnswerWasLostSucceedsWhenTriedAgain(t *testing.T) 
 func TestAnEngineReportsEveryMemoryKillFromTheMeasuredVersionOn(t *testing.T) {
 	t.Parallel()
 	for version, reports := range map[string]bool{
-		"29.6.1": true, "29.6.2": true, "29.10.0": true, "30.0.0": true, "29.6.1-rc1": true,
-		"29.6.0": false, "28.0.4": false, "29.5.9": false, "": false, "29.6": false, "abc.def.ghi": false, "29.6.x": false,
+		"29.6.1": true, "29.6.2": true, "29.10.0": true, "30.0.0": true,
+		"29.6.1+dfsg1": true, "29.6.1-0ubuntu3~24.04.2": true, "29.6.1-1": true, "29.6.2-rc1": true, "30.0.0-beta.1": true,
+		"29.6.1-rc1": false, "29.6.1-beta.2": false, "29.6.0": false, "28.0.4": false, "29.5.9": false,
+		"": false, "29.6": false, "abc.def.ghi": false, "29.6.x": false, "29.6.1garbage": false, "29.6.1\n": false, "v29.6.1": false, "29.6.1-": false,
 	} {
 		require.Equal(t, reports, docker.ReportsEveryMemoryKill(version), version)
 	}
@@ -546,4 +550,38 @@ func TestTheEngineVersionIsTheServers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "29.6.1", version)
 	require.Equal(t, []string{"version", "--format", "{{.Server.Version}}"}, runtime.commandsStartingWith("version")[0])
+}
+
+// An attachment that fails before the recipe's deadline leaves the deadline armed while the
+// executor waits for the exit: a container still running at the deadline is stopped and timed
+// out, whatever it exits with afterwards (B63).
+func TestTheDeadlineHoldsWhileTheExitIsAwaited(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	stopped := make(chan struct{})
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("stop", answer{run: func(context.Context, process.Invocation) {
+		runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+		close(stopped)
+	}})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		select {
+		case <-stopped:
+			_, _ = io.WriteString(invocation.Stdout, "die container-id\n")
+		case <-ctx.Done():
+		}
+	}})
+	sandboxes := newSandboxes(t, runtime, &clock{}) // the attachment's own timer never fires
+	job := newJob()
+	job.Timeout = 200 * time.Millisecond
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination, "not green: it exited 0 only after its deadline")
+	require.Len(t, runtime.commandsStartingWith("stop"), 1, "the container was stopped at the deadline")
 }

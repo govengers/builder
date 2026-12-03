@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -241,10 +242,12 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	if err != nil {
 		return model.Termination{}, errors.Join(err, startError)
 	}
-	if classify(state, stops.hasTimedOut(), startError).Kind != model.TerminationNotStarted && state.Status != exitedStatus {
-		// The attachment can end a moment before the runtime records the exit. The next event of
-		// the container (its die) or the bound, never a poll; then the state decides.
-		events.wait(eventsBound)
+	timedOut := stops.hasTimedOut()
+	if classify(state, timedOut, startError).Kind != model.TerminationNotStarted && state.Status != exitedStatus {
+		// The attachment ended (or failed) before the runtime recorded the exit: wait for the
+		// container's die, the stream's end or the bound, never a poll (an oom event does not end
+		// the wait); then the state decides. The recipe's deadline still holds meanwhile.
+		timedOut = s.awaitExit(ctx, events, sandbox, time.Until(started.Add(sandbox.Job.Timeout)), timedOut)
 		state, err = s.state(ctx, sandbox.Container)
 		if errors.Is(err, errNoSuchObject) {
 			return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
@@ -253,7 +256,7 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 			return model.Termination{}, errors.Join(err, startError)
 		}
 	}
-	termination := classify(state, stops.hasTimedOut(), startError)
+	termination := classify(state, timedOut, startError)
 	if termination.Kind == model.TerminationNotStarted {
 		return termination, nil
 	}
@@ -267,6 +270,22 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 
 // exitedStatus is the state of a container whose process ended.
 const exitedStatus = "exited"
+
+// awaitExit waits for the container's die (or the stream's end) within eventsBound, and stops the
+// container when the recipe's deadline, remaining from now, passes first: a container that runs
+// past its deadline is timed out, whatever it exits with later (B63). It answers whether the run
+// timed out.
+func (s *Sandboxes) awaitExit(ctx context.Context, events *eventWatch, sandbox model.Sandbox, remaining time.Duration, timedOut bool) bool {
+	if !timedOut && remaining < eventsBound {
+		if events.wait(max(remaining, 0)) {
+			return false
+		}
+		timedOut = true
+		s.stop(ctx, sandbox.Container)
+	}
+	events.wait(eventsBound)
+	return timedOut
+}
 
 // attachmentGrace is how long an attachment may outlive a stop or a removal of its container
 // before it is cut: the runtime normally ends it at once.
@@ -353,6 +372,9 @@ func classify(state containerState, timedOut bool, startError error) model.Termi
 		return model.Termination{Kind: model.TerminationNotStarted, Detail: detail}
 	case state.Running:
 		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}
+	case state.Status != exitedStatus:
+		// removing, dead, paused, ...: no exit the recipe's verdict can come from (B14)
+		return model.Termination{Kind: model.TerminationLost, Detail: "the container is " + state.Status + ", not exited"}
 	case timedOut:
 		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: state.ExitCode}
 	default:
@@ -540,13 +562,16 @@ func (e *eventWatch) waitCreated(bound time.Duration) bool {
 	}
 }
 
-// wait waits within bound for the die event, which ends the stream.
-func (e *eventWatch) wait(bound time.Duration) {
+// wait waits within bound for the die event, which ends the stream, and answers whether the
+// stream ended.
+func (e *eventWatch) wait(bound time.Duration) bool {
 	timer := time.NewTimer(bound)
 	defer timer.Stop()
 	select {
 	case <-e.ended:
+		return true
 	case <-timer.C:
+		return false
 	}
 }
 
@@ -713,32 +738,38 @@ func (s *Sandboxes) EngineVersion(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// ReportsEveryMemoryKill says whether an engine of version is at least MinimumReliableEngine; a
-// version it cannot read is not.
+// ReportsEveryMemoryKill says whether an engine of version is at least MinimumReliableEngine. A
+// version is major.minor.patch, then at most one of: build metadata after "+" ("29.6.1+dfsg1") or
+// a distribution's revision after "-" and a digit ("29.6.1-0ubuntu3~24.04.2"), which keep the
+// number; or a pre-release after "-" and a letter ("29.6.1-rc1"), which is below its release.
+// Anything else is unreadable, and an unreadable version is below.
 func ReportsEveryMemoryKill(version string) bool {
-	have, readable := versionNumbers(version)
-	least, _ := versionNumbers(MinimumReliableEngine)
-	return readable && slices.Compare(have, least) >= 0
+	have, preRelease, readable := versionOf(version)
+	least, _, _ := versionOf(MinimumReliableEngine)
+	if !readable {
+		return false
+	}
+	order := slices.Compare(have, least)
+	return order > 0 || order == 0 && !preRelease
 }
 
-// versionNumbers reads "major.minor.patch" and whatever follows the patch ("29.6.1-rc1": 29 6 1).
-func versionNumbers(version string) ([]int, bool) {
-	parts := strings.SplitN(version, ".", 3)
-	if len(parts) != 3 {
-		return nil, false
+// engineVersion is the form ReportsEveryMemoryKill reads.
+var engineVersion = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.~+-]+|-\d[0-9A-Za-z.~+-]*|(-[A-Za-z][0-9A-Za-z.-]*))?$`)
+
+// versionOf reads a version's numbers and whether it is a pre-release.
+func versionOf(version string) (numbers []int, preRelease, readable bool) {
+	match := engineVersion.FindStringSubmatch(version)
+	if match == nil {
+		return nil, false, false
 	}
-	if end := strings.IndexFunc(parts[2], func(r rune) bool { return r < '0' || r > '9' }); end >= 0 {
-		parts[2] = parts[2][:end]
-	}
-	numbers := make([]int, 0, 3)
-	for _, part := range parts {
+	for _, part := range match[1:4] {
 		number, err := strconv.Atoi(part)
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		numbers = append(numbers, number)
 	}
-	return numbers, true
+	return numbers, match[4] != "", true
 }
 
 // name is the container's and the network's name.
