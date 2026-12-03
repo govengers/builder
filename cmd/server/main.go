@@ -273,7 +273,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	executing, err := newExecution(options, businessServices)
+	executing, err := newExecution(options, businessServices, feedErrors)
 	if err != nil {
 		return nil, err
 	}

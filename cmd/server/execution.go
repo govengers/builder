@@ -77,7 +77,7 @@ type execution struct {
 
 // newExecution wires the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution
 	reached, err := newClients(values)
 	if err != nil {
@@ -102,11 +102,13 @@ func newExecution(options *applicationOptions, businessServices *services) (*exe
 	if err != nil {
 		return nil, err
 	}
-	// The dispatcher's own LISTEN connection: livewire's engine owns the other (design B1).
+	// The dispatcher's own LISTEN connection: livewire's engine owns the other (design B1). Its
+	// failures are recorded and counted with the engine's (LOG-002).
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
 		Connect: func(ctx context.Context) (*pgx.Conn, error) {
 			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
 		},
+		OnError: feedErrors,
 	})
 	if err != nil {
 		return nil, err
