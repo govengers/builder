@@ -4,6 +4,7 @@
 // before, and its live log. A live read of the run: a state change arrives as a push. Cancel is
 // offered to its requester and to an admin while the run is open.
 import { computed, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
 import { useLive, useLivePair } from '@/api/vue'
@@ -61,6 +62,10 @@ const facts = computed(() => {
     ['Image', current.image],
     ['Image digest', current.imageDigest ?? 'recorded when the sandbox starts'],
     ['Exit code', current.exitCode === null ? '-' : String(current.exitCode)],
+    ...(current.replayed
+      ? [['Answered from', `run ${current.sourceRun ? shortID(current.sourceRun) : '-'}, green for this tree${current.savedSeconds === null ? '' : `, saved ${formatClock(current.savedSeconds * 1000)}`}`] as const]
+      : []),
+    ...(current.fresh ? [['Fresh', 'executed whatever the record holds'] as const] : []),
   ] as const
 })
 const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
@@ -91,7 +96,12 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
         <span class="summary__clock num">{{ formatClock(elapsed(run, now)) }} <small>{{ isOpen(run) ? 'elapsed' : 'total' }}</small></span>
         <span v-if="run.verdict" class="summary__verdict">verdict <b>{{ run.verdict }}</b></span>
         <span v-if="run.exitCode !== null" class="summary__verdict">exit code <b class="num">{{ run.exitCode }}</b></span>
-        <p v-if="run.summary" class="summary__text">{{ run.summary }}</p>
+        <p v-if="run.replayed" class="summary__text">
+          Answered from the record without a sandbox:
+          <RouterLink v-if="run.sourceRun" :to="{ name: 'run', params: { id: run.sourceRun } }">run {{ shortID(run.sourceRun) }}</RouterLink>
+          was green for this tree<template v-if="run.savedSeconds !== null">, saving {{ formatClock(run.savedSeconds * 1000) }}</template>.
+        </p>
+        <p v-else-if="run.summary" class="summary__text">{{ run.summary }}</p>
       </section>
       <StageBar :run="run" :now="now" />
 

@@ -11,7 +11,7 @@ function run(change: Partial<RunItem>): RunItem {
   return {
     id: '0192f0aa-0000-7000-8000-00000000abcd', project: 'shop', recipe: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check',
     image: 'example.com/go:1', imageDigest: null, state: 'waiting', verdict: null, commit: null, tree: null, exitCode: null, summary: '',
-    requestedBy: 'k', requestedByName: 'ci', cancelledBy: null, createdAt: at(0), queuedAt: null, startedAt: null, finishedAt: null, cancelledAt: null,
+    requestedBy: 'k', requestedByName: 'ci', cancelledBy: null, fresh: false, replayed: false, sourceRun: null, savedSeconds: null, createdAt: at(0), queuedAt: null, startedAt: null, finishedAt: null, cancelledAt: null,
     ...change,
   }
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/telemetry"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -42,6 +43,16 @@ type Sandboxes struct {
 	removed     []uuid.UUID
 	live        map[uuid.UUID]bool // created and not removed since
 	removeError map[uuid.UUID]error
+	digests     map[string]string // an image's digest other than DigestOf, "" for an image not held
+	onDigest    func(ctx context.Context, image string)
+}
+
+// OnDigest calls hook with every LocalImageDigest before it answers; a hook that blocks until ctx
+// ends is a runtime that hangs.
+func (s *Sandboxes) OnDigest(hook func(ctx context.Context, image string)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.onDigest = hook
 }
 
 // Ends is a Script whose command ends as termination says, without output.
@@ -120,7 +131,11 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 		s.live = map[uuid.UUID]bool{}
 	}
 	s.live[job.Run] = true
-	return model.Sandbox{Job: job, Container: "container-" + job.Run.String(), ImageDigest: DigestOf(job.Image)}, nil
+	digest := s.digestOf(job.Image)
+	if digest == "" {
+		digest = DigestOf(job.Image) // pulled for the run
+	}
+	return model.Sandbox{Job: job, Container: "container-" + job.Run.String(), ImageDigest: digest}, nil
 }
 
 // Run implements service.Sandboxes.
@@ -175,6 +190,42 @@ func DigestOf(image string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// SetDigest makes the runtime hold image with digest from now on, as after a pull of a new
+// version; "" makes it hold no such image.
+func (s *Sandboxes) SetDigest(image, digest string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.digests == nil {
+		s.digests = map[string]string{}
+	}
+	s.digests[image] = digest
+}
+
+// digestOf is the digest the runtime holds for image, DigestOf unless SetDigest changed it.
+func (s *Sandboxes) digestOf(image string) string {
+	if digest, set := s.digests[image]; set {
+		return digest
+	}
+	return DigestOf(image)
+}
+
+// LocalImageDigest implements service.Images: every image is held, with digestOf.
+func (s *Sandboxes) LocalImageDigest(ctx context.Context, image string) (string, bool, error) {
+	s.mutex.Lock()
+	hook := s.onDigest
+	s.mutex.Unlock()
+	if hook != nil {
+		hook(ctx, image)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	digest := s.digestOf(image)
+	return digest, digest != "", nil
+}
+
 // Leftovers implements service.Sandboxes: the runs whose sandbox was created and not removed
 // since.
 func (s *Sandboxes) Leftovers(context.Context) ([]model.Leftover, error) {
@@ -200,6 +251,9 @@ type Execution struct {
 	Logs          *runlog.Logs
 	Intake        *service.IntakeService
 	Executions    *service.ExecutionService
+	Answers       *service.AnswerService
+	Policy        string // the execution policy's fingerprint
+	Metrics       *prometheus.Registry
 	LogService    *service.LogService
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
@@ -213,16 +267,45 @@ type ExecutionOptions struct {
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
-	Now              func() time.Time // the intake's clock, nil for the real one
+	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
+	AnswerMaximumAge time.Duration    // zero for 7 days
+	LookupDeadline   time.Duration    // zero for the dispatcher's own
+	ExecutionPolicy  string           // a fingerprint other than the test application's own
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+}
+
+// newExecutors builds the services that execute a run and answer one from the record, under one
+// execution policy.
+func (e *Execution) newExecutors(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) {
+	t.Helper()
+	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: MaximumPackBytes, WorkspaceFiles: 10000}.Fingerprint()
+	if options.ExecutionPolicy != "" {
+		e.Policy = options.ExecutionPolicy
+	}
+	var err error
+	e.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
+		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.Sandboxes, Logs: e.Logs, DataDirectory: e.DataDirectory,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, Registerer: e.Metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
+	maximumAge := options.AnswerMaximumAge
+	if maximumAge == 0 {
+		maximumAge = 7 * 24 * time.Hour
+	}
+	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
+		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: e.Metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
 }
 
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *Execution {
 	t.Helper()
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
+	execution.Metrics = metrics
 	var err error
 	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
 	require.NoError(t, err)
@@ -234,11 +317,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 	})
 	require.NoError(t, err)
-	execution.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
-		RunService: application.Runs, Remote: execution.Remote, Sandboxes: execution.Sandboxes, Logs: execution.Logs,
-		DataDirectory: execution.DataDirectory, Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
-	})
-	require.NoError(t, err)
+	execution.newExecutors(t, application, repositories, options)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
 	require.NoError(t, err)
 	pool := application.Pool
@@ -256,9 +335,10 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		slots = 4
 	}
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
-		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, Sandboxes: execution.Sandboxes,
+		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
+		LookupDeadline: options.LookupDeadline,
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})

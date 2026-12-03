@@ -66,6 +66,7 @@ export interface RequestRunRequest {
   project: string
   recipe: string
   ref?: string
+  fresh?: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */
@@ -103,6 +104,10 @@ export interface RunItem {
   startedAt: string | null
   finishedAt: string | null
   cancelledAt: string | null
+  fresh: boolean
+  replayed: boolean
+  sourceRun: string | null
+  savedSeconds: number | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunState */

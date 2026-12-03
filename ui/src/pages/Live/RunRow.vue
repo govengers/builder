@@ -20,11 +20,16 @@ const open = computed(() => isOpen(props.run))
       <RouterLink class="run__what" :to="{ name: 'run', params: { id: run.id } }">{{ run.project }} <span>· {{ run.recipe }}</span></RouterLink>
       <span class="chip" title="Kind of the recipe">{{ run.kind }}</span>
       <span class="chip" title="The key that requested the run">{{ run.requestedByName }}</span>
+      <span v-if="run.replayed" class="chip" :title="`Answered from run ${run.sourceRun ? shortID(run.sourceRun) : ''} without a sandbox`">replayed</span>
       <span class="run__id mono">{{ shortID(run.id) }}</span>
       <span class="run__elapsed num"><span class="run__clock">{{ formatClock(elapsed(run, now)) }}</span><small>{{ open ? 'elapsed' : 'total' }}</small></span>
     </div>
     <StageBar :run="run" :now="now" :thin="compact" />
-    <p v-if="run.summary" class="run__summary">{{ run.summary }}</p>
+    <p v-if="run.replayed" class="run__summary">
+      answered from the record: run <RouterLink v-if="run.sourceRun" :to="{ name: 'run', params: { id: run.sourceRun } }">{{ shortID(run.sourceRun) }}</RouterLink>
+      was green for this tree<template v-if="run.savedSeconds !== null">, saved {{ formatClock(run.savedSeconds * 1000) }}</template>
+    </p>
+    <p v-else-if="run.summary" class="run__summary">{{ run.summary }}</p>
   </article>
 </template>
 
