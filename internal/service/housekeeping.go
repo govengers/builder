@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ type HousekeepingRecord interface {
 	ExistingProjects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error)
 	OldestRetainedAge(ctx context.Context) (time.Duration, bool, error)
 	MissingRunFiles(ctx context.Context) (bool, error)
+	SettledMarks(ctx context.Context, runs []uuid.UUID, lockTimeout time.Duration) (map[uuid.UUID]bool, error)
 	BackfillRunFiles(ctx context.Context, after uuid.UUID, maximum int) (uuid.UUID, int, error)
 	RequestPass(ctx context.Context) (uuid.UUID, error)
 }
@@ -83,8 +85,10 @@ type HousekeepingService struct {
 	data       string
 	retention  time.Duration
 	now        func() time.Time
-	remover    remover
-	metrics    *housekeepingMetrics
+	// settleLockTimeout bounds a settlement's wait for a mark still committing.
+	settleLockTimeout time.Duration
+	remover           remover
+	metrics           *housekeepingMetrics
 }
 
 // HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now
@@ -105,6 +109,8 @@ type HousekeepingServiceOptions struct {
 	Namespace        string
 	Now              func() time.Time
 	BeforeOpen       func(name string)
+	// SettleLockTimeout bounds a settlement's wait for a mark still committing, 5 s when zero.
+	SettleLockTimeout time.Duration
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
@@ -117,7 +123,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now,
-		remover: remover{beforeOpen: options.BeforeOpen},
+		remover: remover{beforeOpen: options.BeforeOpen}, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -278,32 +284,37 @@ func (s *HousekeepingService) markPruned(ctx context.Context, report *passReport
 }
 
 // settleAttempts bounds the reads of the record that settle announced prunes in one pass; what
-// stays open, the next pass settles.
-const settleAttempts = 3
+// stays open, the next pass settles. defaultSettleLockTimeout bounds one read's wait for a mark
+// that is still committing.
+const (
+	settleAttempts           = 3
+	defaultSettleLockTimeout = 5 * time.Second
+)
 
-// settleAnnounced decides announced prunes whose mark's outcome is not established, by reading
-// the record (B75): a run marked keeps its log closed for good, one not marked is served again.
+// settleAnnounced decides announced prunes whose mark's outcome is not established, by a read of
+// the record that waits for a mark still committing (SettledMarks, at most settleLockTimeout)
+// (B75): a run marked keeps its log closed for good, one not marked is served again.
 // While the record cannot be read, the logs stay closed to new followers and ends: never a
 // verdict for a run that may be marked, never a final refusal for one that may not.
 func (s *HousekeepingService) settleAnnounced(ctx context.Context, runs []uuid.UUID) error {
 	if len(runs) == 0 {
 		return nil
 	}
-	var records map[uuid.UUID]model.RunFiles
+	var marked map[uuid.UUID]bool
 	attempt := 0
 	_, err := retry(ctx, func() error {
 		attempt++
 		reading, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordAttemptTimeout)
 		defer cancel()
 		var err error
-		records, err = s.record.RunFiles(reading, runs)
+		marked, err = s.record.SettledMarks(reading, runs, s.settleLockTimeout)
 		return err
 	}, func(error) bool { return attempt >= settleAttempts })
 	if err != nil {
 		return fmt.Errorf("settle %d announced prunes: %w", len(runs), err)
 	}
 	for _, run := range runs {
-		if record, found := records[run]; found && record.FilesPrunedAt != nil {
+		if marked[run] {
 			s.logs.Settle(run)
 		} else {
 			s.logs.Unprune(run)

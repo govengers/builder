@@ -635,21 +635,51 @@ func (r *hookedRecord) MarkPruned(ctx context.Context, retention time.Duration, 
 	return marked, err
 }
 
-func (r *hookedRecord) RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error) {
+func (r *hookedRecord) SettledMarks(ctx context.Context, runs []uuid.UUID, lockTimeout time.Duration) (map[uuid.UUID]bool, error) {
 	if r.failReads.Load() {
 		return nil, errors.New("the record cannot be read")
 	}
-	return r.HousekeepingRepository.RunFiles(ctx, ids)
+	return r.HousekeepingRepository.SettledMarks(ctx, runs, lockTimeout)
+}
+
+// inFlightRecord is the record whose mark's transaction stays open on a connection of its own
+// after the announcement, while MarkPruned answers an error: a commit in flight past the client's
+// failure. commit lets it commit; committed is closed once it did.
+type inFlightRecord struct {
+	*repository.HousekeepingRepository
+	commit    chan struct{}
+	committed chan struct{}
+}
+
+func (r *inFlightRecord) MarkPruned(ctx context.Context, retention time.Duration, maximum int, announce func(runs []uuid.UUID)) ([]model.PrunedRun, error) {
+	announced := make(chan struct{})
+	go func() {
+		defer close(r.committed)
+		_, _ = r.HousekeepingRepository.MarkPruned(context.WithoutCancel(ctx), retention, maximum, func(runs []uuid.UUID) {
+			announce(runs)
+			close(announced)
+			<-r.commit // the transaction holds its update open until the test lets it commit
+		})
+	}()
+	<-announced
+	return nil, errors.New("the connection broke while the commit was in flight")
 }
 
 // hookedHousekeeping is a housekeeping service of the application on record.
 func hookedHousekeeping(t *testing.T, application *testapplication.Application, record service.HousekeepingRecord) *service.HousekeepingService {
 	t.Helper()
+	return hookedHousekeepingWaiting(t, application, record, 0)
+}
+
+// hookedHousekeepingWaiting is hookedHousekeeping whose settlement waits at most settleLockTimeout
+// for a mark still committing.
+func hookedHousekeepingWaiting(t *testing.T, application *testapplication.Application, record service.HousekeepingRecord, settleLockTimeout time.Duration) *service.HousekeepingService {
+	t.Helper()
 	execution := application.Execution
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: record, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: 30 * 24 * time.Hour,
-		Registerer: prometheus.NewRegistry(), Namespace: "builder",
+		Registerer: prometheus.NewRegistry(), Namespace: "builder", SettleLockTimeout: settleLockTimeout,
 	})
 	require.NoError(t, err)
 	return housekeeping
@@ -844,4 +874,35 @@ func TestARunWhoseFilesAreMarkedNeverAnswersAnother(t *testing.T) {
 	run, err := application.Runs.ByID(t.Context(), again)
 	require.NoError(t, err)
 	require.Nil(t, run.AnsweredFrom, "the answer holds its source's files and finds them taken: the run executes")
+}
+
+func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, run, 31*24*time.Hour)
+	record := &inFlightRecord{HousekeepingRepository: application.Execution.HousekeepingRecords, commit: make(chan struct{}), committed: make(chan struct{})}
+	housekeeping := hookedHousekeepingWaiting(t, application, record, 200*time.Millisecond)
+	commit := sync.OnceFunc(func() { close(record.commit) })
+	t.Cleanup(func() {
+		commit() // a failed assertion must not leave the transaction open under the database's teardown
+		<-record.committed
+	})
+
+	// The client failed while the mark's transaction still holds its update: a plain read would
+	// see the run unmarked and serve its log again; the settlement waits, runs out and keeps it
+	// closed.
+	require.Error(t, housekeeping.Pass(t.Context()))
+	require.Equal(t, []uuid.UUID{run}, application.Execution.Logs.Pending(), "the outcome is open: admission stays closed")
+	_, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruning, "neither a verdict nor a final refusal while the commit is in flight")
+
+	commit()
+	<-record.committed
+	settling := hookedHousekeeping(t, application, application.Execution.HousekeepingRecords)
+	require.NoError(t, settling.Pass(t.Context()), "the next pass settles it")
+	require.Empty(t, application.Execution.Logs.Pending())
+	_, err = application.Execution.LogService.Follow(t.Context(), run)
+	require.ErrorIs(t, err, model.ErrFilesPruned, "the mark landed: the log is closed for good")
 }

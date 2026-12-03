@@ -76,3 +76,12 @@ WITH batch AS (
 SELECT coalesce((SELECT id FROM batch ORDER BY id DESC LIMIT 1), '00000000-0000-0000-0000-000000000000')::uuid AS last_id,
        (SELECT count(*) FROM batch) AS scanned,
        (SELECT count(*) FROM inserted) AS inserted;
+
+-- name: SetLocalLockTimeout :exec
+-- Bounds the waits for locks of the rest of the transaction.
+SELECT set_config('lock_timeout', @timeout::text, true);
+
+-- name: LockRunFilesToSettle :many
+-- The marks of these runs as committed: FOR SHARE waits for a transaction that is still writing
+-- one, so an uncertain mark is read only once it committed or rolled back (B75).
+SELECT run_id, pruned_at FROM run_files WHERE run_id = ANY(@ids::uuid[]) FOR SHARE;

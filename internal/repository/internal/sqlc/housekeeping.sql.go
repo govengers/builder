@@ -192,6 +192,37 @@ func (q *Queries) LockPrunableRuns(ctx context.Context, arg LockPrunableRunsPara
 	return items, nil
 }
 
+const lockRunFilesToSettle = `-- name: LockRunFilesToSettle :many
+SELECT run_id, pruned_at FROM run_files WHERE run_id = ANY($1::uuid[]) FOR SHARE
+`
+
+type LockRunFilesToSettleRow struct {
+	RunID    uuid.UUID
+	PrunedAt *time.Time
+}
+
+// The marks of these runs as committed: FOR SHARE waits for a transaction that is still writing
+// one, so an uncertain mark is read only once it committed or rolled back (B75).
+func (q *Queries) LockRunFilesToSettle(ctx context.Context, ids []uuid.UUID) ([]LockRunFilesToSettleRow, error) {
+	rows, err := q.db.Query(ctx, lockRunFilesToSettle, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockRunFilesToSettleRow{}
+	for rows.Next() {
+		var i LockRunFilesToSettleRow
+		if err := rows.Scan(&i.RunID, &i.PrunedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markRunFilesPruned = `-- name: MarkRunFilesPruned :many
 UPDATE run_files SET pruned_at = now()
 WHERE run_id = ANY($1::uuid[]) AND pruned_at IS NULL
@@ -235,4 +266,14 @@ func (q *Queries) MarkRunFilesPruned(ctx context.Context, arg MarkRunFilesPruned
 		return nil, err
 	}
 	return items, nil
+}
+
+const setLocalLockTimeout = `-- name: SetLocalLockTimeout :exec
+SELECT set_config('lock_timeout', $1::text, true)
+`
+
+// Bounds the waits for locks of the rest of the transaction.
+func (q *Queries) SetLocalLockTimeout(ctx context.Context, timeout string) error {
+	_, err := q.db.Exec(ctx, setLocalLockTimeout, timeout)
+	return err
 }

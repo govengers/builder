@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/jobs"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/model"
@@ -197,4 +199,30 @@ func (r *HousekeepingRepository) RequestConsolidation(ctx context.Context, proje
 		return fmt.Errorf("request the consolidation of project %s: %w", project, err)
 	}
 	return nil
+}
+
+// SettledMarks answers which of these runs are marked as pruned, read under a row lock that waits
+// for a transaction still writing a mark (FOR SHARE), at most lockTimeout: a mark whose commit's
+// answer was lost is read only once its outcome is established (B75). A wait that runs out is an
+// error, and the caller leaves the outcome open.
+func (r *HousekeepingRepository) SettledMarks(ctx context.Context, runs []uuid.UUID, lockTimeout time.Duration) (map[uuid.UUID]bool, error) {
+	marked := map[uuid.UUID]bool{}
+	err := pgx.BeginFunc(ctx, r.transactions.pool, func(transaction pgx.Tx) error {
+		queries := sqlc.New(transaction)
+		if err := queries.SetLocalLockTimeout(ctx, strconv.FormatInt(lockTimeout.Milliseconds(), 10)+"ms"); err != nil {
+			return err
+		}
+		rows, err := queries.LockRunFilesToSettle(ctx, runs)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			marked[row.RunID] = row.PrunedAt != nil
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the marks of %d runs: %w", len(runs), mapError(err))
+	}
+	return marked, nil
 }
