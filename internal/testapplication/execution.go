@@ -157,8 +157,10 @@ type Execution struct {
 }
 
 // ExecutionOptions configure a test application's execution: the clock of the dispatcher's
-// deadlines and the log stream's write timeout, zero for the real ones.
+// deadlines and the log stream's write timeout, zero for the real ones. Idle keeps the dispatcher
+// from running, so a requested run stays as the test left it.
 type ExecutionOptions struct {
+	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
 	LogWriteTimeout  time.Duration

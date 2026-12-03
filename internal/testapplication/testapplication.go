@@ -117,7 +117,7 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	require.NoError(t, err)
 	application.Handler = router
 	application.Server = httptest.NewServer(router)
-	run(t, application)
+	run(t, application, !options.Idle)
 	return application
 }
 
@@ -149,13 +149,17 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 }
 
 // run runs the engine until the test ends, then closes the server and the engine's sockets.
-func run(t *testing.T, application *Application) {
+func run(t *testing.T, application *Application, dispatching bool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	stopped := make(chan error, 1)
 	dispatched := make(chan error, 1)
 	go func() { stopped <- application.Engine.Run(ctx) }()
-	go func() { dispatched <- application.Execution.Dispatcher.Run(ctx) }()
+	if dispatching {
+		go func() { dispatched <- application.Execution.Dispatcher.Run(ctx) }()
+	} else {
+		dispatched <- nil
+	}
 	t.Cleanup(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
 		application.Server.Close()
