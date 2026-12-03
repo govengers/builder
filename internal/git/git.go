@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Invocation is one run of git.
@@ -19,7 +21,13 @@ type Invocation struct {
 	// Environment is git's whole environment, KEY=value. The caller builds it, usually with
 	// Without, so git sees no variable the caller did not mean it to see.
 	Environment []string
+	// Stdin is git's standard input; nil is none.
+	Stdin io.Reader
 }
+
+// waitDelay bounds how long Run waits for git's output after ctx ended and the process group
+// was killed: a helper that escaped the group cannot keep Run waiting for ever.
+const waitDelay = 5 * time.Second
 
 // ExitError is a git command that ran and failed. Stderr is what git wrote to standard error,
 // trimmed.
@@ -34,11 +42,15 @@ func (e *ExitError) Error() string {
 }
 
 // Run runs git and answers its standard output. A git that exits non-zero answers an
-// *ExitError; a git that could not be started answers the start error.
+// *ExitError; a git that could not be started answers the start error. When ctx ends, git and
+// every process it started (remote helpers, credential helpers) are killed as one group.
 func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	command := exec.CommandContext(ctx, "git", invocation.Arguments...) //nolint:gosec // G204: the executable is fixed; the arguments are built by this program
 	command.Dir = invocation.Directory
 	command.Env = invocation.Environment
+	command.Stdin = invocation.Stdin
+	command.WaitDelay = waitDelay
+	killGroupOnCancel(command)
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &stdout
 	command.Stderr = &stderr

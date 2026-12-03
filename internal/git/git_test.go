@@ -1,7 +1,12 @@
 package git_test
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -33,4 +38,23 @@ func TestWithoutRepositoryOverrides(t *testing.T) {
 	environment := []string{"PATH=/bin", "GIT_DIR=/elsewhere", "GIT_INDEX_FILE=/index", "GIT_SSL_CAINFO=/ca.pem", "GIT_WORK_TREE=/tree", "HOME=/home"}
 
 	require.Equal(t, []string{"PATH=/bin", "GIT_SSL_CAINFO=/ca.pem", "HOME=/home"}, git.WithoutRepositoryOverrides(environment))
+}
+
+func TestRunKillsGitAndItsHelpersWhenTheContextEnds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups are a unix feature")
+	}
+	shims := t.TempDir()
+	// A git whose helper ignores SIGTERM and keeps standard error open, as a hung remote helper does.
+	script := "#!/bin/sh\n(trap '' TERM INT; exec sleep 30) &\nexec sleep 30\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+
+	_, err := git.Run(ctx, git.Invocation{Directory: t.TempDir(), Arguments: []string{"push"}})
+
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 3*time.Second, "the helper died with git, Run did not wait for its output")
 }
