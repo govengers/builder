@@ -43,3 +43,13 @@ func (s *ExecutionService) OnSync(hook func(directory string)) {
 func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, outcome model.Outcome) string {
 	return s.finish(ctx, server, run, nil, outcome)
 }
+
+// FinishRecovered writes a verdict a stopped server left to the record, as the startup does.
+func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
+	return d.finishRecovered(ctx, run, outcome)
+}
+
+// Stop stops what the dispatcher started and waits for it, as the end of Run does.
+func (d *Dispatcher) Stop() {
+	d.stop()
+}

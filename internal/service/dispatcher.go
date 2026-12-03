@@ -315,6 +315,9 @@ func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, outcome
 	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
 	if _, err := d.runs.Finish(attempt, run, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
+		// The file a stopped server left may never have been synced: it carries the verdict
+		// while the write is retried (B66).
+		d.executions.keepOutcome(ctx, d.logs.Directory(run), err)
 		d.goOwned(func() { d.finishLater(ctx, run, outcome) })
 		return err
 	}

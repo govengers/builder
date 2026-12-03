@@ -341,7 +341,8 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	we.String("run.summary", outcome.Summary)
 	// The verdict is kept beside the log before the record gets it: a server that stops before
 	// the write succeeds finishes the run from it at its next start (B66). It is synced only once
-	// the record refused a write, so the verdict path of every run waits for no disk flush.
+	// a write to the record failed (keepOutcome), so the verdict path of every run waits for no
+	// disk flush.
 	directory := s.logs.Directory(run.ID)
 	saveError := saveOutcome(directory, outcome)
 	if saveError != nil {
@@ -354,13 +355,8 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
 		defer cancel()
 		_, err := s.runs.Finish(attempt, run.ID, outcome)
-		if err != nil && !finalError(err) && !synced {
-			// The record may stay down for long: from now on the file carries the verdict over a
-			// crash of the machine too.
+		if !synced && s.keepOutcome(attempt, directory, err) {
 			synced = true
-			if err := s.syncOutcome(directory); err != nil {
-				we.Err("run.outcome_error", err).Bool("degraded", true)
-			}
 		}
 		return err
 	}, finalError)
@@ -425,6 +421,20 @@ func saveOutcome(directory string, outcome model.Outcome) error {
 	return nil
 }
 
+// keepOutcome syncs a saved outcome whose write to the record failed, and answers whether it
+// did: the record may stay down for long, or refuse the write for good, and the file carries the
+// verdict over a crash of the machine from now on (B66). A conflict is no failure: the record
+// holds an end, and the file goes.
+func (s *ExecutionService) keepOutcome(ctx context.Context, directory string, err error) bool {
+	if err == nil || errors.Is(err, model.ErrConflict) {
+		return false
+	}
+	if err := s.syncOutcome(directory); err != nil {
+		wideevent.FromContext(ctx).Err("run.outcome_error", err).Bool("degraded", true)
+	}
+	return true
+}
+
 // syncOutcome makes a saved outcome durable: the file, then the directory that holds its rename.
 func syncOutcome(directory string) error {
 	return errors.Join(syncPath(filepath.Join(directory, outcomeFile)), syncPath(directory))
@@ -454,8 +464,12 @@ func loadOutcome(directory string) (model.Outcome, bool) {
 	return outcome, true
 }
 
+// removeOutcome removes the outcome once the record holds the end, and a staged copy a crash in
+// the middle of saveOutcome left.
 func removeOutcome(directory string) {
-	_ = os.Remove(filepath.Join(directory, outcomeFile)) // the record holds the verdict; a leftover file is read only for a running run
+	for _, name := range []string{outcomeFile, outcomeFile + ".new"} {
+		_ = os.Remove(filepath.Join(directory, name)) // a leftover file is read only for a running or queued run
+	}
 }
 
 // removeTree removes a workspace the sandbox wrote, read-only directories included (Go's module

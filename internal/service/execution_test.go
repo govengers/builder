@@ -683,7 +683,8 @@ func TestAVerdictTheRecordRefusesIsSyncedBeforeTheNextAttempt(t *testing.T) {
 	require.NoError(t, err)
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: runs, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
-		DataDirectory: application.Execution.DataDirectory, Emitter: application.Events, Registerer: prometheus.NewRegistry(),
+		DataDirectory: application.Execution.DataDirectory, ExecutionPolicy: application.Execution.Policy, Emitter: application.Events,
+		Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	directory := application.Execution.Logs.Directory(run.ID)
@@ -702,4 +703,79 @@ func TestAVerdictTheRecordRefusesIsSyncedBeforeTheNextAttempt(t *testing.T) {
 	var kept model.Outcome
 	require.NoError(t, json.Unmarshal(encoded, &kept))
 	require.Equal(t, "the sandbox did not start: refused", kept.Summary, "the file still carries the verdict")
+}
+
+// A verdict a stopped server left, which the startup cannot write to the record, is synced before
+// the write is retried: the file may never have been synced, and the record may stay down past a
+// crash of the machine (B66).
+func TestARecoveredVerdictTheRecordRefusesIsSynced(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	broken, pool := testapplication.NewRepositories(t, postgres)
+	pool.Close() // the record is down: every write fails
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	require.NoError(t, err)
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
+		ChangeFeed: silentFeed{}, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	run := uuid.New()
+	directory := application.Execution.Logs.Directory(run)
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	kept, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), kept, 0o600)) // saved, never synced
+	var synced []string
+	application.Execution.Executions.OnSync(func(directory string) { synced = append(synced, directory) })
+
+	ctx, stop := context.WithCancel(t.Context())
+	require.Error(t, dispatcher.FinishRecovered(ctx, run, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"}))
+	require.Equal(t, []string{directory}, synced, "synced once its first write failed")
+	require.FileExists(t, filepath.Join(directory, "outcome.json"), "the file carries the verdict while the write is retried")
+	stop()
+	dispatcher.Stop() // the retry ends with the server
+}
+
+// An outcome file a crash of the machine left empty or cut off is no verdict: the startup finishes
+// its run errored "the server restarted" and removes it, and a staged copy beside it (B66).
+func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	started := make(chan uuid.UUID, 2)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
+	empty := requestRef(t, application, commit)
+	<-started
+	cutOff := requestRef(t, application, commit)
+	<-started
+	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(empty), "outcome.json"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(empty), "outcome.json.new"), []byte(`{"verdict":"green"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(cutOff), "outcome.json"), []byte(`{"verdict":"gre`), 0o600))
+
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
+		ChangeFeed: silentFeed{}, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	application.Events.AwaitFields(t, map[string]string{
+		"name": "startup.reconcile", "outcome": "success", "reconcile.running_finished": "2", "reconcile.running_with_verdict": "0",
+	})
+	stop()
+	require.NoError(t, <-stopped)
+
+	for _, run := range []uuid.UUID{empty, cutOff} {
+		errored, err := application.Runs.ByID(t.Context(), run)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateFinished, errored.State)
+		require.Equal(t, model.VerdictErrored, errored.Verdict)
+		require.Equal(t, model.SummaryServerRestarted, errored.Summary)
+		require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"))
+		require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json.new"))
+	}
 }
