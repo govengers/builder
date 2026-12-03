@@ -336,6 +336,8 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	var one int
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT 1").Scan(&one), "a leader admits its pool's sessions")
 	test := administration(t, url)
+	var before []int32 // the sessions of before the pause
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT coalesce(array_agg(pid), '{}') FROM pg_stat_activity WHERE application_name = $1", leader.ApplicationName()).Scan(&before))
 	epoch := leader.Epoch()
 
 	terminate(t, test, lockSession(t, test, leader.candidate))
@@ -344,7 +346,10 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	_, err := pool.Exec(t.Context(), "SELECT 1")
 	require.ErrorIs(t, err, leadership.ErrNotLeading, "no new statement starts while paused")
 	var sessions int
-	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", leader.ApplicationName()).Scan(&sessions))
+	// A session of before the pause may still be ending (the pool closes it in the background);
+	// a new one would have another pid.
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND pid <> ALL($2)",
+		leader.ApplicationName(), before).Scan(&sessions))
 	require.Zero(t, sessions, "refused before the dial: no backend a drain would find")
 	require.ErrorIs(t, leader.Available(), leadership.ErrNotLeading)
 	require.ErrorIs(t, leader.Ready(t.Context()), leadership.ErrNotLeading)
