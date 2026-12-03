@@ -254,12 +254,31 @@ func (s *ExecutionService) cancelled(server context.Context, run *model.Run, log
 	closeLog(server, log)
 	stages.LogBytes = new(log.Size())
 	s.logs.End(run.ID)
-	attempt, cancel := context.WithTimeout(server, recordAttemptTimeout)
-	defer cancel()
-	if err := s.runs.RecordCancelledStages(attempt, run.ID, *stages); err != nil {
-		wideevent.FromContext(server).Err("run.stages_error", err).Bool("degraded", true)
-	}
+	s.recordCancelledStages(server, run.ID, *stages)
 	return verdictCancelled
+}
+
+// cancelledStagesBudget bounds the attempts to write a cancelled run's stages.
+const cancelledStagesBudget = time.Minute
+
+// recordCancelledStages writes the stages a cancelled run passed, each attempt bounded and
+// retried with backoff within cancelledStagesBudget while the server lives; what still fails is
+// recorded as degraded on the execution's event.
+func (s *ExecutionService) recordCancelledStages(server context.Context, run uuid.UUID, stages model.Stages) {
+	we := wideevent.FromContext(server)
+	budget, cancel := context.WithTimeout(server, cancelledStagesBudget)
+	defer cancel()
+	attempts, err := retry(budget, func() error {
+		attempt, cancelAttempt := context.WithTimeout(budget, recordAttemptTimeout)
+		defer cancelAttempt()
+		return s.runs.RecordCancelledStages(attempt, run, stages)
+	}, finalError)
+	if attempts > 1 {
+		we.Int("run.stages_attempts", attempts)
+	}
+	if err != nil {
+		we.Err("run.stages_error", err).Bool("degraded", true)
+	}
 }
 
 // now is the server's clock as a stage's time (B8).
@@ -313,10 +332,11 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	}
 	stages.SandboxPrepared = now()
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
+	// A failed creation still answers the steps it measured.
+	stages.ImageReady, stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.ImageReady), reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
 	if err != nil {
 		return model.Termination{}, err
 	}
-	stages.ImageReady, stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.ImageReady), reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
 	stages.SandboxCreated = now()
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
 	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest, *stages); err != nil {
@@ -429,6 +449,10 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, e
 	if err != nil && !errors.Is(err, model.ErrConflict) {
 		we.Failure(err)
 		return string(outcome.Verdict)
+	}
+	if err != nil {
+		// A cancel won while the verdict was written: the stages go beside the cancel (B8, B62).
+		s.recordCancelledStages(server, run.ID, *stages)
 	}
 	removeOutcome(s.logs.Directory(run.ID))
 	// The run ended in the record (finished, or cancelled meanwhile): its log's followers end

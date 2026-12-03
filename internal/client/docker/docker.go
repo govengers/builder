@@ -86,23 +86,24 @@ func New(options *Options) (*Sandboxes, error) {
 // and the container, not started. It fails with model.ErrImageMissing or
 // model.ErrSandboxNotStarted when the job cannot run, with any other error when the runtime
 // failed. What it created before a failure stays for Remove. The sandbox carries the times of its
-// steps (B8).
+// steps (B8), a failed creation those it measured before it failed.
 func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error) {
+	measured := model.Sandbox{Job: job}
 	digest, err := s.image(ctx, job.Image, log)
 	if err != nil {
-		return model.Sandbox{}, err
+		return measured, err
 	}
-	imageReady := time.Now()
+	measured.ImageDigest, measured.ImageReady = digest, time.Now()
 	network := name(job.Run)
 	if _, err := s.docker(ctx, nil, append([]string{"network", "create"}, append(s.labels(job.Run), network)...)...); err != nil {
-		return model.Sandbox{}, fmt.Errorf("create the network of run %s: %w", job.Run, err)
+		return measured, fmt.Errorf("create the network of run %s: %w", job.Run, err)
 	}
-	networkCreated := time.Now()
+	measured.NetworkCreated = time.Now()
 	// The container's event stream is open before the container exists; its create event proves
 	// that the stream covers the container's whole life, so no oom or die can be missed (B63).
 	events := s.watchEvents(ctx, name(job.Run))
 	output, err := s.docker(ctx, nil, s.createArguments(job, network, digest)...)
-	containerCreated := time.Now()
+	measured.ContainerCreated = time.Now()
 	if err == nil {
 		// Only this container's events count: an earlier container of the same name replayed by
 		// --since has another id.
@@ -110,7 +111,7 @@ func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (m
 	}
 	if err == nil && !events.waitCreated(eventsBound) {
 		events.close()
-		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: the runtime's events never showed its creation", job.Run, model.ErrSandboxNotStarted)
+		return measured, fmt.Errorf("create the sandbox of run %s: %w: the runtime's events never showed its creation", job.Run, model.ErrSandboxNotStarted)
 	}
 	if err != nil {
 		events.close()
@@ -119,16 +120,14 @@ func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (m
 	}
 	switch {
 	case err != nil && errors.Is(s.inspect(ctx, "image", digest, &struct{}{}), errNoSuchObject):
-		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrImageMissing, err)
+		return measured, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrImageMissing, err)
 	case err != nil && process.ExitCode(err) > 0:
-		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrSandboxNotStarted, err)
+		return measured, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrSandboxNotStarted, err)
 	case err != nil:
-		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w", job.Run, err)
+		return measured, fmt.Errorf("create the sandbox of run %s: %w", job.Run, err)
 	}
-	return model.Sandbox{
-		Job: job, Container: strings.TrimSpace(string(output)), ImageDigest: digest,
-		ImageReady: imageReady, NetworkCreated: networkCreated, ContainerCreated: containerCreated,
-	}, nil
+	measured.Container = strings.TrimSpace(string(output))
+	return measured, nil
 }
 
 // image answers the id of the job's image, the digest of what runs, pulling it when the runtime

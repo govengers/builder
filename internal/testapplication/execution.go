@@ -38,6 +38,7 @@ type Sandboxes struct {
 	mutex       sync.Mutex
 	script      Script
 	createError error
+	measured    model.Sandbox // what a failing Create answers it measured
 	onCreate    func(job model.Job)
 	jobs        []model.Job
 	removed     []uuid.UUID
@@ -82,6 +83,13 @@ func (s *Sandboxes) FailCreate(err error) {
 	s.createError = err
 }
 
+// FailCreateAfter makes every Create fail with err, answering the steps measured before.
+func (s *Sandboxes) FailCreateAfter(err error, measured model.Sandbox) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.createError, s.measured = err, measured
+}
+
 // OnCreate calls hook with every job before its sandbox is created.
 func (s *Sandboxes) OnCreate(hook func(job model.Job)) {
 	s.mutex.Lock()
@@ -114,7 +122,7 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if s.createError != nil {
-		return model.Sandbox{}, s.createError
+		return s.measured, s.createError
 	}
 	s.jobs = append(s.jobs, job)
 	if s.live == nil {
@@ -220,13 +228,18 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+	// Registerer, when set, takes the execution's metrics in place of Metrics, which stays empty.
+	Registerer prometheus.Registerer
 }
 
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *Execution {
 	t.Helper()
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
-	metrics := telemetry.NewRegistry()
-	execution.Metrics = metrics
+	execution.Metrics = telemetry.NewRegistry()
+	metrics := prometheus.Registerer(execution.Metrics)
+	if options.Registerer != nil {
+		metrics = options.Registerer
+	}
 	var err error
 	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
 	require.NoError(t, err)

@@ -490,6 +490,20 @@ UPDATE runs SET
     sandbox_removed_at = COALESCE(sandbox_removed_at, $13),
     log_bytes = COALESCE(log_bytes, $14)
 WHERE id = $15 AND state = 'cancelled'
+  AND (slot_granted_at IS NULL AND $1::timestamptz IS NOT NULL
+    OR checkout_began_at IS NULL AND $2::timestamptz IS NOT NULL
+    OR checkout_ended_at IS NULL AND $3::timestamptz IS NOT NULL
+    OR checkout_files IS NULL AND $4::bigint IS NOT NULL
+    OR checkout_bytes IS NULL AND $5::bigint IS NOT NULL
+    OR sandbox_prepared_at IS NULL AND $6::timestamptz IS NOT NULL
+    OR image_ready_at IS NULL AND $7::timestamptz IS NOT NULL
+    OR network_created_at IS NULL AND $8::timestamptz IS NOT NULL
+    OR container_created_at IS NULL AND $9::timestamptz IS NOT NULL
+    OR sandbox_created_at IS NULL AND $10::timestamptz IS NOT NULL
+    OR command_started_at IS NULL AND $11::timestamptz IS NOT NULL
+    OR command_ended_at IS NULL AND $12::timestamptz IS NOT NULL
+    OR sandbox_removed_at IS NULL AND $13::timestamptz IS NOT NULL
+    OR log_bytes IS NULL AND $14::bigint IS NOT NULL)
 `
 
 type RecordCancelledRunStagesParams struct {
@@ -511,7 +525,8 @@ type RecordCancelledRunStagesParams struct {
 }
 
 // The stages a cancelled run's execution passed before it stopped (B8): only the measurements,
-// and only while the run is cancelled, so no state ever changes (B62); a stage known already stays.
+// and only while the run is cancelled, so no state ever changes (B62); a stage known already stays,
+// and a write that adds nothing touches no row. The casts type the parameters the WHERE reads alone.
 func (q *Queries) RecordCancelledRunStages(ctx context.Context, arg RecordCancelledRunStagesParams) (int64, error) {
 	result, err := q.db.Exec(ctx, recordCancelledRunStages,
 		arg.SlotGrantedAt,

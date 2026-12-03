@@ -506,3 +506,21 @@ func TestALeftoverRemovalWhoseAnswerWasLostSucceedsWhenTriedAgain(t *testing.T) 
 	runtime.set("network rm", answer{exit: 1, stderr: "Error response from daemon: network n1 not found"})
 	require.NoError(t, sandboxes.RemoveLeftover(t.Context(), leftover), "gone is removed")
 }
+
+func TestAFailedCreateAnswersTheStepsItMeasured(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("network create", answer{exit: 1, stderr: "Error: network create failed"})
+	measured, err := newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), io.Discard)
+	require.Error(t, err)
+	require.False(t, measured.ImageReady.IsZero(), "the image was ready before the network failed (B8)")
+	require.True(t, measured.NetworkCreated.IsZero())
+	require.True(t, measured.ContainerCreated.IsZero())
+
+	runtime = newFakeRuntime()
+	runtime.set("events", answer{stdout: "create an-earlier-container\n"})
+	measured, err = newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), io.Discard)
+	require.ErrorIs(t, err, model.ErrSandboxNotStarted)
+	require.False(t, measured.NetworkCreated.IsZero())
+	require.False(t, measured.ContainerCreated.IsZero(), "the create's return is a boundary, failed or not")
+}

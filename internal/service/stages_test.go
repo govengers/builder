@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -102,6 +104,18 @@ func TestAnErroredRunCountsItsSandboxFailure(t *testing.T) {
 	require.InDelta(t, 1, failures.GetCounter().GetValue(), 0)
 }
 
+func TestAFailedSandboxCreationKeepsTheStepsItMeasured(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	application.Execution.Sandboxes.FailCreateAfter(errors.New("the network could not be created"), model.Sandbox{ImageReady: time.Now()})
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.NotNil(t, run.Stages.ImageReady, "the image's step counts, though the creation failed after it (B8)")
+	require.Nil(t, run.Stages.NetworkCreated)
+	require.Nil(t, run.Stages.SandboxCreated)
+}
+
 func TestTheSlotGaugesFollowTheRuns(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
@@ -143,6 +157,23 @@ func TestACancelledRunKeepsTheStagesItPassed(t *testing.T) {
 	require.NotNil(t, stages.SandboxRemoved)
 	require.Equal(t, int64(len("working\n")), *stages.LogBytes)
 	require.False(t, stages.SandboxRemoved.Before(*stages.CommandStarted))
+}
+
+func TestACancelThatWinsAgainstTheVerdictKeepsTheStages(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	application.Execution.Sandboxes.SetScript(func(_ context.Context, job model.Job, log io.Writer) model.Termination {
+		_, _ = io.WriteString(log, "done\n") // the runlog writer fails only when closed
+		_, err := application.Runs.Cancel(asAdmin(t, application), job.Run)
+		assert.NoError(t, err)
+		return model.Termination{Kind: model.TerminationExited} // the command ended: the verdict loses to the cancel
+	})
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.RunStateCancelled, run.State)
+	require.NotNil(t, run.Stages.CommandEnded, "the stages go beside the cancel that won (B8, B62)")
+	require.NotNil(t, run.Stages.SandboxRemoved)
+	require.Equal(t, int64(len("done\n")), *run.Stages.LogBytes)
 }
 
 func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {

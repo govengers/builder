@@ -63,7 +63,8 @@ LIMIT @maximum;
 
 -- name: RecordCancelledRunStages :execrows
 -- The stages a cancelled run's execution passed before it stopped (B8): only the measurements,
--- and only while the run is cancelled, so no state ever changes (B62); a stage known already stays.
+-- and only while the run is cancelled, so no state ever changes (B62); a stage known already stays,
+-- and a write that adds nothing touches no row. The casts type the parameters the WHERE reads alone.
 UPDATE runs SET
     slot_granted_at = COALESCE(slot_granted_at, sqlc.narg(slot_granted_at)),
     checkout_began_at = COALESCE(checkout_began_at, sqlc.narg(checkout_began_at)),
@@ -79,4 +80,18 @@ UPDATE runs SET
     command_ended_at = COALESCE(command_ended_at, sqlc.narg(command_ended_at)),
     sandbox_removed_at = COALESCE(sandbox_removed_at, sqlc.narg(sandbox_removed_at)),
     log_bytes = COALESCE(log_bytes, sqlc.narg(log_bytes))
-WHERE id = @id AND state = 'cancelled';
+WHERE id = @id AND state = 'cancelled'
+  AND (slot_granted_at IS NULL AND sqlc.narg(slot_granted_at)::timestamptz IS NOT NULL
+    OR checkout_began_at IS NULL AND sqlc.narg(checkout_began_at)::timestamptz IS NOT NULL
+    OR checkout_ended_at IS NULL AND sqlc.narg(checkout_ended_at)::timestamptz IS NOT NULL
+    OR checkout_files IS NULL AND sqlc.narg(checkout_files)::bigint IS NOT NULL
+    OR checkout_bytes IS NULL AND sqlc.narg(checkout_bytes)::bigint IS NOT NULL
+    OR sandbox_prepared_at IS NULL AND sqlc.narg(sandbox_prepared_at)::timestamptz IS NOT NULL
+    OR image_ready_at IS NULL AND sqlc.narg(image_ready_at)::timestamptz IS NOT NULL
+    OR network_created_at IS NULL AND sqlc.narg(network_created_at)::timestamptz IS NOT NULL
+    OR container_created_at IS NULL AND sqlc.narg(container_created_at)::timestamptz IS NOT NULL
+    OR sandbox_created_at IS NULL AND sqlc.narg(sandbox_created_at)::timestamptz IS NOT NULL
+    OR command_started_at IS NULL AND sqlc.narg(command_started_at)::timestamptz IS NOT NULL
+    OR command_ended_at IS NULL AND sqlc.narg(command_ended_at)::timestamptz IS NOT NULL
+    OR sandbox_removed_at IS NULL AND sqlc.narg(sandbox_removed_at)::timestamptz IS NOT NULL
+    OR log_bytes IS NULL AND sqlc.narg(log_bytes)::bigint IS NOT NULL);
