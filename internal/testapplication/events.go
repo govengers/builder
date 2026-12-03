@@ -2,6 +2,7 @@ package testapplication
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -62,6 +63,43 @@ func (e *Events) Await(t *testing.T, key string, value any) map[string]any {
 			t.Fatalf("no event with %s %v", key, value)
 		}
 	}
+}
+
+// AwaitFields waits until an event whose fields hold every value, compared as text, was
+// emitted, as Await does.
+func (e *Events) AwaitFields(t *testing.T, values map[string]string) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
+	defer cancel()
+	for {
+		e.mutex.Lock()
+		for _, fields := range e.events {
+			if holds(fields, values) {
+				e.mutex.Unlock()
+				return fields
+			}
+		}
+		if e.emitted == nil {
+			e.emitted = make(chan struct{})
+		}
+		emitted := e.emitted
+		e.mutex.Unlock()
+		select {
+		case <-emitted:
+		case <-ctx.Done():
+			t.Fatalf("no event with %v", values)
+		}
+	}
+}
+
+func holds(fields map[string]any, values map[string]string) bool {
+	for key, value := range values {
+		found := field(fields, key)
+		if found == nil || fmt.Sprint(found) != value {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Events) matching(key string, value any) []map[string]any {

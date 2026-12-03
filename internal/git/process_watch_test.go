@@ -63,7 +63,28 @@ func TestRunKillsAHelperThatOutlivesGit(t *testing.T) {
 	}
 	require.Less(t, time.Since(started), 3*time.Second, "neither the helper nor os/exec's WaitDelay held Run")
 	helper := readPID(t, marker)
-	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+	require.Eventually(t, func() bool { return gone(helper) }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+}
+
+// gone says whether the process ended: no such process, or an orphan the kernel handed to PID 1
+// that it did not reap yet, which is what a killed child stays under a sandbox's PID 1 without an
+// init (design B70). A zombie of any other parent is a reap the code under test missed: alive.
+func gone(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return true
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// "<pid> (<command>) <state> <parent pid> ...": the fields after the last parenthesis.
+	text := string(stat)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 {
+		return false
+	}
+	fields := strings.Fields(text[end+1:])
+	return len(fields) >= 2 && fields[0] == "Z" && fields[1] == "1"
 }
 
 func readPID(t *testing.T, path string) int {
@@ -89,5 +110,5 @@ func TestRunKillsAQuietHelperWhenGitExits(t *testing.T) {
 	require.NoError(t, err)
 	require.Less(t, time.Since(started), 3*time.Second, "the helper died with git; Run did not wait for os/exec's WaitDelay")
 	helper := readPID(t, marker)
-	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+	require.Eventually(t, func() bool { return gone(helper) }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
 }

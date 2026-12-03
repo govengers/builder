@@ -1,10 +1,10 @@
 # Deployment
 
-`builder-server` is one static binary (`ghcr.io/govengers/builder`, `docker/server.Dockerfile`), non-root,
-configured only through the environment. It needs PostgreSQL 18 and migrates the schema itself at start,
-under goose's lock; `cmd/migrate` does the same without serving. `server probe` asks the running server's
-`/api/ready` from inside its container and exits 0 when it is ready: the health check of an image without a
-shell.
+`builder-server` is one static binary (`ghcr.io/govengers/builder`, `docker/server.Dockerfile`) in an Alpine image
+with git and the Docker client, running as uid 1000, configured only through the environment. It needs PostgreSQL 18
+and migrates the schema itself at start, under goose's lock; `cmd/migrate` does the same without serving.
+`server probe` asks the running server's `/api/ready` from inside its container and exits 0 when it is ready: the
+health check of the compose deployment.
 
 ## Configuration
 
@@ -18,6 +18,16 @@ shell.
 | `ALLOWED_ORIGINS` | empty | Comma-separated origins a browser's WebSocket may come from; empty allows only the server's own host. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
+| `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
+| `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
+| `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
+| `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
+| `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
+| `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
+| `PACK_MAXIMUM_MEBIBYTES` | `500` | Largest pack one push may send (`receive.maxInputSize`, design B65). |
+| `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is `errored` before anything is written: a small pack of compressible blobs or deltas unpacks huge. |
+| `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
+| `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
 
 ## Endpoints
 
@@ -25,14 +35,62 @@ shell.
 |------|------|----------------|
 | `/api/v1/...` (REST), `/api/v1/socket` (WebSocket) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` or `X-API-Key` |
 | `/api/v1/version` | `LISTEN_ADDRESS` | none |
+| `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
+| `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
+
+## What the server's container needs
+
+- **The Docker socket** (`/var/run/docker.sock`) mounted, and its group added to the server's user:
+  `--group-add "$(stat -c %g /var/run/docker.sock)"`. Whoever holds the socket controls the host; only the
+  server gets it, never a sandbox (design B70).
+- **The data directory** at the same absolute path on the host and in the container, owned by uid 1000 (the
+  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Its layout:
+
+  ```
+  git/<project id>.git         bare repository of a project's git remote
+  hooks/pre-receive            the hook the server writes at every start (design B65)
+  installation-id              this installation's id, written at the first start; containers carry it
+  lock                         held by the one server that uses the directory; a second one fails its start
+  runs/<run id>/log            the log, kept
+  runs/<run id>/workspace      the checkout, removed after the run
+  cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  ```
+
+A restored or copied data directory carries the original's `installation-id`: before a copy is started beside
+the original on the same Docker daemon, delete its `installation-id`, so it gets an id of its own. Two servers with
+one id remove each other's sandboxes at their starts.
+
+- **Egress of the sandboxes is open** in M1 (design B70): do not publish PostgreSQL or another private service on
+  a network the sandboxes reach.
+- The images the projects name, or access to their registry: a missing image is pulled once, a run whose image
+  cannot be pulled is `errored`.
+
+The projects' repositories use SHA-1 object ids. A caller whose repository uses SHA-256 is refused by its own git
+after the discovery, with "the receiving end does not support this repository's hash algorithm": the server
+advertises `object-format=sha1`, and the push never reaches it.
+
+The bounds of M1 are the pack's size, the tree's size and its file count (design B71); there is no quota on the
+file system, so put the data directory on a volume of its own, where a full disk stops builder and nothing else.
+
+Known limit of M1: nothing prunes the data directory. Every run keeps its log and leaves a ref under
+`refs/accepted/` and its objects in the project's repository, and nothing runs `git gc` (receive-pack's own
+gc is off): the data directory grows with the runs. Watch its size; the housekeeping package of M2
+(`docs/plan.md`) prunes accepted refs, old logs and workspaces and runs `git gc` on a schedule.
+
+A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
+meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
+every container and network of this server (labels `builder.run` and `builder.instance`) before it dispatches
+anything; a leftover it cannot remove keeps a slot, is tried again on a timer, and `/api/ready` answers 503 with
+the check `sandboxes` failing until it is gone.
 
 ## Shutdown
 
 On SIGTERM the server answers readiness with 503, waits `READINESS_DELAY_SECONDS`, drains HTTP requests
-within the rest of 25 s, closes the WebSockets with 1001 and stops the live engine and the job worker. Give the container a grace period of
-at least 30 s.
+within the rest of 25 s, closes the WebSockets with 1001 and stops the live engine and the job worker. Runs executing
+stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
+executes a queued one again (design B66). Give the container a grace period of at least 30 s.
 
 ## Running with Docker Compose
 
@@ -50,7 +108,7 @@ at least 30 s.
   tmpfs, no capabilities, `no-new-privileges`.
 - `BOOTSTRAP_ADMIN_KEY` is needed only until another admin key exists, then removed from `.env`.
 - The server starts in `/`: govengers/config looks for a `.env` in the working directory, and the runtime
-  image's own (the home of uid 65532) is unreadable for uid 1000, which fails the start.
+  image's working directory may be unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
   connections and no body limit.
 
@@ -70,11 +128,11 @@ database) goes into the caches the server mounts (B70), or over the network.
 
 A run as B70 starts it, in which this repository's `just check-sandbox` passes. The process, CPU and memory
 limits come from the server's configuration; the values here are those of "Measured" below.
-`--init` puts a minimal init in front of the recipe's command, so the processes a recipe leaves behind
-(PostgreSQL's, a test server's) are reaped and the stop signal reaches the command:
+The command runs as PID 1, without an init (B70), so the runtime alone says how it ended; processes a recipe
+leaves behind (PostgreSQL's, a test server's) stay zombies until the container ends:
 
 ```sh
-docker run --rm --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 4096 --cpus 8 --memory 16g --network <a network of the run> \
   -v <workspace>:/workspace \
   -v <cache>/go-build:/cache/go-build -v <cache>/go-mod:/cache/go-mod -v <cache>/bun:/cache/bun \

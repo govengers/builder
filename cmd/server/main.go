@@ -1,5 +1,7 @@
 // Command server is builder's orchestrator (docs/design.md, "Parts"): in M1 the API of projects,
-// runs and API keys, served as REST and as a live WebSocket (design B40), on PostgreSQL.
+// runs and API keys, served as REST and as a live WebSocket (design B40), on PostgreSQL; the git
+// remote that takes a run's snapshot (B10); and the executor that runs it in a sandbox container
+// and streams its log (B20, B72).
 //
 //	DATABASE_URL=postgres://... BOOTSTRAP_ADMIN_KEY=$(openssl rand -base64 32) go run ./cmd/server
 //	curl -H "Authorization: Bearer $BOOTSTRAP_ADMIN_KEY" localhost:8080/api/v1/projects
@@ -73,6 +75,21 @@ type configuration struct {
 	allowedOrigins        []string
 	developmentLogs       bool
 	readinessDelaySeconds int
+	execution             executionConfiguration
+}
+
+// executionConfiguration is what the git remote and the executor read (docs/deployment.md).
+type executionConfiguration struct {
+	dataDirectory             string
+	dockerProgram             string
+	runsAtOnce                int
+	sandboxCPUs               int
+	sandboxMemoryMebibytes    int
+	sandboxProcesses          int
+	packMaximumMebibytes      int
+	workspaceMaximumMebibytes int
+	workspaceMaximumFiles     int
+	waitingDeadlineSeconds    int
 }
 
 // readinessDelay is READINESS_DELAY_SECONDS as a duration; loadConfiguration bounded it first.
@@ -121,6 +138,12 @@ func run() error {
 	}
 	config.Print()
 	gin.SetMode(gin.ReleaseMode) // gin's route listing is not the service's log
+	// One server per data directory: a second one fails here, before it touches anything.
+	dataLock, err := lockDataDirectory(values.execution.dataDirectory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dataLock.Close() }() // the process ends; closing releases the lock
 	emitter, err := newEmitter(values.developmentLogs)
 	if err != nil {
 		return err
@@ -132,7 +155,7 @@ func run() error {
 	}
 	defer pool.Close()
 	application, err := newApplication(&applicationOptions{
-		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version,
+		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
 	})
 	if err != nil {
 		return err
@@ -156,6 +179,16 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
+		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.execution.dataDirectory),
+		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
+		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
+		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
+		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
+		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
+		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
+		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
+		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
+		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 	}, options)
 	if err != nil {
 		return nil, err
@@ -167,7 +200,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
 	}
-	return values, nil
+	return values, values.execution.validate()
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
@@ -217,19 +250,22 @@ type applicationOptions struct {
 	Metrics        *prometheus.Registry
 	AllowedOrigins []string
 	Version        string
+	Execution      executionConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
 type application struct {
-	registry *livewire.Registry
-	engine   *livewire.Engine
-	worker   *jobs.Worker
-	router   http.Handler
-	emitter  wideevent.Emitter
-	health   *health.Health
-	metrics  *prometheus.Registry
-	keys     *service.KeyService
-	runs     *service.RunService
+	registry   *livewire.Registry
+	engine     *livewire.Engine
+	worker     *jobs.Worker
+	router     http.Handler
+	emitter    wideevent.Emitter
+	health     *health.Health
+	metrics    *prometheus.Registry
+	keys       *service.KeyService
+	runs       *service.RunService
+	dispatcher *service.Dispatcher
+	logStreams *controller.LogController
 }
 
 // stores are livewire's Postgres adapters.
@@ -241,11 +277,14 @@ type stores struct {
 	listener    *postgresadapter.Listener
 }
 
-// services are the business layer (ARC-001).
+// services are the business layer (ARC-001) and the repositories the execution's services add
+// to it.
 type services struct {
-	projects *service.ProjectService
-	runs     *service.RunService
-	keys     *service.KeyService
+	projects       *service.ProjectService
+	runs           *service.RunService
+	keys           *service.KeyService
+	runRecords     *repository.RunRepository
+	projectRecords *repository.ProjectRepository
 }
 
 // newApplication wires stores, repositories, services, the registry and the engine, the job
@@ -271,23 +310,28 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	executing, err := newExecution(options, businessServices, feedErrors)
+	if err != nil {
+		return nil, err
+	}
 	worker, err := newWorker(options, livewireStores)
 	if err != nil {
 		return nil, err
 	}
-	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": options.Pool.Ping}, OnCheckFailure: recordUnready(options.Emitter)})
+	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": options.Pool.Ping, "sandboxes": executing.dispatcher.Ready}, OnCheckFailure: recordUnready(options.Emitter)})
 	if err != nil {
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics, Health: probes, Version: options.Version,
+		Engine: engine, Public: executing.git.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Health: probes, Version: options.Version,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &application{
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: probes,
-		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs,
+		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 	}, nil
 }
 
@@ -316,7 +360,7 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor) (*services, err
 	if err := errors.Join(keyFailure, projectFailure, runFailure); err != nil {
 		return nil, err
 	}
-	var created services
+	created := services{runRecords: runRepository, projectRecords: projectRepository}
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository})
@@ -409,13 +453,14 @@ func serve(ctx context.Context, application *application, values *configuration)
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
 	group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
 	group.Go(recovering(func() error { return application.worker.Run(groupContext) }))
+	group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
 	group.Go(recovering(func() error {
 		defer stopEngine()
 		if err := listen(groupContext, apiServer, apiListener); err != nil {
 			return err
 		}
 		api := drainer{health: application.health, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
-		return api.drain(context.WithoutCancel(groupContext), apiServer, application.engine)
+		return api.drain(context.WithoutCancel(groupContext), apiServer, socketClosers{application.engine, application.logStreams})
 	}))
 	group.Go(recovering(func() error {
 		if err := listen(groupContext, metricsServer, metricsListener); err != nil {
@@ -436,6 +481,18 @@ type httpServer interface {
 // socketCloser is what drain ends the sockets with: the engine.
 type socketCloser interface {
 	Close(ctx context.Context) error
+}
+
+// socketClosers close the sockets of the livewire engine and of the log streams together.
+type socketClosers []socketCloser
+
+// Close closes each within ctx and answers their failures.
+func (c socketClosers) Close(ctx context.Context) error {
+	var failures []error
+	for _, closer := range c {
+		failures = append(failures, closer.Close(ctx))
+	}
+	return errors.Join(failures...)
 }
 
 // drainer stops serving in order (LAY-003).

@@ -37,9 +37,11 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required but Public. Public mounts routes on the
-// router's root outside the API key, with the wide events and the request metrics of every route:
-// the git remote, which takes HTTP basic authentication with a run's push token (design B64).
+// Options configures the router; every field is required but Public and Authenticated. Public
+// mounts routes on the router's root outside the API key, with the wide events and the request
+// metrics of every route: the git remote, which takes HTTP basic authentication with a run's push
+// token (design B64). Authenticated mounts routes beside livewire's, behind the API key: the log
+// stream (B72).
 type Options struct {
 	Engine         *livewire.Engine
 	Authentication *authentication.Authentication
@@ -48,6 +50,7 @@ type Options struct {
 	Health         *health.Health
 	Version        string
 	Public         func(router gin.IRouter)
+	Authenticated  func(router gin.IRouter)
 }
 
 // version is the body of VersionPath.
@@ -71,10 +74,11 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The socket route is left out: its request lives as long as the socket, which livewire's
-	// prometheusadapter measures. A request that panics counts as 500.
+	// The socket and the log stream are left out: their request lives as long as the socket,
+	// which livewire's prometheusadapter and the log's reader gauge measure. A request that
+	// panics counts as 500.
 	requestMetrics, err := telemetryginadapter.NewMetricsMiddleware(&telemetryginadapter.MetricsOptions{
-		Registerer: options.Metrics, Namespace: Namespace, SkipRoutes: append([]string{SocketPath}, probes...),
+		Registerer: options.Metrics, Namespace: Namespace, SkipRoutes: append([]string{SocketPath, controller.LogRoute}, probes...),
 	})
 	if err != nil {
 		return nil, err
@@ -88,6 +92,9 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 		options.Public(router)
 	}
 	api := router.Group("", authginadapter.Middleware(options.Authentication.Middleware))
+	if options.Authenticated != nil {
+		options.Authenticated(api)
+	}
 	if err := ginadapter.RegisterRoutes(api, &ginadapter.Options{Engine: options.Engine}); err != nil {
 		return nil, err
 	}

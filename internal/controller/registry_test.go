@@ -107,7 +107,8 @@ func TestUpdateProject(t *testing.T) {
 
 func TestRequestAndCancelRuns(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	// Idle: the queued run of a commit the repository lacks stays queued for the cancel.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	admin := application.Client(t, testapplication.AdminKey)
 	_, requesterKey := application.IssueKey(t, "requester", model.RoleMember)
 	_, otherKey := application.IssueKey(t, "other", model.RoleMember)

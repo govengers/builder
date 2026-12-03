@@ -36,6 +36,7 @@ func TestNewProjectValidate(t *testing.T) {
 		{name: "upper case", change: func(project *model.NewProject) { project.Name = "Builder" }, broken: []string{"name"}},
 		{name: "no image", change: func(project *model.NewProject) { project.Image = "" }, broken: []string{"image"}},
 		{name: "an image with a space", change: func(project *model.NewProject) { project.Image = "a b" }, broken: []string{"image"}},
+		{name: "an image that reads as a flag", change: func(project *model.NewProject) { project.Image = "--privileged" }, broken: []string{"image"}},
 		{name: "an origin with a credential", change: func(project *model.NewProject) {
 			project.OriginURL = new("https://user:secret@example.com/builder.git")
 		}, broken: []string{"originUrl"}},

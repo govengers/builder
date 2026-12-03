@@ -1,0 +1,394 @@
+// Package git is builder's client of git (ARC-005): the bare repository of every project that
+// the git remote serves through git's own receive-pack (design B10, B64, B65, B68), and the
+// workspace of a run, checked out from it (B69).
+//
+// Every git process runs with an empty configuration: no system or global file, no variable of
+// the server's own environment that git reads. What a process needs is passed with -c on its
+// command line, so a repository's own config file is never trusted with a rule.
+//
+// receive-pack runs as `git receive-pack --stateless-rpc` rather than behind `git http-backend`:
+// the server answers exactly the two routes of B64 itself, no CGI environment maps a URL to a
+// service, and upload-pack cannot be reached by any configuration.
+package git
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
+)
+
+// preReceiveHook is the hook every push passes (B65).
+//
+//go:embed pre-receive
+var preReceiveHook []byte
+
+// The namespaces of a project's refs. A push creates refs/runs/<run id>; once accepted, the
+// commit moves to the hidden refs/accepted/<run id> and becomes one of the advertised base refs
+// refs/bases/<run id> (B68). receive-pack refuses to update a hidden ref, so refs/runs cannot be
+// hidden itself: it only ever holds a push that was not accepted yet.
+const (
+	runRefs      = "refs/runs/"
+	acceptedRefs = "refs/accepted/"
+	baseRefs     = "refs/bases/"
+)
+
+// maximumBaseRefs bounds the advertised base refs (B68).
+const maximumBaseRefs = 50
+
+// Options configures the Repositories. Runner, Program and DataDirectory are required;
+// MaximumPackBytes bounds a pushed pack (receive.maxInputSize, B65), MaximumWorkspaceBytes the
+// files of a checkout and MaximumWorkspaceFiles their number: a small pack of highly
+// compressible blobs or deltas unpacks huge.
+type Options struct {
+	Runner                process.Runner
+	Program               string
+	DataDirectory         string
+	MaximumPackBytes      int64
+	MaximumWorkspaceBytes int64
+	MaximumWorkspaceFiles int64
+}
+
+// Repositories are the projects' bare repositories under <data>/git and the hook directory
+// <data>/hooks the server owns.
+type Repositories struct {
+	runner           process.Runner
+	program          string
+	repositories     string
+	hooks            string
+	maximumPackBytes int64
+	maximumWorkspace int64
+	maximumFiles     int64
+	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
+	// base refs at once.
+	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
+}
+
+// New checks the options; Prepare creates the directories.
+func New(options *Options) (*Repositories, error) {
+	if options == nil || options.Runner == nil || options.Program == "" || !filepath.IsAbs(options.DataDirectory) || options.MaximumPackBytes < 1 || options.MaximumWorkspaceBytes < 1 || options.MaximumWorkspaceFiles < 1 {
+		return nil, errors.New("git: Options needs the Runner, the Program, an absolute DataDirectory and positive maximums")
+	}
+	return &Repositories{
+		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes, maximumWorkspace: options.MaximumWorkspaceBytes,
+		maximumFiles: options.MaximumWorkspaceFiles,
+		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
+	}, nil
+}
+
+// Prepare creates the directory of the repositories and writes the hook directory, replacing a
+// hook of an older server.
+func (r *Repositories) Prepare() error {
+	if err := os.MkdirAll(r.repositories, 0o750); err != nil {
+		return fmt.Errorf("git: create %s: %w", r.repositories, err)
+	}
+	if err := os.MkdirAll(r.hooks, 0o750); err != nil {
+		return fmt.Errorf("git: create %s: %w", r.hooks, err)
+	}
+	hook := filepath.Join(r.hooks, "pre-receive")
+	staged := hook + ".new"
+	if err := os.WriteFile(staged, preReceiveHook, 0o750); err != nil { //nolint:gosec // G306: git executes the hook
+		return fmt.Errorf("git: write the pre-receive hook: %w", err)
+	}
+	if err := os.Rename(staged, hook); err != nil {
+		return fmt.Errorf("git: install the pre-receive hook: %w", err)
+	}
+	return nil
+}
+
+// Path is the bare repository of a project; paths carry the project's id, never its name (B60).
+func (r *Repositories) Path(project uuid.UUID) string {
+	return filepath.Join(r.repositories, project.String()+".git")
+}
+
+// Ensure creates the project's bare repository unless it exists; creating it twice is harmless.
+func (r *Repositories) Ensure(ctx context.Context, project uuid.UUID) error {
+	path := r.Path(project)
+	if _, err := os.Stat(filepath.Join(path, "HEAD")); err == nil {
+		return nil
+	}
+	_, err := r.git(ctx, "", gitCall{arguments: []string{"init", "--quiet", "--bare", "--template=", path}})
+	return err
+}
+
+// serviceAdvertisement starts the answer of the discovery request (gitprotocol-http, "Smart
+// Clients"): a pkt-line naming the service, then a flush.
+const serviceAdvertisement = "001f# service=git-receive-pack\n0000"
+
+// Advertise writes the answer of `GET info/refs?service=git-receive-pack`: the refs a push sees,
+// refs/accepted hidden, and receive-pack's capabilities.
+func (r *Repositories) Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error {
+	if err := r.Ensure(ctx, project); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(output, serviceAdvertisement); err != nil {
+		return fmt.Errorf("git: write the advertisement: %w", err)
+	}
+	_, err := r.git(ctx, "", gitCall{
+		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", "--advertise-refs", r.Path(project)}, stdout: output,
+	})
+	return err
+}
+
+// Receive runs receive-pack on a push to the run's ref: input is the request body, output gets
+// the report. The hook refuses everything but the creation of the run's ref; a refused push
+// still ends without an error here, with the refusal in the report.
+func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error {
+	if err := r.Ensure(ctx, project); err != nil {
+		return err
+	}
+	_, err := r.git(ctx, "", gitCall{
+		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
+		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
+	})
+	return err
+}
+
+// receiveConfiguration is what receive-pack runs with (B65, B68).
+func (r *Repositories) receiveConfiguration() []string {
+	return []string{
+		"core.hooksPath=" + r.hooks,
+		"receive.hideRefs=" + acceptedRefs,
+		"receive.maxInputSize=" + strconv.FormatInt(r.maximumPackBytes, 10),
+		"receive.denyDeletes=true",
+		// Malformed objects are refused before the hook sees them.
+		"receive.fsckObjects=true",
+		"receive.denyNonFastForwards=true",
+		"receive.advertisePushOptions=false",
+		// gc --auto would run inside the push and delay its answer.
+		"receive.autogc=false",
+	}
+}
+
+// Snapshot reads the commit pushed for the run and its tree, from refs/runs or, once accepted,
+// refs/accepted; model.ErrNotFound when the run was never pushed.
+func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return model.Snapshot{}, err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{
+		"for-each-ref", "--format=%(objecttype) %(objectname) %(tree)", acceptedRefs + run.String(), runRefs + run.String(),
+	}})
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+	line, _, _ := strings.Cut(string(output), "\n")
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return model.Snapshot{}, fmt.Errorf("snapshot of run %s: %w", run, model.ErrNotFound)
+	}
+	if fields[0] != "commit" || len(fields) != 3 {
+		return model.Snapshot{}, fmt.Errorf("snapshot of run %s is a %s, not a commit: %w", run, fields[0], model.ErrInvalid)
+	}
+	return model.Snapshot{Commit: fields[1], Tree: fields[2]}, nil
+}
+
+// BaseCommit is P(T), the base of a tree (B67, B68): the parentless commit of the tree with the
+// fixed identity, time and message the CLI writes too, byte for byte, so both sides name the
+// same commit.
+func BaseCommit(tree string) []byte {
+	return []byte("tree " + tree + "\nauthor builder <snapshot@builder.invalid> 946684800 +0000\n" +
+		"committer builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n")
+}
+
+// Accept moves an accepted push out of the advertisement into refs/accepted, where receive-pack
+// hides it, writes P(T) of its tree and makes it the run's base ref, keeping the newest
+// maximumBaseRefs (B68): run ids are UUIDv7, so their names sort by age. A base is never the
+// pushed commit, so no base chains to an older snapshot and every old snapshot can be pruned.
+// The refs move in one transaction; accepting twice is harmless.
+func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
+	// The project's lock is a channel, so waiting for it ends with ctx (CON-003).
+	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
+	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
+	select {
+	case held <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("accept the push of run %s: wait for the project's repository: %w", run, ctx.Err())
+	}
+	defer func() { <-held }()
+	path := r.Path(project)
+	base, err := r.git(ctx, path, gitCall{arguments: []string{"hash-object", "-w", "-t", "commit", "--stdin"}, stdin: bytes.NewReader(BaseCommit(snapshot.Tree))})
+	if err != nil {
+		return err
+	}
+	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", runRefs + run.String(), baseRefs}})
+	if err != nil {
+		return err
+	}
+	refs := strings.Fields(string(output))
+	var commands strings.Builder
+	commands.WriteString("start\n")
+	fmt.Fprintf(&commands, "update %s%s %s\n", acceptedRefs, run, snapshot.Commit)
+	fmt.Fprintf(&commands, "update %s%s %s\n", baseRefs, run, bytes.TrimSpace(base))
+	var bases []string
+	for _, ref := range refs {
+		if ref == runRefs+run.String() {
+			fmt.Fprintf(&commands, "delete %s\n", ref)
+		} else if ref != baseRefs+run.String() {
+			bases = append(bases, ref)
+		}
+	}
+	slices.Sort(bases)
+	for _, ref := range bases[:max(0, len(bases)-(maximumBaseRefs-1))] {
+		fmt.Fprintf(&commands, "delete %s\n", ref)
+	}
+	commands.WriteString("prepare\ncommit\n")
+	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	return err
+}
+
+// Discard drops a push that is not taken (its run no longer waits): the ref of refs/runs, if
+// any; an accepted one stays.
+func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
+	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", runRefs + run.String()}})
+	return err
+}
+
+// Checkout makes workspace a repository of its own holding commit, fetched shallow from the
+// project's repository, checked out without submodules and with no link back to it (B69). It
+// answers the commit's tree; model.ErrCommitNotFound when the repository lacks the commit.
+func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return "", err
+	}
+	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"cat-file", "-e", commit + "^{commit}"}}); err != nil {
+		if process.ExitCode(err) > 0 {
+			return "", fmt.Errorf("check out %s: %w", commit, model.ErrCommitNotFound)
+		}
+		return "", err
+	}
+	if err := r.boundWorkspace(ctx, project, commit); err != nil {
+		return "", err
+	}
+	steps := []gitCall{
+		{arguments: []string{"init", "--quiet", "--template=", workspace}},
+		{directory: workspace, configuration: []string{"uploadpack.allowAnySHA1InWant=true"}, arguments: []string{
+			"fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", r.Path(project), commit,
+		}},
+		// No attribute-driven transformation (B69): attributes come from the empty tree, neither
+		// from the checkout's .gitattributes nor from any configuration, and no end-of-line
+		// conversion, so the workspace holds exactly the blobs the bound counted.
+		{
+			directory: workspace, configuration: []string{"core.autocrlf=false", "core.attributesFile=" + os.DevNull},
+			environment: []string{"GIT_ATTR_SOURCE=" + emptyTree}, arguments: []string{"checkout", "--quiet", "--detach", commit},
+		},
+	}
+	for _, step := range steps {
+		if _, err := r.git(ctx, step.directory, step); err != nil {
+			return "", fmt.Errorf("check out %s: %w", commit, err)
+		}
+	}
+	tree, err := r.git(ctx, workspace, gitCall{arguments: []string{"rev-parse", "--verify", commit + "^{tree}"}})
+	if err != nil {
+		return "", fmt.Errorf("check out %s: %w", commit, err)
+	}
+	return string(bytes.TrimSpace(tree)), nil
+}
+
+// boundWorkspace refuses a commit with a submodule anywhere (B67, B69; a run with ref was never
+// checked by the hook), and one whose files add up to more than MaximumWorkspaceBytes or that has
+// more than MaximumWorkspaceFiles of them, before
+// anything is written: the sizes come from the repository's index of the tree.
+func (r *Repositories) boundWorkspace(ctx context.Context, project uuid.UUID, commit string) error {
+	sizes := &treeSizes{}
+	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"ls-tree", "-r", "-l", "-z", "--full-tree", commit}, stdout: sizes}); err != nil {
+		return fmt.Errorf("check out %s: %w", commit, err)
+	}
+	if sizes.gitlinks > 0 {
+		return fmt.Errorf("check out %s: %d submodule entries: %w", commit, sizes.gitlinks, model.ErrSubmodules)
+	}
+	if sizes.total > r.maximumWorkspace || sizes.files > r.maximumFiles {
+		return fmt.Errorf("check out %s: %d files of %d bytes, at most %d files of %d bytes: %w",
+			commit, sizes.files, sizes.total, r.maximumFiles, r.maximumWorkspace, model.ErrWorkspaceTooLarge)
+	}
+	return nil
+}
+
+// treeSizes adds up the blob sizes of `git ls-tree -r -l -z` as it streams by, whatever the
+// tree's length: "<mode> <type> <id> <size>\t<path>\x00" per entry, "-" for a submodule.
+type treeSizes struct {
+	total    int64
+	files    int64
+	gitlinks int64
+	partial  []byte
+}
+
+// gitlinkMode is the mode of a submodule's entry in a tree.
+const gitlinkMode = "160000"
+
+// emptyTree is git's empty tree, the source of no attributes.
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+func (t *treeSizes) Write(data []byte) (int, error) {
+	t.partial = append(t.partial, data...)
+	for {
+		end := bytes.IndexByte(t.partial, 0)
+		if end < 0 {
+			return len(data), nil
+		}
+		header, _, _ := bytes.Cut(t.partial[:end], []byte("\t"))
+		fields := bytes.Fields(header)
+		t.files++
+		if len(fields) > 0 && string(fields[0]) == gitlinkMode {
+			t.gitlinks++
+		}
+		if len(fields) == 4 {
+			if size, err := strconv.ParseInt(string(fields[3]), 10, 64); err == nil {
+				t.total += size
+			}
+		}
+		t.partial = t.partial[end+1:]
+	}
+}
+
+// gitCall is one git process.
+type gitCall struct {
+	directory     string
+	configuration []string
+	arguments     []string
+	environment   []string
+	stdin         io.Reader
+	stdout        io.Writer
+}
+
+// git runs one git process in directory with an empty configuration (package comment), no
+// hooks unless the configuration names them, no submodules and no prompts.
+func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
+	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false", "-c", "protocol.file.allow=always"}
+	for _, entry := range call.configuration {
+		arguments = append(arguments, "-c", entry)
+	}
+	if directory != "" {
+		arguments = append(arguments, "-C", directory)
+	}
+	result, err := r.runner.Run(ctx, process.Invocation{
+		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(), call.environment...),
+		Stdin: call.stdin, Stdout: call.stdout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("git %s: %w", call.arguments[0], err)
+	}
+	return result.Stdout, nil
+}
+
+// isolatedEnvironment is the server's environment without the variables git reads, with
+// neither system nor global configuration and without prompts.
+func isolatedEnvironment() []string {
+	environment := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "GIT_")
+	})
+	return append(environment, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+}

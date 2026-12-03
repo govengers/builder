@@ -1,0 +1,304 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/govengers/livewire"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/service"
+)
+
+// LogRoute is the WebSocket of a run's log (B72), behind the API key.
+const LogRoute = BasePath + "/runs/:id/log"
+
+// offsetBeyondTheLog is the reason of the close (1008) of a stream asked for an offset past the
+// end of a complete log: final, asking again is answered the same.
+const offsetBeyondTheLog = "offset beyond the log"
+
+// The rhythm of a log stream (B72).
+const (
+	pingInterval     = 30 * time.Second
+	pongWait         = 15 * time.Second
+	frameBytes       = 32 << 10
+	controlReadLimit = 512
+)
+
+// LogController streams a run's log over a WebSocket (B72): binary frames of the log's bytes
+// from the requested offset, then live; once the run ended and every byte was sent, one text
+// frame with the run's end, then a normal close. A reader whose connection does not take a
+// frame within WriteTimeout is dropped and resumes by offset: the server holds one frame per
+// reader, never more.
+type LogController struct {
+	logs           *service.LogService
+	allowedOrigins []string
+	writeTimeout   time.Duration
+	upgrader       websocket.Upgrader
+	// closing ends every stream at the server's shutdown, which Close waits for (LAY-003).
+	mutex   sync.Mutex
+	closing chan struct{}
+	closed  bool
+	streams sync.WaitGroup
+}
+
+// LogControllerOptions configures the LogController. LogService is required; AllowedOrigins
+// are the origins a browser may connect from (empty: the server's own host); WriteTimeout is
+// how long one frame may take (default 10 s).
+type LogControllerOptions struct {
+	LogService     *service.LogService
+	AllowedOrigins []string
+	WriteTimeout   time.Duration
+}
+
+const defaultWriteTimeout = 10 * time.Second
+
+// NewLogController checks the options.
+func NewLogController(options *LogControllerOptions) (*LogController, error) {
+	if options == nil || options.LogService == nil {
+		return nil, errors.New("controller: LogControllerOptions needs the LogService")
+	}
+	controller := &LogController{logs: options.LogService, allowedOrigins: options.AllowedOrigins, writeTimeout: options.WriteTimeout, closing: make(chan struct{})}
+	if controller.writeTimeout <= 0 {
+		controller.writeTimeout = defaultWriteTimeout
+	}
+	controller.upgrader = websocket.Upgrader{ReadBufferSize: controlReadLimit, WriteBufferSize: frameBytes + 64, CheckOrigin: controller.allowedOrigin}
+	return controller, nil
+}
+
+// Register adds the log's route to the API's router group, behind the API key.
+func (c *LogController) Register(api gin.IRouter) {
+	api.GET(LogRoute, c.stream)
+}
+
+// endFrame is the last frame of a log stream.
+type endFrame struct {
+	Type     string  `json:"type"`
+	State    string  `json:"state"`
+	Verdict  *string `json:"verdict"`
+	ExitCode *int    `json:"exitCode"`
+	Offset   int64   `json:"offset"`
+}
+
+func (c *LogController) stream(ginContext *gin.Context) {
+	ctx := ginContext.Request.Context()
+	we := wideevent.FromContext(ctx)
+	run, runError := uuid.Parse(ginContext.Param("id"))
+	offset, offsetError := strconv.ParseInt(ginContext.DefaultQuery("offset", "0"), 10, 64)
+	if runError != nil || offsetError != nil || offset < 0 {
+		writeRouteError(ginContext, livewire.Invalid(map[string]string{"offset": "a byte offset, 0 or more", "id": "a run id"}))
+		return
+	}
+	we.Int64("log.offset", offset)
+	reader, err := c.logs.Follow(ctx, run)
+	if err != nil {
+		writeRouteError(ginContext, err)
+		return
+	}
+	defer func() { _ = reader.Close() }() // only the follower's file handle
+	if !c.begin() {
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable) // the server is stopping
+		return
+	}
+	defer c.streams.Done()
+	connection, err := c.upgrader.Upgrade(ginContext.Writer, ginContext.Request, nil)
+	if err != nil {
+		we.Err("log.upgrade_error", err)
+		return // the upgrader answered the request
+	}
+	defer func() { _ = connection.Close() }() // the stream ended; its close says how
+	streaming, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stopOnClose := c.cancelOnClose(cancel)
+	defer stopOnClose()
+	go c.readControlFrames(connection, cancel)
+	stopPinging := c.ping(streaming, connection, cancel)
+	defer stopPinging()
+	sent, err := c.send(streaming, connection, reader, offset)
+	we.Int64("log.sent_bytes", sent-offset)
+	// A reader that went or fell behind ends its stream; it resumes by offset, the server did
+	// its part.
+	we.Err("log.stream_error", err).Success()
+}
+
+// send writes the log from offset until the end frame and closes the stream; it answers the
+// offset reached.
+func (c *LogController) send(ctx context.Context, connection *websocket.Conn, reader *service.LogReader, offset int64) (int64, error) {
+	frame := make([]byte, frameBytes)
+	for {
+		size, complete, err := reader.Wait(ctx, offset)
+		if err != nil {
+			c.close(connection, websocket.CloseGoingAway, "the stream ended")
+			return offset, err
+		}
+		if offset > size {
+			c.close(connection, websocket.ClosePolicyViolation, offsetBeyondTheLog)
+			return offset, nil
+		}
+		for offset < size {
+			read, err := reader.ReadAt(frame[:min(int64(frameBytes), size-offset)], offset)
+			if err != nil {
+				c.close(connection, websocket.CloseInternalServerErr, "the log could not be read")
+				return offset, err
+			}
+			if err := c.write(connection, websocket.BinaryMessage, frame[:read]); err != nil {
+				reader.Dropped()
+				return offset, err
+			}
+			offset += int64(read)
+		}
+		if complete {
+			return offset, c.end(ctx, connection, reader, offset)
+		}
+	}
+}
+
+// end sends the end frame from the record and closes normally.
+func (c *LogController) end(ctx context.Context, connection *websocket.Conn, reader *service.LogReader, offset int64) error {
+	run, err := reader.Ended(ctx)
+	if err != nil {
+		c.close(connection, websocket.CloseInternalServerErr, "the run could not be read")
+		return err
+	}
+	frame := endFrame{Type: "end", State: string(run.State), ExitCode: run.ExitCode, Offset: offset}
+	if run.Verdict != "" {
+		frame.Verdict = new(string(run.Verdict))
+	}
+	if err := connection.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+		return err
+	}
+	if err := connection.WriteJSON(frame); err != nil {
+		return err
+	}
+	c.close(connection, websocket.CloseNormalClosure, "")
+	return nil
+}
+
+func (c *LogController) write(connection *websocket.Conn, messageType int, data []byte) error {
+	if err := connection.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+		return err
+	}
+	return connection.WriteMessage(messageType, data)
+}
+
+func (c *LogController) close(connection *websocket.Conn, code int, reason string) {
+	_ = connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(c.writeTimeout)) // a gone peer needs no close
+}
+
+// readControlFrames reads what the client sends, pongs and its close, so they are answered;
+// the stream ends when the client goes.
+func (c *LogController) readControlFrames(connection *websocket.Conn, cancel context.CancelFunc) {
+	defer cancel()
+	defer func() { _ = recover() }() // a panic only ends this reader's stream (CON-001)
+	connection.SetReadLimit(controlReadLimit)
+	// A client that answers no ping within pongWait is gone (B72); every pong extends the
+	// deadline.
+	extend := func() error { return connection.SetReadDeadline(time.Now().Add(pingInterval + pongWait)) }
+	if extend() != nil {
+		return
+	}
+	connection.SetPongHandler(func(string) error { return extend() })
+	for {
+		if _, _, err := connection.NextReader(); err != nil {
+			return
+		}
+	}
+}
+
+// ping sends a ping every 30 s (B72), a schedule, not a poll; the returned function stops it.
+func (c *LogController) ping(ctx context.Context, connection *websocket.Conn, failed context.CancelFunc) func() {
+	ticker := time.NewTicker(pingInterval)
+	done := make(chan struct{})
+	go func() {
+		defer func() { _ = recover() }() // a panic only ends the pings (CON-001)
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(c.writeTimeout)) != nil {
+					failed() // a client that takes no ping is gone
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		ticker.Stop()
+		close(done)
+	}
+}
+
+// begin counts a new stream in, unless the server is closing.
+func (c *LogController) begin() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.closed {
+		return false
+	}
+	c.streams.Add(1)
+	return true
+}
+
+// cancelOnClose cancels a stream when the server closes; the returned function stops watching.
+func (c *LogController) cancelOnClose(cancel context.CancelFunc) func() {
+	done := make(chan struct{})
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
+		select {
+		case <-c.closing:
+			cancel()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+
+// Close ends every log stream with 1001 (going away) and waits for them within ctx, at the
+// server's shutdown (LAY-003): the clients resume by offset at the next server.
+func (c *LogController) Close(ctx context.Context) error {
+	c.mutex.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.closing)
+	}
+	c.mutex.Unlock()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the wait
+		c.streams.Wait()
+	}()
+	select {
+	case <-ended:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("close the log streams: %w", ctx.Err())
+	}
+}
+
+// allowedOrigin lets a client without an Origin (the CLI) and a browser of an allowed origin
+// connect; without allowed origins only the server's own host.
+func (c *LogController) allowedOrigin(request *http.Request) bool {
+	origin := request.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	if len(c.allowedOrigins) > 0 {
+		return slices.Contains(c.allowedOrigins, origin)
+	}
+	parsed, err := url.Parse(origin)
+	return err == nil && parsed.Host == request.Host
+}

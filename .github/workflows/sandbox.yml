@@ -7,13 +7,21 @@ name: Sandbox and compose
 #   (B67, B69). It runs twice, with empty and with warm caches, and prints both wall times.
 # - compose: deploy/compose/compose.yaml comes up with a locally built server image and a throw-away bootstrap
 #   key, both health checks pass, the API answers on the bound address, and the server container is as
-#   hardened as the file says.
+#   hardened as the file says; then one run end to end inside that hardened server: a project, a run, its
+#   snapshot pushed through the real git route, a sandbox on the host's Docker, the verdict green; and the
+#   real `builder` CLI judging a working tree green (exit 0) and red (exit 1) and re-attaching to a log by
+#   offset: the acceptance of milestone M1.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
   pull_request:
     paths:
       - docker/**
       - deploy/**
+      - cmd/server/**
+      - internal/client/**
+      - internal/service/**
+      - internal/cli/**
+      - cmd/builder/**
       - justfile
       - .github/sandbox-run.sh
       - .github/workflows/sandbox.yml
@@ -22,6 +30,11 @@ on:
     paths:
       - docker/**
       - deploy/**
+      - cmd/server/**
+      - internal/client/**
+      - internal/service/**
+      - internal/cli/**
+      - cmd/builder/**
       - justfile
       - .github/sandbox-run.sh
       - .github/workflows/sandbox.yml
@@ -114,6 +127,69 @@ jobs:
           test "$(docker port builder-server-1)" = "8080/tcp -> 127.0.0.1:8080"
           test -z "$(docker port builder-postgres-1)"
           test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.Config.User}}' builder-server-1)" = "true [ALL] [no-new-privileges:true] 1000:1000"
+      - name: A run end to end in the hardened server (M1)
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          key="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' .env)"
+          api=http://127.0.0.1:8080/api/v1
+          call() { curl -sf -H "Authorization: Bearer $key" -H 'Content-Type: application/json' "$@"; }
+          docker pull --quiet alpine:3.22
+          call -X POST "$api/projects" -d '{"name":"m1","image":"alpine:3.22","recipes":[{"name":"check","command":["sh","-c","test -f go.mod && echo green from $BUILDER_RUN_ID && echo second line"],"timeoutSeconds":120,"kind":"check"},{"name":"fail","command":["sh","-c","echo FAIL: TestSomething; exit 3"],"timeoutSeconds":120,"kind":"check"}]}' > /dev/null
+          requested="$(call -X POST "$api/runs" -d '{"project":"m1","recipe":"check"}')"
+          run="$(jq -r .id <<< "$requested")"
+          token="$(jq -r .pushToken <<< "$requested")"
+          echo "::add-mask::$token"
+          # a snapshot as the CLI pushes it (B67): P(T) of the tree, through the real git route (B64)
+          snapshot="$RUNNER_TEMP/snapshot"
+          git init --quiet "$snapshot"
+          echo 'module example.com/m1' > "$snapshot/go.mod"
+          git -C "$snapshot" add -A
+          tree="$(git -C "$snapshot" write-tree)"
+          commit="$(printf 'tree %s\nauthor builder <snapshot@builder.invalid> 946684800 +0000\ncommitter builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n' "$tree" | git -C "$snapshot" hash-object -w -t commit --stdin)"
+          git -C "$snapshot" -c "http.extraHeader=Authorization: Basic $(printf '%s:%s' "$run" "$token" | base64 -w0)" \
+            push --quiet "http://127.0.0.1:8080/git/m1.git" "$commit:refs/runs/$run"
+          # a test script may wait on a deadline; the server itself polls nothing (B1)
+          for _ in $(seq 120); do
+            state="$(call "$api/runs/$run" | jq -r .state)"
+            if [ "$state" = finished ] || [ "$state" = cancelled ]; then break; fi
+            sleep 1
+          done
+          call "$api/runs/$run" | jq .
+          test "$(call "$api/runs/$run" | jq -r .verdict)" = green
+          test "$(call "$api/runs/$run" | jq -r .tree)" = "$tree"
+          # nothing of the run is left but its log
+          test -z "$(docker ps --all --quiet --filter "label=builder.run=$run")"
+          sudo grep -q "green from $run" "/var/lib/builder/runs/$run/log"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: The CLI judges a working tree (the acceptance of M1)
+        env:
+          BUILDER_URL: http://127.0.0.1:8080
+          BUILDER_PROJECT: m1
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/builder" ./cmd/builder
+          export BUILDER_API_KEY="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' deploy/compose/.env)"
+          tree="$RUNNER_TEMP/tree"
+          git init --quiet "$tree"
+          echo 'module example.com/m1' > "$tree/go.mod"
+          git -C "$tree" -c user.name=ci -c user.email=ci@example.com commit --quiet --allow-empty -m start
+          cd "$tree"
+          # green: exit 0 and the log on standard output
+          "$RUNNER_TEMP/builder" run check > green.log
+          grep -q "second line" green.log
+          # red: exit 1
+          status=0
+          "$RUNNER_TEMP/builder" run fail > red.log || status=$?
+          test "$status" = 1
+          grep -q "FAIL: TestSomething" red.log
+          # a log followed again from an offset, with the verdict as the exit code
+          run="$("$RUNNER_TEMP/builder" run check --json | jq -r 'select(.event == "requested") | .run')"
+          first="$(head -n 1 green.log | wc -c)"
+          "$RUNNER_TEMP/builder" log "$run" --offset "$first" > tail.log
+          test "$(cat tail.log)" = "second line"
       - name: Logs
         if: failure()
         working-directory: deploy/compose

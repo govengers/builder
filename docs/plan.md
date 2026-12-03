@@ -9,7 +9,7 @@ merged. `Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
 | Package | Scope | Status |
 |---------|-------|--------|
 | W1 | Service skeleton from the standards' service template: configuration, wide events, metrics, PostgreSQL with migrations, API keys, the livewire registry with `projects` and `runs` (design "API of M1"), generated Go client and OpenAPI document, image, CI. | merged |
-| W2 | Git remote (B10), intake of a pushed snapshot, the run's state machine, execution in a sandbox container with the caches mounted, the log stream, the verdict (B14). | open |
+| W2 | Git remote (B10), intake of a pushed snapshot, the run's state machine, execution in a sandbox container with the caches mounted, the log stream, the verdict (B14). | in review |
 | W3 | The `builder` CLI: configuration, `run` with the snapshot (B11), `runs`, `log`, `cancel`, exit codes (B14). | merged |
 | W4 | Deployment example with compose (`deploy/compose`), the sandbox image for Go and Bun projects (`docker/sandbox.Dockerfile`), `docs/deployment.md`. | deployed |
 
@@ -23,6 +23,7 @@ deployed instance and exits with the verdict.
 | W5 | Verdict by tree (B3): a run whose tree, recipe and image were green is answered without a sandbox. Trust computation and the origin mirror (B12). | open |
 | W6 | The UI: shell, login by API key, the Live page from `docs/mockups/live.html` on live subscriptions (B43), the Run page with the live log. | open |
 | W7 | Fact records and stage times of a run (B8, B41), Prometheus metrics, the rollups Live reads. | open |
+| W17 | Housekeeping on a schedule: prune `refs/accepted/*` and unreferenced objects (`git gc`), old run logs and leftover workspaces; the limits it keeps are configuration. Known limit until then: the data directory grows with the runs (`docs/deployment.md`). | open |
 
 ## M3: agent, pool, cache
 

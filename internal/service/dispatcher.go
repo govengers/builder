@@ -1,0 +1,738 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/livewire"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// runsTable is the table whose changes the Dispatcher follows.
+const runsTable = "runs"
+
+// Dispatcher moves runs along on its own (B1, B66, B71). It follows the record's change feed
+// (PostgreSQL LISTEN/NOTIFY), so a run requested, pushed or cancelled through any path reaches
+// it after its commit: a waiting run gets its deadline, a queued run is offered to the
+// Scheduler, an ended run stops executing and its log followers finish. A deadline is a timer,
+// never a poll. At its start it reconciles what a previous server left (B66).
+type Dispatcher struct {
+	runs       *RunService
+	intake     *IntakeService
+	executions *ExecutionService
+	sandboxes  Sandboxes
+	logs       *runlog.Logs
+	feed       livewire.ChangeFeed
+	emitter    wideevent.Emitter
+	deadline   time.Duration
+	now        func() time.Time
+	afterFunc  func(delay time.Duration, work func()) (stop func() bool)
+	scheduler  *Scheduler
+
+	mutex     sync.Mutex
+	deadlines map[uuid.UUID]func() bool
+	pending   map[uuid.UUID]bool
+	resync    bool
+	wake      chan struct{}
+	// starts carries the runs the Scheduler gave a slot to Run, which executes them on its
+	// context; closed ends a send after Run stopped.
+	starts  chan uuid.UUID
+	closed  chan struct{}
+	closing sync.Once
+	work    sync.WaitGroup
+	stopped bool
+	// stuck are leftover sandboxes whose removal failed, each holding a slot; unknownLeftovers is
+	// a runtime that could not list them, which holds every slot.
+	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
+	unknownLeftovers bool
+}
+
+// DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
+// ChangeFeed and Emitter are required; Slots and WaitingDeadline are positive; Now and AfterFunc
+// replace the clock in tests.
+type DispatcherOptions struct {
+	RunService       *RunService
+	IntakeService    *IntakeService
+	ExecutionService *ExecutionService
+	Sandboxes        Sandboxes
+	Logs             *runlog.Logs
+	ChangeFeed       livewire.ChangeFeed
+	Emitter          wideevent.Emitter
+	Slots            int
+	WaitingDeadline  time.Duration
+	Registerer       prometheus.Registerer
+	Namespace        string
+	Now              func() time.Time
+	AfterFunc        func(delay time.Duration, work func()) (stop func() bool)
+}
+
+// NewDispatcher checks the options and builds its Scheduler.
+func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
+	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.Sandboxes == nil ||
+		options.Logs == nil || options.ChangeFeed == nil || options.Emitter == nil || options.WaitingDeadline <= 0 || options.Registerer == nil {
+		return nil, errors.New("dispatcher: the services, Sandboxes, Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
+	}
+	dispatcher := &Dispatcher{
+		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, sandboxes: options.Sandboxes,
+		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
+		now: options.Now, afterFunc: options.AfterFunc,
+		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
+	}
+	if dispatcher.now == nil {
+		dispatcher.now = time.Now
+	}
+	if dispatcher.afterFunc == nil {
+		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+	}
+	scheduler, err := NewScheduler(&SchedulerOptions{Slots: options.Slots, Start: dispatcher.startExecution})
+	if err != nil {
+		return nil, err
+	}
+	dispatcher.scheduler = scheduler
+	if err := registerSchedulerGauges(options.Registerer, options.Namespace, scheduler); err != nil {
+		return nil, err
+	}
+	return dispatcher, nil
+}
+
+func registerSchedulerGauges(registerer prometheus.Registerer, namespace string, scheduler *Scheduler) error {
+	executing := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Namespace: namespace, Subsystem: "runs", Name: "executing", Help: "Runs executing now, at most the configured runs at once.",
+	}, func() float64 {
+		executing, _ := scheduler.Counts()
+		return float64(executing)
+	})
+	waiting := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Namespace: namespace, Subsystem: "runs", Name: "waiting_for_slot", Help: "Queued runs waiting for a free slot.",
+	}, func() float64 {
+		_, waiting := scheduler.Counts()
+		return float64(waiting)
+	})
+	for _, collector := range []prometheus.Collector{executing, waiting} {
+		if err := registerer.Register(collector); err != nil {
+			return fmt.Errorf("dispatcher: register metrics: %w", err)
+		}
+	}
+	return nil
+}
+
+// Run reconciles, then follows the change feed until ctx ends; it waits for the executions it
+// started, which end with ctx, before it returns. Run it once.
+func (d *Dispatcher) Run(parent context.Context) error {
+	// Every goroutine the Dispatcher owns runs on ctx, which ends before Run waits for them, on
+	// every way out of Run: a failed reconciliation must not wait on a retry that runs on.
+	ctx, cancel := context.WithCancel(parent)
+	defer func() {
+		cancel()
+		d.stop()
+	}()
+	if err := d.reconcile(ctx); err != nil {
+		if parent.Err() != nil {
+			return nil // the server stopped while it reconciled; the next start reconciles again
+		}
+		return err
+	}
+	handling, stopHandling := context.WithCancel(ctx)
+	handled, executed := make(chan struct{}), make(chan struct{})
+	d.goOwned(func() {
+		defer close(handled)
+		d.handleChanges(handling)
+	})
+	d.goOwned(func() {
+		defer close(executed)
+		d.executeStarts(handling)
+	})
+	err := d.feed.Run(ctx, d.onChange, d.onResync)
+	stopHandling()
+	<-handled
+	<-executed
+	if errors.Is(err, context.Canceled) && parent.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// stop disarms every deadline, takes no new work and waits for the work the Dispatcher
+// started.
+func (d *Dispatcher) stop() {
+	d.mutex.Lock()
+	d.stopped = true
+	d.closeStarts()
+	d.intake.Stop()
+	for run, stop := range d.deadlines {
+		stop()
+		delete(d.deadlines, run)
+	}
+	d.mutex.Unlock()
+	d.work.Wait()
+}
+
+// goOwned runs work on a goroutine the Dispatcher waits for and that cannot take the process
+// down (CON-001, CON-006).
+func (d *Dispatcher) goOwned(work func()) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.stopped {
+		return
+	}
+	d.work.Add(1)
+	go func() {
+		defer d.work.Done()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				we := wideevent.Begin(d.emitter, "dispatcher.panic")
+				we.Failure(fmt.Errorf("panic: %v\n%s", recovered, debug.Stack()))
+				we.Emit()
+			}
+		}()
+		work()
+	}()
+}
+
+// reconcile settles what a previous server left (B66), before anything is dispatched: every
+// container and network of a run is removed (none runs yet), and so is every workspace; a
+// running run is finished with the verdict its execution kept beside the log, else errored "the
+// server restarted"; a waiting run whose push arrived is queued, every other waiting run gets its
+// deadline back. Queued runs reach the Scheduler with the feed's first resync.
+func (d *Dispatcher) reconcile(ctx context.Context) error {
+	we := wideevent.Begin(d.emitter, "startup.reconcile")
+	defer we.Emit()
+	ctx = wideevent.NewContext(ctx, we)
+	failures := d.reconcileSandboxes(ctx)
+	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	failures = append(failures, d.reconcileRunning(ctx, running)...)
+	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	failures = append(failures, d.reconcileQueued(ctx, queued)...)
+	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	failures = append(failures, d.reconcileWaiting(ctx, waiting)...)
+	we.Int("reconcile.running_finished", len(running)).Int("reconcile.waiting", len(waiting))
+	if err := errors.Join(failures...); err != nil {
+		we.Err("reconcile.error", err).Bool("degraded", true)
+	}
+	we.Success()
+	return nil
+}
+
+// reconcileSandboxes removes every leftover sandbox and workspace; a leftover the runtime does
+// not remove holds a slot (holdLeftover), a runtime that cannot be asked holds them all.
+func (d *Dispatcher) reconcileSandboxes(ctx context.Context) []error {
+	var failures []error
+	leftovers, err := d.sandboxes.Leftovers(ctx)
+	if err != nil {
+		failures = append(failures, err)
+		d.retryLeftovers(ctx, 1)
+	}
+	stuck := 0
+	for _, leftover := range leftovers {
+		if err := d.sandboxes.RemoveLeftover(ctx, leftover); err != nil {
+			failures = append(failures, err)
+			stuck++
+			d.holdLeftover(ctx, leftover, 1)
+		}
+	}
+	workspaces, err := filepath.Glob(filepath.Join(d.logs.Root(), "*", "workspace"))
+	failures = append(failures, err)
+	for _, workspace := range workspaces {
+		failures = append(failures, removeTree(workspace))
+	}
+	wideevent.FromContext(ctx).Int("reconcile.leftover_sandboxes", len(leftovers)).Int("reconcile.leftovers_stuck", stuck).
+		Int("reconcile.workspaces", len(workspaces))
+	return failures
+}
+
+// reconcileRunning finishes each run a stopped server left running: with the verdict kept beside
+// its log, else errored; the file stays until the record holds the end.
+func (d *Dispatcher) reconcileRunning(ctx context.Context, running []model.Run) []error {
+	var failures []error
+	kept := 0
+	for _, run := range running {
+		outcome, found := loadOutcome(d.logs.Directory(run.ID))
+		if found {
+			kept++
+		} else {
+			outcome = model.Errored(model.SummaryServerRestarted)
+		}
+		if err := d.finishRecovered(ctx, run.ID, outcome); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	wideevent.FromContext(ctx).Int("reconcile.running_with_verdict", kept)
+	return failures
+}
+
+// finishRecovered writes a recovered verdict to the record in one bounded attempt and removes its
+// file; a failed write leaves the file and is retried (finishLater).
+func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
+	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	if _, err := d.runs.Finish(attempt, run, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
+		d.goOwned(func() { d.finishLater(ctx, run, outcome) })
+		return err
+	}
+	removeOutcome(d.logs.Directory(run))
+	return nil
+}
+
+// reconcileQueued finishes each queued run whose execution decided a verdict (a setup that
+// failed) that the record never got; the others reach the Scheduler with the first resync.
+func (d *Dispatcher) reconcileQueued(ctx context.Context, queued []model.Run) []error {
+	var failures []error
+	kept := 0
+	for _, run := range queued {
+		outcome, found := loadOutcome(d.logs.Directory(run.ID))
+		if !found {
+			continue
+		}
+		kept++
+		if err := d.finishRecovered(ctx, run.ID, outcome); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	wideevent.FromContext(ctx).Int("reconcile.queued_with_verdict", kept)
+	return failures
+}
+
+// reconcileWaiting queues each waiting run whose push landed and gives every other its deadline.
+func (d *Dispatcher) reconcileWaiting(ctx context.Context, waiting []model.Run) []error {
+	var failures []error
+	queued := 0
+	for _, run := range waiting {
+		taken, err := d.intake.Reconcile(ctx, run)
+		switch {
+		case taken:
+			queued++
+		case err == nil, errors.Is(err, ErrPushInFlight):
+			d.arm(ctx, run)
+		default:
+			failures = append(failures, err)
+		}
+	}
+	wideevent.FromContext(ctx).Int("reconcile.waiting_queued", queued)
+	return failures
+}
+
+// finishLater writes a recovered verdict to the record with backoff while the server lives, and
+// removes its file once the record holds it (B66).
+func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, outcome model.Outcome) {
+	we := wideevent.Begin(d.emitter, "startup.finish_recovered")
+	defer we.Emit()
+	we.UUID("run.id", run)
+	attempts, err := retry(ctx, func() error {
+		attempt, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), recordAttemptTimeout)
+		defer cancel()
+		_, err := d.runs.Finish(attempt, run, outcome)
+		return err
+	}, finalError)
+	we.Int("run.finish_attempts", attempts)
+	if err != nil && !errors.Is(err, model.ErrConflict) {
+		we.Failure(err)
+		return
+	}
+	removeOutcome(d.logs.Directory(run))
+	d.logs.End(run)
+	we.Success()
+}
+
+// leftoverRetryCap bounds the wait between two attempts to remove a leftover sandbox.
+const leftoverRetryCap = 5 * time.Minute
+
+// holdLeftover keeps one slot taken for a leftover sandbox the runtime did not remove and tries
+// again after a backoff, a deadline timer each time, on exactly the ids it found; the slot is
+// freed once it is gone, so the runs executing and the sandboxes alive never exceed the slots
+// (B71), and a queued run of that id waits for it. Readiness reports it.
+func (d *Dispatcher) holdLeftover(ctx context.Context, leftover model.Leftover, attempt int) {
+	run := leftover.Run
+	d.mutex.Lock()
+	holder, held := d.stuck[run]
+	if !held {
+		// A slot of its own, not the run's: a queued run of that id is still offered.
+		holder = uuid.New()
+		d.stuck[run] = holder
+	}
+	d.mutex.Unlock()
+	if !held {
+		d.scheduler.Reserve(holder)
+		// A queued run of that id that waits for a slot must not get one before its leftover is
+		// gone (it is offered again then).
+		d.scheduler.Withdraw(run)
+	}
+	d.afterFunc(backoff(attempt), func() {
+		d.goOwned(func() {
+			we := wideevent.Begin(d.emitter, "startup.leftover")
+			defer we.Emit()
+			we.UUID("run.id", run).Int("leftover.attempt", attempt+1)
+			if err := d.sandboxes.RemoveLeftover(wideevent.NewContext(ctx, we), leftover); err != nil {
+				we.Err("leftover.error", err).Bool("degraded", true).Success()
+				d.holdLeftover(ctx, leftover, attempt+1)
+				return
+			}
+			d.mutex.Lock()
+			delete(d.stuck, run)
+			d.mutex.Unlock()
+			d.scheduler.Done(holder)
+			// A queued run of that id waited for its leftover to go; now it may run.
+			d.redispatch(wideevent.NewContext(ctx, we), run)
+			we.Success()
+		})
+	})
+}
+
+// retryLeftovers asks the runtime for the leftovers again after a backoff while it could not
+// answer; meanwhile every slot stays taken.
+func (d *Dispatcher) retryLeftovers(ctx context.Context, attempt int) {
+	d.mutex.Lock()
+	d.unknownLeftovers = true
+	d.mutex.Unlock()
+	d.scheduler.Block(true)
+	d.afterFunc(backoff(attempt), func() {
+		d.goOwned(func() {
+			we := wideevent.Begin(d.emitter, "startup.leftovers")
+			defer we.Emit()
+			leftovers, err := d.sandboxes.Leftovers(wideevent.NewContext(ctx, we))
+			if err != nil {
+				we.Err("leftover.error", err).Bool("degraded", true).Success()
+				d.retryLeftovers(ctx, attempt+1)
+				return
+			}
+			for _, leftover := range leftovers {
+				if err := d.sandboxes.RemoveLeftover(ctx, leftover); err != nil {
+					d.holdLeftover(ctx, leftover, 1)
+				}
+			}
+			d.mutex.Lock()
+			d.unknownLeftovers = false
+			d.mutex.Unlock()
+			d.scheduler.Block(false)
+			we.Int("reconcile.leftover_sandboxes", len(leftovers)).Success()
+		})
+	})
+}
+
+// backoff is the wait before attempt (1, 2, ...): exponential with jitter, capped.
+func backoff(attempt int) time.Duration {
+	wait := min(retryFirst<<min(attempt-1, 8), leftoverRetryCap)
+	return wait + rand.N(wait/5+1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+}
+
+// Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
+// the runtime did not remove holds one, or while the runtime cannot be asked for them
+// (readiness, design B66).
+func (d *Dispatcher) Ready(context.Context) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	switch {
+	case d.unknownLeftovers:
+		return errors.New("the runtime cannot be asked for leftover sandboxes; no run starts")
+	case len(d.stuck) > 0:
+		return fmt.Errorf("%d leftover sandboxes could not be removed; each holds a slot", len(d.stuck))
+	default:
+		return nil
+	}
+}
+
+// onChange notes a changed run for the handling goroutine; the feed's callbacks must return at
+// once.
+func (d *Dispatcher) onChange(change livewire.Change) {
+	if change.Table != runsTable {
+		return
+	}
+	run, err := uuid.Parse(change.ID)
+	if err != nil {
+		return
+	}
+	d.mutex.Lock()
+	d.pending[run] = true
+	d.mutex.Unlock()
+	d.signal()
+}
+
+// onResync asks for every open run to be read again: changes may have been missed.
+func (d *Dispatcher) onResync() {
+	d.mutex.Lock()
+	d.resync = true
+	d.mutex.Unlock()
+	d.signal()
+}
+
+func (d *Dispatcher) signal() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+// handleChanges handles what onChange and onResync noted, one batch at a time, until ctx ends.
+func (d *Dispatcher) handleChanges(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.wake:
+		}
+		d.mutex.Lock()
+		pending, resync := d.pending, d.resync
+		d.pending, d.resync = map[uuid.UUID]bool{}, false
+		d.mutex.Unlock()
+		if resync {
+			d.resynchronise(ctx)
+		}
+		d.handleAll(ctx, slices.Collect(maps.Keys(pending)))
+	}
+}
+
+// resynchronise reads every waiting and queued run again, and every run this server executes
+// or whose log someone follows, so an end missed while the feed reconnected still stops an
+// execution and ends the log's followers (a unit of work of its own).
+func (d *Dispatcher) resynchronise(ctx context.Context) {
+	we := wideevent.Begin(d.emitter, "run.resync")
+	defer we.Emit()
+	ctx = wideevent.NewContext(ctx, we)
+	open, err := d.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued)
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
+	for _, run := range open {
+		d.dispatch(ctx, run)
+	}
+	watched := append(d.executions.Executing(), d.logs.Followed()...)
+	for _, id := range watched {
+		run, err := d.runs.ByID(ctx, id)
+		if err != nil {
+			we.Err("resync.error", err)
+			continue
+		}
+		d.dispatch(ctx, *run)
+	}
+	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
+}
+
+// handleAll reads the changed runs, each a unit of work of its own, and acts on them oldest first,
+// so queued runs get the free slots in the order they were queued (B71).
+func (d *Dispatcher) handleAll(ctx context.Context, ids []uuid.UUID) {
+	runs := make([]model.Run, 0, len(ids))
+	for _, id := range ids {
+		if run, found := d.read(ctx, id); found {
+			runs = append(runs, run)
+		}
+	}
+	slices.SortFunc(runs, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
+	for _, run := range runs {
+		d.dispatch(ctx, run)
+	}
+}
+
+// read reads one changed run (a unit of work of its own).
+func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, bool) {
+	we := wideevent.Begin(d.emitter, "run.change")
+	defer we.Emit()
+	we.UUID("run.id", id)
+	run, err := d.runs.ByID(wideevent.NewContext(ctx, we), id)
+	if err != nil {
+		we.Failure(err)
+		return model.Run{}, false
+	}
+	we.String("run.state", string(run.State)).Success()
+	return *run, true
+}
+
+// queuedAt is when a run was queued, or requested before that.
+func queuedAt(run model.Run) time.Time {
+	if run.QueuedAt != nil {
+		return *run.QueuedAt
+	}
+	return run.CreatedAt
+}
+
+// dispatch acts on a run's state.
+func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
+	switch run.State {
+	case model.RunStateWaiting:
+		d.arm(ctx, run)
+	case model.RunStateQueued:
+		d.disarm(run.ID)
+		if d.leftBehind(run.ID) {
+			// Its old sandbox is still being removed: a new one would share its labels and name.
+			return
+		}
+		d.scheduler.Offer(run.ID, queuedAt(run))
+	case model.RunStateFinished, model.RunStateCancelled:
+		d.disarm(run.ID)
+		d.scheduler.Withdraw(run.ID)
+		d.executions.Cancel(run.ID)
+		d.logs.End(run.ID)
+	case model.RunStateRunning:
+	}
+}
+
+// arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).
+func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
+	d.mutex.Lock()
+	if _, armed := d.deadlines[run.ID]; armed || d.stopped {
+		d.mutex.Unlock()
+		return
+	}
+	d.deadlines[run.ID] = func() bool { return false } // claimed; the timer replaces it below
+	d.mutex.Unlock()
+	delay := max(0, run.CreatedAt.Add(d.deadline).Sub(d.now()))
+	stop := d.afterFunc(delay, func() { d.goOwned(func() { d.expire(ctx, run) }) })
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if _, claimed := d.deadlines[run.ID]; claimed {
+		d.deadlines[run.ID] = stop
+		return
+	}
+	stop() // disarmed while it was armed
+}
+
+func (d *Dispatcher) disarm(run uuid.UUID) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if stop, armed := d.deadlines[run]; armed {
+		stop()
+		delete(d.deadlines, run)
+	}
+}
+
+// expire cancels a run whose push did not arrive in time (a unit of work of its own). A push
+// whose ref landed but was never taken (its client went before the server read it) is taken
+// now instead (B66).
+func (d *Dispatcher) expire(server context.Context, run model.Run) {
+	d.mutex.Lock()
+	delete(d.deadlines, run.ID)
+	d.mutex.Unlock()
+	we := wideevent.Begin(d.emitter, "run.expire")
+	defer we.Emit()
+	we.UUID("run.id", run.ID)
+	// Bounded, and ended by the server's stop: it may wait on a project's repository.
+	ctx, cancel := context.WithTimeout(wideevent.NewContext(server, we), recoveryTimeout)
+	defer cancel()
+	taken, err := d.intake.Reconcile(ctx, run)
+	if errors.Is(err, ErrPushInFlight) {
+		// A push of the run is being taken; it decides. Its end, not a timer, brings the deadline
+		// back to the run (B1).
+		we.String("run.expire", "a push is in flight; decided when it ends").Success()
+		d.intake.AfterPush(run.ID, func() { d.goOwned(func() { d.expire(server, run) }) })
+		return
+	}
+	if err != nil {
+		we.Err("run.reconcile_error", err)
+	}
+	if taken {
+		we.String("run.expire", "its push had arrived; queued").Success()
+		return
+	}
+	_, err = d.runs.AbortWaiting(ctx, run.ID, model.SummaryNoPush)
+	switch {
+	case errors.Is(err, model.ErrConflict):
+		we.String("run.expire", "the run moved on").Success()
+	case err != nil:
+		we.Failure(err)
+	default:
+		we.String("run.expire", model.SummaryNoPush).Success()
+	}
+}
+
+// startExecution is the Scheduler's Start: it hands the run to executeStarts, which runs it on
+// Run's context; after Run stopped it drops it (the run stays queued for the next start).
+func (d *Dispatcher) startExecution(run uuid.UUID) {
+	select {
+	case d.starts <- run:
+	case <-d.closed:
+	}
+}
+
+// turnAway frees the slot of a run turned away for its held leftover, then reads the held state
+// again: a removal that ended meanwhile offered the run while its slot was still taken, which the
+// Scheduler ignored, so the offer is made again here.
+func (d *Dispatcher) turnAway(ctx context.Context, run uuid.UUID) {
+	d.scheduler.Done(run)
+	if !d.leftBehind(run) {
+		d.redispatch(ctx, run)
+	}
+}
+
+// redispatch reads a run again and acts on its state, retrying the read with backoff while the
+// server lives: a run whose offer it carries must not be stranded by one failed read.
+func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
+	var current *model.Run
+	_, err := retry(ctx, func() error {
+		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		current, err = d.runs.ByID(read, id)
+		return err
+	}, finalError)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("run.redispatch_error", err)
+		return
+	}
+	d.dispatch(ctx, *current)
+}
+
+// leftBehind says whether a leftover sandbox of the run is still being removed.
+func (d *Dispatcher) leftBehind(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	_, held := d.stuck[run]
+	return held
+}
+
+// closeStarts ends every send of a start, once.
+func (d *Dispatcher) closeStarts() {
+	d.closing.Do(func() { close(d.closed) })
+}
+
+// executeStarts executes every run the Scheduler started, each on a goroutine of its own that
+// frees its slot when done, until ctx ends.
+func (d *Dispatcher) executeStarts(ctx context.Context) {
+	// No start is taken any more: a run the Scheduler offers from now on stays queued for the next
+	// server, and its sender does not wait for a receiver that is gone (CON-005).
+	defer d.closeStarts()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case run := <-d.starts:
+			if d.leftBehind(run) {
+				// Its old sandbox is still being removed; the removal offers it again. The slot is
+				// freed on a goroutine of its own (freeing it may hand a start back to this loop),
+				// and then the held state is read again: a removal that ended meanwhile offered the
+				// run while its slot was still taken, so the offer is made again here.
+				d.goOwned(func() { d.turnAway(ctx, run) })
+				continue
+			}
+			d.goOwned(func() {
+				defer d.scheduler.Done(run)
+				d.executions.Execute(ctx, run)
+			})
+		}
+	}
+}

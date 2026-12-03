@@ -2,6 +2,8 @@ package repository_test
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -330,4 +332,27 @@ func TestARunCopiesOneVersionOfItsProject(t *testing.T) {
 	require.NotNil(t, run)
 	require.Equal(t, "sandbox:2", run.Image)
 	require.Equal(t, time.Hour, run.Recipe.Timeout, "image and recipe of the same version (B61)")
+}
+
+// The open runs are read to the end, a page at a time, oldest first (B66).
+func TestEveryOpenRunIsReadPastOnePage(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	first := queuedRun(t, repositories)
+	// 600 more queued runs, written at once; their ids keep their order
+	_, err := pool.Exec(t.Context(), `
+		INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at)
+		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
+		FROM runs, generate_series(1, 600) WHERE id = $1`, first.ID)
+	require.NoError(t, err)
+	open, err := repositories.Runs.InStates(t.Context(), model.RunStateQueued)
+	require.NoError(t, err)
+	require.Len(t, open, 601)
+	require.Equal(t, first.ID, open[0].ID)
+	require.True(t, slices.IsSortedFunc(open, func(left, right model.Run) int {
+		if order := left.CreatedAt.Compare(right.CreatedAt); order != 0 {
+			return order
+		}
+		return strings.Compare(left.ID.String(), right.ID.String())
+	}))
 }

@@ -35,6 +35,7 @@ generate-check: generate
 lint: sandbox-versions
     go vet ./...
     go vet -tags e2e ./test/e2e/...
+    go vet -tags docker ./test/docker/...
     golangci-lint run ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
@@ -119,16 +120,23 @@ test-budget report:
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
 
+# The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel and the restart reconciliation; CI has no
+# Docker for it, run it on a Linux host with one before a change of internal/client/docker is merged
+test-docker *flags:
+    {{postgrestest}} go test -tags docker -race -count=1 {{flags}} ./test/docker/...
+
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
 e2e-build:
     mkdir -p sandbox/e2e-build
     go build -cover -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
     go test -c -tags e2e -trimpath -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
+    go build -trimpath -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
+    go build -trimpath -buildvcs=false -o sandbox/e2e-build/builder ./cmd/builder
 
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
 test-e2e-all *flags: e2e-build
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
-    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
+    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
     go tool covdata percent -i=sandbox/coverage
     "{{just_executable()}}" test-budget sandbox/e2e.json
 

@@ -49,8 +49,13 @@ ENV HOME=/home/builder \
 # PostgreSQL 18 for govengers/postgrestest, baked into the home directory where the launcher looks
 # (~/.embedded-postgres-go): a run neither downloads nor unpacks it. The Go caches of this step are dropped.
 ARG POSTGRESTEST_VERSION=v0.1.0
-RUN GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
-        go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
+# Its download from Maven Central fails now and then: a few tries before the build fails.
+RUN for attempt in 1 2 3 4; do \
+        GOCACHE=/tmp/bake/go-build GOMODCACHE=/tmp/bake/go-mod GOFLAGS=-modcacherw \
+            go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true && break; \
+        if [ "$attempt" = 4 ]; then exit 1; fi; \
+        sleep $((attempt * 15)); \
+    done \
     && rm -rf /tmp/bake "${HOME}"/.embedded-postgres-go/postgrestest/run-*
 
 WORKDIR /workspace
