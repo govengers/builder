@@ -202,7 +202,7 @@ async function model(seed: number, steps: number): Promise<void> {
   })
   const scope = effectScope()
   // the client replaces its socket as socket.ts does; the server ends what that socket held
-  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace()))!
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace(), { clock, random: () => 0.5, recoveryDelay: 10, maximumRecoveryDelay: 80 }))!
   const check = (step: string): void => {
     expect(server.subscriptions.size, `seed ${seed}, ${step}: subscriptions`).toBeLessThanOrEqual(10)
     expect(server.inFlight, `seed ${seed}, ${step}: subscribes in flight`).toBeLessThanOrEqual(1)
@@ -273,7 +273,7 @@ test('a first page whose subscribe runs into the deadline on a healthy socket re
   })
   server.total = 150
   const scope = effectScope()
-  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace()))!
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace(), { clock, random: () => 0.5, recoveryDelay: 10, maximumRecoveryDelay: 80 }))!
   await tick()
   expect(server.held).toHaveLength(1)
   const socketsBefore = server.sockets.length
@@ -308,7 +308,7 @@ test('a deadline, a late success and 120 retries leave the list recovered within
   })
   server.total = 250
   const scope = effectScope()
-  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace()))!
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => server.replace(), { clock, random: () => 0.5, recoveryDelay: 10, maximumRecoveryDelay: 80 }))!
   await tick()
   clock.advance(deadline + 1) // the first subscribe runs into the deadline on a healthy socket
   if (server.held.length > 0) server.answer(0) // and succeeds late, which the client unsubscribes
@@ -328,6 +328,67 @@ test('a deadline, a late success and 120 retries leave the list recovered within
   expect(server.subscriptions.size).toBe(3)
   expect(open.items.value).toHaveLength(250)
   expect(open.error.value).toBeUndefined()
+  scope.stop()
+  connection.end()
+})
+
+test('a server that never answers gets replacements at growing intervals up to the cap, and one answer resets them', async () => {
+  const server = new Server(() => 0.5)
+  const clock = new ManualClock()
+  const arrivals: number[] = []
+  const replacements: number[] = []
+  const receive = server.receive.bind(server)
+  server.receive = (socket, frame) => {
+    if (frame.op === 'subscribe') arrivals.push(clock.now())
+    receive(socket, frame)
+  }
+  const connection = new LiveConnection({
+    url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
+    requestTimeout: deadline, clock,
+    WebSocket: class extends ServerSocket {
+      constructor() {
+        super(server)
+      }
+    },
+  })
+  const scope = effectScope()
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => {
+    replacements.push(clock.now())
+    server.replace()
+  }, { clock, random: () => 1, recoveryDelay: 100, maximumRecoveryDelay: 800 }))!
+  /** Moves the clock in small steps until there are `count` subscribe arrivals. */
+  const until = async (count: number): Promise<void> => {
+    for (let step = 0; arrivals.length < count && step < 5000; step++) {
+      clock.advance(5)
+      await tick()
+    }
+    expect(arrivals.length).toBe(count)
+  }
+  await tick()
+  await until(1)
+  // silent: each subscribe runs into the deadline, the socket is replaced, the next waits longer
+  await until(7)
+  const waits = replacements.slice(0, 6).map((replaced, index) => arrivals[index + 1]! - replaced)
+  for (const [index, wait] of waits.entries()) {
+    const expected = Math.min(800, 100 * 2 ** index)
+    expect(wait, `wait ${index}`).toBeGreaterThanOrEqual(expected)
+    expect(wait, `wait ${index}`).toBeLessThan(expected + 20)
+  }
+  // while it waits, the list says why: the last error stays, no skeleton
+  expect(open.error.value?.message).toContain('no answer')
+  expect(open.loading.value).toBe(false)
+  // one answer resets the waits: the next silence waits the first delay again
+  server.answer(0)
+  await tick()
+  expect(open.error.value).toBeUndefined()
+  server.lose()
+  await until(8)
+  clock.advance(deadline + 1)
+  await tick()
+  await until(9)
+  const reset = arrivals[8]! - replacements[replacements.length - 1]!
+  expect(reset).toBeGreaterThanOrEqual(100)
+  expect(reset).toBeLessThan(120)
   scope.stop()
   connection.end()
 })

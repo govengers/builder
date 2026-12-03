@@ -29,13 +29,19 @@
 // refused or unanswered first page is subscribed again by the machine, which also makes the client
 // connect), the others come back one at a time (a socket generation).
 //
+// A replacement waits (RES-003): between a socket replaced for a deadline and the next subscribe the
+// machine waits a recovery delay of its own, exponential from `recoveryDelay`, capped at
+// `maximumRecoveryDelay`, with jitter; the first answered snapshot resets it, stop cancels it.
+// It is a deadline on the client's clock, never a poll. Meanwhile the page keeps its last error
+// (with Retry), so the list says that it waits instead of showing a skeleton for ever.
+//
 // The pages update one by one: a row that moves between two pages shows once (deduplicated by id),
 // and when an older run ends a row can be missing from both neighbouring pages for one update,
 // accepted until W7's rollups replace these reads (docs/ui.md).
 import { computed, onScopeDispose, shallowRef, toValue, triggerRef, watch, type MaybeRefOrGetter } from 'vue'
 import { live } from '@/api/api'
 import type { RunsFilter } from '@/api/filters'
-import { ApiError, EndedError, type ListResponse, type LiveConnection, type LiveSubscription, type NetworkError } from '@/api/runtime'
+import { ApiError, EndedError, type Clock, type ListResponse, type LiveConnection, type LiveSubscription, type NetworkError } from '@/api/runtime'
 import type { RunItem } from '@/api/types'
 
 const openFilter: RunsFilter = { where: { field: 'state', op: 'in', value: ['waiting', 'queued', 'running'] } }
@@ -53,6 +59,24 @@ interface Page {
 /** The states in which a page holds a slot on the server, or may. */
 const holdsSlot = (page: Page): boolean => page.state === 'subscribing' || page.state === 'live' || page.state === 'unanswered'
 
+/** How the machine waits after it replaced a socket for a deadline. */
+export interface RecoveryOptions {
+  /** The first wait in ms (default 1000), doubling per replacement in a row. */
+  recoveryDelay?: number
+  /** The longest wait in ms (default 30000). */
+  maximumRecoveryDelay?: number
+  /** The clock of the waits: the client's (a manual one in tests). */
+  clock?: Clock
+  /** Jitter: the wait is between half of and the whole computed delay. */
+  random?: () => number
+}
+
+const systemClock: Clock = {
+  now: () => Date.now(),
+  setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
 /** The page set of the open runs on one connection: the state machine described above. */
 export class OpenRunPages {
   /** The pages in order of offset. */
@@ -60,6 +84,11 @@ export class OpenRunPages {
   private socketOpen = false
   private stopped = false
   private readonly stopStatus: () => void
+  /** Replacements in a row since the last answered snapshot. */
+  private recoveries = 0
+  /** The pending recovery wait: nothing is subscribed while it runs. */
+  private recoveryTimer: unknown
+  private readonly recovery: Required<RecoveryOptions>
 
   constructor(
     private readonly connection: LiveConnection,
@@ -67,7 +96,9 @@ export class OpenRunPages {
     private readonly maximumPages: number,
     private readonly changed: () => void,
     private readonly replaceSocket: () => void = () => undefined,
+    recovery: RecoveryOptions = {},
   ) {
+    this.recovery = { recoveryDelay: 1000, maximumRecoveryDelay: 30_000, clock: systemClock, random: Math.random, ...recovery }
     this.socketOpen = connection.status === 'open'
     this.stopStatus = connection.onStatus((status) => this.status(status))
     this.step()
@@ -98,14 +129,30 @@ export class OpenRunPages {
    */
   retry(): void {
     for (const page of this.pages) if (page.state === 'refused') page.state = 'retrying'
-    if (this.pages.some((page) => page.state === 'unanswered')) this.replaceSocket()
+    if (this.pages.some((page) => page.state === 'unanswered')) this.replace()
     this.step()
     this.changed()
+  }
+
+  /** Replaces the socket and starts the recovery wait, unless one runs already. */
+  private replace(): void {
+    if (this.stopped || this.recoveryTimer !== undefined) return
+    this.recoveries++
+    const delay = Math.min(this.recovery.maximumRecoveryDelay, this.recovery.recoveryDelay * 2 ** (this.recoveries - 1))
+    const wait = delay * (0.5 + this.recovery.random() / 2)
+    this.recoveryTimer = this.recovery.clock.setTimeout(() => {
+      this.recoveryTimer = undefined
+      this.step()
+      this.changed()
+    }, wait)
+    this.replaceSocket()
   }
 
   /** Ends every page. */
   stop(): void {
     this.stopped = true
+    this.recovery.clock.clearTimeout(this.recoveryTimer)
+    this.recoveryTimer = undefined
     this.stopStatus()
     for (const page of this.pages) page.subscription?.unsubscribe()
     this.pages = []
@@ -113,7 +160,7 @@ export class OpenRunPages {
 
   /** One transition at a time toward the desired pages. */
   private step(): void {
-    if (this.stopped) return
+    if (this.stopped || this.recoveryTimer !== undefined) return
     if (this.pages.length === 0) {
       this.add()
       return
@@ -136,9 +183,9 @@ export class OpenRunPages {
     if (this.pages.length < this.desired) this.add()
   }
 
+  /** Subscribes the page again; it keeps its last error until an answer arrives. */
   private resubscribe(page: Page): void {
     page.state = 'subscribing'
-    page.error = undefined
     page.subscription?.retry()
   }
 
@@ -162,6 +209,7 @@ export class OpenRunPages {
     page.state = 'live'
     page.data = data
     page.error = undefined
+    this.recoveries = 0
     this.step()
     this.changed()
   }
@@ -173,7 +221,7 @@ export class OpenRunPages {
     page.state = failure instanceof ApiError ? 'refused' : 'unanswered'
     // after the client's own handling of the deadline: replacing the socket inside it would
     // re-enter the client
-    if (page.state === 'unanswered') queueMicrotask(() => this.stopped || this.replaceSocket())
+    if (page.state === 'unanswered') queueMicrotask(() => this.replace())
     this.step()
     this.changed()
   }
@@ -230,13 +278,13 @@ export interface OpenRuns {
 }
 
 /** The open runs, at most pageSize × maximumPages of them, on the connection given; replaceSocket closes its socket. */
-export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSize: number, maximumPages: number, replaceSocket?: () => void): OpenRuns {
+export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSize: number, maximumPages: number, replaceSocket?: () => void, recovery?: RecoveryOptions): OpenRuns {
   const machine = shallowRef<OpenRunPages>()
   const changed = (): void => triggerRef(machine)
   // Another identity's pair or connection starts the pages again on it.
   watch(() => toValue(connection), (next) => {
     machine.value?.stop()
-    machine.value = new OpenRunPages(next, pageSize, maximumPages, changed, replaceSocket)
+    machine.value = new OpenRunPages(next, pageSize, maximumPages, changed, replaceSocket, recovery)
   }, { immediate: true })
   onScopeDispose(() => machine.value?.stop())
   return {
