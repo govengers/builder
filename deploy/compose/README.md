@@ -20,7 +20,7 @@ a `/tmp` tmpfs, no capabilities, `no-new-privileges`.
 ## First start
 
 ```sh
-sudo mkdir -p /var/lib/builder && sudo chown 1000:1000 /var/lib/builder
+sudo mkdir -p /var/lib/builder && sudo chown 1000:1000 /var/lib/builder   # or the DATA_DIRECTORY of .env
 cp .env.example .env && chmod 600 .env
 # fill in .env: BUILDER_TAG (a release tag with its digest), POSTGRES_PASSWORD (openssl rand -hex 32),
 # BOOTSTRAP_ADMIN_KEY (openssl rand -base64 32), DOCKER_GID (stat -c %g /var/run/docker.sock)

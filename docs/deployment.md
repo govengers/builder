@@ -125,6 +125,10 @@ executes a queued one again (design B66). Give the container a grace period of a
 `deploy/compose` runs the server and PostgreSQL 18 on one Docker host; its `README.md` has the commands and
 `.env.example` the variables. Decisions it carries:
 
+- Every setting of the table above reaches the server: the container's own (listen addresses, `DOCKER_BINARY`,
+  `DEVELOPMENT_LOGS`) are fixed in `compose.yaml`, the rest come from `.env` with the defaults of the table.
+  The tests of `cmd/server` (`configuration_test.go`) fail when the server's declarations, this table, the
+  compose file and `.env.example` disagree on a name or a default.
 - PostgreSQL publishes no port. A sandbox's egress is open in M1 (design B70), so nothing private may be
   reachable on the host's addresses.
 - The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and the Docker
