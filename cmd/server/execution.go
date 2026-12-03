@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
@@ -193,16 +194,23 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
+	head, tail := logs.Bounds()
+	policy := model.ExecutionPolicy{
+		Sandbox: sandboxes.Policy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
+		WorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, WorkspaceFiles: int64(values.workspaceMaximumFiles),
+	}.Fingerprint()
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: businessServices.runs, Remote: remote, Sandboxes: sandboxes, Logs: logs, DataDirectory: values.dataDirectory,
-		Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
+		ExecutionPolicy: policy,
+		Emitter:         options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {
 		return nil, err
 	}
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: remote, Images: sandboxes, Logs: logs,
-		Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
+		ExecutionPolicy: policy,
+		Emitter:         options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

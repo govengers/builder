@@ -612,9 +612,11 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 }
 
 // The lookups of answers from the record (B74): at most lookupsAtOnce at a time, each bounded by
-// the Dispatcher's lookup deadline (defaultLookupDeadline), after which the run executes as if the record had no answer.
+// the Dispatcher's lookup deadline (defaultLookupDeadline), after which the run is offered as if
+// the record had no answer; a run queued while maximumLookupBacklog lookups wait gets none.
 const (
 	lookupsAtOnce         = 8
+	maximumLookupBacklog  = 1000
 	defaultLookupDeadline = 5 * time.Second
 )
 
@@ -622,18 +624,19 @@ const (
 type lookup struct {
 	run      model.Run
 	started  bool
-	done     bool
+	done     bool // the lookup ended, or ran into its deadline
 	answered bool
 	ended    bool // the run ended meanwhile: it is not offered
 }
 
 // offer hands a queued run to the Scheduler, after the record had its one chance to answer it
 // (B74). The lookups run on goroutines of their own, at most lookupsAtOnce, so a slow runtime or
-// database never holds the dispatcher, and each has the lookup deadline. The runs are offered in the
-// order they were queued (B71), each once the lookups of every older run ended: a younger run
-// whose lookup ended first never takes the slot of an older one. A run offered again by a resync
-// while it is looked up is not offered; one whose lookup found no answer is offered as before.
-// An answer and a start that race anyway are both guarded transitions from `queued` (B62).
+// database never holds the dispatcher; each ends at the lookup deadline, whether the lookup
+// returned or not, and a full backlog skips the lookup. The runs are offered in the order they
+// were queued (B71), each once the lookups of every older run ended: a younger run whose lookup
+// ended first never takes the slot of an older one. A run offered again by a resync while it is
+// looked up is not offered; one whose lookup found no answer is offered as before. An answer that
+// comes after its deadline and a start race as guarded transitions from `queued` (B62).
 func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
 	if d.offered[run.ID] {
@@ -646,10 +649,21 @@ func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 		return
 	}
 	added := &lookup{run: run}
+	waiting := 0
+	for _, pending := range d.lookupOrder {
+		if !pending.started {
+			waiting++
+		}
+	}
+	if waiting >= maximumLookupBacklog {
+		added.started, added.done = true, true // no lookup: the run executes, in its turn
+	}
 	d.lookups[run.ID] = added
 	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
 	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
+	ready := d.releaseLookups()
 	d.mutex.Unlock()
+	d.offerAll(ready)
 	d.startLookups(ctx)
 }
 
@@ -680,15 +694,41 @@ func (d *Dispatcher) startLookups(ctx context.Context) {
 	}
 }
 
-// lookUp asks the record for the run's answer, then offers every run at the head of the order
-// whose lookup ended without an answer, and starts the next lookups.
+// lookUp asks the record for the run's answer. Whatever way it ends (an answer, none, a failure,
+// a panic) the lookup concludes and the next ones start; its deadline concludes it even while the
+// lookup still runs.
 func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
+	answered := false
+	deadline := time.AfterFunc(d.lookupDeadline, func() { d.goOwned(func() { d.conclude(current, false) }) })
+	defer func() {
+		deadline.Stop()
+		d.mutex.Lock()
+		d.lookingUp--
+		d.mutex.Unlock()
+		d.conclude(current, answered)
+		d.startLookups(ctx)
+	}()
 	bounded, cancel := context.WithTimeout(ctx, d.lookupDeadline)
-	answered := d.answers.Answer(bounded, current.run)
-	cancel()
+	defer cancel()
+	answered = d.answers.Answer(bounded, current.run)
+}
+
+// conclude ends a lookup once, answered or not, and offers the runs it held back.
+func (d *Dispatcher) conclude(current *lookup, answered bool) {
 	d.mutex.Lock()
-	d.lookingUp--
+	if current.done {
+		d.mutex.Unlock()
+		return
+	}
 	current.done, current.answered = true, answered
+	ready := d.releaseLookups()
+	d.mutex.Unlock()
+	d.offerAll(ready)
+}
+
+// releaseLookups takes the concluded lookups at the head of the order and answers the runs among
+// them to offer; the caller holds the mutex.
+func (d *Dispatcher) releaseLookups() []model.Run {
 	var ready []model.Run
 	for len(d.lookupOrder) > 0 && d.lookupOrder[0].done {
 		head := d.lookupOrder[0]
@@ -699,11 +739,14 @@ func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
 			ready = append(ready, head.run)
 		}
 	}
-	d.mutex.Unlock()
-	for _, run := range ready {
+	return ready
+}
+
+// offerAll offers the runs to the Scheduler in their order.
+func (d *Dispatcher) offerAll(runs []model.Run) {
+	for _, run := range runs {
 		d.scheduler.Offer(run.ID, queuedAt(run))
 	}
-	d.startLookups(ctx)
 }
 
 // forget drops what offer noted about an ended run; a lookup still under way is not offered.

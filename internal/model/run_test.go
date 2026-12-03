@@ -16,6 +16,7 @@ const (
 	commitHash  = "0123456789abcdef0123456789abcdef01234567"
 	treeHash    = "89abcdef0123456789abcdef0123456789abcdef"
 	imageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	policy      = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
 
 func TestRunStateCanBecome(t *testing.T) {
@@ -50,9 +51,9 @@ func TestRunMoves(t *testing.T) {
 	_, err = queued.Queued(model.Snapshot{Commit: treeHash, Tree: treeHash})
 	require.ErrorIs(t, err, model.ErrConflict, "another snapshot is a conflict")
 
-	_, err = queued.Started("latest", "")
+	_, err = queued.Started(model.Start{ImageDigest: "latest", Tree: treeHash, WorkspaceCommit: commitHash, ExecutionPolicy: policy})
 	require.ErrorIs(t, err, model.ErrInvalid)
-	running, err := queued.Started(imageDigest, "")
+	running, err := queued.Started(started())
 	require.NoError(t, err)
 	require.Equal(t, imageDigest, running.ImageDigest)
 	_, err = queued.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1)})
@@ -69,7 +70,7 @@ func TestRunMoves(t *testing.T) {
 
 	_, err = finished.Cancelled(requester)
 	require.ErrorIs(t, err, model.ErrConflict, "a finished run moves no more")
-	_, err = waiting.Started(imageDigest, "")
+	_, err = waiting.Started(started())
 	require.ErrorIs(t, err, model.ErrConflict, "a waiting run waits for its push first")
 	aborted, err := waiting.Aborted("no push received")
 	require.NoError(t, err)
@@ -193,17 +194,55 @@ func TestNewRun(t *testing.T) {
 	require.Equal(t, "refs/runs/"+id.String(), model.Run{ID: id}.RefName())
 }
 
-func TestARunStartedRecordsTheTreeItCheckedOut(t *testing.T) {
+// started is a valid start of a queued run with treeHash.
+func started() model.Start {
+	return model.Start{ImageDigest: imageDigest, Tree: treeHash, WorkspaceCommit: commitHash, ExecutionPolicy: policy}
+}
+
+func TestARunStartedRecordsWhatItExecutesWith(t *testing.T) {
 	t.Parallel()
 	withRef := model.Run{ID: uuid.New(), State: model.RunStateQueued, Commit: commitHash}
-	running, err := withRef.Started(imageDigest, treeHash)
+	running, err := withRef.Started(started())
 	require.NoError(t, err)
 	require.Equal(t, treeHash, running.Tree)
-	_, err = withRef.Started(imageDigest, "not a tree")
-	require.ErrorIs(t, err, model.ErrInvalid)
+	require.Equal(t, commitHash, running.WorkspaceCommit)
+	require.Equal(t, policy, running.ExecutionPolicy)
+	for name, broken := range map[string]func(start *model.Start){
+		"tree":    func(start *model.Start) { start.Tree = "not a tree" },
+		"commit":  func(start *model.Start) { start.WorkspaceCommit = "" },
+		"policy":  func(start *model.Start) { start.ExecutionPolicy = "sha256:short" },
+		"no tree": func(start *model.Start) { start.Tree = "" },
+	} {
+		start := started()
+		broken(&start)
+		_, err = withRef.Started(start)
+		require.ErrorIs(t, err, model.ErrInvalid, name)
+	}
 	pushed := model.Run{ID: uuid.New(), State: model.RunStateQueued, Commit: commitHash, Tree: treeHash}
-	_, err = pushed.Started(imageDigest, commitHash)
+	start := started()
+	start.Tree = commitHash
+	_, err = pushed.Started(start)
 	require.ErrorIs(t, err, model.ErrInvalid, "a checkout of another tree than the pushed one")
+}
+
+func TestAnExecutionPolicyFingerprintChangesWithEveryValue(t *testing.T) {
+	t.Parallel()
+	base := model.ExecutionPolicy{Sandbox: []string{"--memory", "1"}, WorkspaceBytes: 1, WorkspaceFiles: 1, LogHead: 1, LogTail: 1, Caches: model.SandboxCaches}
+	require.Regexp(t, `^sha256:[0-9a-f]{64}$`, base.Fingerprint())
+	require.Equal(t, base.Fingerprint(), base.Fingerprint())
+	changes := []func(policy *model.ExecutionPolicy){
+		func(policy *model.ExecutionPolicy) { policy.Sandbox = []string{"--memory", "2"} },
+		func(policy *model.ExecutionPolicy) { policy.WorkspaceBytes = 2 },
+		func(policy *model.ExecutionPolicy) { policy.WorkspaceFiles = 2 },
+		func(policy *model.ExecutionPolicy) { policy.LogHead = 2 },
+		func(policy *model.ExecutionPolicy) { policy.LogTail = 2 },
+		func(policy *model.ExecutionPolicy) { policy.Caches = model.SandboxCaches[:1] },
+	}
+	for index, change := range changes {
+		changed := base
+		change(&changed)
+		require.NotEqual(t, base.Fingerprint(), changed.Fingerprint(), "change %d", index)
+	}
 }
 
 func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {

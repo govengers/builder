@@ -42,29 +42,31 @@ type Recipe struct {
 }
 
 type Run struct {
-	ID             uuid.UUID
-	ProjectID      uuid.UUID
-	Recipe         string
-	Command        []string
-	TimeoutSeconds int32
-	Kind           string
-	Image          string
-	ImageDigest    *string
-	State          string
-	Verdict        *string
-	CommitHash     *string
-	TreeHash       *string
-	ExitCode       *int32
-	Summary        string
-	PushTokenHash  []byte
-	RequestedBy    uuid.UUID
-	CancelledBy    *uuid.UUID
-	CreatedAt      time.Time
-	QueuedAt       *time.Time
-	StartedAt      *time.Time
-	FinishedAt     *time.Time
-	CancelledAt    *time.Time
-	Fresh          bool
-	AnsweredFrom   *uuid.UUID
-	SavedSeconds   *int32
+	ID              uuid.UUID
+	ProjectID       uuid.UUID
+	Recipe          string
+	Command         []string
+	TimeoutSeconds  int32
+	Kind            string
+	Image           string
+	ImageDigest     *string
+	State           string
+	Verdict         *string
+	CommitHash      *string
+	TreeHash        *string
+	ExitCode        *int32
+	Summary         string
+	PushTokenHash   []byte
+	RequestedBy     uuid.UUID
+	CancelledBy     *uuid.UUID
+	CreatedAt       time.Time
+	QueuedAt        *time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	CancelledAt     *time.Time
+	Fresh           bool
+	AnsweredFrom    *uuid.UUID
+	SavedSeconds    *int32
+	WorkspaceCommit *string
+	ExecutionPolicy *string
 }

@@ -22,6 +22,7 @@ UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
     answered_from = @answered_from, saved_seconds = @saved_seconds,
+    workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     queued_at = CASE WHEN @state::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN now() ELSE started_at END,
     finished_at = CASE WHEN @state::text = 'finished' THEN now() ELSE finished_at END,
@@ -42,13 +43,36 @@ LIMIT @maximum;
 
 -- name: NewestJudgedRun :one
 -- The newest executed run of the key of design B74 that the recipe judged (green or red; errored
--- is the infrastructure's), finished since not_before: the one read that answers a run from the
--- record, on the index runs_answer. Only a green one answers.
+-- is the infrastructure's), finished at most maximum_age_seconds ago by the database's clock: the
+-- one read that answers a run from the record, on the index runs_answer. Only a green one answers.
 SELECT sqlc.embed(runs), projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
+  AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
   AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
-  AND runs.finished_at >= @not_before
+  AND runs.finished_at >= now() - make_interval(secs => @maximum_age_seconds::double precision)
 ORDER BY runs.finished_at DESC
 LIMIT 1;
+
+-- name: AnswerRun :execrows
+-- The answer from the record (design B74), one guarded statement (B62): the run is still queued,
+-- and its source is still, by the database's clock and in this statement, the newest judged run
+-- of the key, green, within the age. A red that finished since, or a source grown too old, writes
+-- nothing, and the run executes.
+UPDATE runs SET
+    state = 'finished', verdict = 'green', exit_code = 0, summary = @summary,
+    tree_hash = @tree_hash, image_digest = @image_digest, workspace_commit = @workspace_commit,
+    execution_policy = @execution_policy, answered_from = @answered_from, saved_seconds = @saved_seconds,
+    finished_at = now()
+WHERE runs.id = @id AND runs.state = 'queued'
+  AND @answered_from::uuid = (
+    SELECT judged.id FROM runs AS judged
+    WHERE judged.project_id = @project_id AND judged.tree_hash = @tree_hash AND judged.image_digest = @image_digest
+      AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
+      AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
+      AND judged.command = @command::text[] AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
+      AND judged.finished_at >= now() - make_interval(secs => @maximum_age_seconds::double precision)
+    ORDER BY judged.finished_at DESC
+    LIMIT 1)
+  AND EXISTS (SELECT 1 FROM runs AS green WHERE green.id = @answered_from AND green.verdict = 'green');

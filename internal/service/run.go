@@ -118,12 +118,11 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 	})
 }
 
-// Start marks a queued run running: a sandbox of the image with that digest took it (B61), on a
-// checkout of tree (model.Run.Started). A
-// run cancelled meanwhile answers model.ErrConflict: the launch removes what it created (B62).
-func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest, tree string) (*model.Run, error) {
+// Start marks a queued run running: a sandbox took it as start says (model.Run.Started). A run
+// cancelled meanwhile answers model.ErrConflict: the launch removes what it created (B62).
+func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "startRun", func(current model.Run) (model.Run, error) {
-		return current.Started(imageDigest, tree)
+		return current.Started(start)
 	})
 }
 
@@ -169,11 +168,12 @@ func (s *RunService) AuthenticatePush(ctx context.Context, id uuid.UUID, token s
 	return run, nil
 }
 
-// Answer finishes a queued run with the verdict of source, an executed green run of its key
-// (B74): one guarded move from `queued`, so a cancel or a start that came first wins
-// (model.ErrConflict) and the run is never both answered and executed.
-func (s *RunService) Answer(ctx context.Context, id uuid.UUID, source model.Run, key model.AnswerKey, now time.Time) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "answerRun", func(current model.Run) (model.Run, error) {
+// Answer finishes a queued run green with the verdict of source (B74) in one guarded statement
+// that re-checks, by the database's clock, that source still is the newest judged run of key,
+// green, within maximumAge; otherwise model.ErrConflict and nothing changes. now is the answer's
+// time for its summary.
+func (s *RunService) Answer(ctx context.Context, id uuid.UUID, source model.Run, key model.AnswerKey, maximumAge time.Duration, now time.Time) (*model.Run, error) {
+	return s.runs.Answer(ctx, id, key, maximumAge, func(current model.Run) (model.Run, error) {
 		return current.Answered(source, key, now)
 	})
 }

@@ -134,6 +134,11 @@ func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	return &Follower{logs: l, run: run}, nil
 }
 
+// Bounds are the log's live head and kept tail in bytes (B71), part of the execution policy (B74).
+func (l *Logs) Bounds() (head, tail int) {
+	return l.head, l.tail
+}
+
 // Restore writes content as the whole log of an ended run whose log is missing or empty and has
 // no writer, and answers whether it did: the log a server that stopped never wrote, made again
 // from the record (B74). A log that has bytes or a writer is left as it is.

@@ -33,6 +33,7 @@ type AnswerService struct {
 	remote     Remote
 	images     Images
 	logs       *runlog.Logs
+	policy     string
 	emitter    wideevent.Emitter
 	maximumAge time.Duration
 	now        func() time.Time
@@ -41,28 +42,31 @@ type AnswerService struct {
 }
 
 // AnswerServiceOptions are the dependencies of an AnswerService; all are required but Now (nil:
-// time.Now). MaximumAge is how old a source may be, so an answer never outlives its evidence.
+// time.Now). MaximumAge is how old a source may be, so an answer never outlives its evidence;
+// ExecutionPolicy is the fingerprint the runs execute under now, the ExecutionService's.
 type AnswerServiceOptions struct {
-	RunService    *RunService
-	RunRepository *repository.RunRepository
-	Remote        Remote
-	Images        Images
-	Logs          *runlog.Logs
-	Emitter       wideevent.Emitter
-	MaximumAge    time.Duration
-	Now           func() time.Time
-	Registerer    prometheus.Registerer
-	Namespace     string
+	RunService      *RunService
+	RunRepository   *repository.RunRepository
+	Remote          Remote
+	Images          Images
+	Logs            *runlog.Logs
+	ExecutionPolicy string
+	Emitter         wideevent.Emitter
+	MaximumAge      time.Duration
+	Now             func() time.Time
+	Registerer      prometheus.Registerer
+	Namespace       string
 }
 
 // NewAnswerService fails without a dependency or when its metrics are registered already.
 func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
 	if options == nil || options.RunService == nil || options.RunRepository == nil || options.Remote == nil || options.Images == nil ||
-		options.Logs == nil || options.Emitter == nil || options.MaximumAge <= 0 || options.Registerer == nil {
-		return nil, errors.New("answer service: the services, repository, Remote, Images, Logs, Emitter, Registerer and a positive MaximumAge are required")
+		options.Logs == nil || options.ExecutionPolicy == "" || options.Emitter == nil || options.MaximumAge <= 0 || options.Registerer == nil {
+		return nil, errors.New("answer service: the services, repository, Remote, Images, Logs, ExecutionPolicy, Emitter, Registerer and a positive MaximumAge are required")
 	}
 	service := &AnswerService{
 		runs: options.RunService, records: options.RunRepository, remote: options.Remote, images: options.Images, logs: options.Logs,
+		policy:  options.ExecutionPolicy,
 		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now,
 		answered: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: options.Namespace, Subsystem: "runs", Name: "answered_total",
@@ -114,12 +118,17 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run) (*model.Run, 
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
+	if _, pending := loadOutcome(s.logs.Directory(run.ID)); pending {
+		// An earlier attempt decided this run and the record has yet to get it (B66): that
+		// verdict stands, and the execution records it.
+		return nil, fmt.Errorf("%w: an earlier attempt decided the run", errNoAnswer)
+	}
 	key, err := s.keyOf(ctx, run)
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
-	source, err := s.records.NewestJudgedRun(ctx, key, now.Add(-s.maximumAge))
+	source, err := s.records.NewestJudgedRun(ctx, key, s.maximumAge)
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
 	}
@@ -139,7 +148,8 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run) (*model.Run, 
 }
 
 // keyOf is the run's key (B74): its tree, read from the repository for a run requested with a
-// commit, and its image's digest as the runtime holds it now.
+// commit; the commit its workspace would sit at; its image's digest as the runtime holds it now;
+// and the execution policy.
 func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerKey, error) {
 	tree := run.Tree
 	if tree == "" {
@@ -152,6 +162,10 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 		}
 		tree = read
 	}
+	commit, err := workspaceCommitOf(ctx, s.remote, run)
+	if err != nil {
+		return model.AnswerKey{}, err
+	}
 	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
 	if err != nil {
 		return model.AnswerKey{}, err
@@ -160,7 +174,8 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 		return model.AnswerKey{}, fmt.Errorf("%w: the runtime does not hold the image %s", errNoAnswer, run.Image)
 	}
 	return model.AnswerKey{
-		Project: run.ProjectID, Tree: tree, ImageDigest: digest, Command: run.Recipe.Command, Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
+		Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: digest, ExecutionPolicy: s.policy,
+		Command: run.Recipe.Command, Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
 	}, nil
 }
 
@@ -174,7 +189,7 @@ func (s *AnswerService) finish(ctx context.Context, run, source model.Run, key m
 	if err != nil {
 		return nil, err
 	}
-	answered, err := s.runs.Answer(ctx, run.ID, source, key, now)
+	answered, err := s.runs.Answer(ctx, run.ID, source, key, s.maximumAge, now)
 	if err != nil {
 		// The run moved on (cancelled, or another path executes it): its log stays as it was.
 		return nil, errors.Join(err, log.Close())

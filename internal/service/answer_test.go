@@ -1,17 +1,22 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	gitclient "github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
@@ -225,21 +230,22 @@ func TestAnAnsweredRunNeverAnswersInTurn(t *testing.T) {
 
 func TestAnAnswerDoesNotOutliveItsEvidence(t *testing.T) {
 	t.Parallel()
-	var offset atomic.Int64
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		AnswerMaximumAge: 7 * 24 * time.Hour,
-		Now:              func() time.Time { return time.Now().Add(time.Duration(offset.Load())) },
-	})
+	application := testapplication.New(t, postgres)
 	project := newAnswerProject(t, application)
 	commit := project.commit("package main\n")
 	source := project.executed("check", commit)
+	// The age is the database's (B74): the source is made older in the record itself.
+	age := func(days int) {
+		_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - make_interval(days => $2) WHERE id = $1", source.ID, days)
+		require.NoError(t, err)
+	}
 
-	offset.Store(int64(6 * 24 * time.Hour))
+	age(6)
 	young := awaitAnswer(t, application, project.request("check", commit, false))
 	require.Equal(t, &source.ID, young.AnsweredFrom)
 	require.Contains(t, young.Summary, ", green 6 d ago")
 
-	offset.Store(int64(8 * 24 * time.Hour))
+	age(8)
 	old := awaitAnswer(t, application, project.request("check", commit, false))
 	require.Nil(t, old.AnsweredFrom)
 	require.Equal(t, 1, jobsOf(application, old.ID))
@@ -292,7 +298,9 @@ func TestAnAnswerAndACancelRaceCleanly(t *testing.T) {
 	source := project.request("check", commit, false)
 	tree, err := application.Execution.Remote.TreeOf(t.Context(), project.id, commit)
 	require.NoError(t, err)
-	_, err = application.Runs.Start(admin, source, testapplication.DigestOf(sandboxImage), tree)
+	_, err = application.Runs.Start(admin, source, model.Start{
+		ImageDigest: testapplication.DigestOf(sandboxImage), Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: application.Execution.Policy,
+	})
 	require.NoError(t, err)
 	_, err = application.Runs.Finish(admin, source, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
 	require.NoError(t, err)
@@ -311,6 +319,9 @@ func TestAnAnswerAndACancelRaceCleanly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State)
 	require.Nil(t, cancelled.AnsweredFrom)
+	lost, err := os.ReadFile(application.Execution.Logs.Path(queued.ID)) //nolint:gosec // G304: the test's own data directory
+	require.NoError(t, err)
+	require.Empty(t, lost, "an answer that lost its move writes no line")
 
 	again, err := application.Runs.ByID(t.Context(), project.request("check", commit, false))
 	require.NoError(t, err)
@@ -403,4 +414,179 @@ func TestTheLogOfAnAnswerIsWrittenFromTheRecordWhenAServerStoppedBeforeIt(t *tes
 	log, err := os.ReadFile(path) //nolint:gosec // G304: the test's own data directory
 	require.NoError(t, err)
 	require.Equal(t, answered.AnswerLine(), string(log))
+}
+
+func TestACommitTheRecordCannotCheckOutIsNeverAnswered(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	source := project.executed("check", commit)
+
+	// a ref that names the commit's tree, not a commit: a checkout refuses it (B69)
+	run := awaitAnswer(t, application, project.request("check", source.Tree, false))
+
+	require.Nil(t, run.AnsweredFrom)
+	require.Equal(t, model.VerdictErrored, run.Verdict)
+}
+
+func TestAnotherExecutionPolicyIsNoSource(t *testing.T) {
+	t.Parallel()
+	for name, policy := range map[string]any{"another policy": "sha256:" + strings.Repeat("b", 64), "none, from before policies": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.New(t, postgres)
+			project := newAnswerProject(t, application)
+			commit := project.commit("package main\n")
+			source := project.executed("check", commit)
+			require.Equal(t, application.Execution.Policy, source.ExecutionPolicy, "an execution records its policy")
+			_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET execution_policy = $2 WHERE id = $1", source.ID, policy)
+			require.NoError(t, err)
+
+			run := awaitAnswer(t, application, project.request("check", commit, false))
+
+			require.Nil(t, run.AnsweredFrom)
+			require.Equal(t, 1, jobsOf(application, run.ID))
+		})
+	}
+}
+
+func TestAPushedTreeIsCheckedOutAtItsSnapshotWhateverItsParent(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	push := func(commit string, fresh bool) uuid.UUID {
+		request := api.RequestRunRequest{Project: "builder", Recipe: "check"}
+		if fresh {
+			request.Fresh = &fresh
+		}
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), request, nil)
+		require.NoError(t, err)
+		output, err := project.caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+		require.NoError(t, err, output)
+		return requested.ID
+	}
+	project.caller.Write("main.go", "package main\n")
+	snapshot := project.caller.Snapshot() // parentless, as a base must be (B68)
+	tree := project.caller.Git("rev-parse", snapshot+"^{tree}")
+	base, err := application.Execution.Remote.SnapshotCommit(t.Context(), project.id, tree) // P(T), B67
+	require.NoError(t, err)
+	write := exec.CommandContext(t.Context(), "git", "-C", project.caller.Directory, "hash-object", "-w", "-t", "commit", "--stdin")
+	write.Stdin = bytes.NewReader(gitclient.BaseCommit(tree))
+	written, err := write.Output()
+	require.NoError(t, err)
+	require.Equal(t, base, strings.TrimSpace(string(written)))
+	onParent := project.caller.Git("commit-tree", tree, "-p", base, "-m", "the same tree on the first run's base")
+
+	first := awaitAnswer(t, application, push(snapshot, false))
+	require.Nil(t, first.AnsweredFrom)
+	require.Equal(t, base, first.WorkspaceCommit, "the workspace sits at P(T), not at the pushed commit")
+
+	// the same tree on the first run's base (B68): another pushed commit, the same workspace
+	second := awaitAnswer(t, application, push(onParent, false))
+	require.Equal(t, onParent, second.Commit, "the pushed commit is recorded")
+	require.Equal(t, &first.ID, second.AnsweredFrom, "the same tree pushed on another parent is the same workspace")
+	require.Equal(t, base, second.WorkspaceCommit)
+
+	executed := awaitAnswer(t, application, push(onParent, true))
+	require.Nil(t, executed.AnsweredFrom)
+	require.Equal(t, base, executed.WorkspaceCommit)
+}
+
+func TestARunAnEarlierAttemptDecidedIsNotLookedUp(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	admin := asAdmin(t, application)
+	source := project.request("check", commit, false)
+	application.Execution.Executions.Execute(t.Context(), source)
+	executed, err := application.Runs.ByID(t.Context(), source)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, executed.Verdict)
+
+	run, err := application.Runs.ByID(t.Context(), project.request("check", commit, false))
+	require.NoError(t, err)
+	directory := application.Execution.Logs.Directory(run.ID)
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	kept, err := json.Marshal(model.Errored("the sandbox did not start: an earlier attempt"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), kept, 0o600))
+
+	require.False(t, application.Execution.Answers.Answer(admin, *run), "the earlier attempt's verdict stands (B66)")
+	application.Execution.Executions.Execute(t.Context(), run.ID)
+	finished, err := application.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, finished.Verdict)
+}
+
+func TestAPanickingLookupStillLetsTheRunExecute(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	application.Execution.Sandboxes.OnDigest(func(context.Context, string) { panic("the runtime client broke") })
+
+	run := awaitExecution(t, application, project.request("check", commit, false))
+
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.Equal(t, 1, jobsOf(application, run.ID))
+}
+
+func TestTheAnswersAreCounted(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	source := project.executed("check", commit)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET started_at = finished_at - interval '83 seconds' WHERE id = $1", source.ID)
+	require.NoError(t, err)
+	for range 2 {
+		require.NotNil(t, awaitAnswer(t, application, project.request("check", commit, false)).AnsweredFrom)
+	}
+	require.Nil(t, awaitAnswer(t, application, project.request("check", commit, true)).AnsweredFrom, "a miss")
+
+	series, err := testutil.GatherAndCount(application.Execution.Metrics, "builder_runs_answered_total", "builder_runs_saved_seconds_total")
+	require.NoError(t, err)
+	require.Equal(t, 2, series, "one series each, no labels")
+	require.InDelta(t, 2, counterValue(t, application, "builder_runs_answered_total"), 0)
+	require.InDelta(t, 166, counterValue(t, application, "builder_runs_saved_seconds_total"), 0)
+}
+
+// counterValue is the value of the test application's counter named name.
+func counterValue(t *testing.T, application *testapplication.Application, name string) float64 {
+	t.Helper()
+	families, err := application.Execution.Metrics.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == name {
+			return family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("no metric %s", name)
+	return 0
+}
+
+// The crash points of an answer (B74): the log is opened, the run moved, the line written. A
+// server that stops after the log opened leaves a queued run with an empty log, which executes
+// later with its own output alone; one that stops after the move leaves an empty log, which the
+// line is written into when it is followed (TestTheLogOfAnAnswerIsWrittenFromTheRecord...).
+func TestARunWhoseAnswerStoppedBeforeTheMoveExecutesWithItsOwnLogAlone(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	run := project.request("check", commit, false)
+	opened, err := application.Execution.Logs.Create(run) // the answer opened the log, then the server stopped
+	require.NoError(t, err)
+	require.NoError(t, opened.Close())
+
+	application.Execution.Executions.Execute(t.Context(), run)
+
+	executed, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Nil(t, executed.AnsweredFrom)
+	log, err := os.ReadFile(application.Execution.Logs.Path(run)) //nolint:gosec // G304: the test's own data directory
+	require.NoError(t, err)
+	require.Equal(t, "ok\n", string(log), "an executed run's log holds no answer line")
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/telemetry"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -251,6 +252,8 @@ type Execution struct {
 	Intake        *service.IntakeService
 	Executions    *service.ExecutionService
 	Answers       *service.AnswerService
+	Policy        string // the execution policy's fingerprint
+	Metrics       *prometheus.Registry
 	LogService    *service.LogService
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
@@ -267,6 +270,7 @@ type ExecutionOptions struct {
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
 	LookupDeadline   time.Duration    // zero for the dispatcher's own
+	ExecutionPolicy  string           // a fingerprint other than the test application's own
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
@@ -276,6 +280,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	t.Helper()
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
+	execution.Metrics = metrics
 	var err error
 	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
 	require.NoError(t, err)
@@ -287,8 +292,13 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 	})
 	require.NoError(t, err)
+	execution.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: MaximumPackBytes, WorkspaceFiles: 10000}.Fingerprint()
+	if options.ExecutionPolicy != "" {
+		execution.Policy = options.ExecutionPolicy
+	}
 	execution.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
-		RunService: application.Runs, Remote: execution.Remote, Sandboxes: execution.Sandboxes, Logs: execution.Logs,
+		ExecutionPolicy: execution.Policy,
+		RunService:      application.Runs, Remote: execution.Remote, Sandboxes: execution.Sandboxes, Logs: execution.Logs,
 		DataDirectory: execution.DataDirectory, Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
@@ -298,7 +308,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	}
 	execution.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: execution.Remote, Images: execution.Sandboxes,
-		Logs: execution.Logs, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
+		Logs: execution.Logs, ExecutionPolicy: execution.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
