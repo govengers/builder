@@ -196,6 +196,8 @@ type scriptedTrees struct {
 	release chan struct{}
 	// instant answers every walk that is neither held nor failing with one file at once.
 	instant bool
+	// heldFail makes a held walk fail once released; heldPanic makes it panic.
+	heldFail, heldPanic bool
 }
 
 func (s *scriptedTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
@@ -206,6 +208,12 @@ func (s *scriptedTrees) Walk(ctx context.Context, project uuid.UUID, revision st
 		case <-s.release:
 		case <-ctx.Done():
 			return model.TreeTotals{}, ctx.Err()
+		}
+		if s.heldPanic {
+			panic("a count's own bug")
+		}
+		if s.heldFail {
+			return model.TreeTotals{}, errors.New("git cat-file: the leader's own trouble")
 		}
 	case walk <= s.held+s.failing:
 		return model.TreeTotals{}, errors.New("git cat-file: a moment's trouble")
@@ -369,4 +377,45 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	var advertised strings.Builder
 	require.NoError(t, application.Execution.Remote.Advertise(t.Context(), projectID, &advertised))
 	require.Contains(t, advertised.String(), "refs/bases/"+requested.ID.String(), "its base is written with its count")
+}
+
+// A count of a tree that ends with an error of its own (not the tree's answer) or a panic is no
+// answer for the runs that waited for it: they count themselves, and the panic leaves no count of
+// the tree behind that later counts would wait for (review of W8c).
+func TestOnlyATreesOwnAnswerIsShared(t *testing.T) {
+	t.Parallel()
+	for name, trees := range map[string]*scriptedTrees{
+		"an error": {held: 1, release: make(chan struct{}), heldFail: true},
+		"a panic":  {held: 1, release: make(chan struct{}), heldPanic: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+			projectID, commit := project(t, application)
+			tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+			require.NoError(t, err)
+			leading, waiting := requestWaiting(t, application, commit), requestWaiting(t, application, commit)
+			led := make(chan error, 1)
+			go func() {
+				_, err := application.Execution.Intake.Reconcile(t.Context(), leading)
+				led <- err
+			}()
+			require.Eventually(t, func() bool { return trees.walks.Load() == 1 }, 10*time.Second, time.Millisecond)
+			waited := make(chan error, 1)
+			go func() {
+				_, err := application.Execution.Intake.Reconcile(t.Context(), waiting)
+				waited <- err
+			}()
+			require.Eventually(t, func() bool { return application.Runs.CountWaiters(projectID, tree) == 1 }, 10*time.Second, time.Millisecond)
+			close(trees.release)
+
+			require.Error(t, <-led, "the leader's own end")
+			require.NoError(t, <-waited)
+			queued, err := application.Runs.ByID(t.Context(), waiting.ID)
+			require.NoError(t, err)
+			require.Equal(t, model.RunStateQueued, queued.State, "the waiter counted itself")
+			require.Equal(t, int32(2), trees.walks.Load())
+			require.Zero(t, application.Runs.CountWaiters(projectID, tree), "no count of the tree is left behind")
+		})
+	}
 }

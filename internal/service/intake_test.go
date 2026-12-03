@@ -345,3 +345,26 @@ func TestAChildOfABaseOverTheBoundsOfTheMomentIsWalked(t *testing.T) {
 	require.Equal(t, "walk", event["count"])
 	require.Contains(t, event["difference_error"], "the base tree is not within the bounds")
 }
+
+// A name over 255 bytes, which no workspace can hold, is refused at intake, before git would
+// inflate listings of such names (B92); 255 bytes are taken.
+func TestANameOverAFileSystemsBoundIsRefusedAtIntake(t *testing.T) {
+	t.Parallel()
+	intake := newIntake(t, wideBounds)
+	blob := intake.caller.GitInput("x", "hash-object", "-w", "--stdin")
+	for name, length := range map[string]int{"taken": model.MaximumNameBytes, "refused": model.MaximumNameBytes + 1} {
+		intake.caller.Git("read-tree", "--empty")
+		intake.caller.Git("update-index", "--add", "--cacheinfo", "100644,"+blob+","+strings.Repeat("n", length))
+		commit := intake.caller.Git("commit-tree", "-m", "builder snapshot", intake.caller.Git("write-tree"))
+
+		run, _ := intake.take(t, commit)
+
+		if name == "taken" {
+			require.Equal(t, model.RunStateQueued, run.State, name)
+			continue
+		}
+		require.Equal(t, model.RunStateFinished, run.State, name)
+		require.Equal(t, model.VerdictErrored, run.Verdict)
+		require.Equal(t, model.CutName().Error(), run.Summary)
+	}
+}

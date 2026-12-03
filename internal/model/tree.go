@@ -56,11 +56,13 @@ func (b TreeBounds) Cut(totals TreeTotals) error {
 // to the bounds, never to the tree: a tree whose objects list more entries than MaximumEntries
 // (files and directories: a workspace holds no more directories than files allow), one tree
 // object larger than MaximumEntries entries of the largest valid entry can be
-// (MaximumTreeObjectBytes), or an entry's name longer than MaximumNameBytes (no file system takes
-// it) is refused like a tree over the bounds. Memory does not follow from them: a count streams
-// each tree object and keeps no entry it counted.
+// (MaximumTreeObjectBytes), or an entry's name longer than MaximumNameBytes (a file system's
+// limit of a name, which the workspace's apply would refuse too) is refused like a tree over the
+// bounds. The count keeps no entry it counted, but git inflates each tree object whole in its own
+// memory, so the name bound is what bounds git's: about 118 MB per tree object at the default
+// bounds.
 const (
-	MaximumNameBytes = 4096
+	MaximumNameBytes = 255
 	// largestEntryBytes is the largest valid entry of a tree object: a mode of 6 digits, a space,
 	// a name of MaximumNameBytes, its NUL and a SHA-256 id.
 	largestEntryBytes = 6 + 1 + MaximumNameBytes + 1 + 32

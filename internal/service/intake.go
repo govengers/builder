@@ -127,7 +127,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	pushes := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Subsystem: "git", Name: "pushes_total",
-		Help: "Pushes the git remote received, by outcome: accepted, refused (by the hook), late (the run was cancelled meanwhile) or failed.",
+		Help: "Pushes the git remote received, by outcome: accepted, refused (by the hook), late (the run was cancelled meanwhile), waiting (landed, its tree waits for a free count) or failed.",
 	}, []string{"outcome"})
 	if err := options.Registerer.Register(pushes); err != nil {
 		return nil, fmt.Errorf("intake service: register metrics: %w", err)

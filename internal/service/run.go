@@ -42,14 +42,14 @@ type flightKey struct {
 	tree    string
 }
 
-// flight is one count under way; done closes once counted and err hold its answer. abandoned says
-// the count ended with its own caller's context, so a waiting caller counts again.
+// flight is one count under way; done closes once counted and err hold its answer. shared says the
+// answer is the tree's own, so the waiting callers take it; else each counts again.
 type flight struct {
-	done      chan struct{}
-	waiters   int
-	counted   TreeCount
-	err       error
-	abandoned bool
+	done    chan struct{}
+	waiters int
+	counted TreeCount
+	err     error
+	shared  bool
 }
 
 // Pins hold the commit of a run with ref in its project's repository until housekeeping
@@ -254,9 +254,7 @@ func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree strin
 		key := flightKey{project: project, tree: tree}
 		current, leads := s.join(key)
 		if leads {
-			counted, err := s.count(ctx, project, tree, count)
-			s.land(key, current, counted, err, ctx.Err() != nil)
-			return counted, err
+			return s.lead(ctx, key, current, count)
 		}
 		select {
 		case <-current.done:
@@ -265,11 +263,25 @@ func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree strin
 			return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
 		}
 		s.leave(current)
-		if !current.abandoned {
+		if current.shared {
 			wideevent.FromContext(ctx).String("tree.count", "shared")
 			return current.counted, current.err
 		}
 	}
+}
+
+// lead counts for every caller that waits for the count of key. Its answer is shared only when it
+// is the tree's own (totals, a refusal, a count out of time); any other end (the caller's
+// context, an error of its own commit, a panic) sends the waiters back to count themselves.
+func (s *RunService) lead(ctx context.Context, key flightKey, current *flight, count func(ctx context.Context) (model.TreeTotals, error)) (counted TreeCount, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("count of tree %s: panic: %v", key.tree, recovered)
+		}
+		shared := ctx.Err() == nil && (err == nil || errors.Is(err, model.ErrNotCounted))
+		s.land(key, current, counted, err, shared)
+	}()
+	return s.count(ctx, key.project, key.tree, count)
 }
 
 // join answers the count of key under way, or a new one the caller leads.
@@ -293,11 +305,11 @@ func (s *RunService) leave(current *flight) {
 }
 
 // land answers the callers that wait for a count.
-func (s *RunService) land(key flightKey, current *flight, counted TreeCount, err error, abandoned bool) {
+func (s *RunService) land(key flightKey, current *flight, counted TreeCount, err error, shared bool) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.flights, key)
-	current.counted, current.err, current.abandoned = counted, err, abandoned
+	current.counted, current.err, current.shared = counted, err, shared
 	close(current.done)
 }
 

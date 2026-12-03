@@ -65,7 +65,7 @@ func TestTreeBoundsStructuralBounds(t *testing.T) {
 	t.Parallel()
 	bounds := model.TreeBounds{MaximumFiles: 200_000, MaximumBytes: 100}
 	require.Equal(t, int64(400_000), bounds.MaximumEntries())
-	require.Equal(t, int64(400_000*(6+1+model.MaximumNameBytes+1+32)), bounds.MaximumTreeObjectBytes(), "the largest valid entry, times the entries allowed")
+	require.Equal(t, int64(400_000*295), bounds.MaximumTreeObjectBytes(), "the largest valid entry (a 255-byte name), times the entries allowed")
 	for _, refusal := range []error{bounds.CutEntries(), bounds.CutTreeObject(1 << 30), model.CutName()} {
 		require.True(t, model.Refused(refusal))
 		require.ErrorIs(t, refusal, model.ErrWorkspaceTooLarge)
