@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"path/filepath"
 	"time"
@@ -51,7 +53,7 @@ func newClients(values executionConfiguration) (*clients, error) {
 		return nil, err
 	}
 	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, CPUs: values.sandboxCPUs,
+		Runner: process.Exec{}, Program: values.dockerProgram, Instance: instanceOf(values.dataDirectory), CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	})
 	if err != nil {
@@ -59,6 +61,13 @@ func newClients(values executionConfiguration) (*clients, error) {
 	}
 	created.logs, err = runlog.New(&runlog.Options{DataDirectory: values.dataDirectory})
 	return &created, err
+}
+
+// instanceOf names this server among the runtime's users by its data directory: a server owns the
+// sandboxes it labelled, and two servers never share a data directory.
+func instanceOf(dataDirectory string) string {
+	sum := sha256.Sum256([]byte(dataDirectory))
+	return hex.EncodeToString(sum[:8])
 }
 
 // clients are what the execution reaches outside the process: git, the container runtime and

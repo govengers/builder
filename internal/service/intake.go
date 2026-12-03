@@ -49,11 +49,15 @@ type IntakeService struct {
 	admissions map[uuid.UUID]*admission
 }
 
-// admission is the lock of one run's pushes and how many hold or wait for it.
+// admission is the lock of one run's pushes, a channel so a wait can end with its context, and
+// how many hold or wait for it.
 type admission struct {
-	sync.Mutex
+	held  chan struct{}
 	users int
 }
+
+// ErrPushInFlight answers Reconcile while a push of the run is being taken: that push decides.
+var ErrPushInFlight = errors.New("a push of the run is in flight")
 
 // IntakeServiceOptions are the dependencies of an IntakeService; all are required.
 type IntakeServiceOptions struct {
@@ -133,7 +137,10 @@ func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writ
 // waiting; its refusal is in the report receive-pack wrote.
 func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
 	we := wideevent.FromContext(ctx)
-	unlock := s.admit(push.Run)
+	unlock, err := s.admit(ctx, push.Run, true)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	counted := &countingReader{reader: input}
 	receiveError := s.remote.Receive(ctx, push.Project, push.Run, counted, output)
@@ -171,24 +178,41 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 }
 
 // admit holds the run's admission until the returned function releases it.
-func (s *IntakeService) admit(run uuid.UUID) func() {
+func (s *IntakeService) admit(ctx context.Context, run uuid.UUID, wait bool) (func(), error) {
 	s.mutex.Lock()
 	current, found := s.admissions[run]
 	if !found {
-		current = &admission{}
+		current = &admission{held: make(chan struct{}, 1)}
 		s.admissions[run] = current
 	}
 	current.users++
 	s.mutex.Unlock()
-	current.Lock()
-	return func() {
-		current.Unlock()
+	release := func() {
 		s.mutex.Lock()
 		defer s.mutex.Unlock()
 		if current.users--; current.users == 0 {
 			delete(s.admissions, run)
 		}
 	}
+	if !wait {
+		select {
+		case current.held <- struct{}{}:
+		default:
+			release()
+			return nil, ErrPushInFlight
+		}
+	} else {
+		select {
+		case current.held <- struct{}{}:
+		case <-ctx.Done():
+			release()
+			return nil, fmt.Errorf("wait for the run's other push: %w", ctx.Err())
+		}
+	}
+	return func() {
+		<-current.held
+		release()
+	}, nil
 }
 
 // flushPacket is git's flush-pkt: a request that holds only it carries no command.
@@ -207,11 +231,15 @@ func (c *countingReader) Read(data []byte) (int, error) {
 }
 
 // Reconcile queues a waiting run whose push arrived before the server could queue it (B66),
-// and says whether it did.
+// and says whether it did. It never waits for a push of the run that is being taken: then it
+// answers ErrPushInFlight and that push decides.
 func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, error) {
-	unlock := s.admit(run.ID)
+	unlock, err := s.admit(ctx, run.ID, false)
+	if err != nil {
+		return false, err
+	}
 	defer unlock()
-	_, err := s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
+	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
 	}

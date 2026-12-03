@@ -176,6 +176,8 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		wideevent.FromContext(ctx).Err("run.error", err)
 		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
 	}
+	// A verdict an earlier attempt left belongs to that attempt, not to this one.
+	removeOutcome(s.logs.Directory(run.ID))
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
 	termination, err := s.sandbox(ctx, run, workspace, log)
@@ -345,17 +347,39 @@ func finalError(err error) bool {
 // outcomeFile holds a verdict between its decision and its write to the record.
 const outcomeFile = "outcome.json"
 
-// saveOutcome writes the outcome into the run's directory, replacing it whole.
+// saveOutcome writes the outcome into the run's directory, replacing it whole and durably: the
+// file is synced before its rename and the directory after it, so a crash leaves the old state or
+// the new one.
 func saveOutcome(directory string, outcome model.Outcome) error {
 	encoded, err := json.Marshal(outcome)
 	if err != nil {
 		return fmt.Errorf("encode the outcome: %w", err)
 	}
 	staged := filepath.Join(directory, outcomeFile+".new")
-	if err := os.WriteFile(staged, encoded, 0o600); err != nil {
+	if err := writeSynced(staged, encoded); err != nil {
 		return fmt.Errorf("write the outcome: %w", err)
 	}
-	return os.Rename(staged, filepath.Join(directory, outcomeFile))
+	if err := os.Rename(staged, filepath.Join(directory, outcomeFile)); err != nil {
+		return fmt.Errorf("write the outcome: %w", err)
+	}
+	return syncDirectory(directory)
+}
+
+func writeSynced(path string, content []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the run's own directory
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(content)
+	return errors.Join(err, file.Sync(), file.Close())
+}
+
+func syncDirectory(path string) error {
+	directory, err := os.Open(path) //nolint:gosec // G304: the run's own directory
+	if err != nil {
+		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 // loadOutcome reads an outcome a stopped server left; found is false without one.

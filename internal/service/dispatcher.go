@@ -50,6 +50,7 @@ type Dispatcher struct {
 	// context; closed ends a send after Run stopped.
 	starts  chan uuid.UUID
 	closed  chan struct{}
+	closing sync.Once
 	work    sync.WaitGroup
 	stopped bool
 }
@@ -159,7 +160,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 func (d *Dispatcher) stop() {
 	d.mutex.Lock()
 	d.stopped = true
-	close(d.closed)
+	d.closeStarts()
 	for run, stop := range d.deadlines {
 		stop()
 		delete(d.deadlines, run)
@@ -236,10 +237,12 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 	queued := 0
 	for _, run := range waiting {
 		taken, err := d.intake.Reconcile(ctx, run)
-		failures = append(failures, err)
+		if !errors.Is(err, ErrPushInFlight) {
+			failures = append(failures, err)
+		}
 		if taken {
 			queued++
-		} else if err == nil {
+		} else if err == nil || errors.Is(err, ErrPushInFlight) {
 			d.arm(ctx, run)
 		}
 	}
@@ -405,6 +408,16 @@ func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
 	stop() // disarmed while it was armed
 }
 
+// pushInFlightRetry is how long a deadline that met a push in flight waits before it looks again.
+const pushInFlightRetry = time.Minute
+
+// rearm sets the deadline of a waiting run again, delay from now.
+func (d *Dispatcher) rearm(ctx context.Context, run model.Run, delay time.Duration) {
+	again := run
+	again.CreatedAt = d.now().Add(delay).Add(-d.deadline)
+	d.arm(ctx, again)
+}
+
 func (d *Dispatcher) disarm(run uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -426,6 +439,13 @@ func (d *Dispatcher) expire(ctx context.Context, run model.Run) {
 	we.UUID("run.id", run.ID)
 	ctx = wideevent.NewContext(context.WithoutCancel(ctx), we)
 	taken, err := d.intake.Reconcile(ctx, run)
+	if errors.Is(err, ErrPushInFlight) {
+		// A push of the run is being taken; it decides. The deadline looks again after a while,
+		// should that push fail.
+		we.String("run.expire", "a push is in flight; looked at again later").Success()
+		d.rearm(ctx, run, pushInFlightRetry)
+		return
+	}
 	if err != nil {
 		we.Err("run.reconcile_error", err)
 	}
@@ -453,9 +473,17 @@ func (d *Dispatcher) startExecution(run uuid.UUID) {
 	}
 }
 
+// closeStarts ends every send of a start, once.
+func (d *Dispatcher) closeStarts() {
+	d.closing.Do(func() { close(d.closed) })
+}
+
 // executeStarts executes every run the Scheduler started, each on a goroutine of its own that
 // frees its slot when done, until ctx ends.
 func (d *Dispatcher) executeStarts(ctx context.Context) {
+	// No start is taken any more: a run the Scheduler offers from now on stays queued for the next
+	// server, and its sender does not wait for a receiver that is gone (CON-005).
+	defer d.closeStarts()
 	for {
 		select {
 		case <-ctx.Done():

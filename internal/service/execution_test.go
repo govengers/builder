@@ -382,3 +382,87 @@ func TestAnExecutionEndsItsLogFollowersWithoutTheChangeFeed(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictGreen, ended.Verdict)
 }
+
+// changeThenStop is a change feed that reports one changed run and ends at once, so the
+// dispatcher stops while that change may still be handled.
+type changeThenStop struct{ run uuid.UUID }
+
+func (f changeThenStop) Run(_ context.Context, onChange func(livewire.Change), onResync func()) error {
+	onResync()
+	onChange(livewire.Change{Table: "runs", Operation: livewire.ChangeUpdate, ID: f.run.String()})
+	return nil
+}
+
+// A queued run offered while the dispatcher stops never holds the stop (CON-005).
+func TestADispatcherStopsWhileItOffersAQueuedRun(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	for range 20 {
+		dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+			RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+			Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: changeThenStop{run: run},
+			Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+		})
+		require.NoError(t, err)
+		stopped := make(chan error, 1)
+		go func() { stopped <- dispatcher.Run(t.Context()) }()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the dispatcher did not stop")
+		}
+	}
+}
+
+// A reconciliation never waits behind a push of the same run, and a push's wait ends with its
+// context.
+func TestAPushInFlightIsNotWaitedFor(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	intake := application.Execution.Intake
+	release, err := intake.Admit(t.Context(), run.ID)
+	require.NoError(t, err)
+
+	_, err = intake.Reconcile(t.Context(), *run)
+	require.ErrorIs(t, err, service.ErrPushInFlight)
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = intake.Admit(ended, run.ID)
+	require.ErrorIs(t, err, context.Canceled, "a second push stops waiting with its request")
+	release()
+	taken, err := intake.Reconcile(t.Context(), *run)
+	require.NoError(t, err)
+	require.False(t, taken, "no push landed")
+}
+
+func TestAVerdictAnEarlierAttemptLeftIsNotThisAttempts(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	directory := application.Execution.Logs.Directory(run)
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	stale, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "an earlier attempt"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), stale, 0o600))
+
+	application.Execution.Sandboxes.SetScript(func(context.Context, model.Job, io.Writer) model.Termination {
+		if _, err := os.Stat(filepath.Join(directory, "outcome.json")); err == nil {
+			return model.Termination{Kind: model.TerminationExited, ExitCode: 9} // the stale verdict is still there
+		}
+		return model.Termination{Kind: model.TerminationExited}
+	})
+	application.Execution.Executions.Execute(t.Context(), run)
+	finished, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.NoFileExists(t, filepath.Join(directory, "outcome.json"))
+}
