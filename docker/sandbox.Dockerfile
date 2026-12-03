@@ -10,7 +10,7 @@ FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb472
 
 # The Go toolchain of go.mod, the same base as docker/server.Dockerfile's build stage. It brings git, gcc for
 # -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of downloading one per run.
-FROM golang:1.26@sha256:670bb5aa5349ae03b8516764718486f4f16399134bdc9acd0c46a23f043ab05c
+FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
 
 ARG TARGETARCH
 ARG JUST_VERSION=1.59.0
