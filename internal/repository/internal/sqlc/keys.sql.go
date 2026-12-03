@@ -43,6 +43,27 @@ func (q *Queries) GetActiveAPIKeyByHash(ctx context.Context, keyHash []byte) (Ap
 	return i, err
 }
 
+const getActiveAPIKeyByID = `-- name: GetActiveAPIKeyByID :one
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at
+FROM api_keys WHERE id = $1 AND revoked_at IS NULL
+`
+
+func (q *Queries) GetActiveAPIKeyByID(ctx context.Context, id uuid.UUID) (ApiKey, error) {
+	row := q.db.QueryRow(ctx, getActiveAPIKeyByID, id)
+	var i ApiKey
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Role,
+		&i.KeyHash,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.RevokedBy,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const insertAPIKey = `-- name: InsertAPIKey :one
 INSERT INTO api_keys (name, role, key_hash, created_by)
 VALUES ($1, $2, $3, $4)

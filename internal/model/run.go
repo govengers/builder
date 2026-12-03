@@ -85,12 +85,14 @@ type Run struct {
 	ExitCode    *int
 	Summary     string
 	RequestedBy uuid.UUID
-	CancelledBy *uuid.UUID
-	CreatedAt   time.Time
-	QueuedAt    *time.Time
-	StartedAt   *time.Time
-	FinishedAt  *time.Time
-	CancelledAt *time.Time
+	// RequestedByName is the name of the key that requested the run; a key's name never changes.
+	RequestedByName string
+	CancelledBy     *uuid.UUID
+	CreatedAt       time.Time
+	QueuedAt        *time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	CancelledAt     *time.Time
 }
 
 // RefName is the ref a run's snapshot is pushed to (B10).

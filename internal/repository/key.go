@@ -87,6 +87,15 @@ func (r *KeyRepository) ActiveByHash(ctx context.Context, keyHash []byte) (*mode
 	return toAPIKey(row), nil
 }
 
+// ActiveByID answers the active key of that id, or model.ErrNotFound: a revoked key is none.
+func (r *KeyRepository) ActiveByID(ctx context.Context, id uuid.UUID) (*model.APIKey, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetActiveAPIKeyByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("find key %s: %w", id, mapError(err))
+	}
+	return toAPIKey(row), nil
+}
+
 // Revoke revokes a key after guard approved it with the key and the count of active admin
 // keys, all locked in one transaction, so two revocations cannot both pass (INT-006).
 func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(target model.APIKey, activeAdmins int) error) (*model.APIKey, error) {

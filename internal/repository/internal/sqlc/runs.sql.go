@@ -12,14 +12,15 @@ import (
 )
 
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project, requester.name AS requested_by_name
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
 WHERE runs.id = $1
 `
 
 type GetRunRow struct {
-	Run     Run
-	Project string
+	Run             Run
+	Project         string
+	RequestedByName string
 }
 
 func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
@@ -49,6 +50,7 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.FinishedAt,
 		&i.Run.CancelledAt,
 		&i.Project,
+		&i.RequestedByName,
 	)
 	return i, err
 }
@@ -103,16 +105,19 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 }
 
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project, requester.name AS requested_by_name
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
 WHERE runs.id = ANY($1::uuid[])
 `
 
 type ListRunsByIDsRow struct {
-	Run     Run
-	Project string
+	Run             Run
+	Project         string
+	RequestedByName string
 }
 
+// The names of the project and the requesting key never change, so a read of runs stays live on
+// the runs table alone.
 func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRunsByIDsRow, error) {
 	rows, err := q.db.Query(ctx, listRunsByIDs, ids)
 	if err != nil {
@@ -146,6 +151,7 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
 			&i.Project,
+			&i.RequestedByName,
 		); err != nil {
 			return nil, err
 		}

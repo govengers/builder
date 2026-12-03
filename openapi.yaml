@@ -1139,6 +1139,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "requestedByName": {
+            "type": "string"
+          },
           "startedAt": {
             "format": "date-time",
             "nullable": true,
@@ -1184,6 +1187,7 @@
           "exitCode",
           "summary",
           "requestedBy",
+          "requestedByName",
           "cancelledBy",
           "createdAt",
           "queuedAt",

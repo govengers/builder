@@ -28,7 +28,7 @@ func toRunItem(run model.Run) api.RunItem {
 		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command,
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
 		State: api.RunState(run.State), ExitCode: run.ExitCode,
-		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
+		Summary: run.Summary, RequestedBy: run.RequestedBy, RequestedByName: run.RequestedByName, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 	}
 	if run.Verdict != "" {

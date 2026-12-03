@@ -24,6 +24,10 @@ SELECT count(*) FROM (
 SELECT *
 FROM api_keys WHERE key_hash = @key_hash AND revoked_at IS NULL;
 
+-- name: GetActiveAPIKeyByID :one
+SELECT *
+FROM api_keys WHERE id = @id AND revoked_at IS NULL;
+
 -- name: LockAPIKey :one
 SELECT *
 FROM api_keys WHERE id = @id FOR UPDATE;

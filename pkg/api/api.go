@@ -127,12 +127,14 @@ type RunItem struct {
 	ExitCode       *int       `json:"exitCode"`
 	Summary        string     `json:"summary"`
 	RequestedBy    uuid.UUID  `json:"requestedBy"`
-	CancelledBy    *uuid.UUID `json:"cancelledBy"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	QueuedAt       *time.Time `json:"queuedAt"`
-	StartedAt      *time.Time `json:"startedAt"`
-	FinishedAt     *time.Time `json:"finishedAt"`
-	CancelledAt    *time.Time `json:"cancelledAt"`
+	// RequestedByName is the name of the key that requested the run.
+	RequestedByName string     `json:"requestedByName"`
+	CancelledBy     *uuid.UUID `json:"cancelledBy"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	QueuedAt        *time.Time `json:"queuedAt"`
+	StartedAt       *time.Time `json:"startedAt"`
+	FinishedAt      *time.Time `json:"finishedAt"`
+	CancelledAt     *time.Time `json:"cancelledAt"`
 }
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's

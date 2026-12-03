@@ -215,7 +215,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	if err != nil {
 		return nil, err
 	}
-	return toRun(row.Run, row.Project), nil
+	return toRun(row.Run, row.Project, row.RequestedByName), nil
 }
 
 func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
@@ -238,18 +238,18 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 	}
 	runs := make(map[uuid.UUID]model.Run, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *toRun(row.Run, row.Project)
+		runs[row.Run.ID] = *toRun(row.Run, row.Project, row.RequestedByName)
 	}
 	return runs, nil
 }
 
-func toRun(row sqlc.Run, project string) *model.Run {
+func toRun(row sqlc.Run, project, requestedByName string) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
 			Name: row.Recipe, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},
-		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
+		Summary: row.Summary, RequestedBy: row.RequestedBy, RequestedByName: requestedByName, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 	}
 	if row.Verdict != nil {

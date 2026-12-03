@@ -71,6 +71,12 @@ func (s *KeyService) Authenticate(ctx context.Context, presented string) (*model
 	return s.keys.ActiveByHash(ctx, secret.Hash(presented))
 }
 
+// Active answers the key of that id while it is active, or model.ErrNotFound: what a browser
+// session signed in with a key re-checks (internal/authentication).
+func (s *KeyService) Active(ctx context.Context, id uuid.UUID) (*model.APIKey, error) {
+	return s.keys.ActiveByID(ctx, id)
+}
+
 // Create issues a key; its secret is in the answer only.
 func (s *KeyService) Create(ctx context.Context, key model.NewAPIKey) (*model.IssuedAPIKey, error) {
 	if err := key.Validate(); err != nil {

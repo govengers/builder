@@ -5,13 +5,15 @@ VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state,
 RETURNING id;
 
 -- name: ListRunsByIDs :many
-SELECT sqlc.embed(runs), projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+-- The names of the project and the requesting key never change, so a read of runs stays live on
+-- the runs table alone.
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
 WHERE runs.id = @id;
 
 -- name: MoveRun :execrows
