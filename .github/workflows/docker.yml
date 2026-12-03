@@ -1,7 +1,7 @@
 name: Docker
 
 # The sandboxes on a real Docker daemon (`just test-docker`, build tag docker): the verdicts of design B63 as the
-# runtime reports them, cancel and the restart reconciliation of B66. The CI service workflow has no Docker for its
+# runtime reports them, cancel and the restart reconciliation of B66, and the runner as PID 1 of a sandbox (B87). The CI service workflow has no Docker for its
 # suites, so this job runs on a GitHub-hosted runner, which has one, on every pull request that touches the
 # executor, the git remote, the services that drive them or the Dockerfiles, and on every push to main. It pulls
 # the small public image alpine; what it creates carries the label builder.test=1 and is removed by the suite.
@@ -11,6 +11,9 @@ on:
       - internal/client/docker/**
       - internal/client/git/**
       - internal/process/**
+      - internal/runner/**
+      - cmd/builder/**
+      - test/runnerjob/**
       - internal/service/**
       - internal/model/sandbox.go
       - docker/**
