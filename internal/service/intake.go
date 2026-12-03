@@ -406,5 +406,25 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err != nil {
 		return nil, err
 	}
-	return queued, s.remote.Accept(ctx, push.Project, push.Run, snapshot)
+	return queued, s.accept(ctx, push.Project, push.Run, snapshot)
+}
+
+// accept moves the queued run's push out of the advertisement and makes its base (B68), tried
+// again with backoff until it succeeds or ctx ends: the run is queued already, and its accept is
+// idempotent (B66). What a stopping server did not finish, its next start does (Reaccept).
+func (s *IntakeService) accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
+	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, project, run, snapshot) }, func(error) bool { return false })
+	if attempts > 1 {
+		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
+	}
+	return err
+}
+
+// Reaccept finishes the accept of a queued run whose push a stopped server took but did not
+// accept (B66); a run with nothing to accept is left as it is.
+func (s *IntakeService) Reaccept(ctx context.Context, run model.Run) error {
+	if run.Commit == "" || run.Tree == "" {
+		return nil
+	}
+	return s.remote.Accept(ctx, run.ProjectID, run.ID, model.Snapshot{Commit: run.Commit, Tree: run.Tree})
 }

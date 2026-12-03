@@ -12,19 +12,20 @@ import (
 	"github.com/google/uuid"
 )
 
-const getOldestRetainedRunEnd = `-- name: GetOldestRetainedRunEnd :one
-SELECT coalesce(finished_at, cancelled_at)::timestamptz AS ended_at FROM runs
-WHERE files_pruned_at IS NULL AND state IN ('finished', 'cancelled')
-ORDER BY coalesce(finished_at, cancelled_at)
+const getOldestRetainedRunAge = `-- name: GetOldestRetainedRunAge :one
+SELECT extract(epoch FROM now() - ended_at)::float8 AS age_seconds FROM run_files
+WHERE pruned_at IS NULL
+ORDER BY ended_at
 LIMIT 1
 `
 
-// When the oldest run ended whose files are still kept; no row without one.
-func (q *Queries) GetOldestRetainedRunEnd(ctx context.Context) (time.Time, error) {
-	row := q.db.QueryRow(ctx, getOldestRetainedRunEnd)
-	var ended_at time.Time
-	err := row.Scan(&ended_at)
-	return ended_at, err
+// How long ago, by the database's clock, the oldest run ended whose files are still kept; no row
+// without one.
+func (q *Queries) GetOldestRetainedRunAge(ctx context.Context) (float64, error) {
+	row := q.db.QueryRow(ctx, getOldestRetainedRunAge)
+	var age_seconds float64
+	err := row.Scan(&age_seconds)
+	return age_seconds, err
 }
 
 const listProjectIDs = `-- name: ListProjectIDs :many
@@ -53,7 +54,9 @@ func (q *Queries) ListProjectIDs(ctx context.Context, ids []uuid.UUID) ([]uuid.U
 }
 
 const listRunFiles = `-- name: ListRunFiles :many
-SELECT id, project_id, state, files_pruned_at FROM runs WHERE id = ANY($1::uuid[])
+SELECT runs.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
+FROM runs LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.id = ANY($1::uuid[])
 `
 
 type ListRunFilesRow struct {
@@ -90,39 +93,39 @@ func (q *Queries) ListRunFiles(ctx context.Context, ids []uuid.UUID) ([]ListRunF
 }
 
 const lockPrunableRuns = `-- name: LockPrunableRuns :many
-SELECT runs.id FROM runs
-WHERE runs.files_pruned_at IS NULL AND runs.state IN ('finished', 'cancelled')
-  AND coalesce(runs.finished_at, runs.cancelled_at) < $1::timestamptz
+SELECT run_files.run_id FROM run_files JOIN runs ON runs.id = run_files.run_id
+WHERE run_files.pruned_at IS NULL AND run_files.ended_at < now() - make_interval(secs => $1::float8)
   AND NOT EXISTS (
       SELECT FROM runs AS open
       WHERE open.state IN ('waiting', 'queued', 'running') AND open.project_id = runs.project_id AND open.commit_hash = runs.commit_hash
   )
-ORDER BY coalesce(runs.finished_at, runs.cancelled_at), runs.id
+ORDER BY run_files.ended_at, run_files.run_id
 LIMIT $2
-FOR UPDATE OF runs SKIP LOCKED
+FOR UPDATE OF run_files SKIP LOCKED
 `
 
 type LockPrunableRunsParams struct {
-	EndedBefore time.Time
-	Maximum     int32
+	RetentionSeconds float64
+	Maximum          int32
 }
 
-// The oldest runs whose files housekeeping may take (design B75): ended before ended_before and
-// not taken yet, oldest end first, locked against a second pass. A run whose commit an open run
-// of its project will check out keeps its ref, so it waits for a later pass whole.
+// The oldest runs whose files housekeeping may take (design B75): ended longer ago than the
+// retention by the database's clock, not taken yet, oldest end first, locked against a second
+// pass. A run whose commit an open run of its project will check out keeps its ref, so it waits
+// for a later pass whole.
 func (q *Queries) LockPrunableRuns(ctx context.Context, arg LockPrunableRunsParams) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, lockPrunableRuns, arg.EndedBefore, arg.Maximum)
+	rows, err := q.db.Query(ctx, lockPrunableRuns, arg.RetentionSeconds, arg.Maximum)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []uuid.UUID{}
 	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
+		var run_id uuid.UUID
+		if err := rows.Scan(&run_id); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, run_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -131,14 +134,14 @@ func (q *Queries) LockPrunableRuns(ctx context.Context, arg LockPrunableRunsPara
 }
 
 const markRunFilesPruned = `-- name: MarkRunFilesPruned :many
-UPDATE runs SET files_pruned_at = now()
-WHERE id = ANY($1::uuid[]) AND files_pruned_at IS NULL AND state IN ('finished', 'cancelled')
-RETURNING id, project_id
+UPDATE run_files SET pruned_at = now()
+WHERE run_id = ANY($1::uuid[]) AND pruned_at IS NULL
+RETURNING run_id, pruned_at
 `
 
 type MarkRunFilesPrunedRow struct {
-	ID        uuid.UUID
-	ProjectID uuid.UUID
+	RunID    uuid.UUID
+	PrunedAt *time.Time
 }
 
 // Marks the locked runs before any of their files goes (B75); a run marked already is left out.
@@ -151,7 +154,7 @@ func (q *Queries) MarkRunFilesPruned(ctx context.Context, ids []uuid.UUID) ([]Ma
 	items := []MarkRunFilesPrunedRow{}
 	for rows.Next() {
 		var i MarkRunFilesPrunedRow
-		if err := rows.Scan(&i.ID, &i.ProjectID); err != nil {
+		if err := rows.Scan(&i.RunID, &i.PrunedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -123,14 +123,17 @@ type Follower struct {
 }
 
 // Wait blocks until the log holds more than offset bytes, or it is complete: the run ended and
-// no writer is open. It answers the log's size then.
+// no writer is open. It answers the log's size then, or ErrPruned once housekeeping took the log.
 func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete bool, err error) {
 	for {
 		f.logs.mutex.Lock()
 		current := f.logs.entries[f.run]
 		size, complete = current.size, current.ended && !current.writing
-		changed := current.changed
+		changed, pruned := current.changed, current.pruned
 		f.logs.mutex.Unlock()
+		if pruned {
+			return size, false, ErrPruned
+		}
 		if size > offset || complete {
 			return size, complete, nil
 		}
@@ -140,6 +143,13 @@ func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete
 			return size, false, ctx.Err()
 		}
 	}
+}
+
+// Pruned says whether housekeeping took the log (B75).
+func (f *Follower) Pruned() bool {
+	f.logs.mutex.Lock()
+	defer f.logs.mutex.Unlock()
+	return f.logs.entries[f.run].pruned
 }
 
 // ReadAt reads the log's bytes at offset (io.ReaderAt).

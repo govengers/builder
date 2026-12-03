@@ -69,6 +69,9 @@ type LogReader struct {
 func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, error) {
 	wideevent.FromContext(ctx).UUID("run.id", run)
 	follower, err := s.logs.Follow(run)
+	if errors.Is(err, runlog.ErrPruned) {
+		return nil, fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruned)
+	}
 	if err != nil {
 		return nil, err
 	}

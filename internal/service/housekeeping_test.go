@@ -62,7 +62,7 @@ func pushedRun(t *testing.T, application *testapplication.Application, content s
 // endedAgo moves the end of a finished run into the past.
 func endedAgo(t *testing.T, application *testapplication.Application, run uuid.UUID, ago time.Duration) {
 	t.Helper()
-	tag, err := application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - make_interval(secs => $2) WHERE id = $1 AND state = 'finished'", run, ago.Seconds())
+	tag, err := application.Pool.Exec(t.Context(), "UPDATE run_files SET ended_at = now() - make_interval(secs => $2) WHERE run_id = $1", run, ago.Seconds())
 	require.NoError(t, err)
 	require.Equal(t, int64(1), tag.RowsAffected())
 }
@@ -192,9 +192,10 @@ func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	endedAgo(t, application, run, 31*24*time.Hour)
 
 	// The first pass marked the run and stopped there: a crash before any file went.
-	marked, err := application.Execution.HousekeepingRecords.MarkPruned(t.Context(), time.Now().Add(-30*24*time.Hour), 10)
+	marked, err := application.Execution.HousekeepingRecords.MarkPruned(t.Context(), 30*24*time.Hour, 10)
 	require.NoError(t, err)
-	require.Equal(t, []model.PrunedRun{{ID: run, ProjectID: projectID}}, marked)
+	require.Len(t, marked, 1)
+	require.Equal(t, run, marked[0].ID)
 	log := filepath.Join(application.Execution.DataDirectory, "runs", run.String(), "log")
 	require.FileExists(t, log)
 	_, err = application.Execution.LogService.Follow(t.Context(), run)

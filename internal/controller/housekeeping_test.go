@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
@@ -13,12 +14,9 @@ import (
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
-// later is a clock forty days ahead: every run of the test ended longer ago than the retention.
-func later() time.Time { return time.Now().Add(40 * 24 * time.Hour) }
-
 func TestTheLogOfAPrunedRunIsRefusedForGood(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{HousekeepingNow: later})
+	application := testapplication.New(t, postgres)
 	newProject(t, application, "builder")
 	requested := requestRun(t, application, "builder")
 	caller := testapplication.NewCheckout(t)
@@ -26,6 +24,7 @@ func TestTheLogOfAPrunedRunIsRefusedForGood(t *testing.T) {
 	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
 	awaitVerdict(t, application, requested.ID, "green")
+	endedLongAgo(t, application, requested.ID)
 	require.NoError(t, application.Execution.Housekeeping.Pass(t.Context()))
 
 	run, err := application.Client(t, testapplication.AdminKey).GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
@@ -53,4 +52,11 @@ func TestAnAdminRequestsAHousekeepingPass(t *testing.T) {
 	second, err := admin.RunHousekeeping(t.Context(), nil)
 	require.NoError(t, err)
 	require.Equal(t, first.JobID, second.JobID, "a pass that waits to start takes the second request")
+}
+
+// endedLongAgo moves the end of a run forty days back: longer ago than the retention.
+func endedLongAgo(t *testing.T, application *testapplication.Application, run uuid.UUID) {
+	t.Helper()
+	_, err := application.Pool.Exec(t.Context(), "UPDATE run_files SET ended_at = now() - interval '40 days' WHERE run_id = $1", run)
+	require.NoError(t, err)
 }

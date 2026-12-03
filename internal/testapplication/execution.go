@@ -229,16 +229,30 @@ type ExecutionOptions struct {
 	Retention       time.Duration
 	PruneGrace      time.Duration
 	HousekeepingNow func() time.Time
+	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
+	MaximumBaseRefs int
+	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
+	BeforeOpen func(name string)
 }
 
-func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *Execution {
+// newRemote is the git remote of a test application in a data directory of its own.
+func newRemote(t *testing.T, options ExecutionOptions) (string, *git.Repositories) {
 	t.Helper()
-	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
+	data := t.TempDir()
+	remote, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes,
+		MaximumWorkspaceFiles: 10000, MaximumBaseRefs: options.MaximumBaseRefs,
+	})
+	require.NoError(t, err)
+	require.NoError(t, remote.Prepare())
+	return data, remote
+}
+
+func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, data string, remote *git.Repositories) *Execution {
+	t.Helper()
+	execution := &Execution{DataDirectory: data, Remote: remote, Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
 	var err error
-	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
-	require.NoError(t, err)
-	require.NoError(t, execution.Remote.Prepare())
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
@@ -285,9 +299,9 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		grace = 24 * time.Hour
 	}
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
-		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions,
+		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention, PruneGrace: grace,
-		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow,
+		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
 	})
 	require.NoError(t, err)
 	execution.Metrics, execution.HousekeepingRecords = metrics, repositories.Housekeeping

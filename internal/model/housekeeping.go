@@ -42,10 +42,10 @@ const (
 // DataKinds are every measured part.
 func DataKinds() []DataKind { return []DataKind{DataGit, DataRuns, DataCache} }
 
-// PrunedRun is a run whose files housekeeping marked as taken (B75).
+// PrunedRun is a run whose files housekeeping marked as taken (B75), and when.
 type PrunedRun struct {
-	ID        uuid.UUID
-	ProjectID uuid.UUID
+	ID       uuid.UUID
+	PrunedAt time.Time
 }
 
 // RunFiles is what the record says of a run whose directory or ref housekeeping found.
@@ -72,24 +72,27 @@ const (
 )
 
 // RunDirectory is what housekeeping found of one directory runs/<run id>/: the record's run of
-// that id (nil without one), whether it holds a workspace, and whether the run is still in use
-// on this server (it executes, or a container of it exists).
+// that id (nil without one), whether it holds a workspace, and whether the run may still be in use
+// on this server (it executes, a container of it exists, or the runtime could not be asked).
 type RunDirectory struct {
 	Record       *RunFiles
 	HasWorkspace bool
 	InUse        bool
 }
 
-// Decide answers what to do with the directory and as which kind it counts (B75): a directory
-// without a run goes whole as an orphan, and so does one whose run's files are marked as taken
-// (the rest of a pass that stopped in the middle); an ended run that left its workspace loses
-// the workspace, unless something still uses it. Everything else stays, the directory of every
-// waiting, queued or running run above all.
+// Decide answers what to do with the directory and as which kind it counts (B75). Whatever may
+// still be in use stays, a directory without a run included: a container may mount it. Otherwise
+// a directory without a run goes whole as an orphan, and so does one whose run's files are marked
+// as taken (the rest of a pass that stopped in the middle); an ended run that left its workspace
+// loses the workspace. Everything else stays, the directory of every waiting, queued or running
+// run above all.
 func (d RunDirectory) Decide() (DirectoryAction, RemovedKind) {
 	switch {
+	case d.InUse:
+		return KeepDirectory, ""
 	case d.Record == nil:
 		return RemoveDirectory, RemovedOrphan
-	case d.InUse || !d.Record.ended():
+	case !d.Record.ended():
 		return KeepDirectory, ""
 	case d.Record.FilesPrunedAt != nil:
 		return RemoveDirectory, RemovedLog
@@ -100,13 +103,19 @@ func (d RunDirectory) Decide() (DirectoryAction, RemovedKind) {
 	}
 }
 
-// RefAction answers whether housekeeping deletes a ref of the run (refs/accepted/<run id> or
-// refs/runs/<run id>) and as which kind (B75): the refs of a run whose files are marked as taken
-// go, and so does a ref of a run the record does not know; base refs are never asked about.
-func RefAction(record *RunFiles) (bool, RemovedKind) {
+// OrphanRefAge is how old a run id must be before a ref of it without a run goes: the pin of
+// a run with ref is written before the run's row commits (B69, B75).
+const OrphanRefAge = time.Hour
+
+// RefAction answers whether housekeeping deletes the refs of run (refs/accepted/<run id>,
+// refs/runs/<run id>, refs/pins/<run id>) and as which kind (B75): the refs of a run whose files
+// are marked as taken go, and so do those of a run the record does not know once its id, a
+// UUIDv7, is older than OrphanRefAge at now. Base refs are never asked about.
+func RefAction(run uuid.UUID, record *RunFiles, now time.Time) (bool, RemovedKind) {
 	switch {
 	case record == nil:
-		return true, RemovedOrphan
+		seconds, nanoseconds := run.Time().UnixTime()
+		return now.Sub(time.Unix(seconds, nanoseconds)) > OrphanRefAge, RemovedOrphan
 	case record.FilesPrunedAt != nil:
 		return true, RemovedRef
 	default:

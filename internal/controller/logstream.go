@@ -18,6 +18,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/service"
 )
 
@@ -165,6 +166,10 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 	frame := make([]byte, frameBytes)
 	for {
 		size, complete, err := reader.Wait(ctx, offset)
+		if errors.Is(err, runlog.ErrPruned) {
+			c.close(connection, websocket.ClosePolicyViolation, logPruned)
+			return offset, nil
+		}
 		if err != nil {
 			c.close(connection, websocket.CloseGoingAway, "the stream ended")
 			return offset, err
@@ -174,7 +179,17 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 			return offset, nil
 		}
 		for offset < size {
+			// Housekeeping marks a run before it removes its log (B75): from the mark on, not a
+			// byte more, whatever the reader holds open.
+			if reader.Pruned() {
+				c.close(connection, websocket.ClosePolicyViolation, logPruned)
+				return offset, nil
+			}
 			read, err := reader.ReadAt(frame[:min(int64(frameBytes), size-offset)], offset)
+			if err != nil && reader.Pruned() {
+				c.close(connection, websocket.ClosePolicyViolation, logPruned)
+				return offset, nil
+			}
 			if err != nil {
 				c.close(connection, websocket.CloseInternalServerErr, "the log could not be read")
 				return offset, err

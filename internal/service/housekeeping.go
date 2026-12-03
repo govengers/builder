@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,14 +16,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // HousekeepingRecord is what housekeeping reads and writes in the record (B75).
 type HousekeepingRecord interface {
-	MarkPruned(ctx context.Context, endedBefore time.Time, maximum int) ([]model.PrunedRun, error)
+	MarkPruned(ctx context.Context, retention time.Duration, maximum int) ([]model.PrunedRun, error)
 	RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error)
 	ExistingProjects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error)
-	OldestRetainedEnd(ctx context.Context) (*time.Time, error)
+	OldestRetainedAge(ctx context.Context) (time.Duration, bool, error)
 	RequestPass(ctx context.Context) (uuid.UUID, error)
 }
 
@@ -33,6 +33,7 @@ type HousekeepingRemote interface {
 	Projects() ([]uuid.UUID, error)
 	RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error)
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
+	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Collect(ctx context.Context, project uuid.UUID, expire time.Time) (int64, error)
 }
 
@@ -41,50 +42,59 @@ type HousekeepingRemote interface {
 const (
 	pruneBatch        = 100
 	maximumPrunedRuns = 10000
-	passLimit         = 30 * time.Minute
+	// passLimit bounds a whole pass, its measuring included; the steps before the measuring
+	// leave measureReserve of it.
+	passLimit      = 30 * time.Minute
+	measureReserve = 2 * time.Minute
 	// collectTimeout bounds one repository's git gc.
 	collectTimeout = 10 * time.Minute
-	// measureTimeout bounds the measuring after a pass, which runs even when the pass hit its
-	// limit.
-	measureTimeout = 2 * time.Minute
 	// recordBatch is how many ids one read of the record names.
 	recordBatch = 1000
+	// RetiredBaseLife is how long a retired base ref stays (B68, B75): longer than any push that
+	// may lean on it lives (PushDuration, B66), with a margin; git's prune grace adds to it.
+	RetiredBaseLife = 2 * time.Hour
 )
 
 // The results of a pass, the closed label set of its duration.
 const (
 	passCompleted = "completed"
 	passLimited   = "limited"
+	passPartial   = "partial"
 	passFailed    = "failed"
 	passStopped   = "stopped"
 )
 
-// HousekeepingService keeps the data directory bounded (B75): it takes the files and accepted
-// refs of runs that ended longer ago than the retention, removes what nothing in the record
-// owns, and has git pack and prune each project's repository. The record's rows stay.
+// HousekeepingService keeps the data directory bounded (B75): it takes the files and run refs
+// of runs that ended longer ago than the retention, removes what nothing in the record owns,
+// expires retired base refs, and has git pack and prune each project's repository. The record's
+// rows stay.
 type HousekeepingService struct {
 	record     HousekeepingRecord
 	remote     HousekeepingRemote
 	sandboxes  Sandboxes
 	executions *ExecutionService
+	logs       *runlog.Logs
 	reconciled func(ctx context.Context) error
-	runs       string
-	caches     string
-	repository string
+	data       string
 	retention  time.Duration
 	grace      time.Duration
 	now        func() time.Time
+	remover    remover
 	metrics    *housekeepingMetrics
 }
 
 // HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now
-// is required: DataDirectory is absolute, Retention and PruneGrace are positive, Reconciled is
-// the dispatcher's AwaitReconciled (a pass waits for it, B66). Now replaces the clock in tests.
+// and BeforeOpen is required: DataDirectory is absolute, Retention and PruneGrace are positive,
+// Reconciled is the dispatcher's AwaitReconciled (a pass waits for it, B66). Now is the clock of
+// the prune grace and of retired base refs, BeforeOpen a test's seam between the inspection and
+// the opening of a directory it removes; nil for the real ones. The retention is the database's
+// clock (B75).
 type HousekeepingServiceOptions struct {
 	Record           HousekeepingRecord
 	Remote           HousekeepingRemote
 	Sandboxes        Sandboxes
 	ExecutionService *ExecutionService
+	Logs             *runlog.Logs
 	Reconciled       func(ctx context.Context) error
 	DataDirectory    string
 	Retention        time.Duration
@@ -92,24 +102,25 @@ type HousekeepingServiceOptions struct {
 	Registerer       prometheus.Registerer
 	Namespace        string
 	Now              func() time.Time
+	BeforeOpen       func(name string)
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
 func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingService, error) {
-	if options == nil || options.Record == nil || options.Remote == nil || options.Sandboxes == nil || options.ExecutionService == nil ||
+	if options == nil || options.Record == nil || options.Remote == nil || options.Sandboxes == nil || options.ExecutionService == nil || options.Logs == nil ||
 		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.PruneGrace <= 0 || options.Registerer == nil {
-		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes, ExecutionService, Reconciled, an absolute DataDirectory, " +
+		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes, ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
 			"a positive Retention and PruneGrace and the Registerer are required")
 	}
 	service := &HousekeepingService{
-		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService,
-		reconciled: options.Reconciled, runs: filepath.Join(options.DataDirectory, "runs"), caches: filepath.Join(options.DataDirectory, "cache"),
-		repository: filepath.Join(options.DataDirectory, "git"), retention: options.Retention, grace: options.PruneGrace, now: options.Now,
+		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
+		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, grace: options.PruneGrace, now: options.Now,
+		remover: remover{beforeOpen: options.BeforeOpen},
 	}
 	if service.now == nil {
 		service.now = time.Now
 	}
-	metrics, err := newHousekeepingMetrics(options.Registerer, options.Namespace, service.now)
+	metrics, err := newHousekeepingMetrics(options.Registerer, options.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -124,9 +135,11 @@ func (s *HousekeepingService) RequestPass(ctx context.Context) (uuid.UUID, error
 }
 
 // Pass runs one housekeeping pass, after the dispatcher's reconciliation (B66, B75), and records
-// what it did on the wide event of ctx and in the metrics. It is bounded by passLimit; a pass that
-// reaches it stops without an error, and the next one continues. Every step is idempotent, so a
-// pass that stopped anywhere (a crash, a stop of the server) is completed by the next one.
+// what it did on the wide event of ctx and in the metrics. The whole pass, its measuring
+// included, is bounded by passLimit; a pass that reaches it stops without an error, and the next
+// one continues. A part that failed (one repository, one directory) does not stop the others; the
+// pass then answers their failures, so the job tries again. Every step is idempotent, so a pass
+// that stopped anywhere (a crash, a stop of the server) is completed by the next one.
 func (s *HousekeepingService) Pass(ctx context.Context) error {
 	we := wideevent.FromContext(ctx)
 	if err := s.reconciled(ctx); err != nil {
@@ -135,75 +148,96 @@ func (s *HousekeepingService) Pass(ctx context.Context) error {
 	started := s.now()
 	report := newPassReport()
 	bounded, cancel := context.WithTimeout(ctx, passLimit)
-	err := s.run(bounded, report)
-	cancel()
-	// The sizes are measured also when the pass reached its limit, on a bound of their own; a
-	// stopping server ends them.
-	measuring, stopMeasuring := context.WithTimeout(ctx, measureTimeout)
-	report.failures = append(report.failures, s.measure(measuring, report))
-	stopMeasuring()
+	defer cancel()
+	stepping, stopStepping := context.WithTimeout(bounded, passLimit-measureReserve)
+	err := s.run(stepping, report)
+	stopStepping()
+	report.failures = append(report.failures, s.measure(bounded, report))
 	result := passCompleted
+	failure := errors.Join(report.failures...)
 	switch {
 	case ctx.Err() != nil:
-		result = passStopped
+		result, err = passStopped, ctx.Err()
 	case errors.Is(err, context.DeadlineExceeded):
 		result, err = passLimited, nil
 	case err != nil:
 		result = passFailed
+	case failure != nil:
+		result, err = passPartial, failure
 	}
 	duration := s.now().Sub(started)
 	s.metrics.observe(report, result, duration)
 	report.record(we, result, duration)
-	if err != nil {
-		return err
+	if failure != nil {
+		we.Err("housekeeping.error", failure)
 	}
-	if failure := errors.Join(report.failures...); failure != nil {
-		// A part that failed (one repository, one directory) does not fail the pass: the next pass
-		// tries it again, and every other part did its work.
-		we.Err("housekeeping.error", failure).Bool("degraded", true)
-	}
-	return ctx.Err()
+	return err
 }
 
 // run runs the steps in order: mark, then remove what the marks and the record say, then the
 // refs and git, then the caches.
 func (s *HousekeepingService) run(ctx context.Context, report *passReport) error {
+	data, err := os.OpenRoot(s.data)
+	if err != nil {
+		return fmt.Errorf("open the data directory: %w", err)
+	}
+	defer func() { _ = data.Close() }() // a directory handle
 	if err := s.markPruned(ctx, report); err != nil {
 		return err
 	}
-	if err := s.sweepRuns(ctx, report); err != nil {
+	if err := s.sweepRuns(ctx, data, report); err != nil {
 		return err
 	}
 	if err := s.collect(ctx, report); err != nil {
 		return err
 	}
-	return s.sweepCaches(ctx, report)
+	return s.sweepCaches(ctx, data, report)
 }
 
-// markPruned marks the runs that ended before the retention, in batches, before anything of
-// theirs is removed (B75): a marked run never serves its log again, and the sweep after it, this
-// pass's or the next one's, removes the files. A crash between the two leaves files that the
-// next sweep removes, never a run that lacks its files without saying so.
+// markPruned marks the runs that ended longer ago than the retention, in batches, before
+// anything of theirs is removed (B75), and ends the followers of their logs: a marked run never
+// serves its log again, and the sweep after it, this pass's or the next one's, removes the files.
+// A crash between the two leaves files that the next sweep removes, never a run that lacks its
+// files without saying so.
 func (s *HousekeepingService) markPruned(ctx context.Context, report *passReport) error {
-	endedBefore := s.now().Add(-s.retention)
 	for report.marked < maximumPrunedRuns {
-		marked, err := s.record.MarkPruned(ctx, endedBefore, min(pruneBatch, maximumPrunedRuns-report.marked))
+		marked, err := s.record.MarkPruned(ctx, s.retention, min(pruneBatch, maximumPrunedRuns-report.marked))
 		if err != nil {
 			return err
 		}
 		if len(marked) == 0 {
 			return nil
 		}
+		for _, run := range marked {
+			s.logs.Prune(run.ID)
+		}
 		report.marked += len(marked)
 	}
 	return nil
 }
 
+// The directories of the data directory housekeeping works in.
+const (
+	runsDirectory       = "runs"
+	cachesDirectory     = "cache"
+	repositoryDirectory = "git"
+	workspaceDirectory  = "workspace"
+)
+
 // sweepRuns decides every directory runs/<run id>/ by what the record says of its run
 // (model.RunDirectory.Decide) and removes what goes. A run executing here or with a container
-// of this installation is in use; while the runtime cannot be asked, every run with a record is.
-func (s *HousekeepingService) sweepRuns(ctx context.Context, report *passReport) error {
-	ids, err := directoryIDs(s.runs)
+// of this installation may be in use; while the runtime cannot be asked, every run may. A link
+// or a file in place of a run's directory is never the server's and goes itself.
+func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, report *passReport) error {
+	runs, _, err := s.remover.openDirectory(data, runsDirectory)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = runs.Close() }() // a directory handle
+	ids, err := directoryIDs(runs)
 	if err != nil {
 		return err
 	}
@@ -217,34 +251,43 @@ func (s *HousekeepingService) sweepRuns(ctx context.Context, report *passReport)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			directory := RunDirectoryOf(s.runs, id, records, inUse)
-			action, kind := directory.Decide()
-			switch action {
-			case model.RemoveDirectory:
-				report.remove(ctx, kind, s.runs, id.String())
-			case model.RemoveWorkspaceOnly:
-				report.remove(ctx, kind, filepath.Join(s.runs, id.String()), workspaceDirectory)
-			case model.KeepDirectory:
-			}
+			s.sweepRun(ctx, runs, id, records, inUse, report)
 		}
 	}
 	return nil
 }
 
-// workspaceDirectory is the name of a run's workspace in its directory.
-const workspaceDirectory = "workspace"
-
-// RunDirectoryOf is what housekeeping knows of the directory of run id under runs: its record,
-// whether it holds a workspace, whether the run is in use (inUse nil: every run is).
-func RunDirectoryOf(runs string, id uuid.UUID, records map[uuid.UUID]model.RunFiles, inUse map[uuid.UUID]bool) model.RunDirectory {
-	directory := model.RunDirectory{InUse: inUse == nil || inUse[id]}
-	if record, found := records[id]; found {
-		directory.Record = &record
+// sweepRun decides and removes the directory of one run.
+func (s *HousekeepingService) sweepRun(ctx context.Context, runs *os.Root, id uuid.UUID, records map[uuid.UUID]model.RunFiles, inUse map[uuid.UUID]bool, report *passReport) {
+	name := id.String()
+	directory, _, err := s.remover.openDirectory(runs, name)
+	switch {
+	case errors.Is(err, errNotADirectory):
+		report.remove(ctx, s.remover, runs, name, model.RemovedOrphan)
+		return
+	case err != nil:
+		report.failures = append(report.failures, err)
+		return
 	}
-	if information, err := os.Lstat(filepath.Join(runs, id.String(), workspaceDirectory)); err == nil && information.IsDir() {
-		directory.HasWorkspace = true
+	found := model.RunDirectory{InUse: inUse == nil || inUse[id]}
+	if record, known := records[id]; known {
+		found.Record = &record
 	}
-	return directory
+	if information, err := directory.Lstat(workspaceDirectory); err == nil && information.IsDir() {
+		found.HasWorkspace = true
+	}
+	action, kind := found.Decide()
+	switch action {
+	case model.RemoveDirectory:
+		s.logs.Prune(id)
+		report.remove(ctx, s.remover, runs, name, kind)
+	case model.RemoveWorkspaceOnly:
+		report.remove(ctx, s.remover, directory, workspaceDirectory, kind)
+	case model.KeepDirectory:
+	}
+	if err := directory.Close(); err != nil {
+		report.failures = append(report.failures, err)
+	}
 }
 
 // runsInUse answers the runs this server executes and those of which a container of this
@@ -260,34 +303,34 @@ func (s *HousekeepingService) runsInUse(ctx context.Context, report *passReport)
 	for _, leftover := range leftovers {
 		inUse[leftover.Run] = true
 	}
-	// Executing after Leftovers: a run that starts in between is already in the listing of
-	// runs/ only if it had a directory, and then it is executing now.
 	for _, run := range s.executions.Executing() {
 		inUse[run] = true
 	}
 	return inUse
 }
 
-// collect deletes, in every project's repository, the refs of runs whose files are taken and of
-// runs the record does not know, then has git pack and prune it with the grace period (B75).
-// The repositories collected longest ago come first. A repository another process collects is
-// left to it.
+// collect deletes, in every project's repository, the run refs that model.RefAction lets go and
+// the retired base refs older than RetiredBaseLife, then has git pack and prune it with the grace
+// period (B75). The repositories collected longest ago come first. A repository another process
+// collects, or in which a pin is being written, is left for the next pass.
 func (s *HousekeepingService) collect(ctx context.Context, report *passReport) error {
 	projects, err := s.remote.Projects()
 	if err != nil {
 		return err
 	}
-	expire := s.now().Add(-s.grace)
 	for _, project := range projects {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := s.deleteRefs(ctx, project, report); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			report.failures = append(report.failures, fmt.Errorf("refs of project %s: %w", project, err))
 			continue
 		}
 		collecting, cancel := context.WithTimeout(ctx, collectTimeout)
-		freed, err := s.remote.Collect(collecting, project, expire)
+		freed, err := s.remote.Collect(collecting, project, s.now().Add(-s.grace))
 		cancel()
 		switch {
 		case errors.Is(err, model.ErrConflict):
@@ -305,7 +348,8 @@ func (s *HousekeepingService) collect(ctx context.Context, report *passReport) e
 	return nil
 }
 
-// deleteRefs deletes the run refs of the project's repository that model.RefAction lets go.
+// deleteRefs deletes the run refs of the project's repository that model.RefAction lets go, and
+// the retired base refs no push can lean on any more.
 func (s *HousekeepingService) deleteRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
 	runs, err := s.remote.RunRefs(ctx, project)
 	if err != nil {
@@ -323,7 +367,7 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, project uuid.UUID,
 			if found, known := records[run]; known {
 				record = &found
 			}
-			if remove, kind := model.RefAction(record); remove {
+			if remove, kind := model.RefAction(run, record, s.now()); remove {
 				deleted = append(deleted, run)
 				kinds[run] = kind
 			}
@@ -335,12 +379,22 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, project uuid.UUID,
 	for _, run := range deleted {
 		report.counts[kinds[run]]++
 	}
-	return nil
+	retired, err := s.remote.ExpireRetired(ctx, project, s.now().Add(-RetiredBaseLife))
+	report.counts[model.RemovedRef] += retired
+	return err
 }
 
 // sweepCaches removes the cache directories of projects the record does not hold.
-func (s *HousekeepingService) sweepCaches(ctx context.Context, report *passReport) error {
-	ids, err := directoryIDs(s.caches)
+func (s *HousekeepingService) sweepCaches(ctx context.Context, data *os.Root, report *passReport) error {
+	caches, _, err := s.remover.openDirectory(data, cachesDirectory)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = caches.Close() }() // a directory handle
+	ids, err := directoryIDs(caches)
 	if err != nil {
 		return err
 	}
@@ -351,93 +405,58 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, report *passRepor
 		}
 		for _, id := range batch {
 			if !existing[id] {
-				report.remove(ctx, model.RemovedCache, s.caches, id.String())
+				report.remove(ctx, s.remover, caches, id.String(), model.RemovedCache)
 			}
 		}
 	}
 	return nil
 }
 
-// measure records the sizes of git/, runs/ and cache/ and the end of the oldest run whose files
-// are kept.
+// measure records the sizes of git/, runs/ and cache/ and the age of the oldest run whose files
+// are kept, within what is left of the pass's time.
 func (s *HousekeepingService) measure(ctx context.Context, report *passReport) error {
+	data, err := os.OpenRoot(s.data)
+	if err != nil {
+		return fmt.Errorf("open the data directory: %w", err)
+	}
+	defer func() { _ = data.Close() }() // a directory handle
 	var failures []error
-	for kind, path := range map[model.DataKind]string{model.DataGit: s.repository, model.DataRuns: s.runs, model.DataCache: s.caches} {
-		size, err := directoryBytes(ctx, path)
+	for kind, name := range map[model.DataKind]string{model.DataGit: repositoryDirectory, model.DataRuns: runsDirectory, model.DataCache: cachesDirectory} {
+		measured, err := size(ctx, data, name)
 		if err != nil {
 			failures = append(failures, err)
 			continue
 		}
-		report.sizes[kind] = size
+		report.sizes[kind] = measured
 	}
-	oldest, err := s.record.OldestRetainedEnd(ctx)
+	age, found, err := s.record.OldestRetainedAge(ctx)
 	if err != nil {
 		failures = append(failures, err)
 	} else {
-		report.oldest, report.oldestKnown = oldest, true
+		report.oldestAge, report.oldestKnown, report.oldestFound = age, true, found
 	}
 	return errors.Join(failures...)
 }
 
 // directoryIDs answers the entries of directory whose names are run or project ids, as the
-// server writes them; anything else is never touched. A missing directory has none.
-func directoryIDs(directory string) ([]uuid.UUID, error) {
-	entries, err := os.ReadDir(directory)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+// server writes them; anything else is never touched.
+func directoryIDs(directory *os.Root) ([]uuid.UUID, error) {
+	listing, err := directory.Open(".")
 	if err != nil {
-		return nil, fmt.Errorf("list %s: %w", directory, err)
+		return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
+	}
+	names, err := listing.Readdirnames(-1)
+	if err = errors.Join(err, listing.Close()); err != nil {
+		return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
 	}
 	var ids []uuid.UUID
-	for _, entry := range entries {
-		if id, err := uuid.Parse(entry.Name()); err == nil && id.String() == entry.Name() {
+	for _, name := range names {
+		if id, err := uuid.Parse(name); err == nil && id.String() == name {
 			ids = append(ids, id)
 		}
 	}
+	slices.SortFunc(ids, func(left, right uuid.UUID) int { return slices.Compare(left[:], right[:]) })
 	return ids, nil
-}
-
-// removeEntry removes parent/name, a name housekeeping built from an id, after checking that it
-// lies directly in parent: the size it held, without following a link (a workspace is what a
-// sandbox wrote), and then the entry itself (removeTree, which never follows a link either).
-func removeEntry(ctx context.Context, parent, name string) (int64, error) {
-	path := filepath.Join(parent, name)
-	if filepath.Dir(path) != filepath.Clean(parent) || strings.ContainsRune(name, filepath.Separator) {
-		return 0, fmt.Errorf("refuse to remove %s: not an entry of %s", path, parent)
-	}
-	size, err := directoryBytes(ctx, path)
-	if err != nil {
-		return 0, err
-	}
-	return size, removeTree(path)
-}
-
-// directoryBytes adds up the sizes of the regular files under path, links not followed; a
-// missing path holds none.
-func directoryBytes(ctx context.Context, path string) (int64, error) {
-	var total int64
-	err := filepath.WalkDir(path, func(_ string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.Type().IsRegular() {
-			if information, err := entry.Info(); err == nil {
-				total += information.Size()
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("measure %s: %w", path, err)
-	}
-	return total, nil
 }
 
 // passReport is what one pass did, for its wide event and its metrics.
@@ -448,7 +467,8 @@ type passReport struct {
 	marked      int
 	collected   int
 	busy        int
-	oldest      *time.Time
+	oldestAge   time.Duration
+	oldestFound bool
 	oldestKnown bool
 	failures    []error
 }
@@ -457,15 +477,16 @@ func newPassReport() *passReport {
 	return &passReport{counts: map[model.RemovedKind]int{}, bytes: map[model.RemovedKind]int64{}, sizes: map[model.DataKind]int64{}}
 }
 
-// remove removes parent/name and counts it as kind; a failure is kept and the pass goes on.
-func (r *passReport) remove(ctx context.Context, kind model.RemovedKind, parent, name string) {
-	size, err := removeEntry(ctx, parent, name)
+// remove removes the entry name of parent and counts it as kind; a failure is kept and the pass
+// goes on.
+func (r *passReport) remove(ctx context.Context, removing remover, parent *os.Root, name string, kind model.RemovedKind) {
+	removed, err := removing.remove(ctx, parent, name)
+	r.bytes[kind] += removed
 	if err != nil {
-		r.failures = append(r.failures, err)
+		r.failures = append(r.failures, fmt.Errorf("remove %s of %s: %w", name, parent.Name(), err))
 		return
 	}
 	r.counts[kind]++
-	r.bytes[kind] += size
 }
 
 // record writes the pass onto its wide event.
@@ -478,8 +499,8 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 	for _, kind := range model.DataKinds() {
 		we.Int64("data_directory.bytes."+string(kind), r.sizes[kind])
 	}
-	if r.oldest != nil {
-		we.Time("housekeeping.oldest_retained_end", *r.oldest)
+	if r.oldestFound {
+		we.Duration("housekeeping.oldest_retained_age", r.oldestAge)
 	}
 }
 
@@ -491,10 +512,15 @@ type housekeepingMetrics struct {
 	lastSuccess prometheus.Gauge
 	dataSize    *prometheus.GaugeVec
 	mutex       sync.Mutex
-	oldest      *time.Time
+	// oldestAge is the database's age of the oldest retained run when it was read, read at
+	// oldestRead by the monotonic clock: the gauge adds the time since (B75: the database's
+	// clock decides, the server's only measures how long ago it answered).
+	oldestAge   time.Duration
+	oldestRead  time.Time
+	oldestFound bool
 }
 
-func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string, now func() time.Time) (*housekeepingMetrics, error) {
+func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) (*housekeepingMetrics, error) {
 	metrics := &housekeepingMetrics{
 		removed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "removed_total",
@@ -506,12 +532,12 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string, 
 		}, []string{"kind"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "pass_duration_seconds",
-			Help:    "Duration of a housekeeping pass, by result: completed, limited (it reached its bound), failed, stopped.",
+			Help:    "Duration of a housekeeping pass, by result: completed, limited (it reached its bound), partial (a part failed), failed, stopped.",
 			Buckets: []float64{1, 5, 15, 60, 300, 900, 1800, 3600},
 		}, []string{"result"}),
 		lastSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "last_success_timestamp_seconds",
-			Help: "When the last housekeeping pass completed or reached its bound, as a Unix time; 0 before the first.",
+			Help: "When the last housekeeping pass completed or reached its bound without a failure, as a Unix time; 0 before the first.",
 		}),
 		dataSize: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "data_directory", Name: "bytes",
@@ -527,8 +553,8 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string, 
 	}
 	oldest := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace: namespace, Subsystem: "housekeeping", Name: "oldest_retained_run_age_seconds",
-		Help: "Age of the end of the oldest run whose files are kept, as of the last pass's reading; 0 without one.",
-	}, func() float64 { return metrics.oldestAge(now()) })
+		Help: "Age of the end of the oldest run whose files are kept, by the database's clock at the last pass plus the time since; 0 without one.",
+	}, metrics.oldestRetainedAge)
 	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, oldest} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("housekeeping service: register metrics: %w", err)
@@ -546,25 +572,25 @@ func (m *housekeepingMetrics) observe(report *passReport, result string, duratio
 	for kind, count := range report.counts {
 		m.removed.WithLabelValues(string(kind)).Add(float64(count))
 	}
-	for kind, size := range report.bytes {
-		m.removedSize.WithLabelValues(string(kind)).Add(float64(size))
+	for kind, removed := range report.bytes {
+		m.removedSize.WithLabelValues(string(kind)).Add(float64(removed))
 	}
-	for kind, size := range report.sizes {
-		m.dataSize.WithLabelValues(string(kind)).Set(float64(size))
+	for kind, measured := range report.sizes {
+		m.dataSize.WithLabelValues(string(kind)).Set(float64(measured))
 	}
 	if report.oldestKnown {
 		m.mutex.Lock()
-		m.oldest = report.oldest
+		m.oldestAge, m.oldestRead, m.oldestFound = report.oldestAge, time.Now(), report.oldestFound
 		m.mutex.Unlock()
 	}
 }
 
-// oldestAge is the age of the oldest retained run's end at now, 0 without one.
-func (m *housekeepingMetrics) oldestAge(now time.Time) float64 {
+// oldestRetainedAge is the gauge's value: 0 without a retained run.
+func (m *housekeepingMetrics) oldestRetainedAge() float64 {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	if m.oldest == nil {
+	if !m.oldestFound {
 		return 0
 	}
-	return max(0, now.Sub(*m.oldest).Seconds())
+	return (m.oldestAge + time.Since(m.oldestRead)).Seconds()
 }

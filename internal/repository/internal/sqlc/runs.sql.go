@@ -13,14 +13,15 @@ import (
 )
 
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.files_pruned_at, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = $1
 `
 
 type GetRunRow struct {
-	Run     Run
-	Project string
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
 }
 
 func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
@@ -49,8 +50,8 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.StartedAt,
 		&i.Run.FinishedAt,
 		&i.Run.CancelledAt,
-		&i.Run.FilesPrunedAt,
 		&i.Project,
+		&i.FilesPrunedAt,
 	)
 	return i, err
 }
@@ -67,13 +68,14 @@ func (q *Queries) GetRunPushTokenHash(ctx context.Context, id uuid.UUID) ([]byte
 }
 
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-        CASE WHEN $7::text = 'queued' THEN now() END)
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+        CASE WHEN $8::text = 'queued' THEN now() END)
 RETURNING id
 `
 
 type InsertRunParams struct {
+	ID             uuid.UUID
 	ProjectID      uuid.UUID
 	Recipe         string
 	Command        []string
@@ -88,6 +90,7 @@ type InsertRunParams struct {
 
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, insertRun,
+		arg.ID,
 		arg.ProjectID,
 		arg.Recipe,
 		arg.Command,
@@ -105,14 +108,15 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 }
 
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.files_pruned_at, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY($1::uuid[])
 `
 
 type ListRunsByIDsRow struct {
-	Run     Run
-	Project string
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
 }
 
 func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRunsByIDsRow, error) {
@@ -147,8 +151,8 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.StartedAt,
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
-			&i.Run.FilesPrunedAt,
 			&i.Project,
+			&i.FilesPrunedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -161,8 +165,8 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 }
 
 const listRunsInStates = `-- name: ListRunsInStates :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.files_pruned_at, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT $4
@@ -176,8 +180,9 @@ type ListRunsInStatesParams struct {
 }
 
 type ListRunsInStatesRow struct {
-	Run     Run
-	Project string
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
 }
 
 // The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
@@ -219,8 +224,8 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.Run.StartedAt,
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
-			&i.Run.FilesPrunedAt,
 			&i.Project,
+			&i.FilesPrunedAt,
 		); err != nil {
 			return nil, err
 		}

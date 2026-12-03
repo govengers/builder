@@ -23,6 +23,11 @@ type Invocation struct {
 	Stdin       io.Reader // nil: no input
 	Stdout      io.Writer // nil: captured into Result.Stdout
 	Stderr      io.Writer // nil: captured into Result.Stderr
+	// OwnGroup starts the program in a process group of its own, killed whole when ctx ends: a
+	// program whose children do the work (git gc's repack and pack-objects) leaves none of them
+	// running behind it. Run returns once the program is reaped and every process that holds its
+	// output has gone (B75).
+	OwnGroup bool
 }
 
 // Result is what a program printed where the invocation did not name a writer.
@@ -67,6 +72,9 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
+	if invocation.OwnGroup {
+		startsGroup(command)
+	}
 	stdout := &limitedBuffer{limit: maximumCaptured}
 	stderr := &limitedBuffer{limit: maximumCaptured}
 	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)

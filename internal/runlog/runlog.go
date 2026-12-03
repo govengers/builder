@@ -50,8 +50,14 @@ type entry struct {
 	writing   bool
 	ended     bool
 	followers int
-	changed   chan struct{} // closed and replaced by every change
+	// pruned: housekeeping took the log (B75); its followers end and no new one starts while
+	// the entry lives.
+	pruned  bool
+	changed chan struct{} // closed and replaced by every change
 }
+
+// ErrPruned is a log housekeeping took (B75): its followers end with it.
+var ErrPruned = errors.New("runlog: the log was pruned")
 
 // New checks the options.
 func New(options *Options) (*Logs, error) {
@@ -115,10 +121,27 @@ func (l *Logs) End(run uuid.UUID) {
 	current.wake()
 }
 
-// Follow starts following the run's log. Close the follower when done.
+// Prune says housekeeping takes the run's log (B75): every follower ends with ErrPruned, and
+// so does a follow that starts while one is still ending. Call it before the log is removed.
+func (l *Logs) Prune(run uuid.UUID) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	current, found := l.entries[run]
+	if !found {
+		return
+	}
+	current.pruned = true
+	current.wake()
+}
+
+// Follow starts following the run's log; ErrPruned while followers of a pruned log are still
+// ending. Close the follower when done.
 func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	if current, found := l.entries[run]; found && current.pruned {
+		return nil, fmt.Errorf("runlog: the log of run %s: %w", run, ErrPruned)
+	}
 	current := l.entryOf(run)
 	if !current.writing {
 		information, err := os.Stat(l.Path(run))

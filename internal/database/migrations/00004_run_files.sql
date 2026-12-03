@@ -2,13 +2,33 @@
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
--- files_pruned_at is when housekeeping took a run's files (its directory runs/<run id>/ with the log)
--- and its accepted ref (design B75). It is set before anything is removed, so a run that has it
--- never serves its log again, and a pass that stopped in the middle is completed by the next one.
--- The row itself stays. A nullable column without a default rewrites nothing.
-ALTER TABLE runs ADD COLUMN files_pruned_at timestamptz;
+-- run_files holds, for every run that ended, when it ended and when housekeeping took its files:
+-- its directory runs/<run id>/ with the log and its refs (design B75). A table of its own, not a
+-- column of runs: runs is a live table whose every change the dispatcher reads, and a pass marks
+-- thousands of runs. The partial index holds only the runs whose files are kept, so the pass reads
+-- the oldest of them at a cost that does not grow with the history. The row of the run stays.
+CREATE TABLE run_files (
+    run_id    uuid PRIMARY KEY REFERENCES runs (id),
+    ended_at  timestamptz NOT NULL,
+    pruned_at timestamptz
+);
+CREATE INDEX run_files_retained ON run_files (ended_at, run_id) WHERE pruned_at IS NULL;
 
--- NOT VALID: no existing row has the column set, so only the scan is skipped.
-ALTER TABLE runs ADD CONSTRAINT runs_files_pruned_ended CHECK (
-    files_pruned_at IS NULL OR state IN ('finished', 'cancelled')
-) NOT VALID;
+-- builder_run_ended records the end of a run in run_files, whatever statement ended it: every
+-- path to finished or cancelled, today's and later ones, is covered by the database itself.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_ended() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO run_files (run_id, ended_at) VALUES (NEW.id, coalesce(NEW.finished_at, NEW.cancelled_at))
+    ON CONFLICT (run_id) DO NOTHING;
+    RETURN NULL;
+END
+$$;
+-- +goose StatementEnd
+CREATE TRIGGER runs_ended AFTER UPDATE OF state ON runs FOR EACH ROW
+    WHEN (OLD.state IS DISTINCT FROM NEW.state AND NEW.state IN ('finished', 'cancelled'))
+    EXECUTE FUNCTION builder_run_ended();
+
+-- The runs that ended before this migration.
+INSERT INTO run_files (run_id, ended_at)
+SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE state IN ('finished', 'cancelled');

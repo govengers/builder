@@ -43,18 +43,22 @@ func NewHousekeepingRepository(options *HousekeepingRepositoryOptions) (*Houseke
 	return &HousekeepingRepository{transactions: created, jobs: options.JobStore}, nil
 }
 
-// MarkPruned marks at most maximum of the oldest runs that ended before endedBefore as runs whose
-// files are taken, and answers them; nothing is removed yet. The runs are locked first and
-// marked by a second statement of the same transaction, whose snapshot is taken after the locks
-// are held: a writer that holds one of those rows (an answer that names it as its source, B74)
-// is either skipped or seen. A second pass skips the rows this one holds (SKIP LOCKED); the
-// dispatcher and a push never touch an ended run, so nothing of theirs waits for it.
-func (r *HousekeepingRepository) MarkPruned(ctx context.Context, endedBefore time.Time, maximum int) ([]model.PrunedRun, error) {
+// MarkPruned marks at most maximum of the oldest runs that ended longer ago than retention, by
+// the database's clock, as runs whose files are taken, and answers them; nothing is removed yet.
+// The rows of run_files are locked first and marked by a second statement of the same
+// transaction, whose snapshot is taken after the locks are held: a writer that holds one of those
+// rows (an answer that names it as its source, B74) is either skipped or seen. A second pass
+// skips the rows this one holds (SKIP LOCKED). run_files is no live table, so the dispatcher never
+// reads what a pass marks (B75).
+func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.Duration, maximum int) ([]model.PrunedRun, error) {
 	var marked []model.PrunedRun
-	// The audit row is written after the work, so it names the runs the work marked.
-	audited := &prunedRuns{Runs: []uuid.UUID{}}
+	// The audit row is written after the work, so it names every field the work changed
+	// (INT-002).
+	audited := &prunedRuns{Runs: []prunedRun{}}
 	err := r.transactions.write(ctx, Change{Operation: "pruneRunFiles", Parameters: audited}, func(ctx context.Context, queries *sqlc.Queries) error {
-		locked, err := queries.LockPrunableRuns(ctx, sqlc.LockPrunableRunsParams{EndedBefore: endedBefore, Maximum: int32(maximum)}) //nolint:gosec // G115: a batch is small
+		locked, err := queries.LockPrunableRuns(ctx, sqlc.LockPrunableRunsParams{
+			RetentionSeconds: retention.Seconds(), Maximum: int32(maximum), //nolint:gosec // G115: a batch is small
+		})
 		if err != nil {
 			return err
 		}
@@ -66,20 +70,26 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, endedBefore tim
 			return err
 		}
 		for _, row := range rows {
-			marked = append(marked, model.PrunedRun{ID: row.ID, ProjectID: row.ProjectID})
-			audited.Runs = append(audited.Runs, row.ID)
+			marked = append(marked, model.PrunedRun{ID: row.RunID, PrunedAt: *row.PrunedAt})
+			audited.Runs = append(audited.Runs, prunedRun{ID: row.RunID, Fields: []auditedField{{Field: "filesPrunedAt", Before: nil, After: row.PrunedAt}}})
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("mark the files of runs ended before %s as pruned: %w", endedBefore.Format(time.RFC3339), mapError(err))
+		return nil, fmt.Errorf("mark the files of runs older than %s as pruned: %w", retention, mapError(err))
 	}
 	return marked, nil
 }
 
-// prunedRuns are the parameters of the audit row of a MarkPruned.
+// prunedRuns are the parameters of the audit row of a MarkPruned: every run with its changed
+// field, before and after.
 type prunedRuns struct {
-	Runs []uuid.UUID `json:"runs"`
+	Runs []prunedRun `json:"runs"`
+}
+
+type prunedRun struct {
+	ID     uuid.UUID      `json:"id"`
+	Fields []auditedField `json:"fields"`
 }
 
 // RunFiles answers what the record knows of the runs of these ids; an id without a run is
@@ -109,17 +119,17 @@ func (r *HousekeepingRepository) ExistingProjects(ctx context.Context, ids []uui
 	return existing, nil
 }
 
-// OldestRetainedEnd answers when the oldest run ended whose files are still kept, nil without
-// one.
-func (r *HousekeepingRepository) OldestRetainedEnd(ctx context.Context) (*time.Time, error) {
-	ended, err := sqlc.New(r.transactions.database(ctx)).GetOldestRetainedRunEnd(ctx)
+// OldestRetainedAge answers how long ago, by the database's clock, the oldest run ended whose
+// files are still kept; found is false without one.
+func (r *HousekeepingRepository) OldestRetainedAge(ctx context.Context) (time.Duration, bool, error) {
+	seconds, err := sqlc.New(r.transactions.database(ctx)).GetOldestRetainedRunAge(ctx)
 	if err != nil {
 		if errors.Is(mapError(err), model.ErrNotFound) {
-			return nil, nil //nolint:nilnil // no run ended whose files are kept
+			return 0, false, nil
 		}
-		return nil, fmt.Errorf("read the oldest retained run: %w", mapError(err))
+		return 0, false, fmt.Errorf("read the oldest retained run: %w", mapError(err))
 	}
-	return &ended, nil
+	return time.Duration(seconds * float64(time.Second)), true, nil
 }
 
 // RequestPass enqueues a housekeeping pass in the transaction of ctx, the engine's or one of its

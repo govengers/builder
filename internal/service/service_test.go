@@ -45,7 +45,7 @@ func newServices(t *testing.T) *services {
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: pinsNothing{}})
 	require.NoError(t, err)
 	return &services{keys: keys, projects: projects, runs: runs}
 }
@@ -57,6 +57,11 @@ func (s *services) acting(t *testing.T, role model.Role) context.Context {
 	require.NoError(t, err)
 	return auth.WithIdentity(t.Context(), actor.IdentityOf(issued.APIKey))
 }
+
+// pinsNothing are the Pins of services without a git remote: a run's commit is never checked out.
+type pinsNothing struct{}
+
+func (pinsNothing) Pin(context.Context, uuid.UUID, uuid.UUID, string) error { return nil }
 
 func TestNewServicesNeedTheirRepositories(t *testing.T) {
 	t.Parallel()

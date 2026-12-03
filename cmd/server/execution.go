@@ -171,14 +171,10 @@ type execution struct {
 	housekeeping *service.HousekeepingService
 }
 
-// newExecution wires the clients, the services that take a push, execute a run and dispatch
+// newExecution wires the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution
-	reached, err := newClients(values, options.Emitter)
-	if err != nil {
-		return nil, err
-	}
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
 	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords,
@@ -227,7 +223,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 		return nil, err
 	}
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
-		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Reconciled: dispatcher.AwaitReconciled,
+		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Logs: logs, Reconciled: dispatcher.AwaitReconciled,
 		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), PruneGrace: options.Housekeeping.pruneGrace(),
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})

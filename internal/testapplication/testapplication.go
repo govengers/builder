@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/govengers/jobs"
+	jobsauth "github.com/govengers/jobs/authadapter"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
@@ -76,7 +78,7 @@ func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories
 	require.NoError(t, err)
 	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: audit})
 	require.NoError(t, err)
-	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: pool})
+	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
 	require.NoError(t, err)
 	housekeeping, err := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: audit, JobStore: jobStore})
 	require.NoError(t, err)
@@ -103,12 +105,13 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	require.NoError(t, err)
 	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
+	data, remote := newRemote(t, options)
+	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: remote})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
 	require.NoError(t, err)
-	application.Execution = newExecution(t, application, repositories, options)
+	application.Execution = newExecution(t, application, repositories, options, data, remote)
 	application.Engine = newEngine(t, application, identities)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})

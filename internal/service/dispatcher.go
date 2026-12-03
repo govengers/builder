@@ -327,12 +327,16 @@ func (d *Dispatcher) finishRecovered(ctx context.Context, run uuid.UUID, outcome
 	return nil
 }
 
-// reconcileQueued finishes each queued run whose execution decided a verdict (a setup that
-// failed) that the record never got; the others reach the Scheduler with the first resync.
+// reconcileQueued finishes the accept of each queued run whose push was taken but not accepted,
+// and each queued run whose execution decided a verdict (a setup that failed) that the record
+// never got; the others reach the Scheduler with the first resync.
 func (d *Dispatcher) reconcileQueued(ctx context.Context, queued []model.Run) []error {
 	var failures []error
 	kept := 0
 	for _, run := range queued {
+		if err := d.intake.Reaccept(ctx, run); err != nil {
+			failures = append(failures, err)
+		}
 		outcome, found := loadOutcome(d.logs.Directory(run.ID))
 		if !found {
 			continue

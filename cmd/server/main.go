@@ -24,6 +24,7 @@ import (
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/jobs"
+	jobsauth "github.com/govengers/jobs/authadapter"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	jobsprometheus "github.com/govengers/jobs/prometheusadapter"
 	"github.com/govengers/jobs/wideeventadapter"
@@ -328,11 +329,16 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool})
+	// A pass an admin requested acts as that admin, so its audit rows name them (JOB-011).
+	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
 	if err != nil {
 		return nil, err
 	}
-	businessServices, err := newServices(options.Pool, livewireStores.audit, jobStore)
+	reached, err := newClients(options.Execution, options.Emitter)
+	if err != nil {
+		return nil, err
+	}
+	businessServices, err := newServices(options.Pool, livewireStores.audit, jobStore, reached.remote)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +346,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	executing, err := newExecution(options, businessServices, feedErrors)
+	executing, err := newExecution(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +393,7 @@ func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) 
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobspostgres.Store) (*services, error) {
+func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobspostgres.Store, pins service.Pins) (*services, error) {
 	var failures [3]error
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
@@ -399,7 +405,7 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobsp
 	created := services{runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository}
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, Pins: pins})
 	return &created, errors.Join(failures[:]...)
 }
 
@@ -446,9 +452,10 @@ func newWorker(options *applicationOptions, livewireStores *stores, jobStore *jo
 			// one pass at a time per process (B75)
 			model.QueueHousekeeping: {Concurrency: 1, PollInterval: maintenancePoll},
 		},
-		Middleware: []jobs.Middleware{wideEvents},
-		Observer:   jobMetrics,
-		Schedules:  controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next()}),
+		Middleware:  []jobs.Middleware{wideEvents},
+		Observer:    jobMetrics,
+		Propagators: []jobs.Propagator{jobsauth.Identity()},
+		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next()}),
 	})
 	if err != nil {
 		return nil, err
