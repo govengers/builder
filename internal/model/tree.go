@@ -52,6 +52,44 @@ func (b TreeBounds) Cut(totals TreeTotals) error {
 	}
 }
 
+// The structural bounds of a tree's objects (B92), which make every count cost memory and reads in
+// proportion to the bounds, never to the tree: a tree whose objects list more entries than
+// MaximumEntries (files and directories: a workspace holds no more directories than files allow),
+// one tree object larger than MaximumTreeObjectBytes, or an entry's name longer
+// than MaximumNameBytes (no file system takes it) is refused like a tree over the bounds.
+const (
+	AverageEntryBytes      = 64
+	MinimumTreeObjectBytes = 1 << 20
+	MaximumNameBytes       = 4096
+)
+
+// MaximumEntries are the most entries, files and directories, that the objects of a tree within
+// the bounds list: twice MaximumFiles.
+func (b TreeBounds) MaximumEntries() int64 { return 2 * b.MaximumFiles }
+
+// MaximumTreeObjectBytes is the largest tree object, one directory's listing, a count reads:
+// AverageEntryBytes per entry the bounds allow, at least MinimumTreeObjectBytes, so a small bound
+// still takes a few long names.
+func (b TreeBounds) MaximumTreeObjectBytes() int64 {
+	return max(b.MaximumEntries()*AverageEntryBytes, MinimumTreeObjectBytes)
+}
+
+// CutEntries is the refusal of a tree whose objects list more than MaximumEntries entries.
+func (b TreeBounds) CutEntries() error {
+	return fmt.Errorf("%w: more than %d files and directories, at most %d files of %d bytes", ErrWorkspaceTooLarge, b.MaximumEntries(), b.MaximumFiles, b.MaximumBytes)
+}
+
+// CutTreeObject is the refusal of a tree with one directory listing of size bytes, more than
+// MaximumTreeObjectBytes.
+func (b TreeBounds) CutTreeObject(size int64) error {
+	return fmt.Errorf("%w: a directory of %d bytes, at most %d bytes", ErrWorkspaceTooLarge, size, b.MaximumTreeObjectBytes())
+}
+
+// CutName is the refusal of a tree with a name longer than MaximumNameBytes.
+func CutName() error {
+	return fmt.Errorf("%w: a name of more than %d bytes", ErrWorkspaceTooLarge, MaximumNameBytes)
+}
+
 // Refused says whether err is a refusal of Check or Cut: a tree over the bounds or with a
 // submodule.
 func Refused(err error) bool {

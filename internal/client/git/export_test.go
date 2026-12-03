@@ -19,10 +19,10 @@ func (r *Repositories) HoldProject(project uuid.UUID) func() {
 
 // WalkUncut is Walk without a bound: every entry counted, submodules included.
 func (r *Repositories) WalkUncut(ctx context.Context, project uuid.UUID, revision string) (model.TreeTotals, error) {
-	return r.walk(ctx, project, revision, countLimit{passed: func(model.TreeTotals) bool { return false }})
+	return r.walk(ctx, project, revision, countLimit{})
 }
 
 // DifferenceUncut is Difference without a bound.
 func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, base, tree string) (model.TreeTotals, error) {
-	return r.difference(ctx, project, base, tree, countLimit{passed: func(model.TreeTotals) bool { return false }})
+	return r.difference(ctx, project, base, tree, countLimit{})
 }

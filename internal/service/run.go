@@ -162,11 +162,13 @@ type TreeCount struct {
 	Refusal error
 }
 
-// CountPushed counts a pushed snapshot's tree (B92): from the totals of its parent base's tree
-// and the difference of the two trees when a run counted that tree, else by one walk. A count
-// that runs into its timeout answers model.ErrNotCounted.
+// CountPushed counts a pushed snapshot's tree (B92): the totals a run stored for the very same tree
+// (equal trees have equal totals), else from the totals of its parent base's tree and the
+// difference of the two trees when a run counted that tree, else by one walk; a difference that
+// fails for another reason than the bounds (a base not within them) gives way to the walk. A
+// count that runs into its timeout answers model.ErrNotCounted.
 func (s *RunService) CountPushed(ctx context.Context, project uuid.UUID, snapshot model.Snapshot) (TreeCount, error) {
-	return s.counting(ctx, func(ctx context.Context) (model.TreeTotals, error) {
+	return s.counting(ctx, project, snapshot.Tree, func(ctx context.Context) (model.TreeTotals, error) {
 		parent, err := s.trees.ParentTree(ctx, project, snapshot.Commit)
 		if err != nil || parent == "" {
 			return s.walk(ctx, project, snapshot.Tree, err)
@@ -176,6 +178,10 @@ func (s *RunService) CountPushed(ctx context.Context, project uuid.UUID, snapsho
 			return s.walk(ctx, project, snapshot.Tree, err)
 		}
 		difference, err := s.trees.Difference(ctx, project, parent, snapshot.Tree, s.bounds)
+		if err != nil && !model.Refused(err) && ctx.Err() == nil {
+			wideevent.FromContext(ctx).Err("tree.difference_error", err)
+			return s.walk(ctx, project, snapshot.Tree, nil)
+		}
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
@@ -185,9 +191,10 @@ func (s *RunService) CountPushed(ctx context.Context, project uuid.UUID, snapsho
 	})
 }
 
-// CountTree counts a tree by one walk (B92): the tree of a run with ref at its intake.
+// CountTree counts a tree (B92), the tree of a run with ref at its intake: the totals a run stored
+// for it, else by one walk.
 func (s *RunService) CountTree(ctx context.Context, project uuid.UUID, tree string) (TreeCount, error) {
-	return s.counting(ctx, func(ctx context.Context) (model.TreeTotals, error) {
+	return s.counting(ctx, project, tree, func(ctx context.Context) (model.TreeTotals, error) {
 		return s.walk(ctx, project, tree, nil)
 	})
 }
@@ -204,32 +211,39 @@ func (s *RunService) walk(ctx context.Context, project uuid.UUID, tree string, f
 	return totals, err
 }
 
-// counting runs one count within the bounds of counts at once and the count timeout: a count cut
-// at a bound is a refusal without totals, a complete one is judged by the bounds, and one that
-// ran into its timeout (its wait for a free count included) is model.ErrNotCounted.
-func (s *RunService) counting(ctx context.Context, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
-	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
-	defer cancel()
-	timedOut := func(err error) error {
-		if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) {
-			wideevent.FromContext(ctx).String("tree.count", "timed out")
-			return fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
-		}
-		return err
+// counting counts tree: the totals a run stored for the same tree when there are any, which cost
+// no count; else count within the bounds of counts at once. The wait for a free count is bounded
+// by ctx alone (the caller's, which ends with the run's deadline at the latest), the count itself
+// by the count timeout from its start, so others' slow counts never cut a small tree short. A
+// count cut at a bound is a refusal without totals, a complete one is judged by the bounds, and
+// one that ran into its timeout is model.ErrNotCounted.
+func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
+	stored, found, err := s.runs.TreeTotals(ctx, project, tree)
+	if err != nil {
+		return TreeCount{}, err
+	}
+	if found {
+		recordTotals(ctx, stored, "stored")
+		return TreeCount{Totals: &stored, Refusal: s.bounds.Check(stored)}, nil
 	}
 	select {
 	case s.counts <- struct{}{}:
 		defer func() { <-s.counts }()
-	case <-bounded.Done():
-		return TreeCount{}, timedOut(fmt.Errorf("wait for a count: %w", bounded.Err()))
+	case <-ctx.Done():
+		return TreeCount{}, fmt.Errorf("wait for a count: %w", ctx.Err())
 	}
+	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
+	defer cancel()
 	totals, err := count(bounded)
 	switch {
 	case model.Refused(err):
 		wideevent.FromContext(ctx).String("tree.count", "cut")
 		return TreeCount{Refusal: err}, nil
+	case err != nil && ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded):
+		wideevent.FromContext(ctx).String("tree.count", "timed out")
+		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
 	case err != nil:
-		return TreeCount{}, timedOut(err)
+		return TreeCount{}, err
 	}
 	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, nil
 }
@@ -240,7 +254,7 @@ func (s *RunService) Bound(ctx context.Context, run *model.Run) error {
 	if run.TreeTotals != nil {
 		return s.bounds.Check(*run.TreeTotals)
 	}
-	counted, err := s.counting(ctx, func(ctx context.Context) (model.TreeTotals, error) {
+	counted, err := s.counting(ctx, run.ProjectID, run.Tree, func(ctx context.Context) (model.TreeTotals, error) {
 		return s.walk(ctx, run.ProjectID, run.Commit, nil)
 	})
 	if err != nil {

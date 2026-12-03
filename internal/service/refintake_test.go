@@ -2,7 +2,9 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,5 +176,106 @@ func TestAWaitingRunWithARefIsTakenAtTheNextStart(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, model.RunStateWaiting, taken.State)
 	require.NotNil(t, taken.QueuedAt, "its intake queued it")
+	require.NotNil(t, taken.TreeTotals)
+}
+
+// scriptedTrees count with the git remote, counting the walks: the first held walks wait for
+// their context's end, and the first failing walks fail as a moment's trouble of git would.
+type scriptedTrees struct {
+	*git.Repositories
+	walks   atomic.Int32
+	held    int32
+	failing int32
+}
+
+func (s *scriptedTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
+	walk := s.walks.Add(1)
+	switch {
+	case walk <= s.held:
+		<-ctx.Done()
+		return model.TreeTotals{}, ctx.Err()
+	case walk <= s.held+s.failing:
+		return model.TreeTotals{}, errors.New("git cat-file: a moment's trouble")
+	}
+	return s.Repositories.Walk(ctx, project, revision, bounds)
+}
+
+func scripted(trees *scriptedTrees, options testapplication.ExecutionOptions) testapplication.ExecutionOptions {
+	options.Trees = func(remote *git.Repositories) service.Trees {
+		trees.Repositories = remote
+		return trees
+	}
+	return options
+}
+
+// requestWaiting requests a run of commit and answers it waiting for its intake.
+func requestWaiting(t *testing.T, application *testapplication.Application, commit string) model.Run {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+	require.NoError(t, err)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	return *waiting
+}
+
+// The wait for a free count is no part of a count's time: behind counts of other runs that run
+// into their timeout, a run's own count still gets its whole time (review of W8c).
+func TestTheWaitForAFreeCountTakesNothingOfACountsTime(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{held: service.CountsAtOnce}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: 300 * time.Millisecond,
+	}))
+	_, commit := project(t, application)
+	runs := make([]model.Run, service.CountsAtOnce+1)
+	for index := range runs {
+		runs[index] = requestWaiting(t, application, commit)
+	}
+	var intakes sync.WaitGroup
+	for _, run := range runs[:service.CountsAtOnce] {
+		intakes.Go(func() { _, _ = application.Execution.Intake.Reconcile(t.Context(), run) })
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 5*time.Second, time.Millisecond)
+
+	_, err := application.Execution.Intake.Reconcile(t.Context(), runs[service.CountsAtOnce])
+	intakes.Wait()
+
+	require.NoError(t, err)
+	last, err := application.Runs.ByID(t.Context(), runs[service.CountsAtOnce].ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, last.State, "counted in its own time, once a count was free")
+	for _, run := range runs[:service.CountsAtOnce] {
+		held, err := application.Runs.ByID(t.Context(), run.ID)
+		require.NoError(t, err)
+		require.Contains(t, held.Summary, model.ErrNotCounted.Error(), "the held counts ran into their own timeout")
+	}
+}
+
+// Equal trees have equal totals: a run whose tree a run counted already is not counted again.
+func TestATreeCountedOnceIsNotCountedAgain(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+	_, commit := project(t, application)
+	first := application.AwaitIntake(t, requestWaiting(t, application, commit).ID)
+	second := application.AwaitIntake(t, requestWaiting(t, application, commit).ID)
+	require.Equal(t, model.RunStateQueued, second.State)
+	require.Equal(t, first.TreeTotals, second.TreeTotals)
+	require.Equal(t, int32(1), trees.walks.Load(), "the second run takes the first one's totals")
+}
+
+// An intake of a run with ref that fails for a moment is tried again soon, not left to the run's
+// deadline ten minutes later (review of W8c).
+func TestAnIntakeThatFailsForAMomentIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{failing: 1}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{}))
+	_, commit := project(t, application)
+	run := requestWaiting(t, application, commit)
+	event := application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.ID.String()})
+	require.InDelta(t, 2, event["run"].(map[string]any)["intake_attempts"], 0, "taken at its second attempt")
+	taken, err := application.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, taken.State)
 	require.NotNil(t, taken.TreeTotals)
 }

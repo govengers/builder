@@ -60,3 +60,16 @@ func TestTreeTotalsPlus(t *testing.T) {
 
 	require.Equal(t, model.TreeTotals{Files: 4, Bytes: 70, Submodules: 1}, base.Plus(model.TreeTotals{Files: -1, Bytes: 20}))
 }
+
+func TestTreeBoundsStructuralBounds(t *testing.T) {
+	t.Parallel()
+	bounds := model.TreeBounds{MaximumFiles: 200_000, MaximumBytes: 100}
+	require.Equal(t, int64(400_000), bounds.MaximumEntries())
+	require.Equal(t, int64(400_000*model.AverageEntryBytes), bounds.MaximumTreeObjectBytes())
+	require.Equal(t, int64(model.MinimumTreeObjectBytes), model.TreeBounds{MaximumFiles: 2, MaximumBytes: 1}.MaximumTreeObjectBytes(), "a small bound still takes long names")
+	for _, refusal := range []error{bounds.CutEntries(), bounds.CutTreeObject(1 << 30), model.CutName()} {
+		require.True(t, model.Refused(refusal))
+		require.ErrorIs(t, refusal, model.ErrWorkspaceTooLarge)
+	}
+	require.EqualError(t, bounds.CutEntries(), "the tree is larger than a workspace may be: more than 400000 files and directories, at most 200000 files of 100 bytes")
+}

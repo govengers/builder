@@ -870,18 +870,24 @@ func (d *Dispatcher) forget(run uuid.UUID) {
 }
 
 // takeRef starts the intake of a waiting run with ref (B92), a unit of work of its own on a
-// goroutine of the Dispatcher's, bounded by the intake's recovery timeout: the commit of its
-// request brought it here through the feed, so the request itself never counts. An intake of the
-// run already under way decides it (ErrPushInFlight); one that fails leaves the run waiting, and
-// its deadline takes it again or ends it (B66).
+// goroutine of the Dispatcher's: the commit of its request brought it here through the feed, so
+// the request itself never counts. An intake that fails (the record or git for a moment) is tried
+// again with backoff until the run's deadline, which then takes it again or ends it (B66). An
+// intake of the run already under way decides it (ErrPushInFlight).
 func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 	d.goOwned(func() {
 		we := wideevent.Begin(d.emitter, "run.intake")
 		defer we.Emit()
 		we.UUID("run.id", run.ID)
-		ctx, cancel := context.WithTimeout(wideevent.NewContext(server, we), d.intake.RecoveryTimeout())
+		ctx, cancel := context.WithDeadline(wideevent.NewContext(server, we), run.CreatedAt.Add(d.deadline))
 		defer cancel()
-		_, err := d.intake.Reconcile(ctx, run)
+		attempts, err := retry(ctx, func() error {
+			_, err := d.intake.Reconcile(ctx, run)
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrPushInFlight) || finalError(err) })
+		if attempts > 1 {
+			we.Int("run.intake_attempts", attempts)
+		}
 		switch {
 		case errors.Is(err, ErrPushInFlight):
 			we.String("run.intake", "under way").Success()

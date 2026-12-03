@@ -8,8 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -17,38 +17,49 @@ import (
 	"github.com/govengers/builder/internal/process"
 )
 
-// The counts of B92. Both read the repository's own object index and stream git's output, so a
-// tree of any size costs memory in proportion to its longest path (Walk) or to its changed
-// entries (Difference), never to the tree. Both stop the moment their count passes the bounds
-// (model.TreeBounds.Passed): git's process group is killed and nothing more is read, so a small
-// pack whose trees repeat a subtree into billions of entries costs at most the bounds plus one
-// entry. The caller's context bounds the time.
+// The counts of B92. Both read tree objects themselves, entry by entry, as `git cat-file
+// --batch-command` streams them, and keep no entry they have counted: memory and reads grow with
+// the bounds, never with the tree. Each stops the moment its count passes the bounds
+// (model.TreeBounds.Passed), when the trees' objects list more entries than the bounds allow
+// (MaximumEntries), at a tree object larger than MaximumTreeObjectBytes (checked from its header,
+// before a byte of it is read) and at a name longer than model.MaximumNameBytes; git's process
+// groups are killed and nothing more is read. So a small pack whose trees repeat a subtree into
+// billions of entries, or one flat tree of millions of entries, costs at most the bounds. The
+// caller's context bounds the time; its end kills git and ends every read.
 
-// gitlinkMode is the mode of a submodule's entry in a tree.
-const gitlinkMode = "160000"
-
-// treeMode is the mode of a subtree's entry in a tree object.
-const treeMode = "40000"
+// The modes of a tree entry as a tree object writes them.
+const (
+	gitlinkMode = 0o160000
+	treeMode    = 0o40000
+)
 
 // emptyTree is git's empty tree, the source of no attributes.
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-// Walk counts every entry of revision's tree with one `git ls-tree -r -l` (B71, B92), a commit or
-// a tree; model.ErrCommitNotFound when the repository lacks it. A tree that passes bounds answers
-// bounds.Cut of the count where it stopped, never its totals.
-func (r *Repositories) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
-	return r.walk(ctx, project, revision, limitOf(bounds))
-}
-
-// countLimit is where a count stops (passed) and the refusal of a count stopped there (cut).
+// countLimit is where a count stops and what it answers there; the zero limit never stops.
 type countLimit struct {
-	passed func(model.TreeTotals) bool
-	cut    func(model.TreeTotals) error
+	bounds model.TreeBounds
+	// cut is false for a count without a bound (a test's).
+	cut bool
 }
 
-// limitOf is the limit of bounds: model.TreeBounds.Passed and Cut.
-func limitOf(bounds model.TreeBounds) countLimit {
-	return countLimit{passed: bounds.Passed, cut: bounds.Cut}
+func (l countLimit) passed(totals model.TreeTotals) bool {
+	return l.cut && l.bounds.Passed(totals)
+}
+
+func (l countLimit) tooManyEntries(entries int64) bool {
+	return l.cut && entries > l.bounds.MaximumEntries()
+}
+
+func (l countLimit) tooLarge(size int64) bool {
+	return l.cut && size > l.bounds.MaximumTreeObjectBytes()
+}
+
+// Walk counts every entry of revision's tree, a commit or a tree (B71, B92); model.ErrCommitNotFound
+// when the repository lacks it. A tree that passes bounds answers the refusal of the bound it
+// passed (model.TreeBounds.Cut and its kin), never its totals.
+func (r *Repositories) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
+	return r.walk(ctx, project, revision, countLimit{bounds: bounds, cut: true})
 }
 
 // walk is Walk with the limit where it stops.
@@ -56,23 +67,30 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.TreeTotals{}, err
 	}
-	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"cat-file", "-e", revision + "^{tree}"}}); err != nil {
-		if process.ExitCode(err) > 0 {
-			return model.TreeTotals{}, fmt.Errorf("count %s: %w", revision, model.ErrCommitNotFound)
-		}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", revision + "^{tree}"}})
+	if process.ExitCode(err) > 0 {
+		return model.TreeTotals{}, fmt.Errorf("count %s: %w", revision, model.ErrCommitNotFound)
+	}
+	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	counting, stop := context.WithCancel(ctx)
-	defer stop()
-	sizes := &treeSizes{passed: limit.passed, stop: stop}
-	_, err := r.git(counting, r.Path(project), gitCall{arguments: []string{"ls-tree", "-r", "-l", "-z", "--full-tree", revision}, stdout: sizes, ownGroup: true})
-	if sizes.stopped {
-		return model.TreeTotals{}, limit.cut(sizes.totals)
+	root, err := parseID(string(bytes.TrimSpace(output)))
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	counting, err := r.openCounter(ctx, project, limit, false)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	totals, err := counting.count(root, true)
+	err = errors.Join(err, counting.close())
+	if refusal := counting.refusal(err); refusal != nil {
+		return model.TreeTotals{}, refusal
 	}
 	if err != nil {
 		return model.TreeTotals{}, fmt.Errorf("count %s: %w", revision, err)
 	}
-	return sizes.totals, sizes.err
+	return totals, nil
 }
 
 // ParentTree answers the tree of commit's first parent, or "" for a commit without one: a pushed
@@ -93,30 +111,38 @@ func (r *Repositories) ParentTree(ctx context.Context, project uuid.UUID, commit
 // (added, deleted) counts on the other alone; a changed or type-changed entry leaves its old side
 // and takes its new one; a subtree on one side only counts with every entry below it. It compares
 // the two trees as `git diff-tree -r --no-renames` does, descending only into subtrees whose ids
-// differ, but reads them itself through one `git cat-file --batch-command` (treeObjects): diff-tree
-// collects every differing entry before it prints one, so a tree that repeats a subtree into
-// billions of entries would never reach a bound. Each subtree and blob is read once, however often
-// the trees name it. A submodule entry that is equal on both sides never shows: the totals of base
-// carry it.
+// differ, reading both trees' objects side by side in git's order of names (a merge of two
+// sorted lists: a name that changes between file and directory sorts apart on its two sides and
+// counts as a deletion and an addition, which is what a change counts). A submodule entry that
+// is equal on both sides never shows: the totals of base carry it.
 //
 // The tree's totals are base's minus the old sides plus the new sides, and the old sides are
 // entries of base, so the new sides alone are a lower bound of the tree's totals: once they pass
-// bounds, the tree does, and the count stops there with bounds.Cut.
+// bounds, the tree does, and the count stops there with the bound's refusal. Base's totals were
+// stored, so base is within the bounds; an old side that is not (a base counted otherwise) is an
+// error, not a refusal, and the caller walks the tree instead.
 func (r *Repositories) Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error) {
-	return r.difference(ctx, project, base, tree, limitOf(bounds))
+	return r.difference(ctx, project, base, tree, countLimit{bounds: bounds, cut: true})
 }
 
 // difference is Difference with the limit where it stops.
 func (r *Repositories) difference(ctx context.Context, project uuid.UUID, base, tree string, limit countLimit) (model.TreeTotals, error) {
-	objects, err := r.openObjects(ctx, project)
+	old, err := parseID(base)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	comparison := &treeComparison{objects: objects, passed: limit.passed, subtrees: map[string]model.TreeTotals{}}
-	difference, err := comparison.compare(base, tree)
-	err = errors.Join(err, objects.close())
-	if errors.Is(err, errPassed) {
-		return model.TreeTotals{}, limit.cut(comparison.added)
+	current, err := parseID(tree)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	counting, err := r.openCounter(ctx, project, limit, true)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	difference, err := counting.compare(old, current)
+	err = errors.Join(err, counting.close())
+	if refusal := counting.refusal(err); refusal != nil {
+		return model.TreeTotals{}, refusal
 	}
 	if err != nil {
 		return model.TreeTotals{}, fmt.Errorf("compare %s with %s: %w", base, tree, err)
@@ -124,42 +150,232 @@ func (r *Repositories) difference(ctx context.Context, project uuid.UUID, base, 
 	return difference, nil
 }
 
-// errPassed ends a comparison whose new sides passed the bounds.
+// errPassed ends a count whose new sides passed the bounds.
 var errPassed = errors.New("the count passed the bounds")
 
-// treeComparison compares two trees entry by entry and counts what differs.
-type treeComparison struct {
-	objects *treeObjects
-	passed  func(model.TreeTotals) bool
-	// added are the new sides counted so far, the lower bound of the tree's totals.
-	added model.TreeTotals
-	// subtrees are the totals of every subtree counted whole, by id.
-	subtrees map[string]model.TreeTotals
+// errOldSide ends a difference whose old side is not within the bounds.
+var errOldSide = errors.New("the base tree is not within the bounds")
+
+// counter counts trees through readers of the repository's objects: the new side's trees, the
+// old side's (a difference only) and the blobs' sizes, each a cat-file of its own, since a tree is
+// read while sizes are asked for and while the other side's tree is read.
+type counter struct {
+	limit    countLimit
+	newTrees *objectReader
+	oldTrees *objectReader
+	blobs    *objectReader
+	// added are the new sides counted so far, the lower bound of the tree's totals; newEntries
+	// and oldEntries the entries each side's objects listed so far.
+	added      model.TreeTotals
+	newEntries int64
+	oldEntries int64
+	// refused is the refusal of a count that stopped at a structural bound.
+	refused error
+	// subtrees are the totals of every subtree counted whole, sizes every blob's, by id: each
+	// object is read once, however often the trees name it.
+	subtrees map[objectID]model.TreeTotals
+	sizes    map[objectID]int64
 }
 
-// compare answers the difference of tree to base, two trees whose ids differ.
-func (c *treeComparison) compare(base, tree string) (model.TreeTotals, error) {
-	old, err := c.objects.tree(base)
+// openCounter starts the readers of the project's repository, the old side's for a difference.
+func (r *Repositories) openCounter(ctx context.Context, project uuid.UUID, limit countLimit, difference bool) (*counter, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return nil, err
+	}
+	counting := &counter{limit: limit, subtrees: map[objectID]model.TreeTotals{}, sizes: map[objectID]int64{}}
+	var err error
+	if counting.newTrees, err = r.openObjects(ctx, project); err != nil {
+		return nil, err
+	}
+	if counting.blobs, err = r.openObjects(ctx, project); err != nil {
+		return nil, errors.Join(err, counting.close())
+	}
+	if difference {
+		if counting.oldTrees, err = r.openObjects(ctx, project); err != nil {
+			return nil, errors.Join(err, counting.close())
+		}
+	}
+	return counting, nil
+}
+
+// close ends every reader.
+func (c *counter) close() error {
+	var failures []error
+	for _, reader := range []*objectReader{c.newTrees, c.oldTrees, c.blobs} {
+		if reader != nil {
+			failures = append(failures, reader.close())
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// refusal answers the refusal of a count that err ended at a bound, nil for any other end.
+func (c *counter) refusal(err error) error {
+	switch {
+	case c.refused != nil && (errors.Is(err, errPassed) || errors.Is(err, c.refused)):
+		return c.refused
+	case errors.Is(err, errPassed):
+		return c.limit.bounds.Cut(c.added)
+	default:
+		return nil
+	}
+}
+
+// refuse ends the count at a structural bound of the new side.
+func (c *counter) refuse(refusal error) error {
+	c.refused = refusal
+	return errPassed
+}
+
+// add adds a new side's totals to the lower bound; passing the bounds ends the count.
+func (c *counter) add(totals model.TreeTotals) error {
+	c.added = c.added.Plus(totals)
+	if c.limit.passed(c.added) {
+		return errPassed
+	}
+	return nil
+}
+
+// leaf counts one entry that is no tree as Walk does: one file, its blob's bytes, a submodule
+// entry without bytes.
+func (c *counter) leaf(entry treeEntry) (model.TreeTotals, error) {
+	if entry.mode == gitlinkMode {
+		return model.TreeTotals{Files: 1, Submodules: 1}, nil
+	}
+	if size, known := c.sizes[entry.id]; known {
+		return model.TreeTotals{Files: 1, Bytes: size}, nil
+	}
+	kind, size, err := c.blobs.info(entry.id)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	current, err := c.objects.tree(tree)
+	if kind != "blob" {
+		return model.TreeTotals{}, fmt.Errorf("object %s is a %s where a blob is named", entry.id, kind)
+	}
+	c.sizes[entry.id] = size
+	return model.TreeTotals{Files: 1, Bytes: size}, nil
+}
+
+// open starts reading a tree of one side and counts its entries against the side's bound.
+func (c *counter) open(id objectID, isNew bool) (*treeStream, error) {
+	reader, entries := c.oldTrees, &c.oldEntries
+	if isNew || reader == nil {
+		reader, entries = c.newTrees, &c.newEntries
+	}
+	stream, err := reader.tree(id, c.limit)
+	if err != nil {
+		return nil, c.structural(err, isNew)
+	}
+	stream.entries, stream.isNew, stream.counter = entries, isNew, c
+	return stream, nil
+}
+
+// structural turns a structural refusal of a side into the count's end: a refusal of the new
+// side, an error of the old (errOldSide).
+func (c *counter) structural(err error, isNew bool) error {
+	if !model.Refused(err) {
+		return err
+	}
+	if isNew {
+		return c.refuse(err)
+	}
+	return errors.Join(errOldSide, err)
+}
+
+// count counts a whole tree of one side: every entry below it, each subtree once. A new side's
+// entries add to the lower bound as they are counted, so the count stops at the first entry that
+// passes the bounds.
+func (c *counter) count(id objectID, isNew bool) (model.TreeTotals, error) {
+	if totals, counted := c.subtrees[id]; counted {
+		if isNew {
+			return totals, c.add(totals)
+		}
+		return totals, nil
+	}
+	totals, below, err := c.leaves(id, isNew)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	var difference model.TreeTotals
-	for name, before := range old {
-		entry, err := c.entry(before, current, name)
+	for _, subtree := range below {
+		counted, err := c.count(subtree, isNew)
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
-		difference = difference.Plus(entry)
+		totals = totals.Plus(counted)
 	}
-	for name, after := range current {
-		if _, existed := old[name]; existed {
+	c.subtrees[id] = totals
+	return totals, nil
+}
+
+// leaves reads one tree and counts its leaves; its subtrees it answers, to be read once this tree
+// is, its reader then being free.
+func (c *counter) leaves(id objectID, isNew bool) (model.TreeTotals, []objectID, error) {
+	stream, err := c.open(id, isNew)
+	if err != nil {
+		return model.TreeTotals{}, nil, err
+	}
+	var totals model.TreeTotals
+	var below []objectID
+	for {
+		entry, more, err := stream.next()
+		if err != nil || !more {
+			return totals, below, err
+		}
+		if entry.mode == treeMode {
+			below = append(below, entry.id)
 			continue
 		}
-		added, err := c.side(after, true)
+		counted, err := c.leaf(entry)
+		if err != nil {
+			return model.TreeTotals{}, nil, err
+		}
+		totals = totals.Plus(counted)
+		if isNew {
+			if err := c.add(counted); err != nil {
+				return model.TreeTotals{}, nil, err
+			}
+		}
+	}
+}
+
+// pending is what a comparison of two trees found to count once both are read: subtrees whose
+// ids differ, and subtrees on one side only.
+type pending struct {
+	pairs   [][2]objectID
+	removed []objectID
+	added   []objectID
+}
+
+// compare answers the difference of tree current to tree old, two trees whose ids differ.
+func (c *counter) compare(old, current objectID) (model.TreeTotals, error) {
+	before, err := c.open(old, false)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	after, err := c.open(current, true)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	difference, later, err := c.merge(before, after)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	for _, pair := range later.pairs {
+		below, err := c.compare(pair[0], pair[1])
+		if err != nil {
+			return model.TreeTotals{}, err
+		}
+		difference = difference.Plus(below)
+	}
+	for _, subtree := range later.removed {
+		gone, err := c.count(subtree, false)
+		if err != nil {
+			return model.TreeTotals{}, err
+		}
+		difference = difference.Minus(gone)
+	}
+	for _, subtree := range later.added {
+		added, err := c.count(subtree, true)
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
@@ -168,246 +384,308 @@ func (c *treeComparison) compare(base, tree string) (model.TreeTotals, error) {
 	return difference, nil
 }
 
-// entry counts the difference of one entry of base, before, to the entry of that name in current:
-// gone, equal, a subtree compared, or changed.
-func (c *treeComparison) entry(before treeEntry, current map[string]treeEntry, name string) (model.TreeTotals, error) {
-	after, kept := current[name]
-	switch {
-	case !kept:
-		gone, err := c.side(before, false)
-		return model.TreeTotals{}.Minus(gone), err
-	case before == after:
-		return model.TreeTotals{}, nil
-	case before.mode == treeMode && after.mode == treeMode:
-		return c.compare(before.object, after.object)
-	default:
-		return c.change(before, after)
-	}
-}
-
-// change counts an entry whose old side gives way to its new one.
-func (c *treeComparison) change(before, after treeEntry) (model.TreeTotals, error) {
-	gone, err := c.side(before, false)
+// merge walks the entries of two trees in git's order and counts the leaves that differ; what
+// needs another tree read is left for later.
+func (c *counter) merge(before, after *treeStream) (model.TreeTotals, pending, error) {
+	var difference model.TreeTotals
+	var later pending
+	old, hasOld, err := before.next()
 	if err != nil {
-		return model.TreeTotals{}, err
+		return model.TreeTotals{}, pending{}, err
 	}
-	added, err := c.side(after, true)
-	return added.Minus(gone), err
-}
-
-// side counts one side of an entry, a whole subtree when it is one; a new side adds to the lower
-// bound, and passing the bounds ends the comparison.
-func (c *treeComparison) side(entry treeEntry, isNew bool) (model.TreeTotals, error) {
-	totals, err := c.count(entry, isNew)
-	if err != nil || !isNew {
-		return totals, err
-	}
-	c.added = c.added.Plus(totals)
-	if c.passed(c.added) {
-		return totals, errPassed
-	}
-	return totals, nil
-}
-
-// count counts one entry as Walk does; a subtree is read once and its totals kept. A new subtree
-// stops as soon as it alone passes the bounds, so it is never read beyond them.
-func (c *treeComparison) count(entry treeEntry, isNew bool) (model.TreeTotals, error) {
-	switch entry.mode {
-	case gitlinkMode:
-		return model.TreeTotals{Files: 1, Submodules: 1}, nil
-	case treeMode:
-	default:
-		size, err := c.objects.size(entry.object)
-		return model.TreeTotals{Files: 1, Bytes: size}, err
-	}
-	if totals, counted := c.subtrees[entry.object]; counted {
-		return totals, nil
-	}
-	children, err := c.objects.tree(entry.object)
+	current, hasCurrent, err := after.next()
 	if err != nil {
-		return model.TreeTotals{}, err
+		return model.TreeTotals{}, pending{}, err
 	}
-	var totals model.TreeTotals
-	for _, child := range children {
-		below, err := c.count(child, isNew)
+	for hasOld || hasCurrent {
+		order := 0
+		switch {
+		case !hasCurrent:
+			order = -1
+		case !hasOld:
+			order = 1
+		default:
+			order = compareNames(old, current)
+		}
+		change, err := c.step(order, old, current, &later)
 		if err != nil {
-			return model.TreeTotals{}, err
+			return model.TreeTotals{}, pending{}, err
 		}
-		totals = totals.Plus(below)
-		if isNew && c.passed(c.added.Plus(totals)) {
-			c.added = c.added.Plus(totals)
-			return model.TreeTotals{}, errPassed
+		difference = difference.Plus(change)
+		if order <= 0 {
+			if old, hasOld, err = before.next(); err != nil {
+				return model.TreeTotals{}, pending{}, err
+			}
+		}
+		if order >= 0 {
+			if current, hasCurrent, err = after.next(); err != nil {
+				return model.TreeTotals{}, pending{}, err
+			}
 		}
 	}
-	c.subtrees[entry.object] = totals
-	return totals, nil
+	return difference, later, nil
 }
 
-// treeSizes counts the entries of `git ls-tree -r -l -z` as they stream by: "<mode> <type> <id>
-// <size>\t<path>\x00" per entry, "-" as the size of a submodule entry. Once the totals passed, it
-// stops git and reads nothing more.
-type treeSizes struct {
-	totals  model.TreeTotals
-	partial []byte
-	err     error
-	passed  func(model.TreeTotals) bool
-	stop    func()
-	stopped bool
-}
-
-func (t *treeSizes) Write(data []byte) (int, error) {
-	if t.stopped {
-		return len(data), nil
-	}
-	t.partial = append(t.partial, data...)
-	for {
-		end := bytes.IndexByte(t.partial, 0)
-		if end < 0 {
-			return len(data), nil
-		}
-		header, _, _ := bytes.Cut(t.partial[:end], []byte("\t"))
-		fields := strings.Fields(string(header))
-		if len(fields) != 4 {
-			t.err = errors.Join(t.err, fmt.Errorf("an entry of ls-tree that is not mode, type, id and size: %q", header))
-		} else {
-			t.totals = t.totals.Plus(entryTotals(fields[0], fields[3]))
-		}
-		t.partial = t.partial[end+1:]
-		if t.passed(t.totals) {
-			t.stopped, t.partial = true, nil
-			t.stop()
-			return len(data), nil
-		}
+// step counts one step of a merge: the old entry alone (order < 0), the new one alone (order > 0),
+// or both, of one name.
+func (c *counter) step(order int, old, current treeEntry, later *pending) (model.TreeTotals, error) {
+	switch {
+	case order < 0:
+		return c.removeEntry(old, later)
+	case order > 0:
+		return c.addEntry(current, later)
+	case old.mode == current.mode && old.id == current.id:
+		return model.TreeTotals{}, nil
+	case old.mode == treeMode && current.mode == treeMode:
+		later.pairs = append(later.pairs, [2]objectID{old.id, current.id})
+		return model.TreeTotals{}, nil
+	default:
+		return c.replaceEntry(old, current, later)
 	}
 }
 
-// entryTotals are the totals of one entry of mode with size, as ls-tree -l writes them: one file,
-// its bytes, and one submodule entry for a gitlink (whose size is "-").
-func entryTotals(mode, size string) model.TreeTotals {
-	if mode == gitlinkMode {
-		return model.TreeTotals{Files: 1, Submodules: 1}
+// removeEntry counts an old side that goes: a leaf at once, a subtree later.
+func (c *counter) removeEntry(entry treeEntry, later *pending) (model.TreeTotals, error) {
+	if entry.mode == treeMode {
+		later.removed = append(later.removed, entry.id)
+		return model.TreeTotals{}, nil
 	}
-	bytesOfEntry, err := strconv.ParseInt(size, 10, 64)
+	gone, err := c.leaf(entry)
+	return model.TreeTotals{}.Minus(gone), err
+}
+
+// addEntry counts a new side: a leaf at once, against the bounds, a subtree later.
+func (c *counter) addEntry(entry treeEntry, later *pending) (model.TreeTotals, error) {
+	if entry.mode == treeMode {
+		later.added = append(later.added, entry.id)
+		return model.TreeTotals{}, nil
+	}
+	added, err := c.leaf(entry)
 	if err != nil {
-		return model.TreeTotals{Files: 1}
+		return model.TreeTotals{}, err
 	}
-	return model.TreeTotals{Files: 1, Bytes: bytesOfEntry}
+	return added, c.add(added)
 }
 
-// treeEntry is one entry of a tree object: its mode as the object writes it and its object id.
+// replaceEntry counts an entry whose old side gives way to its new one.
+func (c *counter) replaceEntry(old, current treeEntry, later *pending) (model.TreeTotals, error) {
+	gone, err := c.removeEntry(old, later)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	added, err := c.addEntry(current, later)
+	return gone.Plus(added), err
+}
+
+// compareNames orders two entries as git sorts a tree: by name, a tree's name followed by '/'.
+func compareNames(left, right treeEntry) int {
+	common := min(len(left.name), len(right.name))
+	if order := bytes.Compare(left.name[:common], right.name[:common]); order != 0 {
+		return order
+	}
+	return int(left.after(common)) - int(right.after(common))
+}
+
+// objectID is an object's binary id; SHA-1 fills 20 of its bytes, SHA-256 all 32.
+type objectID struct {
+	bytes  [32]byte
+	length uint8
+}
+
+func parseID(text string) (objectID, error) {
+	var id objectID
+	if len(text) != 40 && len(text) != 64 {
+		return id, fmt.Errorf("%q is no object id", text)
+	}
+	if _, err := hex.Decode(id.bytes[:], []byte(text)); err != nil {
+		return id, fmt.Errorf("%q is no object id: %w", text, err)
+	}
+	id.length = uint8(len(text) / 2) //nolint:gosec // G115: 20 or 32
+	return id, nil
+}
+
+func (id objectID) String() string { return hex.EncodeToString(id.bytes[:id.length]) }
+
+// treeEntry is one entry of a tree object: its mode, its name (valid until the next entry is
+// read) and its object id.
 type treeEntry struct {
-	mode   string
-	object string
+	mode uint32
+	name []byte
+	id   objectID
 }
 
-// treeObjects reads tree objects and blob sizes from one `git cat-file --batch-command` that runs
-// while the comparison does: each request is a line, each answer its header and, for contents,
-// the object. Blob sizes are asked once per blob.
-type treeObjects struct {
-	requests *io.PipeWriter
+// after is the byte that follows the entry's name at position in git's order: '/' for a tree, 0
+// at its end otherwise, the name's own byte before.
+func (e treeEntry) after(position int) byte {
+	switch {
+	case position < len(e.name):
+		return e.name[position]
+	case position == len(e.name) && e.mode == treeMode:
+		return '/'
+	default:
+		return 0
+	}
+}
+
+// objectReader reads objects of a repository through one `git cat-file --batch-command` in a
+// process group of its own. Its pipes are the operating system's, handed to git as they are, so
+// no goroutine copies them: when ctx ends or the reader closes, git is killed, its ends of the
+// pipes close with it, and a read or write blocked on the other ends returns.
+type objectReader struct {
+	requests *os.File
 	answers  *bufio.Reader
-	sizes    map[string]int64
-	done     chan error
+	answered *os.File
 	stop     func()
+	done     chan error
+	// broken is set once an answer was left unread: the reader takes no more requests.
+	broken  bool
+	request []byte
 }
 
-// openObjects starts the cat-file of the project's repository, in a process group of its own that
-// close (or the end of ctx) kills.
-func (r *Repositories) openObjects(ctx context.Context, project uuid.UUID) (*treeObjects, error) {
-	if err := r.Ensure(ctx, project); err != nil {
+// answerBuffer holds one answer's header or one entry's mode and name.
+const answerBuffer = model.MaximumNameBytes + 64
+
+// openObjects starts a cat-file of the project's repository.
+func (r *Repositories) openObjects(ctx context.Context, project uuid.UUID) (*objectReader, error) {
+	gitInput, requests, err := os.Pipe()
+	if err != nil {
 		return nil, err
+	}
+	answered, gitOutput, err := os.Pipe()
+	if err != nil {
+		return nil, errors.Join(err, gitInput.Close(), requests.Close())
 	}
 	reading, stop := context.WithCancel(ctx)
-	requestReader, requests := io.Pipe()
-	answerReader, answerWriter := io.Pipe()
-	objects := &treeObjects{requests: requests, answers: bufio.NewReader(answerReader), sizes: map[string]int64{}, done: make(chan error, 1), stop: stop}
+	reader := &objectReader{requests: requests, answers: bufio.NewReaderSize(answered, answerBuffer), answered: answered, stop: stop, done: make(chan error, 1)}
 	go func() {
-		_, err := r.git(reading, r.Path(project), gitCall{arguments: []string{"cat-file", "--batch-command"}, stdin: requestReader, stdout: answerWriter, ownGroup: true})
-		_ = answerWriter.CloseWithError(cmpError(err, io.ErrUnexpectedEOF)) // a pipe's close never fails
-		_ = requestReader.CloseWithError(io.ErrClosedPipe)
-		objects.done <- err
+		defer func() { // CON-001: a panic here ends the reader, not the server
+			if recovered := recover(); recovered != nil {
+				reader.done <- errors.Join(fmt.Errorf("the object reader panicked: %v", recovered), gitInput.Close(), gitOutput.Close())
+			}
+		}()
+		_, err := r.git(reading, r.Path(project), gitCall{arguments: []string{"cat-file", "--batch-command"}, stdin: gitInput, stdout: gitOutput, ownGroup: true})
+		// git is gone: its ends close, so a blocked read sees the end and a blocked write fails.
+		reader.done <- errors.Join(err, gitInput.Close(), gitOutput.Close())
 	}()
-	return objects, nil
+	return reader, nil
 }
 
-// cmpError is err, or fallback when err is nil.
-func cmpError(err, fallback error) error {
-	if err != nil {
-		return err
-	}
-	return fallback
-}
-
-// close ends the cat-file: its input closes, and it is killed if it does not end by itself.
-func (o *treeObjects) close() error {
-	_ = o.requests.Close()
+// close ends the cat-file: its input closes (it ends by itself once it answered), it is killed
+// if it does not, and the reader's own ends close, so nothing stays blocked on them.
+func (o *objectReader) close() error {
+	failures := []error{o.requests.Close()}
 	o.stop()
+	failures = append(failures, o.answered.Close())
 	err := <-o.done
 	if errors.Is(err, context.Canceled) {
-		return nil // killed by close itself, its work done
+		err = nil // killed by close itself, its work done
 	}
-	return err
+	return errors.Join(append(failures, err)...)
 }
 
-// header asks for one object and reads its answer's header: id, type and size.
-func (o *treeObjects) header(command, object string) (string, int64, error) {
-	if _, err := io.WriteString(o.requests, command+" "+object+"\n"); err != nil {
-		return "", 0, fmt.Errorf("ask for %s: %w", object, err)
+// header asks for one object and reads its answer's header: type and size.
+func (o *objectReader) header(command string, id objectID) (string, int64, error) {
+	if o.broken {
+		return "", 0, errors.New("an answer of the object reader was left unread")
 	}
-	line, err := o.answers.ReadString('\n')
+	o.request = append(append(append(o.request[:0], command...), ' '), id.String()...)
+	o.request = append(o.request, '\n')
+	if _, err := o.requests.Write(o.request); err != nil {
+		o.broken = true
+		return "", 0, fmt.Errorf("ask for %s: %w", id, err)
+	}
+	line, err := o.answers.ReadSlice('\n')
 	if err != nil {
-		return "", 0, fmt.Errorf("read %s: %w", object, err)
+		o.broken = true
+		return "", 0, fmt.Errorf("read %s: %w", id, err)
 	}
-	fields := strings.Fields(line)
+	fields := bytes.Fields(line)
 	if len(fields) != 3 {
-		return "", 0, fmt.Errorf("object %s: %q", object, strings.TrimSpace(line))
+		o.broken = true
+		return "", 0, fmt.Errorf("object %s: %q", id, bytes.TrimSpace(line))
 	}
-	size, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil {
-		return "", 0, fmt.Errorf("the size of %s: %w", object, err)
+	size, err := strconv.ParseInt(string(fields[2]), 10, 64)
+	if err != nil || size < 0 {
+		o.broken = true
+		return "", 0, fmt.Errorf("the size of %s: %q", id, fields[2])
 	}
-	return fields[1], size, nil
+	return string(fields[1]), size, nil
 }
 
-// size answers a blob's size, asked once.
-func (o *treeObjects) size(object string) (int64, error) {
-	if size, known := o.sizes[object]; known {
-		return size, nil
-	}
-	kind, size, err := o.header("info", object)
-	if err != nil {
-		return 0, err
-	}
-	if kind != "blob" {
-		return 0, fmt.Errorf("object %s is a %s where a blob is named", object, kind)
-	}
-	o.sizes[object] = size
-	return size, nil
+// info answers an object's type and size.
+func (o *objectReader) info(id objectID) (string, int64, error) {
+	return o.header("info", id)
 }
 
-// tree answers the entries of a tree object by name: "<mode> <name>\x00<binary id>" each.
-func (o *treeObjects) tree(object string) (map[string]treeEntry, error) {
-	kind, size, err := o.header("contents", object)
+// tree starts reading a tree object's entries; one larger than the limit allows is refused from
+// its header, before a byte of it is read. Every other request waits until the stream ended.
+func (o *objectReader) tree(id objectID, limit countLimit) (*treeStream, error) {
+	kind, size, err := o.header("contents", id)
 	if err != nil {
 		return nil, err
 	}
+	o.broken = true // until the stream read its end
 	if kind != "tree" {
-		return nil, fmt.Errorf("object %s is a %s where a tree is named", object, kind)
+		return nil, fmt.Errorf("object %s is a %s where a tree is named", id, kind)
 	}
-	content := make([]byte, size+1) // the object and its newline
-	if _, err := io.ReadFull(o.answers, content); err != nil {
-		return nil, fmt.Errorf("read tree %s: %w", object, err)
+	if limit.tooLarge(size) {
+		return nil, limit.bounds.CutTreeObject(size)
 	}
-	idLength := len(object) / 2
-	entries := map[string]treeEntry{}
-	for rest := content[:size]; len(rest) > 0; {
-		header, after, found := bytes.Cut(rest, []byte{0})
-		mode, name, spaced := bytes.Cut(header, []byte(" "))
-		if !found || !spaced || len(after) < idLength {
-			return nil, fmt.Errorf("tree %s has a malformed entry", object)
+	return &treeStream{reader: o, remaining: size, idLength: int(id.length), limit: limit}, nil
+}
+
+// treeStream reads the entries of one tree object, "<mode> <name>\x00<binary id>" each, one at a
+// time, into one entry it reuses.
+type treeStream struct {
+	reader    *objectReader
+	remaining int64
+	idLength  int
+	limit     countLimit
+	entry     treeEntry
+	// entries counts the entries of the stream's side; isNew says which side; counter refuses.
+	entries *int64
+	isNew   bool
+	counter *counter
+}
+
+// next answers the next entry, false at the tree's end.
+func (s *treeStream) next() (treeEntry, bool, error) {
+	answers := s.reader.answers
+	if s.remaining == 0 {
+		if _, err := answers.Discard(1); err != nil { // the answer's closing newline
+			return treeEntry{}, false, fmt.Errorf("read the end of a tree: %w", err)
 		}
-		entries[string(name)] = treeEntry{mode: string(mode), object: hex.EncodeToString(after[:idLength])}
-		rest = after[idLength:]
+		s.reader.broken = false
+		return treeEntry{}, false, nil
 	}
-	return entries, nil
+	*s.entries++
+	if s.limit.tooManyEntries(*s.entries) {
+		return treeEntry{}, false, s.counter.structural(s.limit.bounds.CutEntries(), s.isNew)
+	}
+	mode, err := answers.ReadSlice(' ')
+	if err != nil {
+		return treeEntry{}, false, fmt.Errorf("a tree entry's mode: %w", err)
+	}
+	parsed, err := strconv.ParseUint(string(mode[:len(mode)-1]), 8, 32)
+	if err != nil {
+		return treeEntry{}, false, fmt.Errorf("a tree entry's mode %q: %w", mode, err)
+	}
+	s.entry.mode = uint32(parsed)
+	name, err := answers.ReadSlice(0)
+	if errors.Is(err, bufio.ErrBufferFull) || len(name) > model.MaximumNameBytes+1 {
+		return treeEntry{}, false, s.counter.structural(model.CutName(), s.isNew)
+	}
+	if err != nil {
+		return treeEntry{}, false, fmt.Errorf("a tree entry's name: %w", err)
+	}
+	s.entry.name = append(s.entry.name[:0], name[:len(name)-1]...)
+	s.entry.id = objectID{length: uint8(s.idLength)} //nolint:gosec // G115: 20 or 32
+	if _, err := io.ReadFull(answers, s.entry.id.bytes[:s.idLength]); err != nil {
+		return treeEntry{}, false, fmt.Errorf("a tree entry's id: %w", err)
+	}
+	s.remaining -= int64(len(mode) + len(name) + s.idLength)
+	if s.remaining < 0 {
+		return treeEntry{}, false, errors.New("a tree entry runs past its tree")
+	}
+	return s.entry, true, nil
 }
