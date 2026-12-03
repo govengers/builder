@@ -44,7 +44,11 @@ at least 30 s.
 - The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and the Docker
   socket, and runs as 1000:1000, the sandboxes' user, in the socket's group. The socket makes the server as
   powerful as root on the host.
-- Only the API port is published; `/metrics` on 9090 stays inside the compose network.
+- Only the API port is published, in plain HTTP and on loopback unless `BUILDER_BIND` names the interface a
+  TLS proxy reaches; `/metrics` on 9090 stays inside the compose network.
+- Apart from the socket the server container is locked down: read-only root file system with a `/tmp`
+  tmpfs, no capabilities, `no-new-privileges`.
+- `BOOTSTRAP_ADMIN_KEY` is needed only until another admin key exists, then removed from `.env`.
 - The server starts in `/`: govengers/config looks for a `.env` in the working directory, and the runtime
   image's own (the home of uid 65532) is unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
@@ -64,24 +68,28 @@ unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpac
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.
 
-A run as B70 starts it, which this repository's recipes pass in. The process, CPU and memory limits come
-from the server's configuration; the values here are the ones the measurements below used. `--init` puts a
-minimal init in front of the recipe's command, so the processes a recipe leaves behind (PostgreSQL's, a
-test server's) are reaped and the stop signal reaches the command:
+A run as B70 starts it, in which this repository's `just check-sandbox` passes. The process, CPU and memory
+limits come from the server's configuration; the values here are the ones the measurements below used.
+`--init` puts a minimal init in front of the recipe's command, so the processes a recipe leaves behind
+(PostgreSQL's, a test server's) are reaped and the stop signal reaches the command:
 
 ```sh
 docker run --rm --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 4096 --cpus 8 --memory 16g --network <a network of the run> \
-  -v <workspace>:/workspace -v <cache>/go-build:/cache/go-build -v <cache>/go-mod:/cache/go-mod -v <cache>/bun:/cache/bun \
-  -e HOME=/home/builder -e GOCACHE=/cache/go-build -e GOMODCACHE=/cache/go-mod -e BUN_INSTALL_CACHE_DIR=/cache/bun -e CI=true \
-  -w /workspace --entrypoint "" builder-sandbox:dev just lint generate-check db-check test-e2e vulncheck test
+  -v <workspace>:/workspace \
+  -v <cache>/go-build:/cache/go-build -v <cache>/go-mod:/cache/go-mod -v <cache>/bun:/cache/bun \
+  -v <cache>/golangci-lint:/cache/golangci-lint \
+  -e HOME=/home/builder -e GOCACHE=/cache/go-build -e GOMODCACHE=/cache/go-mod -e BUN_INSTALL_CACHE_DIR=/cache/bun \
+  -e GOLANGCI_LINT_CACHE=/cache/golangci-lint -e CI=true \
+  -w /workspace --entrypoint "" builder-sandbox:dev just check-sandbox
 ```
 
-`just check` itself does not pass in a sandbox: `openapi-check` compares with the base branch, and a run's
-workspace is a snapshot without history (B11). The recipe of this repository is therefore
-`["just", "lint", "generate-check", "db-check", "test-e2e", "vulncheck", "test"]`; `test` comes last because
-it passes every following argument to `go test` as a flag. `openapi-check` stays a CI job.
+`just check` itself does not pass in a sandbox: `openapi-check` compares the OpenAPI document with the base
+branch, and a run's workspace is a shallow repository of a snapshot without history (B67, B69). The
+project's recipe is `["just", "check-sandbox"]`, which runs everything else `check` runs; `openapi-check`
+stays a CI job. `just lint` fails when the image's `POSTGRESTEST_VERSION` differs from go.mod's postgrestest,
+whose PostgreSQL the image bakes in.
 
-Measured with 8 CPUs and the caches on local disk: 218 s with empty caches, 31 s with warm caches and a fresh
-workspace (the end-to-end suite and the vulnerability scan run again, because their skip markers live in the
-workspace's `sandbox/`), 22 s when the workspace's `sandbox/` is kept.
+The four caches are directories the server creates per project for uid 1000 (B70): `go-build`, `go-mod`,
+`bun` and `golangci-lint`; the golangci-lint cache keeps the linter from analysing every package anew.
+Times are below in "Measured".

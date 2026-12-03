@@ -1,6 +1,6 @@
 # builder-sandbox: the image a run of a Go or Bun project executes in (docs/design.md B70, B73). This
-# repository's recipes `just lint generate-check db-check test-e2e vulncheck test` pass in it, PostgreSQL for
-# the tests included, without Docker inside; `openapi-check` needs the base branch's history and stays in CI.
+# repository's `just check-sandbox` passes in it, PostgreSQL for the tests included, without Docker inside;
+# `openapi-check` needs the base branch's history, which a run's workspace does not have, and stays in CI.
 # Build context is the repository root, though nothing is copied from it:
 #   docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
 # Base images are pinned by digest with a readable tag (DEP-004); the tool versions follow the govengers CI
@@ -37,11 +37,13 @@ RUN useradd --uid 1000 --user-group --create-home --home-dir /home/builder --she
     && chown builder:builder /workspace /cache
 
 USER 1000:1000
-# The server sets these for every run (B70); here they serve a container started by hand.
+# The server sets these for every run (B70); here they serve a container started by hand. The caches are
+# mounts: without one a directory below /cache is empty at every start.
 ENV HOME=/home/builder \
     GOCACHE=/cache/go-build \
     GOMODCACHE=/cache/go-mod \
     BUN_INSTALL_CACHE_DIR=/cache/bun \
+    GOLANGCI_LINT_CACHE=/cache/golangci-lint \
     CI=true
 
 # PostgreSQL 18 for govengers/postgrestest, baked into the home directory where the launcher looks

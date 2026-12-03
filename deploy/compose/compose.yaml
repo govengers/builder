@@ -18,7 +18,9 @@ services:
       - postgres:/var/lib/postgresql
     # No ports: a sandbox has open egress (design B70), so the database is never published on the host.
     healthcheck:
-      test: ["CMD", "pg_isready", "--username=builder", "--dbname=builder"]
+      # Over TCP: during the image's first initialisation a temporary server listens on the Unix socket
+      # only, and a socket check would report it ready before the real server runs.
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=builder", "--dbname=builder"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -44,17 +46,27 @@ services:
     # govengers/config looks for a .env in the working directory; the image's own (the home of uid 65532)
     # is unreadable for another user and fails the start, so the server starts in /.
     working_dir: /
+    # Nothing in the server writes outside /var/lib/builder; it needs no capability (the socket is reached
+    # through its group) and no privilege change.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       DATABASE_URL: postgres://builder:${POSTGRES_PASSWORD}@postgres:5432/builder?sslmode=disable
-      BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:?set BOOTSTRAP_ADMIN_KEY in .env}
+      # Needed only until another admin key exists (README.md, "The bootstrap admin key").
+      BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:-}
       LISTEN_ADDRESS: ":8080"
       METRICS_ADDRESS: ":9090"
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
-      GOMEMLIMIT: ${GOMEMLIMIT:-900MiB}
+      GOMEMLIMIT: ${GOMEMLIMIT:-920MiB}
     ports:
-      # The API and the WebSocket; put TLS in front (a reverse proxy or an ingress). The metrics port 9090
-      # stays unpublished: scrape it from the compose network.
-      - "${BUILDER_PORT:-8080}:8080"
+      # The API and the WebSocket in plain HTTP, on loopback unless BUILDER_BIND names the address a TLS proxy
+      # reaches it on. The metrics port 9090 stays unpublished: scrape it from the compose network.
+      - "${BUILDER_BIND:-127.0.0.1}:${BUILDER_PORT:-8080}:8080"
     volumes:
       # The same path inside and outside: the server hands host paths of workspaces and caches to the
       # sandboxes it starts (B70), so the two must agree.

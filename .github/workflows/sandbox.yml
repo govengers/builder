@@ -1,0 +1,43 @@
+name: Sandbox image
+
+# Builds docker/sandbox.Dockerfile (design B73) whenever it changes, so an edit or a Dependabot bump of its
+# digest-pinned bases is built before it merges (DEP-004). The reusable go-service workflow builds only the
+# server image. The image is not pushed: a host builds its own sandbox image (docs/deployment.md).
+on:
+  pull_request:
+    paths:
+      - docker/sandbox.Dockerfile
+      - .github/workflows/sandbox.yml
+  push:
+    branches: [main]
+    paths:
+      - docker/sandbox.Dockerfile
+      - .github/workflows/sandbox.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: docker/sandbox.Dockerfile
+          load: true
+          tags: builder-sandbox:ci
+      - name: Tools and the baked PostgreSQL are there for user 1000
+        run: |
+          docker run --rm builder-sandbox:ci bash -euo pipefail -c '
+            test "$(id -u):$(id -g)" = 1000:1000
+            git --version && go version && just --version && bun --version && golangci-lint version --short
+            ls -d "$HOME"/.embedded-postgres-go/postgrestest/postgres-*'

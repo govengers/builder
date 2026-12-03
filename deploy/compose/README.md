@@ -8,13 +8,14 @@ runs in this directory, `deploy/compose`.
 
 | Service | Image | Published |
 |---------|-------|-----------|
-| `server` | `${BUILDER_IMAGE}:${BUILDER_TAG}` | the API and the WebSocket on `${BUILDER_PORT}` (container port 8080); metrics on 9090 only inside the compose network |
+| `server` | `${BUILDER_IMAGE}:${BUILDER_TAG}` | the API and the WebSocket in plain HTTP on `${BUILDER_BIND}:${BUILDER_PORT}` (loopback by default; container port 8080); metrics on 9090 only inside the compose network |
 | `postgres` | `postgres:18`, data in the volume `postgres` | nothing: a sandbox has open egress (B70), so the database is never reachable from the host's ports |
 
 The server runs as 1000:1000, the user B70 fixes for the sandboxes, joins the group of the Docker socket
 (`DOCKER_GID`) and mounts `/var/lib/builder` at the same path, because it hands host paths of workspaces and
 caches to the sandboxes it starts. The socket gives the server control of the host's Docker: treat the
-container like root on the host.
+container like root on the host. Beyond that the container is locked down: a read-only root file system with
+a `/tmp` tmpfs, no capabilities, `no-new-privileges`.
 
 ## First start
 
@@ -28,7 +29,9 @@ docker compose -p builder ps          # both services healthy
 curl -s localhost:8080/api/v1/version
 ```
 
-Put TLS in front of the published port (a reverse proxy, an ingress). Through a proxy the WebSocket
+Put TLS in front of the published port (a reverse proxy, an ingress). The port listens on loopback; for a
+proxy on another machine set `BUILDER_BIND` to the address of the interface it reaches, never a public one.
+Through a proxy the WebSocket
 (`/api/v1/socket`, the log streams) stays open for as long as a client follows: the proxy must not cut idle
 upgraded connections, and must not limit request bodies, since a git push can be large. Set
 `ALLOWED_ORIGINS` to the public origin, e.g. `https://builder.example.com`.
@@ -38,8 +41,8 @@ upgraded connections, and must not limit request bodies, since a git push can be
 At every start the server stores `BOOTSTRAP_ADMIN_KEY` (as its SHA-256) only when no active admin key
 exists; otherwise it changes nothing. A key it stored stays active until it is revoked: issuing another
 admin key does not retire it. To replace it, issue a new admin key with the bootstrap key, keep the new one
-in a password manager, then revoke the bootstrap key with the new one and clear `BOOTSTRAP_ADMIN_KEY` in
-`.env`:
+in a password manager, then revoke the bootstrap key with the new one and remove `BOOTSTRAP_ADMIN_KEY` from
+`.env`; the server needs it only while no admin key exists:
 
 ```sh
 curl -s -H "Authorization: Bearer $BOOTSTRAP_ADMIN_KEY" -H 'Content-Type: application/json' \
