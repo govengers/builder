@@ -250,6 +250,22 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	return err
 }
 
+// TreeOf answers the tree of a commit the project's repository holds; model.ErrCommitNotFound
+// when it does not hold it.
+func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return "", err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", commit + "^{tree}"}})
+	if process.ExitCode(err) > 0 {
+		return "", fmt.Errorf("tree of %s: %w", commit, model.ErrCommitNotFound)
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(bytes.TrimSpace(output)), nil
+}
+
 // Discard drops a push that is not taken (its run no longer waits): the ref of refs/runs, if
 // any; an accepted one stays.
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {

@@ -33,6 +33,7 @@ type Dispatcher struct {
 	runs       *RunService
 	intake     *IntakeService
 	executions *ExecutionService
+	answers    *AnswerService
 	sandboxes  Sandboxes
 	logs       *runlog.Logs
 	feed       livewire.ChangeFeed
@@ -45,8 +46,11 @@ type Dispatcher struct {
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]func() bool
 	pending   map[uuid.UUID]bool
-	resync    bool
-	wake      chan struct{}
+	// asked are the queued runs whose answer from the record (B74) was looked up: true while the
+	// lookup runs, false once it found none and the run went to the Scheduler.
+	asked  map[uuid.UUID]bool
+	resync bool
+	wake   chan struct{}
 	// starts carries the runs the Scheduler gave a slot to Run, which executes them on its
 	// context; closed ends a send after Run stopped.
 	starts  chan uuid.UUID
@@ -67,6 +71,7 @@ type DispatcherOptions struct {
 	RunService       *RunService
 	IntakeService    *IntakeService
 	ExecutionService *ExecutionService
+	AnswerService    *AnswerService
 	Sandboxes        Sandboxes
 	Logs             *runlog.Logs
 	ChangeFeed       livewire.ChangeFeed
@@ -81,15 +86,16 @@ type DispatcherOptions struct {
 
 // NewDispatcher checks the options and builds its Scheduler.
 func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
-	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.Sandboxes == nil ||
+	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil || options.Sandboxes == nil ||
 		options.Logs == nil || options.ChangeFeed == nil || options.Emitter == nil || options.WaitingDeadline <= 0 || options.Registerer == nil {
 		return nil, errors.New("dispatcher: the services, Sandboxes, Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
 	}
 	dispatcher := &Dispatcher{
-		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, sandboxes: options.Sandboxes,
-		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
+		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
+		sandboxes: options.Sandboxes,
+		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
-		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, asked: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
 	}
 	if dispatcher.now == nil {
@@ -582,14 +588,57 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 			// Its old sandbox is still being removed: a new one would share its labels and name.
 			return
 		}
-		d.scheduler.Offer(run.ID, queuedAt(run))
+		d.offer(ctx, run)
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
+		d.forget(run.ID)
 		d.scheduler.Withdraw(run.ID)
 		d.executions.Cancel(run.ID)
 		d.logs.End(run.ID)
 	case model.RunStateRunning:
 	}
+}
+
+// offer hands a queued run to the Scheduler, after the record had its one chance to answer it
+// (B74). The lookup runs on a goroutine of its own, so a slow runtime or database never holds the
+// runs behind it; the run is offered only after it found no answer. An answer and a start that
+// race anyway (a run offered again by a resync while it is looked up is not) are both guarded
+// transitions from `queued` (B62): exactly one wins.
+func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
+	d.mutex.Lock()
+	looking, asked := d.asked[run.ID]
+	if !asked {
+		d.asked[run.ID] = true
+	}
+	d.mutex.Unlock()
+	switch {
+	case looking:
+		return
+	case asked:
+		d.scheduler.Offer(run.ID, queuedAt(run))
+		return
+	}
+	d.goOwned(func() {
+		if d.answers.Answer(ctx, run) {
+			return // finished green: the change feed ends its followers and forgets it
+		}
+		d.mutex.Lock()
+		_, open := d.asked[run.ID]
+		if open {
+			d.asked[run.ID] = false
+		}
+		d.mutex.Unlock()
+		if open { // an ended run was forgotten meanwhile and is not offered
+			d.scheduler.Offer(run.ID, queuedAt(run))
+		}
+	})
+}
+
+// forget drops what offer noted about an ended run.
+func (d *Dispatcher) forget(run uuid.UUID) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	delete(d.asked, run)
 }
 
 // arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).

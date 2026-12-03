@@ -42,6 +42,7 @@ type Sandboxes struct {
 	removed     []uuid.UUID
 	live        map[uuid.UUID]bool // created and not removed since
 	removeError map[uuid.UUID]error
+	digests     map[string]string // an image's digest other than DigestOf, "" for an image not held
 }
 
 // Ends is a Script whose command ends as termination says, without output.
@@ -120,7 +121,11 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 		s.live = map[uuid.UUID]bool{}
 	}
 	s.live[job.Run] = true
-	return model.Sandbox{Job: job, Container: "container-" + job.Run.String(), ImageDigest: DigestOf(job.Image)}, nil
+	digest := s.digestOf(job.Image)
+	if digest == "" {
+		digest = DigestOf(job.Image) // pulled for the run
+	}
+	return model.Sandbox{Job: job, Container: "container-" + job.Run.String(), ImageDigest: digest}, nil
 }
 
 // Run implements service.Sandboxes.
@@ -175,6 +180,33 @@ func DigestOf(image string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// SetDigest makes the runtime hold image with digest from now on, as after a pull of a new
+// version; "" makes it hold no such image.
+func (s *Sandboxes) SetDigest(image, digest string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.digests == nil {
+		s.digests = map[string]string{}
+	}
+	s.digests[image] = digest
+}
+
+// digestOf is the digest the runtime holds for image, DigestOf unless SetDigest changed it.
+func (s *Sandboxes) digestOf(image string) string {
+	if digest, set := s.digests[image]; set {
+		return digest
+	}
+	return DigestOf(image)
+}
+
+// LocalImageDigest implements service.Images: every image is held, with digestOf.
+func (s *Sandboxes) LocalImageDigest(_ context.Context, image string) (string, bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	digest := s.digestOf(image)
+	return digest, digest != "", nil
+}
+
 // Leftovers implements service.Sandboxes: the runs whose sandbox was created and not removed
 // since.
 func (s *Sandboxes) Leftovers(context.Context) ([]model.Leftover, error) {
@@ -200,6 +232,7 @@ type Execution struct {
 	Logs          *runlog.Logs
 	Intake        *service.IntakeService
 	Executions    *service.ExecutionService
+	Answers       *service.AnswerService
 	LogService    *service.LogService
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
@@ -213,7 +246,8 @@ type ExecutionOptions struct {
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
-	Now              func() time.Time // the intake's clock, nil for the real one
+	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
+	AnswerMaximumAge time.Duration    // zero for 7 days
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
@@ -239,6 +273,15 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		DataDirectory: execution.DataDirectory, Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
+	maximumAge := options.AnswerMaximumAge
+	if maximumAge == 0 {
+		maximumAge = 7 * 24 * time.Hour
+	}
+	execution.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
+		RunService: application.Runs, RunRepository: repositories.Runs, Remote: execution.Remote, Images: execution.Sandboxes,
+		Logs: execution.Logs, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
 	require.NoError(t, err)
 	pool := application.Pool
@@ -256,7 +299,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		slots = 4
 	}
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
-		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, Sandboxes: execution.Sandboxes,
+		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
 	})

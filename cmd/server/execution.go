@@ -39,8 +39,14 @@ func (c executionConfiguration) validate() error {
 	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.workspaceMaximumFiles < 1 || c.waitingDeadlineSeconds < 1 {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
+	if c.answerMaximumAgeHours < 1 || c.answerMaximumAgeHours > maximumAnswerAgeHours {
+		return fmt.Errorf("ANSWER_MAXIMUM_AGE_HOURS must be 1 to %d", maximumAnswerAgeHours)
+	}
 	return nil
 }
+
+// maximumAnswerAgeHours bounds ANSWER_MAXIMUM_AGE_HOURS: a year.
+const maximumAnswerAgeHours = 24 * 366
 
 // newClients builds the git repositories, with their hook directory written before anything
 // serves, the container runtime's client and the run logs.
@@ -194,6 +200,14 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
+	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
+		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: remote, Images: sandboxes, Logs: logs,
+		Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
 	logService, err := service.NewLogService(&service.LogServiceOptions{RunService: businessServices.runs, Logs: logs, Registerer: options.Metrics, Namespace: server.Namespace})
 	if err != nil {
 		return nil, err
@@ -210,8 +224,8 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 		return nil, err
 	}
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
-		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, Sandboxes: sandboxes, Logs: logs,
-		ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, AnswerService: answers, Sandboxes: sandboxes,
+		Logs: logs, ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

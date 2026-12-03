@@ -146,6 +146,19 @@ func (s *Sandboxes) image(ctx context.Context, image string, log io.Writer) (str
 	return digest, err
 }
 
+// LocalImageDigest answers the id of an image the runtime holds, without pulling it: present is
+// false for an image the runtime does not hold (B74: such a run is not answered from the record).
+func (s *Sandboxes) LocalImageDigest(ctx context.Context, image string) (string, bool, error) {
+	digest, err := s.imageID(ctx, image)
+	if errors.Is(err, errNoSuchObject) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return digest, true, nil
+}
+
 func (s *Sandboxes) imageID(ctx context.Context, image string) (string, error) {
 	var inspected struct {
 		ID string `json:"Id"`
