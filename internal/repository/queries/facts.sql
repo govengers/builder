@@ -30,11 +30,23 @@ WHERE runs.state = 'finished' AND runs.finished_at >= @since::timestamptz
       SELECT FROM run_facts
       WHERE run_facts.run_id = runs.id AND run_facts.finished_on = (runs.finished_at AT TIME ZONE 'UTC')::date
   )
+  -- A staged day counts as holding its facts: they are in its table, not attached yet, and those
+  -- still missing are written once it is (FactRepository.Maintain).
+  AND NOT EXISTS (SELECT FROM run_facts_staged WHERE run_facts_staged.day = (runs.finished_at AT TIME ZONE 'UTC')::date)
 ORDER BY runs.finished_at, runs.id
 LIMIT @maximum;
 
 -- name: RunFactDaysDue :many
 SELECT day::date FROM builder_run_facts_days_due(@days_ahead::integer, @retention_days::integer) AS day LIMIT 4000;
+
+-- name: StageRunFactDay :exec
+SELECT builder_run_facts_stage_day(@day::date);
+
+-- name: SealRunFactDay :one
+SELECT builder_run_facts_seal_day(@day::date, @seal_rows::integer)::boolean;
+
+-- name: ValidateRunFactDay :exec
+SELECT builder_run_facts_validate_day(@day::date);
 
 -- name: CountDefaultRunFactDay :one
 SELECT count(*)::integer FROM run_facts_default WHERE finished_on = @day::date;

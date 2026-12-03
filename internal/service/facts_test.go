@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/govengers/auth"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -373,4 +375,98 @@ func TestExpiredRowsGoWhateverAnAttachDoes(t *testing.T) {
 	_, err = fixture.facts.Maintain(t.Context())
 	require.ErrorContains(t, err, "refused")
 	require.Equal(t, 1, fixture.inDefault(t), "the three expired rows went in batches of their own; the retained one waits for its day")
+}
+
+// stageDay stages a day as the maintenance does before its attach, and drains it.
+func (f *factFixture) stageDay(t *testing.T, day string) {
+	t.Helper()
+	_, err := f.pool.Exec(t.Context(), "SELECT builder_run_facts_stage_day($1::date)", day)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), "SELECT builder_run_facts_drain_day($1::date, 100)", day)
+	require.NoError(t, err)
+}
+
+func (f *factFixture) count(t *testing.T, query string, arguments ...any) int {
+	t.Helper()
+	var count int
+	require.NoError(t, f.pool.QueryRow(t.Context(), query, arguments...).Scan(&count))
+	return count
+}
+
+func TestACatchUpDuringAStagedDayRefillsNothing(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2)
+	before := func(run *model.Run) {
+		_, err := fixture.pool.Exec(t.Context(), "UPDATE runs SET finished_at = $2::timestamptz, created_at = $2::timestamptz - interval '1 minute' WHERE id = $1",
+			run.ID, day.Truncate(24*time.Hour).Add(12*time.Hour))
+		require.NoError(t, err)
+	}
+	written := fixture.finished(t)
+	before(written)
+	require.NoError(t, fixture.facts.CatchUp(t.Context()))
+	fixture.stageDay(t, day.Format(time.DateOnly))
+	unwritten := fixture.finished(t)
+	before(unwritten)
+
+	require.NoError(t, fixture.facts.CatchUp(t.Context()))
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", written.ID), "a staged day holds its facts: none written again")
+	require.Zero(t, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", unwritten.ID), "and a missing one waits for the attach")
+	require.Zero(t, fixture.inDefault(t), "nothing refilled the default partition")
+
+	fixture.maintain(t)
+	require.True(t, fixture.isPartition(t, day.Format(time.DateOnly)))
+	require.NoError(t, fixture.facts.CatchUp(t.Context()))
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts WHERE run_id = $1", unwritten.ID), "written once the day is attached")
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts WHERE run_id = $1", written.ID))
+}
+
+func TestARowOfAStagedDayGoesIntoItsTable(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	fixture.stageDay(t, day)
+	_, err := fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+		VALUES (uuidv7(), $1::date, $1::date + time '12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1)`, day)
+	require.NoError(t, err)
+	require.Zero(t, fixture.inDefault(t), "not where the attach must check")
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_"+strings.ReplaceAll(day, "-", "")), "in the staged day's table")
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE finished_on = $1::date", day), "where readers see it")
+}
+
+// The attach of a staged day scans neither the day's table nor the default partition: PostgreSQL
+// says so at DEBUG1 when a CHECK proves a partition constraint (ALTER TABLE, ATTACH PARTITION).
+func TestTheAttachOfAStagedDayScansNothing(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	for range 3 {
+		_, err := fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+			VALUES (uuidv7(), $1::date, $1::date + time '12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1)`, day)
+		require.NoError(t, err)
+	}
+	var notices []string
+	config := fixture.pool.Config().ConnConfig.Copy()
+	config.OnNotice = func(_ *pgconn.PgConn, notice *pgconn.Notice) { notices = append(notices, notice.Message) }
+	connection, err := pgx.ConnectConfig(t.Context(), config)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, connection.Close(context.WithoutCancel(t.Context()))) }()
+	for _, statement := range []string{
+		"SELECT builder_run_facts_stage_day($1::date)", "SELECT builder_run_facts_drain_day($1::date, 100)",
+		"SELECT builder_run_facts_seal_day($1::date, 1000)", "SELECT builder_run_facts_validate_day($1::date)",
+	} {
+		_, err := connection.Exec(t.Context(), statement, day)
+		require.NoError(t, err, statement)
+	}
+	_, err = connection.Exec(t.Context(), "SET client_min_messages = debug1")
+	require.NoError(t, err)
+	_, err = connection.Exec(t.Context(), "SELECT builder_run_facts_attach_day($1::date)", day)
+	require.NoError(t, err)
+	partition := "run_facts_" + strings.ReplaceAll(day, "-", "")
+	require.Contains(t, notices, `partition constraint for table "`+partition+`" is implied by existing constraints`, "%q", notices)
+	require.Contains(t, notices, `updated partition constraint for default partition "run_facts_default" is implied by existing constraints`, "%q", notices)
+	require.True(t, fixture.isPartition(t, day))
+	require.Equal(t, 3, fixture.count(t, "SELECT count(*) FROM run_facts WHERE finished_on = $1::date", day))
+	require.Zero(t, fixture.count(t, "SELECT count(*) FROM run_facts_staged"), "the mark went")
+	require.Zero(t, fixture.count(t, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'run_facts_default'::regclass AND conname ~ '^run_facts_default_not_'"), "and the default partition's CHECK")
 }

@@ -82,9 +82,28 @@ CREATE TABLE run_facts_default PARTITION OF run_facts DEFAULT;
 -- The maintenance of run_facts, in steps a caller runs one transaction each, committed one after
 -- the other, so it is bounded and resumable at any point (FactRepository.Maintain holds one
 -- session's advisory lock around them, so one maintenance runs at a time). The partitions are UTC
--- days. A day's rows the default partition caught move into the day's table, not attached yet, in
--- batches; once none is left the table is attached under a short lock. Expired rows of the
--- default partition go in batches of their own, whatever an attach does.
+-- days. A day the default partition caught rows of is staged before it is attached:
+--   1. stage: the day's table is created, not attached, and the day is marked in run_facts_staged;
+--      from then on a row of that day routed to the default partition goes into the day's table
+--      instead (builder_run_facts_reroute), so no new row of it lands where the attach must check;
+--   2. drain: the day's rows the default partition holds move into the day's table in batches;
+--   3. seal: once at most seal_rows of them are left, they move and the default partition gets a
+--      CHECK that excludes the day, NOT VALID (a short lock, no scan);
+--   4. validate: VALIDATE CONSTRAINT scans the default partition under SHARE UPDATE EXCLUSIVE,
+--      which writers pass;
+--   5. attach: ATTACH PARTITION, which skips both scans: "It is possible to avoid this scan by
+--      adding a valid CHECK constraint to the table that allows only rows satisfying the desired
+--      partition constraint", and for the default partition "This scan, like the scan of the new
+--      partition, can be avoided if an appropriate CHECK constraint is present" (PostgreSQL 18,
+--      ALTER TABLE, ATTACH PARTITION); then the default partition's CHECK and the mark go.
+-- While a day is staged its facts are in its table: the catch-up counts a staged day as holding
+-- its facts (ListRunsWithoutFacts), and readers read run_facts_all, run_facts with the staged days.
+-- Expired rows of the default partition go in batches of their own, whatever an attach does.
+
+-- The days whose table is staged: created, not attached yet.
+CREATE TABLE run_facts_staged (
+    day date PRIMARY KEY
+);
 
 -- builder_run_facts_attached answers whether the day's table is a partition of run_facts.
 -- +goose StatementBegin
@@ -94,9 +113,51 @@ CREATE FUNCTION builder_run_facts_attached(partition text) RETURNS boolean
 $$;
 -- +goose StatementEnd
 
+-- builder_run_facts_reroute writes a row of a staged day, routed to the default partition, into
+-- the day's table instead: one lookup of the mark per row the default partition takes, which only
+-- a day without its partition sends there.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_reroute() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT FROM run_facts_staged WHERE day = NEW.finished_on) THEN
+        EXECUTE format('INSERT INTO %I SELECT ($1).* ON CONFLICT DO NOTHING', 'run_facts_' || to_char(NEW.finished_on, 'YYYYMMDD'))
+            USING NEW;
+        RETURN NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER run_facts_default_reroute BEFORE INSERT ON run_facts_default
+    FOR EACH ROW EXECUTE FUNCTION builder_run_facts_reroute();
+
+-- builder_run_facts_staged_rows are the rows of every staged day's table.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_staged_rows() RETURNS SETOF run_facts
+    LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    staged date;
+BEGIN
+    FOR staged IN SELECT day FROM run_facts_staged ORDER BY day LOOP
+        IF to_regclass('run_facts_' || to_char(staged, 'YYYYMMDD')) IS NOT NULL THEN
+            RETURN QUERY EXECUTE format('SELECT * FROM %I', 'run_facts_' || to_char(staged, 'YYYYMMDD'));
+        END IF;
+    END LOOP;
+END;
+$$;
+-- +goose StatementEnd
+
+-- run_facts_all is what a reader of the fact records reads: run_facts and the staged days.
+CREATE VIEW run_facts_all AS
+    SELECT * FROM run_facts
+    UNION ALL
+    SELECT * FROM builder_run_facts_staged_rows();
+
 -- builder_run_facts_days_due answers the days whose partition is not attached yet: today and
 -- days_ahead after it, every retained day whose rows the default partition caught, and every
--- retained day whose table a stopped maintenance left unattached.
+-- retained day that is staged.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_days_due(days_ahead integer, retention_days integer) RETURNS SETOF date
     LANGUAGE sql STABLE AS $$
@@ -106,9 +167,7 @@ CREATE FUNCTION builder_run_facts_days_due(days_ahead integer, retention_days in
         UNION
         SELECT (now() AT TIME ZONE 'UTC')::date + offset_days FROM generate_series(0, days_ahead) AS offset_days
         UNION
-        SELECT to_date(substring(relname from 11), 'YYYYMMDD') FROM pg_class
-        WHERE relname ~ '^run_facts_[0-9]{8}$' AND relkind = 'r' AND NOT relispartition
-          AND relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'run_facts'::regclass)
+        SELECT day FROM run_facts_staged
     ) AS due
     WHERE due.day >= (now() AT TIME ZONE 'UTC')::date - retention_days
       AND NOT builder_run_facts_attached('run_facts_' || to_char(due.day, 'YYYYMMDD'))
@@ -116,50 +175,10 @@ CREATE FUNCTION builder_run_facts_days_due(days_ahead integer, retention_days in
 $$;
 -- +goose StatementEnd
 
--- builder_run_facts_create_day creates the day's table, not attached, with a constraint that
--- holds its rows to the day, so the attach needs no scan of it.
+-- builder_run_facts_stage_day creates the day's table, not attached, with a CHECK that holds its
+-- rows to the day, and marks the day staged; a day already attached is left alone.
 -- +goose StatementBegin
-CREATE FUNCTION builder_run_facts_create_day(day date) RETURNS text
-    LANGUAGE plpgsql AS $$
-DECLARE
-    partition text := 'run_facts_' || to_char(day, 'YYYYMMDD');
-BEGIN
-    EXECUTE format('CREATE TABLE IF NOT EXISTS %I (LIKE run_facts INCLUDING ALL, CONSTRAINT %I CHECK (finished_on >= %L AND finished_on < %L))',
-        partition, partition || '_day', day, day + 1);
-    RETURN partition;
-END;
-$$;
--- +goose StatementEnd
-
--- builder_run_facts_drain_day moves at most batch_size of the day's rows from the default
--- partition into the day's table and answers how many it took. Inserts go on meanwhile: the day's
--- table is not attached, so they land in the default partition and a later batch takes them.
--- +goose StatementBegin
-CREATE FUNCTION builder_run_facts_drain_day(day date, batch_size integer) RETURNS integer
-    LANGUAGE plpgsql AS $$
-DECLARE
-    partition text := 'run_facts_' || to_char(day, 'YYYYMMDD');
-    taken integer;
-BEGIN
-    IF builder_run_facts_attached(partition) THEN
-        RETURN 0;
-    END IF;
-    PERFORM builder_run_facts_create_day(day);
-    EXECUTE format('WITH batch AS (SELECT ctid FROM run_facts_default WHERE finished_on = %L LIMIT %s), '
-        'moved AS (DELETE FROM run_facts_default WHERE ctid IN (SELECT ctid FROM batch) RETURNING *), '
-        'inserted AS (INSERT INTO %I SELECT * FROM moved ON CONFLICT DO NOTHING) '
-        'SELECT count(*) FROM moved', day, batch_size, partition) INTO taken;
-    RETURN taken;
-END;
-$$;
--- +goose StatementEnd
-
--- builder_run_facts_attach_day attaches the day's table, drained before, as the day's partition.
--- It locks the parent, then the default partition against writers (an insert's order), moves the
--- few rows that arrived since the last batch, and attaches: the day's constraint spares the scan
--- of the table; the default partition, which holds no row of the day then, is scanned.
--- +goose StatementBegin
-CREATE FUNCTION builder_run_facts_attach_day(day date) RETURNS void
+CREATE FUNCTION builder_run_facts_stage_day(day date) RETURNS void
     LANGUAGE plpgsql AS $$
 DECLARE
     partition text := 'run_facts_' || to_char(day, 'YYYYMMDD');
@@ -167,12 +186,94 @@ BEGIN
     IF builder_run_facts_attached(partition) THEN
         RETURN;
     END IF;
-    PERFORM builder_run_facts_create_day(day);
+    EXECUTE format('CREATE TABLE IF NOT EXISTS %I (LIKE run_facts INCLUDING ALL, CONSTRAINT %I CHECK (finished_on >= %L AND finished_on < %L))',
+        partition, partition || '_day', day, day + 1);
+    INSERT INTO run_facts_staged (day) VALUES (day) ON CONFLICT DO NOTHING;
+END;
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_drain_day moves at most batch_size of a staged day's rows from the default
+-- partition into the day's table and answers how many it took.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_drain_day(day date, batch_size integer) RETURNS integer
+    LANGUAGE plpgsql AS $$
+DECLARE
+    taken integer;
+BEGIN
+    IF NOT EXISTS (SELECT FROM run_facts_staged WHERE run_facts_staged.day = builder_run_facts_drain_day.day) THEN
+        RETURN 0;
+    END IF;
+    EXECUTE format('WITH batch AS (SELECT ctid FROM run_facts_default WHERE finished_on = %L LIMIT %s), '
+        'moved AS (DELETE FROM run_facts_default WHERE ctid IN (SELECT ctid FROM batch) RETURNING *), '
+        'inserted AS (INSERT INTO %I SELECT * FROM moved ON CONFLICT DO NOTHING) '
+        'SELECT count(*) FROM moved', day, batch_size, 'run_facts_' || to_char(day, 'YYYYMMDD')) INTO taken;
+    RETURN taken;
+END;
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_seal_day answers false while the default partition holds more than seal_rows
+-- of the staged day's rows (more batches first); else it moves them and gives the default
+-- partition a CHECK that excludes the day, NOT VALID: no scan, a short lock (parent first).
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_seal_day(day date, seal_rows integer) RETURNS boolean
+    LANGUAGE plpgsql AS $$
+DECLARE
+    suffix text := to_char(day, 'YYYYMMDD');
+    left_over integer;
+BEGIN
+    IF NOT EXISTS (SELECT FROM run_facts_staged WHERE run_facts_staged.day = builder_run_facts_seal_day.day) THEN
+        RETURN false;
+    END IF;
+    SELECT count(*) INTO left_over FROM (SELECT FROM run_facts_default WHERE finished_on = day LIMIT seal_rows + 1) AS within_bound;
+    IF left_over > seal_rows THEN
+        RETURN false;
+    END IF;
     LOCK TABLE ONLY run_facts IN SHARE UPDATE EXCLUSIVE MODE;
     LOCK TABLE run_facts_default IN EXCLUSIVE MODE;
     EXECUTE format('WITH moved AS (DELETE FROM run_facts_default WHERE finished_on = %L RETURNING *) '
-        'INSERT INTO %I SELECT * FROM moved ON CONFLICT DO NOTHING', day, partition);
-    EXECUTE format('ALTER TABLE run_facts ATTACH PARTITION %I FOR VALUES FROM (%L) TO (%L)', partition, day, day + 1);
+        'INSERT INTO %I SELECT * FROM moved ON CONFLICT DO NOTHING', day, 'run_facts_' || suffix);
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'run_facts_default'::regclass AND conname = 'run_facts_default_not_' || suffix) THEN
+        EXECUTE format('ALTER TABLE run_facts_default ADD CONSTRAINT %I CHECK (NOT (finished_on IS NOT NULL AND finished_on >= %L AND finished_on < %L)) NOT VALID',
+            'run_facts_default_not_' || suffix, day, day + 1);
+    END IF;
+    RETURN true;
+END;
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_validate_day validates the default partition's CHECK of a sealed day: a scan
+-- under SHARE UPDATE EXCLUSIVE, which inserts pass.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_validate_day(day date) RETURNS void
+    LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE format('ALTER TABLE run_facts_default VALIDATE CONSTRAINT %I', 'run_facts_default_not_' || to_char(day, 'YYYYMMDD'));
+END;
+$$;
+-- +goose StatementEnd
+
+-- builder_run_facts_attach_day attaches a sealed and validated day's table: both CHECKs spare
+-- ATTACH its scans, so it holds its ACCESS EXCLUSIVE locks only for the catalog change. Then the
+-- default partition's CHECK and the mark go; a day not sealed and validated yet is refused.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_attach_day(day date) RETURNS void
+    LANGUAGE plpgsql AS $$
+DECLARE
+    suffix text := to_char(day, 'YYYYMMDD');
+BEGIN
+    IF builder_run_facts_attached('run_facts_' || suffix) THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'run_facts_default'::regclass
+                   AND conname = 'run_facts_default_not_' || suffix AND convalidated) THEN
+        RAISE EXCEPTION 'run_facts day % is not sealed and validated', day;
+    END IF;
+    LOCK TABLE ONLY run_facts IN SHARE UPDATE EXCLUSIVE MODE;
+    EXECUTE format('ALTER TABLE run_facts ATTACH PARTITION %I FOR VALUES FROM (%L) TO (%L)', 'run_facts_' || suffix, day, day + 1);
+    EXECUTE format('ALTER TABLE run_facts_default DROP CONSTRAINT %I', 'run_facts_default_not_' || suffix);
+    DELETE FROM run_facts_staged WHERE run_facts_staged.day = builder_run_facts_attach_day.day;
 END;
 $$;
 -- +goose StatementEnd
@@ -191,9 +292,9 @@ CREATE FUNCTION builder_run_facts_delete_expired(retention_days integer, batch_s
 $$;
 -- +goose StatementEnd
 
--- builder_run_facts_expired answers at most max_drops day tables, attached or left unattached, of
--- days before today minus retention_days, oldest first: a clock that jumped forward costs a few days a run, never the
--- table.
+-- builder_run_facts_expired answers at most max_drops day tables, attached or staged, of days
+-- before today minus retention_days, oldest first: a clock that jumped forward costs a few days a
+-- run, never the table.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_expired(retention_days integer, max_drops integer) RETURNS SETOF text
     LANGUAGE sql STABLE AS $$
@@ -207,8 +308,9 @@ CREATE FUNCTION builder_run_facts_expired(retention_days integer, max_drops inte
 $$;
 -- +goose StatementEnd
 
--- builder_run_facts_drop drops one expired day's partition by its name, which it checks, in a
--- transaction of its own, apart from the attaching.
+-- builder_run_facts_drop drops one expired day's table by its name, which it checks, in a
+-- transaction of its own, apart from the attaching, with the day's mark and default CHECK if it
+-- was staged.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_drop(partition text) RETURNS void
     LANGUAGE plpgsql AS $$
@@ -218,6 +320,8 @@ BEGIN
     END IF;
     -- The parent before the child, as every writer and builder_run_facts_attach_day take them.
     LOCK TABLE ONLY run_facts IN ACCESS EXCLUSIVE MODE;
+    EXECUTE format('ALTER TABLE run_facts_default DROP CONSTRAINT IF EXISTS %I', 'run_facts_default_not_' || substring(partition from 11));
+    DELETE FROM run_facts_staged WHERE day = to_date(substring(partition from 11), 'YYYYMMDD');
     EXECUTE format('DROP TABLE IF EXISTS %I', partition);
 END;
 $$;

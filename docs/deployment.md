@@ -72,14 +72,16 @@ milliseconds of every stage with the pack, checkout and log sizes. The table is 
 finished; the server creates today's partition and the next seven days' at its start and daily at `HOUSEKEEPING_AT`, and drops the days
 past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
 It works in steps of at most 10 000 rows, each a transaction of its own: the default partition's expired rows go
-first, then each day's rows move from the default partition into the day's table, which is attached under a short
-lock once they are out, then the expired days are dropped. A maintenance that stops keeps what it finished, and the
-next one resumes there; a day that fails leaves the other days to go on. The facts are written by a writer of their own, never on the
-dispatcher's way; a fact it could not write (a failed batch, a stopped server, a lost change) is written by the
-catch-up, which looks for every finished run within the retention without one, at the start, after every
-reconnect to the database's change feed and daily. A run whose fact still fails is skipped and logged
-(`facts.skipped` on the `facts.catch_up` event); the catch-up goes on with the others, fails, and runs again after
-a backoff of ten seconds up to ten minutes. Query the table from a read-only role; nothing in builder reads it back.
+first; then each day whose rows the default partition caught is staged in its own table, not attached yet (a new
+row of that day goes straight into it), its rows move there in batches, the default partition gets a CHECK that
+excludes the day and has it validated under a lock writers pass, and the day is attached under a short lock that
+scans nothing; then the expired days are dropped. A maintenance that stops keeps what it finished, and the next one
+resumes there; a day that fails leaves the other days to go on. The facts are written by a writer of their own,
+never on the dispatcher's way; a fact it could not write (a failed batch, a stopped server, a lost change) is written
+by the catch-up, which looks for every finished run within the retention without one, at the start, after every
+reconnect to the database's change feed and daily; a staged day counts as holding its facts until it is attached.
+A run whose fact still fails is skipped and logged (`facts.skipped` on the `facts.catch_up` event); the catch-up goes
+on with the others, fails, and runs again after a backoff of ten seconds up to ten minutes. Read the view `run_facts_all` (`run_facts` and the days staged at that moment) from a read-only role; nothing in builder reads it back.
 
 ## What the server's container needs
 

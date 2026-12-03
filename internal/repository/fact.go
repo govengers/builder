@@ -158,17 +158,47 @@ func maintainSteps(ctx context.Context, connection *pgx.Conn, policy Maintenance
 	return errors.Join(failures...)
 }
 
-// attachDay moves the day's rows out of the default partition in batches, as many as it held at
-// the start (rows that arrive meanwhile wait for the attach's last move, so the drain ends), then
-// attaches the day.
+// The final handoff of a staged day: the seal takes at most sealRows rows of it from the default
+// partition under its short lock; with more left, the batches run again, at most sealAttempts
+// times a maintenance (rows of a staged day no longer arrive there, so one round is the rule).
+const (
+	sealRows     = 1000
+	sealAttempts = 3
+)
+
+// attachDay stages the day, drains its rows out of the default partition in batches, seals and
+// validates it, then attaches it: each step a transaction of its own (the migration's comment
+// says what each holds).
 func attachDay(ctx context.Context, connection *pgx.Conn, day pgtype.Date, batch int32) error {
-	held, err := sqlc.New(connection).CountDefaultRunFactDay(ctx, day)
-	if err != nil {
+	if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.StageRunFactDay(ctx, day) }); err != nil {
 		return err
 	}
-	if err := inBatches(ctx, connection, batch, held/batch+1, func(queries *sqlc.Queries) (int32, error) {
-		return queries.DrainRunFactDay(ctx, sqlc.DrainRunFactDayParams{Day: day, BatchSize: batch})
-	}); err != nil {
+	sealed := false
+	for range sealAttempts {
+		held, err := sqlc.New(connection).CountDefaultRunFactDay(ctx, day)
+		if err != nil {
+			return err
+		}
+		if err := inBatches(ctx, connection, batch, held/batch+1, func(queries *sqlc.Queries) (int32, error) {
+			return queries.DrainRunFactDay(ctx, sqlc.DrainRunFactDayParams{Day: day, BatchSize: batch})
+		}); err != nil {
+			return err
+		}
+		if err := step(ctx, connection, func(queries *sqlc.Queries) error {
+			var err error
+			sealed, err = queries.SealRunFactDay(ctx, sqlc.SealRunFactDayParams{Day: day, SealRows: sealRows})
+			return err
+		}); err != nil {
+			return err
+		}
+		if sealed {
+			break
+		}
+	}
+	if !sealed {
+		return fmt.Errorf("the default partition still holds over %d rows of the day; the next maintenance goes on", sealRows)
+	}
+	if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.ValidateRunFactDay(ctx, day) }); err != nil {
 		return err
 	}
 	return step(ctx, connection, func(queries *sqlc.Queries) error { return queries.AttachRunFactDay(ctx, day) })

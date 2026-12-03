@@ -131,6 +131,45 @@ type RunFact struct {
 	LogBytes              *int64
 }
 
+type RunFactsAll struct {
+	RunID                 uuid.UUID
+	FinishedOn            pgtype.Date
+	FinishedAt            time.Time
+	ProjectID             uuid.UUID
+	Project               string
+	Recipe                string
+	Kind                  string
+	RequestedBy           uuid.UUID
+	Verdict               string
+	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
+	ImageDigest           *string
+	ServerVersion         *string
+	RequestMilliseconds   *int64
+	PushMilliseconds      *int64
+	IntakeMilliseconds    *int64
+	QueueMilliseconds     *int64
+	SlotMilliseconds      *int64
+	CheckoutMilliseconds  *int64
+	PrepareMilliseconds   *int64
+	ImageMilliseconds     *int64
+	NetworkMilliseconds   *int64
+	ContainerMilliseconds *int64
+	EventsMilliseconds    *int64
+	StartMilliseconds     *int64
+	LaunchMilliseconds    *int64
+	CommandMilliseconds   *int64
+	RemoveMilliseconds    *int64
+	RecordMilliseconds    *int64
+	VerdictMilliseconds   int64
+	PackBytes             *int64
+	PackObjects           *int64
+	CheckoutFiles         *int64
+	CheckoutBytes         *int64
+	LogBytes              *int64
+}
+
 type RunFactsDefault struct {
 	RunID                 uuid.UUID
 	FinishedOn            pgtype.Date
@@ -168,6 +207,10 @@ type RunFactsDefault struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+}
+
+type RunFactsStaged struct {
+	Day pgtype.Date
 }
 
 type RunFile struct {

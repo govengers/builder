@@ -112,6 +112,9 @@ WHERE runs.state = 'finished' AND runs.finished_at >= $1::timestamptz
       SELECT FROM run_facts
       WHERE run_facts.run_id = runs.id AND run_facts.finished_on = (runs.finished_at AT TIME ZONE 'UTC')::date
   )
+  -- A staged day counts as holding its facts: they are in its table, not attached yet, and those
+  -- still missing are written once it is (FactRepository.Maintain).
+  AND NOT EXISTS (SELECT FROM run_facts_staged WHERE run_facts_staged.day = (runs.finished_at AT TIME ZONE 'UTC')::date)
 ORDER BY runs.finished_at, runs.id
 LIMIT $4
 `
@@ -232,4 +235,38 @@ func (q *Queries) RunFactDaysDue(ctx context.Context, arg RunFactDaysDueParams) 
 		return nil, err
 	}
 	return items, nil
+}
+
+const sealRunFactDay = `-- name: SealRunFactDay :one
+SELECT builder_run_facts_seal_day($1::date, $2::integer)::boolean
+`
+
+type SealRunFactDayParams struct {
+	Day      pgtype.Date
+	SealRows int32
+}
+
+func (q *Queries) SealRunFactDay(ctx context.Context, arg SealRunFactDayParams) (bool, error) {
+	row := q.db.QueryRow(ctx, sealRunFactDay, arg.Day, arg.SealRows)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const stageRunFactDay = `-- name: StageRunFactDay :exec
+SELECT builder_run_facts_stage_day($1::date)
+`
+
+func (q *Queries) StageRunFactDay(ctx context.Context, day pgtype.Date) error {
+	_, err := q.db.Exec(ctx, stageRunFactDay, day)
+	return err
+}
+
+const validateRunFactDay = `-- name: ValidateRunFactDay :exec
+SELECT builder_run_facts_validate_day($1::date)
+`
+
+func (q *Queries) ValidateRunFactDay(ctx context.Context, day pgtype.Date) error {
+	_, err := q.db.Exec(ctx, validateRunFactDay, day)
+	return err
 }
