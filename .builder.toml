@@ -1,0 +1,2 @@
+# The project this checkout belongs to on the builder instance; the URL and the key are in the user's own configuration (docs/cli.md).
+project = "builder"
