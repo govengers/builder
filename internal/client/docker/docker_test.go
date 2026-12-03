@@ -585,3 +585,71 @@ func TestTheDeadlineHoldsWhileTheExitIsAwaited(t *testing.T) {
 	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination, "not green: it exited 0 only after its deadline")
 	require.Len(t, runtime.commandsStartingWith("stop"), 1, "the container was stopped at the deadline")
 }
+
+// awaitedRun runs a sandbox whose attachment fails at once while the runtime first reports the
+// container running and then each of later, one per inspect (the last one repeated); its event
+// stream shows the create and then stays open without a die until ctx ends, unless closeAfter.
+func awaitedRun(ctx context.Context, t *testing.T, timeout, closeAfter time.Duration, later ...string) (model.Termination, *fakeRuntime) {
+	t.Helper()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	states := append([]string{`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`}, later...)
+	var next func(context.Context, process.Invocation)
+	next = func(context.Context, process.Invocation) {
+		if len(states) > 1 {
+			states = states[1:]
+		}
+		runtime.set("container inspect", answer{stdout: stateOf(states[0]), run: next})
+	}
+	runtime.set("container inspect", answer{stdout: stateOf(states[0]), run: next})
+	runtime.set("events", answer{run: func(streamContext context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		if closeAfter > 0 {
+			time.Sleep(closeAfter) // the runtime closes the stream without a die
+			return
+		}
+		<-streamContext.Done()
+	}})
+	sandboxes := newSandboxes(t, runtime, &clock{}) // the attachment's own timer never fires
+	job := newJob()
+	job.Timeout = timeout
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+	termination, err := sandboxes.Run(ctx, sandbox, io.Discard)
+	require.NoError(t, err)
+	return termination, runtime
+}
+
+// A stream that closes before the deadline without a die, and an exit the runtime stamped after
+// the deadline: timed out by the runtime's own time, not green (B63).
+func TestAnExitAfterTheDeadlineIsTimedOutByItsOwnTime(t *testing.T) {
+	t.Parallel()
+	termination, runtime := awaitedRun(t.Context(), t, 300*time.Millisecond, 50*time.Millisecond,
+		`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`,
+		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2999-01-01T00:00:00Z"}`)
+	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination)
+	require.Empty(t, runtime.commandsStartingWith("stop"), "it had exited when the deadline came: nothing to stop")
+}
+
+// A container that exits before its deadline whose die never comes: at the deadline the state
+// shows the exit, stamped before it, and the exit decides: green, nothing stopped (B63).
+func TestAnExitBeforeTheDeadlineWithoutItsDieIsTheVerdict(t *testing.T) {
+	t.Parallel()
+	termination, runtime := awaitedRun(t.Context(), t, 200*time.Millisecond, 0,
+		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2000-01-01T00:00:00Z"}`)
+	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
+	require.Empty(t, runtime.commandsStartingWith("stop"))
+}
+
+// The run's cancel or the server's stop ends the wait for the exit at once and removes the
+// container, as every other cancel does.
+func TestACancelEndsTheWaitForTheExit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	began := time.Now()
+	termination, runtime := awaitedRun(ctx, t, time.Minute, 0)
+	require.Equal(t, model.Termination{Kind: model.TerminationCancelled}, termination)
+	require.Less(t, time.Since(began), 5*time.Second, "not the 30 s bound")
+	require.NotEmpty(t, runtime.commandsStartingWith("rm"), "the container is removed")
+}
