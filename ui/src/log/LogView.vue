@@ -150,7 +150,9 @@ const statusText = computed(() => ({
     <p v-if="status === 'missing' && ended" class="log__empty">This run has no log: it ended before its recipe started.</p>
     <p v-else-if="status === 'missing'" class="log__empty">No log yet. It starts when the run starts; this page follows it then.</p>
     <p v-else-if="status === 'refused'" class="log__empty">This session may not read the log.</p>
-    <div v-show="status !== 'missing' && status !== 'refused'" ref="scroller" class="log__scroller" tabindex="0" @scroll.passive="onScroll">
+    <p v-if="count === 0 && status === 'open'" class="log__waiting">No output yet: the log follows the run live.</p>
+    <p v-else-if="count === 0 && status === 'ended'" class="log__waiting">The run wrote no output.</p>
+    <div v-show="status !== 'missing' && status !== 'refused' && count > 0" ref="scroller" class="log__scroller" tabindex="0" @scroll.passive="onScroll">
       <div class="log__space" :style="{ height: `${count * lineHeight}px` }">
         <div class="log__window" :style="{ transform: `translateY(${window_.first * lineHeight}px)` }">
           <div v-for="line in window_.lines" :key="line.number" class="log__line"><span class="log__number num" aria-hidden="true">{{ line.number }}</span><span
@@ -167,6 +169,7 @@ const statusText = computed(() => ({
 .log__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-3); color: var(--ui-muted); font-size: var(--ui-text-xs); }
 .log__status { padding: 2px 8px; border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-pill); color: var(--ui-ink-2); }
 .log__actions { display: flex; gap: var(--ui-space-1); margin-inline-start: auto; }
+.log__waiting { padding: var(--ui-space-4); color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .log__cut { margin-inline-start: var(--ui-space-2); color: var(--ui-muted); font-style: italic; }
 .log__empty { padding: var(--ui-space-6); border: var(--ui-border-width) dashed var(--ui-border); border-radius: var(--ui-radius-control); color: var(--ui-muted); text-align: center; }
 .log__scroller {

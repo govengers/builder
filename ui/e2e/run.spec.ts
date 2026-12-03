@@ -2,7 +2,7 @@
 import { expect, test } from '@playwright/test'
 import { api, createProject, requestRun, signIn, unique } from './helpers'
 
-test('a run without a log says so, and its requester cancels it', async ({ page }) => {
+test('a waiting run streams its empty log live, and its requester cancels it: the real stream ends', async ({ page }) => {
   const admin = await api()
   const project = unique('run')
   await createProject(admin, project)
@@ -11,12 +11,28 @@ test('a run without a log says so, and its requester cancels it', async ({ page 
   await page.goto(`/runs/${id}`)
   await expect(page.getByRole('heading', { name: `${project} · check` })).toBeVisible()
   await expect(page.getByText('Waiting for push').first()).toBeVisible()
-  await expect(page.getByText('No log yet.')).toBeVisible()
+  const log = page.getByRole('region', { name: 'Log' })
+  await expect(log.getByRole('status')).toHaveText('live')
+  await expect(log.getByText('No output yet: the log follows the run live.')).toBeVisible()
 
   await page.getByRole('button', { name: 'Cancel run' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel run' }).click()
   await expect(page.getByText('Cancelled', { exact: true }).first()).toBeVisible()
   await expect(page.getByRole('button', { name: 'Cancel run' })).toHaveCount(0)
+  // the server's stream sends its end frame and closes: the log is complete
+  await expect(log.getByRole('status')).toHaveText('complete')
+  await expect(log.getByText('The run wrote no output.')).toBeVisible()
+})
+
+test('a run whose commit the server lacks is errored live, its stream ends', async ({ page }) => {
+  const admin = await api()
+  const project = unique('errored')
+  await createProject(admin, project)
+  await signIn(page)
+  const id = await requestRun(admin, project, 'b'.repeat(40))
+  await page.goto(`/runs/${id}`)
+  await expect(page.getByText('Errored', { exact: true }).first()).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Log' }).getByRole('status')).toHaveText('complete')
 })
 
 test('the log streams in with its colours as text, resumes by offset and ends with the frame', async ({ page }) => {

@@ -25,17 +25,16 @@ test('@smoke the Live page shows a run and follows it as it changes state', asyn
   await expect(page.getByRole('region', { name: 'Live runs' }).locator(`[data-run="${id}"]`)).toHaveCount(0)
 })
 
-test('a run with a commit is queued at once and counts in the queued figure', async ({ page }) => {
+test('a run with a commit goes to the executor and ends errored live when the commit is missing', async ({ page }) => {
   const admin = await api()
   const project = unique('queue')
   await createProject(admin, project)
   await signIn(page)
   await page.goto('/')
   const id = await requestRun(admin, project, 'a'.repeat(40))
-  const row = page.locator(`[data-run="${id}"]`)
-  await expect(row.getByText('Queued', { exact: true })).toBeVisible()
-  await expect(page.getByRole('group', { name: 'Queued runs, now' })).not.toContainText('nothing waits')
-  await cancelRun(admin, id)
+  const ended = page.locator('section', { has: page.getByRole('heading', { name: 'Ended today' }) }).locator(`[data-run="${id}"]`)
+  await expect(ended.getByText('Errored')).toBeVisible()
+  await expect(ended).toContainText('not in the project')
 })
 
 // The runs stay open: cancelled, 105 runs would fill the other journeys' "Ended today".

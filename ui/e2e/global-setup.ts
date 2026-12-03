@@ -1,11 +1,14 @@
 // Starts what the journeys run against and stops it afterwards: the server binary (E2E_SERVER;
 // `just ui-e2e` builds it after the UI, so it embeds the production build) on a database that
 // E2E_SCRATCHDB creates on the PostgreSQL of the postgrestest launcher, on a port the system
-// picks. The journeys reach it as http://localhost:<port>: a browser keeps the session's Secure
+// picks, with a data directory of its own and the end-to-end suite's fake container runtime
+// (E2E_FAKEDOCKER, test/fakedocker), which runs a recipe as a process on this host. The journeys reach it as http://localhost:<port>: a browser keeps the session's Secure
 // cookie on localhost, so the cookie is tested as it ships.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { resolve } from 'node:path'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 /** Resolves with the API's port once the server's startup.listen event names it. */
 function started(server: ChildProcess, timeout = 60_000): Promise<string> {
@@ -37,7 +40,8 @@ function started(server: ChildProcess, timeout = 60_000): Promise<string> {
 export default async function setup(): Promise<() => Promise<void>> {
   const binary = process.env['E2E_SERVER']
   const scratch = process.env['E2E_SCRATCHDB']
-  if (binary === undefined || scratch === undefined) throw new Error('E2E_SERVER and E2E_SCRATCHDB are not set: run just ui-e2e')
+  const fakeDocker = process.env['E2E_FAKEDOCKER']
+  if (binary === undefined || scratch === undefined || fakeDocker === undefined) throw new Error('E2E_SERVER, E2E_SCRATCHDB and E2E_FAKEDOCKER are not set: run just ui-e2e')
   const database = spawnSync(resolve(import.meta.dirname, '..', scratch), [], { encoding: 'utf8' })
   if (database.status !== 0) throw new Error(`no scratch database: ${database.stderr}`)
   const adminKey = `e2e-admin-${randomBytes(24).toString('hex')}`
@@ -46,6 +50,8 @@ export default async function setup(): Promise<() => Promise<void>> {
       ...process.env,
       DATABASE_URL: database.stdout.trim(), BOOTSTRAP_ADMIN_KEY: adminKey,
       LISTEN_ADDRESS: '127.0.0.1:0', METRICS_ADDRESS: '127.0.0.1:0', READINESS_DELAY_SECONDS: '0',
+      DATA_DIRECTORY: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-')), DOCKER_BINARY: resolve(import.meta.dirname, '..', fakeDocker),
+      FAKEDOCKER_STATE: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-')),
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })

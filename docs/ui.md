@@ -23,7 +23,8 @@ Screenshots: `docs/screenshots/` (Live and Run, dark and light).
 
 Chromium for the journeys, once per machine and Playwright version: `cd ui && bunx playwright
 install --only-shell chromium` (CI installs it itself). The journeys run against the built server
-on a scratch database (`ui/e2e/global-setup.ts`, `test/scratchdb`), each on its own project; specs
+on a scratch database (`ui/e2e/global-setup.ts`, `test/scratchdb`) with the end-to-end suite's fake
+container runtime (`test/fakedocker`), so runs are dispatched and their real log streams end, each on its own project; specs
 name the paths they cover in a `// covers:` line, and the smoke journeys (`@smoke`: sign-in, a run
 that changes state live on the Live page) run on every change.
 
@@ -99,7 +100,7 @@ the open list update one by one, so when an older run ends a row can be missing 
 neighbouring pages for one update. Both are accepted until the rollups. The day's figures cover the newest 100 ended runs and say
 so past that. W7's server-side rollups replace both cuts. The log stream makes one
 attempt at a time, reconnects after a drop with a backoff and resumes at the bytes it has; a
-route that answers 404 shows "no log yet" until the run's state changes; a 4401 close or a 401
+route that answers 404 shows "no log yet" until the run's state changes (the server of W2 opens the stream of a run without output and waits, which shows "No output yet"); a 4401 close or a 401
 means the session ended, and the page goes to sign-in. The log view keeps the
 bytes in one store, decodes them in batches whatever the framing, keeps text and a few bytes per
 line, scans each block once, parses only the lines in view, shows at most 4096 characters of a line
