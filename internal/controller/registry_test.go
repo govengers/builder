@@ -68,6 +68,10 @@ func TestProjects(t *testing.T) {
 	invalid.Recipes[0].Kind = "slow"
 	refusal := requireRefusal(t, func() error { _, err := admin.CreateProject(ctx, invalid, nil); return err }(), http.StatusBadRequest)
 	require.Contains(t, refusal, "recipes[0].kind")
+	overflowing := projectRequest("overflow")
+	overflowing.Recipes[0].TimeoutSeconds = 36028797018963969 // times a second wraps to one second
+	refusal = requireRefusal(t, func() error { _, err := admin.CreateProject(ctx, overflowing, nil); return err }(), http.StatusBadRequest)
+	require.Contains(t, refusal, "recipes[0].timeoutSeconds")
 
 	read, err := member.GetProjectsItem(ctx, apiclient.ProjectsItemParameters{Name: "builder"})
 	require.NoError(t, err)

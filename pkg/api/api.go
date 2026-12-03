@@ -67,7 +67,7 @@ func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictEr
 type Recipe struct {
 	Name           string     `json:"name" validate:"required"`
 	Command        []string   `json:"command" validate:"required,min=1"`
-	TimeoutSeconds int        `json:"timeoutSeconds" validate:"required"`
+	TimeoutSeconds int        `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
 	Kind           RecipeKind `json:"kind" validate:"required,oneof=check full"`
 }
 
