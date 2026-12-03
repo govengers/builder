@@ -1,0 +1,189 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"github.com/govengers/livewire"
+	"github.com/govengers/telemetry"
+	"github.com/govengers/telemetry/health"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/server"
+)
+
+// front is what the server serves from its start: the API's listener, first with the standby's
+// handler and from the leadership on with the router, the metrics' listener and the probes. It
+// holds the application once the server leads.
+type front struct {
+	api     *http.Server
+	metrics *http.Server
+	health  *health.Health
+	emitter wideevent.Emitter
+	// metricsRegistry is the service's own registry (MET-002).
+	metricsRegistry *prometheus.Registry
+	handler         atomic.Pointer[http.Handler]
+	current         atomic.Pointer[application]
+
+	mutex    sync.Mutex
+	dataLock *os.File // held until the process ends; closed by close
+}
+
+// newFront builds the probes, which name the server's state until it leads (B81: a standby
+// answers /api/health with 200 and /api/ready with 503), and the two servers.
+func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometheus.Registry) (*front, error) {
+	created := &front{emitter: emitter, metricsRegistry: metrics}
+	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
+		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
+		"database":   created.check(func(running *application) health.Check { return running.pool.Ping }),
+		"sandboxes":  created.check(func(running *application) health.Check { return running.dispatcher.Ready }),
+	}, OnCheckFailure: recordUnready(emitter)})
+	if err != nil {
+		return nil, err
+	}
+	created.health = probes
+	standby := http.Handler(standbyHandler(probes))
+	created.handler.Store(&standby)
+	created.api = newServer(values.listenAddress, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		(*created.handler.Load()).ServeHTTP(writer, request)
+	}))
+	created.metrics, err = telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: metrics, Address: values.metricsAddress})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+// check is a readiness check of the application, which fails while the server is a standby.
+func (f *front) check(of func(running *application) health.Check) health.Check {
+	return func(ctx context.Context) error {
+		running := f.current.Load()
+		if running == nil {
+			return errStandby
+		}
+		return of(running)(ctx)
+	}
+}
+
+// errStandby is the readiness of a server that waits for its leadership.
+var errStandby = errors.New("standby: the server waits for the data directory's lock or the database's leadership")
+
+// standbyHandler serves the probes and answers every other route 503 with the one error body.
+func standbyHandler(probes *health.Health) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET "+health.LivenessRoute, probes.LivenessHandler())
+	mux.Handle("GET "+health.ReadinessRoute, probes.ReadinessHandler())
+	_, body := livewire.ResponseFor(errStandby)
+	mux.HandleFunc("/", func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Retry-After", "5")
+		writeJSON(writer, http.StatusServiceUnavailable, body)
+	})
+	return mux
+}
+
+// lead takes the data directory's lock and the leadership of the database (B81) and wires the
+// application on it, then hands the API's listener to its router. It answers nil without an
+// application when ctx ended first.
+func lead(ctx context.Context, front *front, values *configuration) (*application, error) {
+	dataLock, err := lockDataDirectory(ctx, values.execution.dataDirectory, front.emitter)
+	if err != nil {
+		return nil, stopped(ctx, err)
+	}
+	front.mutex.Lock()
+	front.dataLock = dataLock
+	front.mutex.Unlock()
+	installation, err := installationOf(values.execution.dataDirectory, front.emitter)
+	if err != nil {
+		return nil, err
+	}
+	leader, err := leadership.New(&leadership.Options{
+		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
+		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Registerer: front.metricsRegistry, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := leader.Acquire(ctx); err != nil {
+		return nil, stopped(ctx, err)
+	}
+	pool, err := openDatabase(ctx, values, front.metricsRegistry, leader)
+	if err != nil {
+		return nil, err
+	}
+	running, err := newApplication(&applicationOptions{
+		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
+		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
+	})
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	front.current.Store(running)
+	if err := bootstrapAdmin(ctx, front.emitter, running.keys, values.bootstrapAdminKey); err != nil {
+		return nil, err
+	}
+	router := running.router
+	front.handler.Store(&router)
+	we := wideevent.Begin(front.emitter, "startup.lead")
+	we.Int64("leadership.epoch", leader.Epoch()).String("leadership.session", leader.ApplicationName()).Success()
+	we.Emit()
+	return running, nil
+}
+
+// stopped is nil when err came from the server's stop, else err.
+func stopped(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// Close ends the sockets of the application, if the server led (drainer's socketCloser).
+func (f *front) Close(ctx context.Context) error {
+	running := f.current.Load()
+	if running == nil {
+		return nil
+	}
+	return socketClosers{running.engine, running.logStreams}.Close(ctx)
+}
+
+// close releases the pool and the data directory's lock once everything stopped.
+func (f *front) close() {
+	if running := f.current.Load(); running != nil {
+		running.pool.Close()
+	}
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	if f.dataLock != nil {
+		_ = f.dataLock.Close() // the process ends; closing releases the lock
+	}
+}
+
+// writeJSON writes body as JSON with status.
+func writeJSON(writer http.ResponseWriter, status int, body any) {
+	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writer.WriteHeader(status)
+	_ = json.NewEncoder(writer).Encode(body) // the client went; nothing is left to tell it
+}
+
+// pause is the application's side of a pause (B81): the pool's idle sessions go at once and the
+// others when they are handed back (the leader admits none meanwhile), and the dispatcher starts
+// nothing. Sockets, log streams and running sandboxes stay.
+func (a *application) pause() {
+	a.pool.Reset()
+	a.dispatcher.Pause()
+}
+
+// resume reconciles from the record once the drain ended the sessions of before the pause.
+func (a *application) resume(ctx context.Context) error {
+	return a.dispatcher.Resume(ctx)
+}

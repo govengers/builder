@@ -1,0 +1,115 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// LeadershipRepository reads and writes the row that binds the database to one installation, and
+// the sessions of that installation (design B81). Every method runs on the leader's lock
+// connection, which is the only one the process holds before its drain; nothing here uses a pool.
+type LeadershipRepository struct{}
+
+// NewLeadershipRepository has no dependencies: the connection comes with each call.
+func NewLeadershipRepository() *LeadershipRepository {
+	return &LeadershipRepository{}
+}
+
+// ErrNoLeadership is a database whose leadership row does not exist yet: nobody led it.
+var ErrNoLeadership = errors.New("no installation leads the database yet")
+
+// Lock takes the leader's session advisory lock on connection, waiting for the session that
+// holds it until ctx ends.
+func (r *LeadershipRepository) Lock(ctx context.Context, connection *pgx.Conn, key int64) error {
+	if err := sqlc.New(connection).LockLeadership(ctx, key); err != nil {
+		return fmt.Errorf("take the leader's lock: %w", mapError(err))
+	}
+	return nil
+}
+
+// Owner answers the installation and the epoch of the row, or ErrNoLeadership when the table or
+// its row does not exist yet: it reads before the migrations ran.
+func (r *LeadershipRepository) Owner(ctx context.Context, connection *pgx.Conn) (uuid.UUID, int64, error) {
+	queries := sqlc.New(connection)
+	present, err := queries.LeadershipTableExists(ctx)
+	if err != nil {
+		return uuid.Nil, 0, fmt.Errorf("read the leadership: %w", mapError(err))
+	}
+	if !present {
+		return uuid.Nil, 0, ErrNoLeadership
+	}
+	row, err := queries.GetLeadership(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, 0, ErrNoLeadership
+	}
+	if err != nil {
+		return uuid.Nil, 0, fmt.Errorf("read the leadership: %w", mapError(err))
+	}
+	return row.InstallationID, row.Epoch, nil
+}
+
+// Raise writes the row of installation if there is none and raises its epoch, in one
+// transaction, and answers the new epoch; a row of another installation stays as it is and
+// answers ErrForeignLeadership.
+func (r *LeadershipRepository) Raise(ctx context.Context, connection *pgx.Conn, installation uuid.UUID) (int64, error) {
+	var epoch int64
+	err := pgx.BeginFunc(ctx, connection, func(transaction pgx.Tx) error {
+		queries := sqlc.New(transaction)
+		if _, err := queries.InsertLeadership(ctx, installation); err != nil {
+			return err
+		}
+		var err error
+		epoch, err = queries.RaiseLeadershipEpoch(ctx, installation)
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("raise the epoch: the row belongs to another installation: %w", ErrForeignLeadership)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("raise the epoch: %w", mapError(err))
+	}
+	return epoch, nil
+}
+
+// ErrForeignLeadership is a leadership row of another installation than the caller's.
+var ErrForeignLeadership = errors.New("the database belongs to another installation")
+
+// Sessions is what a drain found: the sessions it ended and those that did not end in time.
+type Sessions struct {
+	Ended    int
+	Unended  int
+	Survived int64 // sessions of the installation still there when the drain checked once more
+}
+
+// Drain ends every session whose application_name begins with prefix, except the one of
+// connection itself (the lock session), each call waiting up to timeout for the backend's end,
+// then counts once more what is left.
+func (r *LeadershipRepository) Drain(ctx context.Context, connection *pgx.Conn, prefix string, timeout time.Duration) (Sessions, error) {
+	queries := sqlc.New(connection)
+	rows, err := queries.TerminateInstallationSessions(ctx, sqlc.TerminateInstallationSessionsParams{
+		TimeoutMilliseconds: timeout.Milliseconds(), SessionPrefix: prefix,
+	})
+	if err != nil {
+		return Sessions{}, fmt.Errorf("end the installation's sessions: %w", mapError(err))
+	}
+	var found Sessions
+	for _, row := range rows {
+		if row.Terminated {
+			found.Ended++
+		} else {
+			found.Unended++
+		}
+	}
+	found.Survived, err = queries.CountInstallationSessions(ctx, prefix)
+	if err != nil {
+		return found, fmt.Errorf("count the installation's sessions: %w", mapError(err))
+	}
+	return found, nil
+}

@@ -58,6 +58,10 @@ type Dispatcher struct {
 	// a runtime that could not list them, which holds every slot.
 	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
 	unknownLeftovers bool
+	// paused is a server that lost its database (B81): it starts nothing and arms no deadline;
+	// resumes carries each Resume to the goroutine that handles the changes.
+	paused  bool
+	resumes chan chan error
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -90,7 +94,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
-		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{},
+		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, resumes: make(chan chan error),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -456,6 +460,76 @@ func (d *Dispatcher) Ready(context.Context) error {
 	}
 }
 
+// Pause stops dispatching while the server lost its database (B81): no run starts, every
+// waiting deadline is disarmed and none is armed. Runs executing go on; their verdicts wait for
+// the record (ExecutionService). Resume undoes it.
+func (d *Dispatcher) Pause() {
+	d.mutex.Lock()
+	d.paused = true
+	for run, stop := range d.deadlines {
+		stop()
+		delete(d.deadlines, run)
+	}
+	d.mutex.Unlock()
+	d.scheduler.Pause(true)
+}
+
+// Resume reconciles from the record after a pause, once the drain ended every session of before
+// it, and dispatches again (B81): as at a start, but every sandbox and every run this server
+// executes stays, since nothing of them stopped. It runs on the goroutine that handles the
+// changes, so no change is handled halfway through it, and answers ctx's error when that goroutine
+// does not take it in time.
+func (d *Dispatcher) Resume(ctx context.Context) error {
+	resumed := make(chan error, 1)
+	select {
+	case d.resumes <- resumed:
+	case <-ctx.Done():
+		return fmt.Errorf("resume the dispatcher: %w", ctx.Err())
+	}
+	select {
+	case err := <-resumed:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("resume the dispatcher: %w", ctx.Err())
+	}
+}
+
+// resume is Resume's work, a unit of work with its own wide event.
+func (d *Dispatcher) resume(ctx context.Context) error {
+	we := wideevent.Begin(d.emitter, "leadership.reconcile")
+	defer we.Emit()
+	ctx = wideevent.NewContext(ctx, we)
+	d.mutex.Lock()
+	d.paused = false
+	d.mutex.Unlock()
+	executing := d.executions.Executing()
+	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	if err == nil {
+		running = slices.DeleteFunc(running, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
+		failures := d.reconcileRunning(ctx, running)
+		var queued, waiting []model.Run
+		if queued, err = d.runs.InStates(ctx, model.RunStateQueued); err == nil {
+			failures = append(failures, d.reconcileQueued(ctx, slices.DeleteFunc(queued, func(run model.Run) bool { return slices.Contains(executing, run.ID) }))...)
+			if waiting, err = d.runs.InStates(ctx, model.RunStateWaiting); err == nil {
+				failures = append(failures, d.reconcileWaiting(ctx, waiting)...)
+			}
+		}
+		we.Int("reconcile.executing", len(executing)).Int("reconcile.running_finished", len(running))
+		if failed := errors.Join(failures...); failed != nil {
+			we.Err("reconcile.error", failed).Bool("degraded", true)
+		}
+	}
+	if err != nil {
+		d.Pause()
+		we.Failure(err)
+		return err
+	}
+	d.scheduler.Pause(false)
+	d.onResync()
+	we.Success()
+	return nil
+}
+
 // onChange notes a changed run for the handling goroutine; the feed's callbacks must return at
 // once.
 func (d *Dispatcher) onChange(change livewire.Change) {
@@ -493,6 +567,9 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case resumed := <-d.resumes:
+			resumed <- d.resume(ctx)
+			continue
 		case <-d.wake:
 		}
 		d.mutex.Lock()
@@ -595,7 +672,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 // arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).
 func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
-	if _, armed := d.deadlines[run.ID]; armed || d.stopped {
+	if _, armed := d.deadlines[run.ID]; armed || d.stopped || d.paused {
 		d.mutex.Unlock()
 		return
 	}

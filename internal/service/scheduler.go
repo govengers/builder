@@ -20,6 +20,9 @@ type Scheduler struct {
 	running map[uuid.UUID]bool
 	waiting []waitingRun
 	blocked bool
+	// paused holds every free slot while the server does not lead (B81), apart from blocked,
+	// which a runtime that cannot list its leftovers sets and clears.
+	paused bool
 }
 
 // waitingRun is a queued run without a slot, ordered by when it was queued.
@@ -51,7 +54,7 @@ func (s *Scheduler) Offer(run uuid.UUID, queuedAt time.Time) {
 		s.mutex.Unlock()
 		return
 	}
-	if len(s.running) < s.slots && !s.blocked {
+	if len(s.running) < s.slots && !s.held() {
 		s.running[run] = true
 		s.mutex.Unlock()
 		s.start(run)
@@ -75,8 +78,25 @@ func (s *Scheduler) Reserve(holder uuid.UUID) {
 func (s *Scheduler) Block(blocked bool) {
 	s.mutex.Lock()
 	s.blocked = blocked
+	s.startWaiting()
+}
+
+// Pause holds every free slot while the server is paused (B81), and on release starts the oldest
+// waiting runs in the free slots.
+func (s *Scheduler) Pause(paused bool) {
+	s.mutex.Lock()
+	s.paused = paused
+	s.startWaiting()
+}
+
+// held says whether the free slots are held; the caller holds the mutex.
+func (s *Scheduler) held() bool { return s.blocked || s.paused }
+
+// startWaiting starts the oldest waiting runs in the free slots unless they are held, and
+// unlocks the mutex the caller holds before it calls Start.
+func (s *Scheduler) startWaiting() {
 	var starts []uuid.UUID
-	for !s.blocked && len(s.running) < s.slots && len(s.waiting) > 0 {
+	for !s.held() && len(s.running) < s.slots && len(s.waiting) > 0 {
 		next := s.waiting[0].run
 		s.waiting = s.waiting[1:]
 		s.running[next] = true
@@ -96,7 +116,7 @@ func (s *Scheduler) Done(run uuid.UUID) {
 		return
 	}
 	delete(s.running, run)
-	if len(s.waiting) == 0 || s.blocked || len(s.running) >= s.slots {
+	if len(s.waiting) == 0 || s.held() || len(s.running) >= s.slots {
 		s.mutex.Unlock()
 		return
 	}

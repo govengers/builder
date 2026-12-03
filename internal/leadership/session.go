@@ -1,0 +1,121 @@
+package leadership
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"net"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+// The lock session's settings (B81): the database ends a lost leader's session within about 20 s
+// (5 s idle, two probes 5 s apart, and the check of the client's socket every 5 s), not after the
+// 2 hours of the defaults; the client's socket uses the same probes, so the leader learns of a
+// database that vanished without a word within the same bound.
+const (
+	keepaliveIdle     = 5 * time.Second
+	keepaliveInterval = 5 * time.Second
+	keepaliveCount    = 2
+	dialTimeout       = 10 * time.Second
+)
+
+// lockSettings are the runtime parameters of the lock session besides its application_name.
+var lockSettings = map[string]string{
+	"tcp_keepalives_idle":              "5",
+	"tcp_keepalives_interval":          "5",
+	"tcp_keepalives_count":             "2",
+	"client_connection_check_interval": "5s",
+}
+
+// errLockSessionGone is what the lock session's database answers once its one connection broke:
+// it never opens a second one, which would hold no lock.
+var errLockSessionGone = errors.New("the leader's lock session is gone")
+
+// lockSession is the leader's connection of its own (B81): outside the pool, the one session the
+// process holds before its drain. It is a database/sql handle of exactly one connection, so that
+// goose migrates on it too; a broken connection is never replaced.
+type lockSession struct {
+	database *sql.DB
+}
+
+// lockConfiguration is the lock session's connection configuration: the server's database URL,
+// its application_name, the settings above and a dialer with the same keepalive probes.
+func lockConfiguration(databaseURL, applicationName string) (*pgx.ConnConfig, error) {
+	configuration, err := pgx.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse the database URL: %w", err)
+	}
+	configuration.RuntimeParams["application_name"] = applicationName
+	for name, value := range lockSettings {
+		configuration.RuntimeParams[name] = value
+	}
+	dialer := &net.Dialer{Timeout: dialTimeout, KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: keepaliveIdle, Interval: keepaliveInterval, Count: keepaliveCount,
+	}}
+	configuration.DialFunc = dialer.DialContext
+	return configuration, nil
+}
+
+// openLockSession connects the lock session; the connection is opened by the first use.
+func openLockSession(ctx context.Context, configuration *pgx.ConnConfig) (*lockSession, error) {
+	database := sql.OpenDB(&onceConnector{Connector: stdlib.GetConnector(*configuration)})
+	database.SetMaxOpenConns(1)
+	database.SetMaxIdleConns(1)
+	database.SetConnMaxLifetime(0)
+	database.SetConnMaxIdleTime(0)
+	session := &lockSession{database: database}
+	if err := session.run(ctx, func(*pgx.Conn) error { return nil }); err != nil {
+		return nil, errors.Join(fmt.Errorf("connect the leader's lock session: %w", err), session.close())
+	}
+	return session, nil
+}
+
+// run runs work on the lock session's one connection, which nothing else uses meanwhile.
+func (s *lockSession) run(ctx context.Context, work func(connection *pgx.Conn) error) error {
+	connection, err := s.database.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = connection.Close() }() // hands the one connection back to the handle, never closes it
+	return connection.Raw(func(driverConnection any) error {
+		connected, isPgx := driverConnection.(*stdlib.Conn)
+		if !isPgx {
+			return fmt.Errorf("the lock session's driver connection is a %T", driverConnection)
+		}
+		return work(connected.Conn())
+	})
+}
+
+// wait blocks until the lock session's connection breaks or ctx ends: the database's end of the
+// session reaches it as an error at once, a vanished peer within the keepalive bound. No
+// statement runs meanwhile (B1: an event, not a poll).
+func (s *lockSession) wait(ctx context.Context) error {
+	return s.run(ctx, func(connection *pgx.Conn) error {
+		return connection.PgConn().WaitForNotification(ctx)
+	})
+}
+
+// close ends the session; the database releases its lock with it.
+func (s *lockSession) close() error {
+	return s.database.Close()
+}
+
+// onceConnector opens one connection; a database/sql handle that lost it gets errLockSessionGone
+// instead of a new session without the lock.
+type onceConnector struct {
+	driver.Connector
+	used atomic.Bool
+}
+
+func (c *onceConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if c.used.Swap(true) {
+		return nil, errLockSessionGone
+	}
+	return c.Connector.Connect(ctx)
+}

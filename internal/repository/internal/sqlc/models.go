@@ -21,6 +21,13 @@ type ApiKey struct {
 	RevokedAt *time.Time
 }
 
+type Leadership struct {
+	Singleton      bool
+	InstallationID uuid.UUID
+	Epoch          int64
+	AcquiredAt     time.Time
+}
+
 type Project struct {
 	ID        uuid.UUID
 	Name      string

@@ -40,8 +40,11 @@ func (c *QueryCount) Record(we *wideevent.Event) {
 	we.Int("db.queries", c.queries).Int("db.failed", c.failed).Duration("db.duration", c.duration)
 }
 
-// queryTracer is the pgx tracer that counts on the context's QueryCount.
-type queryTracer struct{}
+// queryTracer is the pgx tracer that counts on the context's QueryCount and reports a statement
+// whose connection broke under it to broken.
+type queryTracer struct {
+	broken func(connection *pgx.Conn)
+}
 
 type queryStartKey struct{}
 
@@ -49,7 +52,12 @@ func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.Trace
 	return context.WithValue(ctx, queryStartKey{}, time.Now())
 }
 
-func (queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryEndData) {
+	// A connection closed by a failed statement whose context still runs was lost: pgx closes
+	// a connection on a fatal error or a broken socket, and on a cancel, which this excludes.
+	if data.Err != nil && t.broken != nil && ctx.Err() == nil && connection.IsClosed() {
+		t.broken(connection)
+	}
 	count, counting := ctx.Value(queryCountKey{}).(*QueryCount)
 	started, timed := ctx.Value(queryStartKey{}).(time.Time)
 	if !counting || !timed {

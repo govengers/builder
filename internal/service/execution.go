@@ -35,6 +35,13 @@ type Sandboxes interface {
 	RemoveLeftover(ctx context.Context, leftover model.Leftover) error
 }
 
+// Leadership is the server's leadership of its installation (design B81): Await waits until the
+// server leads. A paused server writes nothing, so the executor's writes wait for it, while the
+// sandboxes run on.
+type Leadership interface {
+	Await(ctx context.Context) error
+}
+
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
 var errRunCancelled = errors.New("the run was cancelled")
 
@@ -47,20 +54,23 @@ type ExecutionService struct {
 	sandboxes Sandboxes
 	logs      *runlog.Logs
 	caches    string
+	leader    Leadership
 	emitter   wideevent.Emitter
 	metrics   executionMetrics
 	mutex     sync.Mutex
 	cancels   map[uuid.UUID]context.CancelCauseFunc
 }
 
-// ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
-// DataDirectory holds the caches at cache/<project id>/<name>.
+// ExecutionServiceOptions are the dependencies of an ExecutionService; all are required but
+// Leadership, nil for a server that always leads. DataDirectory holds the caches at
+// cache/<project id>/<name>.
 type ExecutionServiceOptions struct {
 	RunService    *RunService
 	Remote        Remote
 	Sandboxes     Sandboxes
 	Logs          *runlog.Logs
 	DataDirectory string
+	Leadership    Leadership
 	Emitter       wideevent.Emitter
 	Registerer    prometheus.Registerer
 	Namespace     string
@@ -96,7 +106,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	}
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
-		caches: filepath.Join(options.DataDirectory, "cache"), emitter: options.Emitter, metrics: metrics,
+		caches: filepath.Join(options.DataDirectory, "cache"), leader: options.Leadership, emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{},
 	}, nil
 }
@@ -253,7 +263,7 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		return model.Termination{}, err
 	}
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
-	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+	if err := s.start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
 		if errors.Is(err, model.ErrConflict) {
 			return model.Termination{Kind: model.TerminationCancelled}, nil
 		}
@@ -264,6 +274,46 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
 	}
 	return s.sandboxes.Run(ctx, sandbox, log)
+}
+
+// start moves the run to running (the assignment of M1, B62). A move that failed for the record's
+// sake (the database went, the server paused) may have committed or not: once the server leads
+// again, after its drain ended every session of before the pause (B81), the record says which,
+// so the move is read back and tried again if it never committed. The run keeps its slot
+// meanwhile and its sandbox, created but not started, waits: it is neither lost nor run twice.
+func (s *ExecutionService) start(ctx context.Context, id uuid.UUID, imageDigest string) error {
+	failed := false
+	attempts, err := retry(ctx, func() error {
+		if err := s.await(ctx); err != nil {
+			return err
+		}
+		attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		if failed {
+			current, err := s.runs.ByID(attempt, id)
+			if err != nil {
+				return err
+			}
+			if current.State == model.RunStateRunning {
+				return nil // the failed attempt committed
+			}
+		}
+		_, err := s.runs.Start(attempt, id, imageDigest)
+		failed = err != nil
+		return err
+	}, finalError)
+	if attempts > 1 {
+		wideevent.FromContext(ctx).Int("run.start_attempts", attempts)
+	}
+	return err
+}
+
+// await waits until the server leads; without a Leadership it always does.
+func (s *ExecutionService) await(ctx context.Context) error {
+	if s.leader == nil {
+		return nil
+	}
+	return s.leader.Await(ctx)
 }
 
 // ensureCaches creates the project's cache directories, owned by the server's user, which is
@@ -318,6 +368,10 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	attempts, err := retry(server, func() error {
 		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
 		// the server could not write over to its next start.
+		// A paused server writes nothing: the verdict waits for the resume, not for a backoff.
+		if err := s.await(server); err != nil {
+			return err
+		}
 		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
 		defer cancel()
 		_, err := s.runs.Finish(attempt, run.ID, outcome)

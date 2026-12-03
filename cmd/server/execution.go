@@ -44,7 +44,7 @@ func (c executionConfiguration) validate() error {
 
 // newClients builds the git repositories, with their hook directory written before anything
 // serves, the container runtime's client and the run logs.
-func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clients, error) {
+func newClients(values executionConfiguration, installation uuid.UUID) (*clients, error) {
 	var created clients
 	var err error
 	created.remote, err = git.New(&git.Options{
@@ -57,12 +57,8 @@ func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clie
 	if err := created.remote.Prepare(); err != nil {
 		return nil, err
 	}
-	installation, err := installationOf(values.dataDirectory, emitter)
-	if err != nil {
-		return nil, err
-	}
 	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, Instance: installation, CPUs: values.sandboxCPUs,
+		Runner: process.Exec{}, Program: values.dockerProgram, Instance: installation.String(), CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	})
 	if err != nil {
@@ -75,40 +71,41 @@ func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clie
 // installationFile holds the installation's id in the data directory.
 const installationFile = "installation-id"
 
-// installationOf names this installation among the runtime's users (docker.InstanceLabel): a UUID
+// installationOf names this installation among the runtime's users (docker.InstanceLabel) and in
+// the database (B81: the leadership row, every session's application_name): a UUID
 // kept in the data directory, published once, at the first start, so every spelling of the
 // directory's path and every later start name the same installation. It is written to a
 // temporary file, synced, and linked into place, which never replaces an id already there; a
 // crash leaves either no id or a whole one. An empty or broken id file (from a copy, a hand edit)
 // is replaced with a new id and a loud event: no container can carry an id that never was. The
 // caller holds the data directory's lock (lockDataDirectory), so no other server reads it meanwhile.
-func installationOf(dataDirectory string, emitter wideevent.Emitter) (string, error) {
+func installationOf(dataDirectory string, emitter wideevent.Emitter) (uuid.UUID, error) {
 	path := filepath.Join(dataDirectory, installationFile)
 	content, err := os.ReadFile(path) //nolint:gosec // G304: the server's own data directory
 	if err == nil {
 		if id, parseError := uuid.Parse(strings.TrimSpace(string(content))); parseError == nil {
-			return id.String(), nil
+			return id, nil
 		}
 		we := wideevent.Begin(emitter, "startup.installation")
 		we.String("installation.file", path).Bool("degraded", true).Failure(errors.New("the installation id file holds no id; a new one replaces it"))
 		we.Emit()
 		if err := os.Remove(path); err != nil {
-			return "", fmt.Errorf("replace %s: %w", path, err)
+			return uuid.Nil, fmt.Errorf("replace %s: %w", path, err)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("read %s: %w", path, err)
+		return uuid.Nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	id := uuid.NewString()
+	id := uuid.New()
 	staged := path + ".new"
-	if err := writeSynced(staged, []byte(id+"\n")); err != nil {
-		return "", fmt.Errorf("write %s: %w", staged, err)
+	if err := writeSynced(staged, []byte(id.String()+"\n")); err != nil {
+		return uuid.Nil, fmt.Errorf("write %s: %w", staged, err)
 	}
 	defer func() { _ = os.Remove(staged) }() // the link holds the id now, or the start fails
 	if err := os.Link(staged, path); err != nil {
-		return "", fmt.Errorf("publish %s: %w", path, err)
+		return uuid.Nil, fmt.Errorf("publish %s: %w", path, err)
 	}
 	if err := syncDirectory(dataDirectory); err != nil {
-		return "", fmt.Errorf("sync %s: %w", dataDirectory, err)
+		return uuid.Nil, fmt.Errorf("sync %s: %w", dataDirectory, err)
 	}
 	return id, nil
 }
@@ -127,8 +124,11 @@ const lockFile = "lock"
 
 // lockDataDirectory takes an exclusive lock on the data directory, held until the returned file
 // is closed or the process ends: two servers on one directory would remove each other's sandboxes
-// and write the same repositories. A second server fails its start with a clear message.
-func lockDataDirectory(dataDirectory string) (*os.File, error) {
+// and write the same repositories (B81 (1)). A second server waits for the lock, a standby, and
+// says so on a wide event: the first one's end, not a timer, lets it go on (B1). The wait ends
+// when ctx ends; its flock then stays blocked on the open file until the lock is free or the
+// process exits, which follows.
+func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*os.File, error) {
 	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
 		return nil, fmt.Errorf("create %s: %w", dataDirectory, err)
 	}
@@ -137,14 +137,38 @@ func lockDataDirectory(dataDirectory string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = file.Close() // the lock is the error to report
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another builder server uses the data directory %s (it holds %s)", dataDirectory, path)
+	err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		err = waitForLock(ctx, file, emitter)
+		if ctx.Err() != nil {
+			// the wait's flock may still use the file: it stays open until the process ends
+			return nil, fmt.Errorf("lock %s: %w", path, ctx.Err())
 		}
+	}
+	if err != nil {
+		_ = file.Close() // the lock is the error to report
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return file, nil
+}
+
+// waitForLock waits for the lock another server holds. That it waits is a wide event of its own,
+// emitted before the wait: an operator, and the tests, see a standby at once.
+func waitForLock(ctx context.Context, file *os.File, emitter wideevent.Emitter) error {
+	we := wideevent.Begin(emitter, "startup.data_lock")
+	we.String("data_lock.file", file.Name()).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
+	we.Emit()
+	locked := make(chan error, 1)
+	descriptor := int(file.Fd()) //nolint:gosec // G115: a file descriptor fits an int
+	go func() {
+		locked <- recovering(func() error { return syscall.Flock(descriptor, syscall.LOCK_EX) })()
+	}()
+	select {
+	case err := <-locked:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func syncDirectory(path string) error {
@@ -174,7 +198,7 @@ type execution struct {
 // runs, and their controllers, in this order (LAY-002).
 func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution
-	reached, err := newClients(values, options.Emitter)
+	reached, err := newClients(values, options.Installation)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +213,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	}
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: businessServices.runs, Remote: remote, Sandboxes: sandboxes, Logs: logs, DataDirectory: values.dataDirectory,
-		Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
+		Leadership: options.Leader, Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {
 		return nil, err
@@ -211,7 +235,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	}
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, Sandboxes: sandboxes, Logs: logs,
-		ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+		ChangeFeed: options.Leader.Feed(feed), Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {
