@@ -4,25 +4,23 @@
 # One Dockerfile per executable, named after it (DEP-006). Base images are pinned by digest with a readable
 # tag (DEP-004); Dependabot proposes the bumps.
 
-# The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go build. The Alpine
-# variant: CI's builder is empty at every run, so the base is pulled every time, and this one is 68 MiB to the
-# Debian one's 298 MiB (a static binary does not care which C library the builder has).
+# The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go
+# build. The Alpine variant: CI's builder is empty at every run, so the base is pulled every time, and this one is
+# 68 MiB to the Debian one's 298 MiB (a static binary does not care which C library the builder has).
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
 WORKDIR /src
-# A deviation from DEP-002 (should): no `go mod download` layer. It fetches every module of go.mod, the tools'
-# included (sqlc, oasdiff, govulncheck: 1.1 GB), while the server links 47 modules (about 190 MB). CI's builder
-# starts without layers, so that layer never hit there and cost 38 s per run; `go build` fetches only what the
-# server needs, into a cache mount that keeps it between local builds.
-COPY go.mod go.sum ./
-COPY cmd/ cmd/
-COPY internal/ internal/
-# Payloads and generated clients the server links (LAY-001).
-COPY pkg/ pkg/
+# A deviation from DEP-002 (should): no `go mod download` layer and no COPY of the source. `go mod download`
+# fetches every module of go.mod, the tools' included (sqlc, oasdiff, govulncheck: 1.1 GB), while the server
+# links 47 modules (about 190 MB); and CI's builder starts without layers, so neither layer ever hit there, while
+# each cost seconds of snapshotting on the runners' disks (38 s for the download, 10 to 40 s for four COPYs). The
+# source is bound read-only into the one RUN, and `go build` fetches only what the server needs, into a cache
+# mount that keeps it between local builds. The context is the repository root minus .dockerignore.
 ARG VERSION=dev
 ARG TARGETOS
 ARG TARGETARCH
 # The compile cache mount speeds up local rebuilds; CI carries it between runs (go-service.yml).
-RUN --mount=type=cache,target=/root/.cache/go-build \
+RUN --mount=type=bind,target=/src \
+    --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/server ./cmd/server
