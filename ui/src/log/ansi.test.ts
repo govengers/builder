@@ -36,6 +36,15 @@ describe('ansi', () => {
     expect(segmentStyle(line.segments[1]!.style)).toEqual({ color: 'var(--log-ansi-1)' })
   })
 
+  test('a cut line counts the characters after the last one shown', () => {
+    const line = parseLine('x'.repeat(100_000), plain)
+    expect(text(line)).toHaveLength(maximumLineCharacters)
+    expect(line.cut).toBe(100_000 - maximumLineCharacters)
+    expect(parseLine('y'.repeat(maximumLineCharacters), plain).cut).toBe(0)
+    const coloured = parseLine(`\u001b[31m${'z'.repeat(5000)}`, plain)
+    expect(coloured.cut).toBe(5000 - maximumLineCharacters)
+  })
+
   test('other sequences and control characters are dropped, a bare carriage return restarts the line', () => {
     expect(text(parseLine('\u001b]0;title\u0007\u001b[2Kx\u0007y', plain))).toBe('xy')
     expect(text(parseLine('10%\r50%\r100%\r', plain))).toBe('100%')

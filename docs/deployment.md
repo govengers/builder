@@ -15,7 +15,7 @@ shell.
 | `LISTEN_ADDRESS` | `:8080` | Address of the API and the WebSocket (`/api/v1/...`), and of the probes `/api/health` and `/api/ready`. Port 0 takes a free port; the wide event `startup.listen` names it. |
 | `METRICS_ADDRESS` | `:9090` | Internal listener of `/metrics` (Prometheus). Never expose it. |
 | `BOOTSTRAP_ADMIN_KEY` | empty, sensitive | The first admin API key, at least 32 bytes without surrounding spaces, e.g. `openssl rand -base64 32`. Stored as its SHA-256 only while no active admin key exists; never logged. A start without an active admin key and without this variable fails. |
-| `ALLOWED_ORIGINS` | empty | Comma-separated origins a browser's WebSocket may come from; empty allows only the server's own host. |
+| `ALLOWED_ORIGINS` | empty | Comma-separated origins besides the server's own that a browser may call it from: its WebSockets and its writes, which carry the UI's session cookie. Every origin listed here is trusted to act as whoever is signed in to the UI, with that key's rights; list only origins you control. Empty allows only the server's own origin. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
 | `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |

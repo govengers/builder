@@ -156,7 +156,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
 		config.String("METRICS_ADDRESS").Default(":9090").Into(&values.metricsAddress), // the internal listener (MET-001)
 		config.String("BOOTSTRAP_ADMIN_KEY").Default("").Sensitive().Into(&values.bootstrapAdminKey),
-		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
+		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // sockets and cookie writes from these origins too; empty: the own origin only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
 		// plain HTTP on a host other than localhost only: a browser drops a Secure cookie there

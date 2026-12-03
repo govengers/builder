@@ -134,18 +134,31 @@ export function parseLine(line: string, style: Style): ParsedLine {
   let shown = 0
   let current = style
   let index = 0
-  const append = (text: string): void => {
-    const visible = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, maximumLineCharacters - shown)
-    if (visible === '') return
+  /** Appends a piece of text; answers how many of its characters fit before the line's cut. */
+  const append = (text: string): number => {
+    let taken = 0
+    let visible = ''
+    for (; taken < text.length && shown + visible.length < maximumLineCharacters; taken++) {
+      const code = text.charCodeAt(taken)
+      if (code > 0x1f && code !== 0x7f || code === 0x09) visible += text[taken]
+    }
+    if (visible === '') return taken
     shown += visible.length
     const last = segments[segments.length - 1]
     if (last !== undefined && (sameStyle(last.style, current) || segments.length >= maximumSegments)) last.text += visible
     else segments.push({ text: visible, style: current })
+    return taken
   }
   const limit = Math.min(line.length, maximumScan)
   while (index < limit && shown < maximumLineCharacters) {
     const next = nextControl(line, index, limit)
-    if (next > index) append(line.slice(index, next))
+    if (next > index) {
+      const taken = append(line.slice(index, next))
+      if (taken < next - index) {
+        index += taken // the line is full here: the rest is cut
+        break
+      }
+    }
     if (next >= limit) {
       index = limit
       break
@@ -162,6 +175,7 @@ export function parseLine(line: string, style: Style): ParsedLine {
       index = next + sequence.length
     }
   }
+  // what follows the last character shown, escape sequences included
   return { segments, cut: Math.max(0, line.length - index) }
 }
 

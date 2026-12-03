@@ -96,17 +96,22 @@ func TestACookieCannotCarryAWriteFromAnotherOrigin(t *testing.T) {
 	cookie := signIn(t, application, testapplication.AdminKey)
 	// the request of the review: the cookie only, a body a form could send, a sibling origin
 	forged := map[string]string{"Content-Type": "text/plain", "Origin": "https://evil.example.com", "Sec-Fetch-Site": "same-site"}
-	writes := []struct{ method, path, body string }{
-		{http.MethodPost, "/api/v1/projects", `{"name":"forged","image":"sandbox:1"}`},
-		{http.MethodPost, "/api/v1/runs", `{"project":"target","recipe":"check"}`},
-		{http.MethodPost, "/api/v1/runs/" + requested.ID.String() + "/cancel", ``},
-		{http.MethodPost, "/api/v1/keys", `{"name":"forged","role":"admin"}`},
-		{http.MethodPost, "/auth/logout", ``},
-		{http.MethodPost, "/api/v1/batch", `{"calls":[{"target":"createKey","body":{"name":"forged","role":"admin"}}]}`},
+	// every body is valid: the same requests from the page's own origin succeed (below), so only
+	// the origin refuses them here
+	writes := []struct {
+		method, path, body string
+		succeeds           int
+	}{
+		{http.MethodPost, "/api/v1/projects", `{"name":"forged","image":"sandbox:1","recipes":[{"name":"check","command":["true"],"timeoutSeconds":60,"kind":"check"}]}`, http.StatusCreated},
+		{http.MethodPost, "/api/v1/runs", `{"project":"target","recipe":"check"}`, http.StatusCreated},
+		{http.MethodPost, "/api/v1/runs/" + requested.ID.String() + "/cancel", ``, http.StatusOK},
+		{http.MethodPost, "/api/v1/keys", `{"name":"forged","role":"admin"}`, http.StatusCreated},
+		{http.MethodPost, "/api/v1/batch", `[{"target":"createKey","body":{"name":"forged-batch","role":"admin"}}]`, http.StatusOK},
+		{http.MethodPost, "/auth/logout", ``, http.StatusNoContent},
 	}
+	withoutOrigin := map[string]string{"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"}
 	for _, write := range writes {
 		require.Equal(t, http.StatusForbidden, send(t, application, browserRequest{method: write.method, path: write.path, body: write.body, headers: forged, cookie: cookie}), write.path)
-		withoutOrigin := map[string]string{"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"}
 		require.Equal(t, http.StatusForbidden, send(t, application, browserRequest{method: write.method, path: write.path, body: write.body, headers: withoutOrigin, cookie: cookie}), write.path)
 	}
 	// nothing happened: no project, the run still waits, no key; the cookie still works
@@ -123,11 +128,18 @@ func TestACookieCannotCarryAWriteFromAnotherOrigin(t *testing.T) {
 	require.Len(t, runs.Items, 1)
 	require.Equal(t, http.StatusOK, send(t, application, browserRequest{method: http.MethodGet, path: "/api/v1/projects", cookie: cookie}))
 
-	// the same page's own writes and the CLI's (a key, no browser headers) pass
-	same := map[string]string{"Content-Type": "application/json", "Origin": application.Server.URL, "Sec-Fetch-Site": "same-origin"}
-	require.Equal(t, http.StatusCreated, send(t, application, browserRequest{method: http.MethodPost, path: "/api/v1/projects", body: `{"name":"own","image":"sandbox:1"}`, headers: same, cookie: cookie}))
+	// the same requests, body and type unchanged, from the page's own origin pass, so the bodies
+	// were valid and the origin alone refused them above
+	same := map[string]string{"Content-Type": "text/plain", "Origin": application.Server.URL, "Sec-Fetch-Site": "same-origin"}
+	for _, write := range writes {
+		require.Equal(t, write.succeeds, send(t, application, browserRequest{method: write.method, path: write.path, body: write.body, headers: same, cookie: cookie}), write.path)
+	}
+	keys, err = admin.GetKeys(t.Context())
+	require.NoError(t, err)
+	require.Len(t, keys.Items, 3, "the key and the batch's key")
+	// the CLI's write: a key, no browser headers
 	cli := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + testapplication.AdminKey}
-	require.Equal(t, http.StatusOK, send(t, application, browserRequest{method: http.MethodPost, path: "/api/v1/runs/" + requested.ID.String() + "/cancel", headers: cli}))
+	require.Equal(t, http.StatusCreated, send(t, application, browserRequest{method: http.MethodPost, path: "/api/v1/runs", body: `{"project":"target","recipe":"check"}`, headers: cli}))
 }
 
 func TestACookieCannotOpenASocketFromAnotherOrigin(t *testing.T) {
