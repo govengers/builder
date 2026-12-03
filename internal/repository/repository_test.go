@@ -185,7 +185,7 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 	require.NotNil(t, run.QueuedAt)
 
 	system := context.Background()
-	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
+	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest, "") })
 	require.NoError(t, err)
 	require.NotNil(t, started.StartedAt)
 	require.Equal(t, imageDigest, started.ImageDigest)
@@ -210,7 +210,7 @@ func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
 		return repository.NewRunParameters{}, nil
 	})
 	require.ErrorIs(t, err, model.ErrNotFound)
-	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
+	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest, "") })
 	require.ErrorIs(t, err, model.ErrNotFound)
 	hash, err := repositories.Runs.PushTokenHash(system, run.ID)
 	require.NoError(t, err)
@@ -250,7 +250,7 @@ func race(t *testing.T, runs *repository.RunRepository, id uuid.UUID, winner, lo
 func TestCancelRacesStart(t *testing.T) {
 	t.Parallel()
 	cancel := func(current model.Run) (model.Run, error) { return current.Aborted("cancelled") }
-	start := func(current model.Run) (model.Run, error) { return current.Started(imageDigest) }
+	start := func(current model.Run) (model.Run, error) { return current.Started(imageDigest, "") }
 
 	t.Run("the start commits first", func(t *testing.T) {
 		t.Parallel()
@@ -355,4 +355,42 @@ func TestEveryOpenRunIsReadPastOnePage(t *testing.T) {
 		}
 		return strings.Compare(left.ID.String(), right.ID.String())
 	}))
+}
+
+func TestTheAnswerIsTheNewestExecutedGreenRunOfTheWholeKey(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest, commitHash) })
+	require.NoError(t, err)
+	finished, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	require.Equal(t, commitHash, finished.Tree, "a run with a ref records the tree it checked out")
+	recipe := checkRecipe()
+	key := model.AnswerKey{Project: source.ProjectID, Tree: commitHash, ImageDigest: imageDigest, Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout}
+	before := finished.FinishedAt.Add(-time.Minute)
+
+	found, err := repositories.Runs.FindAnswer(system, key, before)
+	require.NoError(t, err)
+	require.Equal(t, source.ID, found.ID)
+
+	misses := map[string]func(key *model.AnswerKey){
+		"project": func(key *model.AnswerKey) { key.Project = uuid.New() },
+		"tree":    func(key *model.AnswerKey) { key.Tree = strings.Repeat("e", 40) },
+		"digest":  func(key *model.AnswerKey) { key.ImageDigest = "sha256:" + strings.Repeat("f", 64) },
+		"command": func(key *model.AnswerKey) { key.Command = []string{"just", "check", "-v"} },
+		"kind":    func(key *model.AnswerKey) { key.Kind = model.RecipeKindFull },
+		"timeout": func(key *model.AnswerKey) { key.Timeout = 2 * time.Minute },
+	}
+	for name, change := range misses {
+		changed := key
+		change(&changed)
+		_, err := repositories.Runs.FindAnswer(system, changed, before)
+		require.ErrorIs(t, err, model.ErrNotFound, name)
+	}
+	_, err = repositories.Runs.FindAnswer(system, key, finished.FinishedAt.Add(time.Minute))
+	require.ErrorIs(t, err, model.ErrNotFound, "too old")
 }

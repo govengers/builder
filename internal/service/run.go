@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
@@ -73,7 +74,8 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
 		return repository.NewRunParameters{
-			Recipe: recipe, Image: project.Image, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash, RequestedBy: caller.KeyID,
+			Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
+			RequestedBy: caller.KeyID,
 		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
@@ -116,11 +118,12 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 	})
 }
 
-// Start marks a queued run running: a sandbox of the image with that digest took it (B61). A
+// Start marks a queued run running: a sandbox of the image with that digest took it (B61), on a
+// checkout of tree (model.Run.Started). A
 // run cancelled meanwhile answers model.ErrConflict: the launch removes what it created (B62).
-func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest string) (*model.Run, error) {
+func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest, tree string) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "startRun", func(current model.Run) (model.Run, error) {
-		return current.Started(imageDigest)
+		return current.Started(imageDigest, tree)
 	})
 }
 
@@ -164,6 +167,15 @@ func (s *RunService) AuthenticatePush(ctx context.Context, id uuid.UUID, token s
 		return nil, fmt.Errorf("push to run %s, which is %s: %w", id, run.State, model.ErrConflict)
 	}
 	return run, nil
+}
+
+// Answer finishes a queued run with the verdict of source, an executed green run of its key
+// (B74): one guarded move from `queued`, so a cancel or a start that came first wins
+// (model.ErrConflict) and the run is never both answered and executed.
+func (s *RunService) Answer(ctx context.Context, id uuid.UUID, source model.Run, key model.AnswerKey, now time.Time) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "answerRun", func(current model.Run) (model.Run, error) {
+		return current.Answered(source, key, now)
+	})
 }
 
 // Finish finishes a run with its outcome (B63): verdict, exit code and one summary line, cut with

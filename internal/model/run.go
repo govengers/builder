@@ -91,6 +91,12 @@ type Run struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time
+	// Fresh is a run its requester asked to execute whatever the record holds (B74).
+	Fresh bool
+	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
+	// execution time (B74); both nil for a run that executed.
+	AnsweredFrom *uuid.UUID
+	SavedSeconds *int
 }
 
 // The summaries of a run the server ended on its own (B66).
@@ -138,14 +144,28 @@ func (r Run) Queued(snapshot Snapshot) (Run, error) {
 	return moved, err
 }
 
-// Started answers the run running: a sandbox of the image with that digest took it (B61).
-func (r Run) Started(imageDigest string) (Run, error) {
+// Started answers the run running: a sandbox of the image with that digest took it (B61), on a
+// checkout of tree, which a run with a ref records here (B74); "" keeps the run's tree.
+func (r Run) Started(imageDigest, tree string) (Run, error) {
+	broken := violations{}
 	if !imageDigestPattern.MatchString(imageDigest) {
-		return Run{}, &ValidationError{Fields: map[string]string{"imageDigest": "an image digest such as sha256:<hex>"}}
+		broken.add("imageDigest", "an image digest such as sha256:<hex>")
+	}
+	if tree != "" && !objectIDPattern.MatchString(tree) || r.Tree != "" && tree != "" && tree != r.Tree {
+		broken.add("tree", "the full id of the tree checked out, the run's own when it has one")
+	}
+	if err := broken.err(); err != nil {
+		return Run{}, err
 	}
 	moved, err := r.moved(RunStateRunning)
+	if err != nil {
+		return Run{}, err
+	}
 	moved.ImageDigest = imageDigest
-	return moved, err
+	if moved.Tree == "" {
+		moved.Tree = tree // a run with a ref learns its tree from its checkout (B74)
+	}
+	return moved, nil
 }
 
 // Finished answers the run finished with its outcome (B63): green exited 0; red exited otherwise
@@ -246,6 +266,7 @@ type NewRun struct {
 	Project string
 	Recipe  string
 	Ref     *string
+	Fresh   bool // execute whatever the record holds (B74)
 }
 
 // Validate names the fields of the run that break a rule.
@@ -277,4 +298,68 @@ func (r NewRun) InitialState() RunState {
 type RequestedRun struct {
 	Run
 	PushToken string
+}
+
+// Answerable says whether the record may answer the run (B74): never a `full` recipe, which runs
+// everything, and never a run asked for fresh.
+func (r Run) Answerable() bool {
+	return !r.Fresh && r.Recipe.Kind != RecipeKindFull
+}
+
+// AnswerKey is what an earlier run must share with a run to answer it (B74): project, tree,
+// image digest, and the recipe's command, kind and timeout.
+type AnswerKey struct {
+	Project     uuid.UUID
+	Tree        string
+	ImageDigest string
+	Command     []string
+	Kind        RecipeKind
+	Timeout     time.Duration
+}
+
+// Answered answers the queued run with the verdict of source, an executed green run of its key
+// (B74): finished green at once, without a sandbox, with the tree and digest of the key, the
+// source named and the time the answer saved, the source's execution time. now is the answer's
+// time, for the summary's age.
+func (r Run) Answered(source Run, key AnswerKey, now time.Time) (Run, error) {
+	if source.State != RunStateFinished || source.Verdict != VerdictGreen || source.AnsweredFrom != nil || source.FinishedAt == nil {
+		return Run{}, fmt.Errorf("run %s cannot answer: it is no executed green run: %w", source.ID, ErrInvalid)
+	}
+	if r.State != RunStateQueued {
+		return Run{}, fmt.Errorf("run %s is %s, only a queued run is answered: %w", r.ID, r.State, ErrConflict)
+	}
+	if !r.Answerable() {
+		return Run{}, fmt.Errorf("run %s is not answered from the record: %w", r.ID, ErrInvalid)
+	}
+	saved := 0
+	if source.StartedAt != nil {
+		saved = min(maximumSavedSeconds, max(0, int(source.FinishedAt.Sub(*source.StartedAt)/time.Second)))
+	}
+	moved, err := r.moved(RunStateFinished)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.Verdict, moved.ExitCode = VerdictGreen, new(0)
+	moved.Tree, moved.ImageDigest = key.Tree, key.ImageDigest
+	moved.AnsweredFrom, moved.SavedSeconds = &source.ID, &saved
+	// The whole id: a UUIDv7's first digits are its time, the same for the runs of a minute.
+	moved.Summary = SummaryLine(fmt.Sprintf("answered from run %s, green %s ago", source.ID, roughAge(now.Sub(*source.FinishedAt))))
+	return moved, nil
+}
+
+// maximumSavedSeconds bounds the time an answer saved, as the database does: a day.
+const maximumSavedSeconds = 86400
+
+// roughAge says a duration in its largest unit, for a person.
+func roughAge(age time.Duration) string {
+	switch {
+	case age < time.Minute:
+		return fmt.Sprintf("%d s", int(age/time.Second))
+	case age < time.Hour:
+		return fmt.Sprintf("%d min", int(age/time.Minute))
+	case age < 48*time.Hour:
+		return fmt.Sprintf("%d h", int(age/time.Hour))
+	default:
+		return fmt.Sprintf("%d d", int(age/(24*time.Hour)))
+	}
 }

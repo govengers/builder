@@ -236,7 +236,8 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	if err := removeTree(workspace); err != nil {
 		return model.Termination{}, err
 	}
-	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
+	tree, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace)
+	if err != nil {
 		return model.Termination{}, err
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
@@ -253,7 +254,7 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 		return model.Termination{}, err
 	}
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
-	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest, tree); err != nil {
 		if errors.Is(err, model.ErrConflict) {
 			return model.Termination{Kind: model.TerminationCancelled}, nil
 		}

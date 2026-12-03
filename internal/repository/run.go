@@ -85,6 +85,7 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 type NewRunParameters struct {
 	Recipe        model.Recipe
 	Image         string
+	Fresh         bool
 	State         model.RunState
 	Commit        *string
 	PushTokenHash []byte
@@ -116,7 +117,7 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 			ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
-			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy,
+			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
 		})
 		if err != nil {
 			return err
@@ -234,6 +235,20 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 	}
 }
 
+// FindAnswer reads the newest executed green run of the key that finished since notBefore (B74),
+// or model.ErrNotFound: one indexed read.
+func (r *RunRepository) FindAnswer(ctx context.Context, key model.AnswerKey, notBefore time.Time) (*model.Run, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).FindAnswer(ctx, sqlc.FindAnswerParams{
+		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, Command: key.Command, Kind: string(key.Kind),
+		TimeoutSeconds: int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+		NotBefore:      &notBefore,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("find an answer for tree %s: %w", key.Tree, mapError(err))
+	}
+	return toRun(row.Run, row.Project), nil
+}
+
 func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
 	row, err := queries.GetRun(ctx, id)
 	if err != nil {
@@ -246,7 +261,10 @@ func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunPar
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
 		CommitHash: optionalText(run.Commit), TreeHash: optionalText(run.Tree), Verdict: optionalText(string(run.Verdict)),
-		ImageDigest: optionalText(run.ImageDigest),
+		ImageDigest: optionalText(run.ImageDigest), AnsweredFrom: run.AnsweredFrom,
+	}
+	if run.SavedSeconds != nil {
+		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
 	}
 	if run.ExitCode != nil {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -275,6 +293,10 @@ func toRun(row sqlc.Run, project string) *model.Run {
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
+		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom,
+	}
+	if row.SavedSeconds != nil {
+		run.SavedSeconds = new(int(*row.SavedSeconds))
 	}
 	if row.Verdict != nil {
 		run.Verdict = model.Verdict(*row.Verdict)

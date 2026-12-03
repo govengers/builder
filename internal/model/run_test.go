@@ -50,9 +50,9 @@ func TestRunMoves(t *testing.T) {
 	_, err = queued.Queued(model.Snapshot{Commit: treeHash, Tree: treeHash})
 	require.ErrorIs(t, err, model.ErrConflict, "another snapshot is a conflict")
 
-	_, err = queued.Started("latest")
+	_, err = queued.Started("latest", "")
 	require.ErrorIs(t, err, model.ErrInvalid)
-	running, err := queued.Started(imageDigest)
+	running, err := queued.Started(imageDigest, "")
 	require.NoError(t, err)
 	require.Equal(t, imageDigest, running.ImageDigest)
 	_, err = queued.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1)})
@@ -69,7 +69,7 @@ func TestRunMoves(t *testing.T) {
 
 	_, err = finished.Cancelled(requester)
 	require.ErrorIs(t, err, model.ErrConflict, "a finished run moves no more")
-	_, err = waiting.Started(imageDigest)
+	_, err = waiting.Started(imageDigest, "")
 	require.ErrorIs(t, err, model.ErrConflict, "a waiting run waits for its push first")
 	aborted, err := waiting.Aborted("no push received")
 	require.NoError(t, err)
@@ -191,4 +191,68 @@ func TestNewRun(t *testing.T) {
 	require.Equal(t, []string{"project", "recipe", "ref"}, sortedKeys(validation.Fields))
 	id := uuid.New()
 	require.Equal(t, "refs/runs/"+id.String(), model.Run{ID: id}.RefName())
+}
+
+func TestARunStartedRecordsTheTreeItCheckedOut(t *testing.T) {
+	t.Parallel()
+	withRef := model.Run{ID: uuid.New(), State: model.RunStateQueued, Commit: commitHash}
+	running, err := withRef.Started(imageDigest, treeHash)
+	require.NoError(t, err)
+	require.Equal(t, treeHash, running.Tree)
+	_, err = withRef.Started(imageDigest, "not a tree")
+	require.ErrorIs(t, err, model.ErrInvalid)
+	pushed := model.Run{ID: uuid.New(), State: model.RunStateQueued, Commit: commitHash, Tree: treeHash}
+	_, err = pushed.Started(imageDigest, commitHash)
+	require.ErrorIs(t, err, model.ErrInvalid, "a checkout of another tree than the pushed one")
+}
+
+func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
+	t.Parallel()
+	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	finished := started.Add(83 * time.Second)
+	source := model.Run{
+		ID: uuid.New(), State: model.RunStateFinished, Verdict: model.VerdictGreen, Tree: treeHash, ImageDigest: imageDigest,
+		StartedAt: &started, FinishedAt: &finished,
+	}
+	key := model.AnswerKey{Tree: treeHash, ImageDigest: imageDigest}
+	queued := model.Run{ID: uuid.New(), State: model.RunStateQueued, Commit: commitHash, Recipe: model.Recipe{Kind: model.RecipeKindCheck}}
+
+	answered, err := queued.Answered(source, key, finished.Add(3*time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, answered.State)
+	require.Equal(t, model.VerdictGreen, answered.Verdict)
+	require.Equal(t, new(0), answered.ExitCode)
+	require.Equal(t, treeHash, answered.Tree)
+	require.Equal(t, imageDigest, answered.ImageDigest)
+	require.Equal(t, &source.ID, answered.AnsweredFrom)
+	require.Equal(t, new(83), answered.SavedSeconds)
+	require.Equal(t, "answered from run "+source.ID.String()+", green 3 h ago", answered.Summary)
+
+	long := started.Add(-48 * time.Hour)
+	longSource := source
+	longSource.StartedAt = &long
+	capped, err := queued.Answered(longSource, key, finished)
+	require.NoError(t, err)
+	require.Equal(t, new(86400), capped.SavedSeconds, "bounded as the database bounds it")
+
+	red := source
+	red.Verdict = model.VerdictRed
+	_, err = queued.Answered(red, key, finished)
+	require.ErrorIs(t, err, model.ErrInvalid, "a red run never answers")
+	replayed := source
+	replayed.AnsweredFrom = new(uuid.New())
+	_, err = queued.Answered(replayed, key, finished)
+	require.ErrorIs(t, err, model.ErrInvalid, "an answer never answers in turn")
+	cancelled := queued
+	cancelled.State = model.RunStateCancelled
+	_, err = cancelled.Answered(source, key, finished)
+	require.ErrorIs(t, err, model.ErrConflict, "only a queued run is answered")
+	fresh := queued
+	fresh.Fresh = true
+	_, err = fresh.Answered(source, key, finished)
+	require.ErrorIs(t, err, model.ErrInvalid)
+	full := queued
+	full.Recipe.Kind = model.RecipeKindFull
+	require.False(t, full.Answerable())
+	require.True(t, queued.Answerable())
 }

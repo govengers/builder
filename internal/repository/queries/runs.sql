@@ -1,6 +1,6 @@
 -- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at)
-VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by,
+INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
+VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
         CASE WHEN @state::text = 'queued' THEN now() END)
 RETURNING id;
 
@@ -21,6 +21,7 @@ WHERE runs.id = @id;
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
+    answered_from = @answered_from, saved_seconds = @saved_seconds,
     queued_at = CASE WHEN @state::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN now() ELSE started_at END,
     finished_at = CASE WHEN @state::text = 'finished' THEN now() ELSE finished_at END,
@@ -38,3 +39,15 @@ FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
+
+-- name: FindAnswer :one
+-- The newest executed green run of the key of design B74, finished since not_before: the one read
+-- that answers a run from the record, on the index runs_answer.
+SELECT sqlc.embed(runs), projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
+  AND runs.state = 'finished' AND runs.verdict = 'green' AND runs.answered_from IS NULL
+  AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
+  AND runs.finished_at >= @not_before
+ORDER BY runs.finished_at DESC
+LIMIT 1;

@@ -64,4 +64,7 @@ type Run struct {
 	StartedAt      *time.Time
 	FinishedAt     *time.Time
 	CancelledAt    *time.Time
+	Fresh          bool
+	AnsweredFrom   *uuid.UUID
+	SavedSeconds   *int32
 }
