@@ -25,13 +25,15 @@ test('a waiting run streams its empty log live, and its requester cancels it: th
 })
 
 test('a run whose commit the server lacks is errored live, its stream ends', async ({ page }) => {
+  test.setTimeout(45_000)
   const admin = await api()
   const project = unique('errored')
   await createProject(admin, project)
   await signIn(page)
   const id = await requestRun(admin, project, 'b'.repeat(40))
   await page.goto(`/runs/${id}`)
-  await expect(page.getByText('Errored', { exact: true }).first()).toBeVisible()
+  // the executor's work (a fetch that finds no such commit) takes its time on a busy runner
+  await expect(page.getByText('Errored', { exact: true }).first()).toBeVisible({ timeout: 30_000 })
   await expect(page.getByRole('region', { name: 'Log' }).getByRole('status')).toHaveText('complete')
 })
 

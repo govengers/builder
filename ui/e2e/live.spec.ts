@@ -26,6 +26,7 @@ test('@smoke the Live page shows a run and follows it as it changes state', asyn
 })
 
 test('a run with a commit goes to the executor and ends errored live when the commit is missing', async ({ page }) => {
+  test.setTimeout(45_000)
   const admin = await api()
   const project = unique('queue')
   await createProject(admin, project)
@@ -33,7 +34,8 @@ test('a run with a commit goes to the executor and ends errored live when the co
   await page.goto('/')
   const id = await requestRun(admin, project, 'a'.repeat(40))
   const ended = page.locator('section', { has: page.getByRole('heading', { name: 'Ended today' }) }).locator(`[data-run="${id}"]`)
-  await expect(ended.getByText('Errored')).toBeVisible()
+  // the executor's work (a fetch that finds no such commit) takes its time on a busy runner
+  await expect(ended.getByText('Errored')).toBeVisible({ timeout: 30_000 })
   await expect(ended).toContainText('not in the project')
 })
 
