@@ -52,6 +52,14 @@ type Run struct {
 	StartedAt   *time.Time `json:"startedAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
+	// StageDurations are the server's times of the stages the run passed (design B8).
+	StageDurations []StageDuration `json:"stageDurations,omitempty"`
+}
+
+// StageDuration is how long a run spent in one stage on the server (design B8).
+type StageDuration struct {
+	Stage        string `json:"stage"`
+	Milliseconds int64  `json:"milliseconds"`
 }
 
 // RunRequest asks for a run of a project's recipe; Ref is a commit on the project's origin, or

@@ -148,7 +148,19 @@ func toRun(item api.RunItem) Run {
 		Verdict: Verdict(valueOf(item.Verdict)), Commit: valueOf(item.Commit), Tree: valueOf(item.Tree),
 		ExitCode: item.ExitCode, Summary: item.Summary, CreatedAt: item.CreatedAt, QueuedAt: item.QueuedAt,
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
+		StageDurations: toStageDurations(item.StageDurations),
 	}
+}
+
+func toStageDurations(durations []api.StageDuration) []StageDuration {
+	if len(durations) == 0 {
+		return nil
+	}
+	converted := make([]StageDuration, 0, len(durations))
+	for _, duration := range durations {
+		converted = append(converted, StageDuration{Stage: string(duration.Stage), Milliseconds: duration.Milliseconds})
+	}
+	return converted
 }
 
 func valueOf[T any](pointer *T) T {
