@@ -162,8 +162,9 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 }
 
 func validateSettings(broken violations, image string, originURL *string, recipes []Recipe) {
-	if image == "" || len(image) > maximumImageLength || !storableText(image) || strings.ContainsFunc(image, isSpace) {
-		broken.add("image", "an image reference of valid UTF-8 without spaces, at most 255 bytes")
+	// A leading '-' would read as a flag of the runtime's command line.
+	if image == "" || len(image) > maximumImageLength || !storableText(image) || strings.ContainsFunc(image, isSpace) || strings.HasPrefix(image, "-") {
+		broken.add("image", "an image reference of valid UTF-8 without spaces and not starting with '-', at most 255 bytes")
 	}
 	if originURL != nil && !validOriginURL(*originURL) {
 		broken.add("originUrl", "an https, http, ssh or git URL with a host and without credentials")

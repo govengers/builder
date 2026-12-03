@@ -91,11 +91,7 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			termination, output, err := execute(t.Context(), t, sandboxes, testCase.job)
-			if testCase.expected == model.TerminationNotStarted && err != nil {
-				require.ErrorIs(t, err, model.ErrSandboxNotStarted, "a runtime that refuses at create did not start the command either")
-				return
-			}
-			require.NoError(t, err)
+			require.NoError(t, err, "the runtime creates the container; its start fails (B63)")
 			require.Equal(t, testCase.expected, termination.Kind, termination.Detail)
 			if testCase.expected != model.TerminationTimedOut {
 				require.Equal(t, testCase.code, termination.ExitCode)
@@ -188,8 +184,9 @@ func (silentFeed) Run(ctx context.Context, _ func(livewire.Change), _ func()) er
 	return ctx.Err()
 }
 
-func TestARestartRemovesTheContainerOfARunningRunAndErrorsIt(t *testing.T) {
-	t.Parallel()
+// Not parallel: the reconciliation removes every container of the suite's label, so it runs
+// before the parallel tests start (B66).
+func TestARestartRemovesTheContainerOfARunningRunAndErrorsIt(t *testing.T) { //nolint:paralleltest // see above
 	application := testapplication.New(t, postgres)
 	running := runningRun(t, application)
 	sandboxes := newSandboxes(t, 64<<20)
@@ -200,6 +197,10 @@ func TestARestartRemovesTheContainerOfARunningRunAndErrorsIt(t *testing.T) {
 	_, err = process.Exec{}.Run(t.Context(), process.Invocation{Program: "docker", Arguments: []string{"start", sandbox.Container}})
 	require.NoError(t, err, "a container the stopped server left running")
 	t.Cleanup(func() { require.NoError(t, sandboxes.Remove(context.WithoutCancel(t.Context()), running)) })
+	orphan := job(t, time.Hour, "sleep", "600")
+	_, err = sandboxes.Create(t.Context(), orphan, &bytes.Buffer{})
+	require.NoError(t, err, "a container of a run that ended before its cleanup")
+	t.Cleanup(func() { require.NoError(t, sandboxes.Remove(context.WithoutCancel(t.Context()), orphan.Run)) })
 
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
@@ -210,10 +211,11 @@ func TestARestartRemovesTheContainerOfARunningRunAndErrorsIt(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
-	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.running_errored": "1"})
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.running_finished": "1", "reconcile.leftover_sandboxes": "2"})
 	stop()
 	require.NoError(t, <-stopped)
 	requireNothingLeft(t, running)
+	requireNothingLeft(t, orphan.Run)
 	run, err := application.Runs.ByID(t.Context(), running)
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictErrored, run.Verdict)

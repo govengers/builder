@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // container is what the fake keeps of a created container.
@@ -70,6 +71,8 @@ func run(arguments []string) (int, error) {
 	switch strings.Join(arguments[:min(2, len(arguments))], " ") {
 	case "image inspect":
 		return fake.imageInspect(arguments[len(arguments)-1])
+	case "container inspect":
+		return fake.inspect(arguments[len(arguments)-1])
 	case "network create":
 		return 0, fake.networkCreate(arguments[2:])
 	case "network ls":
@@ -84,12 +87,10 @@ func run(arguments []string) (int, error) {
 		return 0, fake.create(arguments[1:])
 	case "start":
 		return fake.start(arguments[len(arguments)-1])
-	case "inspect":
-		return fake.inspect(arguments[len(arguments)-1])
 	case "stop":
 		return 0, fake.stop(arguments[len(arguments)-1])
 	case "events":
-		return 0, nil // no container of the fake is ever killed for memory
+		return 0, fake.events(filter(arguments, "container="))
 	case "ps":
 		return 0, fake.list("container", label(arguments))
 	case "rm":
@@ -104,10 +105,11 @@ type runtime struct {
 
 func (r *runtime) imageInspect(image string) (int, error) {
 	if strings.Contains(image, "missing") {
-		return 1, fmt.Errorf("No such image: %s", image) //nolint:staticcheck // ST1005: docker's own words, which builder recognises
+		fmt.Println("[]")
+		return 1, fmt.Errorf("no such image: %s", image)
 	}
 	sum := sha256.Sum256([]byte(image))
-	fmt.Println("sha256:" + hex.EncodeToString(sum[:]))
+	fmt.Printf("[{\"Id\":\"sha256:%s\"}]\n", hex.EncodeToString(sum[:]))
 	return 0, nil
 }
 
@@ -194,9 +196,10 @@ func (r *runtime) start(name string) (int, error) {
 func (r *runtime) inspect(name string) (int, error) {
 	inspected, err := r.load("container", name)
 	if err != nil {
-		return 1, fmt.Errorf("No such container: %s", name) //nolint:staticcheck // ST1005: docker's own words
+		fmt.Println("[]")
+		return 1, fmt.Errorf("no such container: %s", name)
 	}
-	encoded, err := json.Marshal(inspected.State)
+	encoded, err := json.Marshal([]map[string]state{{"State": inspected.State}})
 	if err != nil {
 		return 1, err
 	}
@@ -285,6 +288,33 @@ func labels(arguments []string) (map[string]string, []string) {
 		rest = append(rest, arguments[index])
 	}
 	return found, rest
+}
+
+// events prints the die event of the container once it exited, as the runtime streams it; a fake
+// container is never killed for memory. It ends when the container is gone.
+func (r *runtime) events(name string) error {
+	for range 30000 { // a test double waits on a file; at most 10 minutes
+		watched, err := r.load("container", name)
+		if err != nil {
+			return nil //nolint:nilerr // a removed container ends the stream without its die, as the runtime's
+		}
+		if watched.State.Status == "exited" {
+			fmt.Println("die")
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil
+}
+
+// filter is the value of the --filter <prefix>... of a command, without the prefix.
+func filter(arguments []string, prefix string) string {
+	for index, argument := range arguments {
+		if argument == "--filter" && index+1 < len(arguments) && strings.HasPrefix(arguments[index+1], prefix) {
+			return strings.TrimPrefix(arguments[index+1], prefix)
+		}
+	}
+	return ""
 }
 
 // label is the value of the --filter label=... of a list command.
