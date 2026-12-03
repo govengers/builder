@@ -1,12 +1,15 @@
 package server_test
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
@@ -218,4 +221,32 @@ func TestAWriteWhoseKeyWasRevokedMeanwhileCommitsNothing(t *testing.T) {
 	for _, key := range keys.Items {
 		require.NotEqual(t, "minted", key.Name, "no key was minted")
 	}
+}
+
+func TestParallelRevocationsByTwoAdminsNeverDeadlock(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, second := application.IssueKey(t, "second admin", model.RoleAdmin)
+	admins := []*apiclient.Client{application.Client(t, testapplication.AdminKey), application.Client(t, second)}
+	started := time.Now()
+	for round := range 5 {
+		members := make([]uuid.UUID, 8)
+		for index := range members {
+			members[index], _ = application.IssueKey(t, fmt.Sprintf("member %d.%d", round, index), model.RoleMember)
+		}
+		failures := make(chan error, len(members))
+		var revoking sync.WaitGroup
+		for index, id := range members {
+			revoking.Go(func() {
+				_, err := admins[index%2].RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: id}, nil)
+				failures <- err
+			})
+		}
+		revoking.Wait()
+		close(failures)
+		for err := range failures {
+			require.NoError(t, err, "round %d", round)
+		}
+	}
+	require.Less(t, time.Since(started), 10*time.Second)
 }

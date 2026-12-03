@@ -57,6 +57,16 @@ var errNoChange = errors.New("nothing to change")
 // a transaction of its own that also writes the change's audit row. Work that returns
 // errNoChange succeeds without an audit row of its own.
 func (t transactions) write(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	return t.writeAs(ctx, change, fenced(work))
+}
+
+// writeHoldingCallerItself is write for work that takes key rows' locks itself: it calls
+// holdCaller after them, in its own lock order, so two such writes cannot deadlock.
+func (t transactions) writeHoldingCallerItself(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	return t.writeAs(ctx, change, work)
+}
+
+func (t transactions) writeAs(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
 	err := t.writeAudited(ctx, change, work)
 	if errors.Is(err, errNoChange) {
 		return nil
@@ -65,7 +75,6 @@ func (t transactions) write(ctx context.Context, change Change, work func(ctx co
 }
 
 func (t transactions) writeAudited(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
-	work = fenced(work)
 	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
 		return work(ctx, sqlc.New(transaction))
 	}
@@ -82,23 +91,30 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 	})
 }
 
-// fenced runs work only while the key the write acts as is still active, holding that key's row
-// (FOR SHARE) until the transaction ends: a request that authenticated before its key was
-// revoked, and waited (a slow body), cannot commit after the revocation (model.ErrKeyRevoked).
-// What builder does on its own acts as no key and is not fenced.
+// fenced runs work only while the key the write acts as is still active (holdCaller).
 func fenced(work func(ctx context.Context, queries *sqlc.Queries) error) func(ctx context.Context, queries *sqlc.Queries) error {
 	return func(ctx context.Context, queries *sqlc.Queries) error {
-		if caller := callerKeyID(ctx); caller != nil {
-			_, err := queries.ShareActiveAPIKey(ctx, *caller)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return model.ErrKeyRevoked
-			}
-			if err != nil {
-				return err
-			}
+		if err := holdCaller(ctx, queries); err != nil {
+			return err
 		}
 		return work(ctx, queries)
 	}
+}
+
+// holdCaller holds the row of the key the write acts as (FOR SHARE) until the transaction ends,
+// or fails with model.ErrKeyRevoked when that key is revoked: a request that authenticated
+// before its key was revoked, and waited (a slow body), cannot commit after the revocation. What
+// builder does on its own acts as no key and holds nothing.
+func holdCaller(ctx context.Context, queries *sqlc.Queries) error {
+	caller := callerKeyID(ctx)
+	if caller == nil {
+		return nil
+	}
+	_, err := queries.ShareActiveAPIKey(ctx, *caller)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.ErrKeyRevoked
+	}
+	return err
 }
 
 // record writes an audit row of what a write changed, field by field (INT-002), in the

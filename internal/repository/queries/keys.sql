@@ -16,8 +16,9 @@ SELECT count(*) FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL;
 
 -- name: LockActiveAdminKeys :one
 -- Locks every active admin key and counts them, so two revocations cannot both leave none.
+-- In id order, so two revocations lock them in the same order and never deadlock.
 SELECT count(*) FROM (
-    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL FOR UPDATE
+    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL ORDER BY id FOR UPDATE
 ) AS admins;
 
 -- name: GetActiveAPIKeyByHash :one

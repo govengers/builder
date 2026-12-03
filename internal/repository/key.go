@@ -101,9 +101,14 @@ func (r *KeyRepository) ActiveByID(ctx context.Context, id uuid.UUID) (*model.AP
 func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(target model.APIKey, activeAdmins int) error) (*model.APIKey, error) {
 	var revoked *model.APIKey
 	change := Change{Operation: "revokeKey", Parameters: map[string]string{"id": id.String()}}
-	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+	// one lock order for every revocation (the active admins, then the acting key, then the
+	// target): the acting admin's key is among the locked admins, so holding it adds no wait
+	err := r.transactions.writeHoldingCallerItself(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		activeAdmins, err := queries.LockActiveAdminKeys(ctx)
 		if err != nil {
+			return err
+		}
+		if err := holdCaller(ctx, queries); err != nil {
 			return err
 		}
 		locked, err := queries.LockAPIKey(ctx, id)
