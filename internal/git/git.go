@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/govengers/builder/internal/process"
 )
 
 // Invocation is one run of git.
@@ -53,19 +55,19 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
-	group := &processGroup{}
-	group.startsGroup(command)
+	group := &process.Group{}
+	group.Starts(command)
 	stderrLimit := defaultStderrLimit
 	if invocation.MaximumOutputBytes > 0 {
 		stderrLimit = invocation.MaximumOutputBytes
 	}
 	// The bounds kill the group themselves, not through ctx: once git has exited, os/exec stops
 	// watching ctx while a helper may still be writing.
-	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes, exceed: group.kill}
-	stderr := &cappedBuffer{limit: stderrLimit, exceed: group.kill}
+	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes, exceed: group.Kill}
+	stderr := &cappedBuffer{limit: stderrLimit, exceed: group.Kill}
 	command.Stdout = stdout
 	command.Stderr = stderr
-	err := runInGroup(command, group)
+	err := process.RunInGroup(command, group)
 	if stdout.exceeded || stderr.exceeded {
 		return nil, fmt.Errorf("git %s: more than %d bytes of output", strings.Join(invocation.Arguments, " "), max(stdout.limit, stderr.limit))
 	}
@@ -81,22 +83,6 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 		return nil, fmt.Errorf("git %s: %w", strings.Join(invocation.Arguments, " "), err)
 	}
 	return stdout.buffer.Bytes(), nil
-}
-
-// runInGroup runs command and kills what is left of its group when git has exited: a helper
-// that outlived git is an orphan nobody else stops. The group gets that kill while git is an
-// unreaped zombie, so its id cannot have been reused; after the reap no kill goes out.
-func runInGroup(command *exec.Cmd, group *processGroup) error {
-	if err := command.Start(); err != nil {
-		return err
-	}
-	group.started(command)
-	watchError := group.awaitExit()
-	err := command.Wait()
-	if watchError != nil {
-		return fmt.Errorf("watch the exit of git: %w", watchError)
-	}
-	return err
 }
 
 // defaultStderrLimit bounds git's standard error when the invocation names no bound: a server's

@@ -42,29 +42,36 @@ type RegistryOptions struct {
 	ProjectService *service.ProjectService
 	RunService     *service.RunService
 	KeyService     *service.KeyService
-	Observer       livewire.Observer
-	StartUnit      livewire.UnitStarter
+	// HousekeepingService takes the requests of a housekeeping pass (B75).
+	HousekeepingService *service.HousekeepingService
+	Observer            livewire.Observer
+	StartUnit           livewire.UnitStarter
 }
 
 // NewRegistry declares the API of M1 (docs/design.md): projects, runs and API keys.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
-	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil {
-		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService and the KeyService")
+	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil || options.HousekeepingService == nil {
+		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService and the HousekeepingService")
 	}
-	return newRegistry(&controllers{projects: options.ProjectService, runs: options.RunService, keys: options.KeyService}, options.Observer, options.StartUnit)
+	return newRegistry(&controllers{
+		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
+	}, options.Observer, options.StartUnit)
 }
 
 // Contract is the API's registry without services, for the generator (cmd/generate): it
 // describes every declaration, and none of its handlers or loaders may run.
 func Contract() (*livewire.Registry, error) {
-	return newRegistry(&controllers{projects: &service.ProjectService{}, runs: &service.RunService{}, keys: &service.KeyService{}}, nil, nil)
+	return newRegistry(&controllers{
+		projects: &service.ProjectService{}, runs: &service.RunService{}, keys: &service.KeyService{}, housekeeping: &service.HousekeepingService{},
+	}, nil, nil)
 }
 
 // controllers translate the declarations into service calls.
 type controllers struct {
-	projects *service.ProjectService
-	runs     *service.RunService
-	keys     *service.KeyService
+	projects     *service.ProjectService
+	runs         *service.RunService
+	keys         *service.KeyService
+	housekeeping *service.HousekeepingService
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -90,6 +97,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		livewire.NewMutation("cancelRun", http.MethodPost, "/runs/{id}/cancel", &livewire.MutationOptions[api.RunParameters, livewire.NoBody, api.RunItem]{
 			Description: "Cancels a waiting, queued or running run; its requester or an admin may.",
 			Check:       isMember, Handle: declarations.cancelRun,
+		}),
+		livewire.NewMutation("runHousekeeping", http.MethodPost, "/housekeeping", &livewire.MutationOptions[livewire.NoParameters, livewire.NoBody, api.HousekeepingItem]{
+			Description: "Requests a housekeeping pass (design B75): the files and accepted refs of runs past the retention go, git packs and prunes. A worker starts it within a minute; a pass already waiting takes the request.",
+			Check:       isAdmin, Status: http.StatusAccepted, Handle: declarations.runHousekeeping,
 		}),
 		livewire.NewList("keys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
 			Description: "The newest API keys, revoked ones included, at most 1000.",
@@ -199,6 +210,14 @@ func (c *controllers) cancelRun(ctx context.Context, parameters *api.RunParamete
 		return nil, responseError(err)
 	}
 	return new(toRunItem(*run)), nil
+}
+
+func (c *controllers) runHousekeeping(ctx context.Context, _ *livewire.NoParameters, _ *livewire.NoBody) (*api.HousekeepingItem, error) {
+	job, err := c.housekeeping.RequestPass(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.HousekeepingItem{JobID: job}, nil
 }
 
 func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([]api.KeyItem, error) {

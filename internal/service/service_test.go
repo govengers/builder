@@ -56,7 +56,7 @@ func newServicesCounting(t *testing.T, trees service.Trees) (*services, *pgxpool
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
 	runs, err := service.NewRunService(&service.RunServiceOptions{
-		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Trees: trees, TreeBounds: testBounds,
+		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Pins: pinsNothing{}, Trees: trees, TreeBounds: testBounds,
 	})
 	require.NoError(t, err)
 	return &services{keys: keys, projects: projects, runs: runs}, pool
@@ -69,6 +69,11 @@ func (s *services) acting(t *testing.T, role model.Role) context.Context {
 	require.NoError(t, err)
 	return auth.WithIdentity(t.Context(), actor.IdentityOf(issued.APIKey))
 }
+
+// pinsNothing are the Pins of services without a git remote: a run's commit is never checked out.
+type pinsNothing struct{}
+
+func (pinsNothing) Pin(context.Context, uuid.UUID, uuid.UUID, string) error { return nil }
 
 func TestNewServicesNeedTheirRepositories(t *testing.T) {
 	t.Parallel()

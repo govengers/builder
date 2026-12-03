@@ -74,3 +74,9 @@ type Run struct {
 	TreeBytes       *int64
 	TreeSubmodules  *int64
 }
+
+type RunFile struct {
+	RunID    uuid.UUID
+	EndedAt  time.Time
+	PrunedAt *time.Time
+}

@@ -12,6 +12,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/govengers/jobs"
+	jobsauth "github.com/govengers/jobs/authadapter"
+	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
 	"github.com/govengers/livewire/postgresadapter"
@@ -24,10 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/authentication"
-	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
-	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -57,10 +58,12 @@ type Application struct {
 
 // Repositories are the repositories of a test that tests them on their own.
 type Repositories struct {
-	Keys     *repository.KeyRepository
-	Projects *repository.ProjectRepository
-	Runs     *repository.RunRepository
-	Audit    *postgresadapter.AuditStore
+	Keys         *repository.KeyRepository
+	Projects     *repository.ProjectRepository
+	Runs         *repository.RunRepository
+	Housekeeping *repository.HousekeepingRepository
+	Jobs         *jobspostgres.Store
+	Audit        *postgresadapter.AuditStore
 }
 
 // NewRepositories builds the repositories on a test's own database.
@@ -75,7 +78,11 @@ func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories
 	require.NoError(t, err)
 	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: audit})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Audit: audit}, pool
+	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
+	require.NoError(t, err)
+	housekeeping, err := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: audit, JobStore: jobStore})
+	require.NoError(t, err)
+	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Audit: audit}, pool
 }
 
 // Option changes the router of a test application.
@@ -98,19 +105,17 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	require.NoError(t, err)
 	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	dataDirectory := t.TempDir()
-	remote, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: dataDirectory, MaximumPackBytes: MaximumPackBytes})
-	require.NoError(t, err)
-	require.NoError(t, remote.Prepare())
+	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Trees: remote, TreeBounds: treeBounds(options),
+		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Pins: prepared.Remote, Trees: prepared.Remote,
+		TreeBounds: treeBounds(options),
 	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
 	require.NoError(t, err)
+	application.Execution = newExecution(t, application, repositories, options, prepared)
 	application.Engine = newEngine(t, application, identities)
-	application.Execution = newExecution(t, application, repositories, options, &Execution{DataDirectory: dataDirectory, Remote: remote})
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
 	require.NoError(t, err)
@@ -136,7 +141,8 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys,
-		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events),
+		HousekeepingService: application.Execution.Housekeeping,
+		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events),
 	})
 	require.NoError(t, err)
 	transactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})

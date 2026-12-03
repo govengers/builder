@@ -77,14 +77,15 @@ func (q *Queries) AnswerRun(ctx context.Context, arg AnswerRunParams) (int64, er
 }
 
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = $1
 `
 
 type GetRunRow struct {
-	Run     Run
-	Project string
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
 }
 
 func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
@@ -123,6 +124,7 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.TreeBytes,
 		&i.Run.TreeSubmodules,
 		&i.Project,
+		&i.FilesPrunedAt,
 	)
 	return i, err
 }
@@ -166,15 +168,16 @@ func (q *Queries) GetTreeTotals(ctx context.Context, arg GetTreeTotalsParams) (G
 }
 
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
                   fresh, created_at, queued_at, tree_files, tree_bytes, tree_submodules)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-        $12, LEAST($13::timestamptz, clock_timestamp()), CASE WHEN $7::text = 'queued' THEN clock_timestamp() END,
-        $14, $15, $16)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+        $13, LEAST($14::timestamptz, clock_timestamp()), CASE WHEN $8::text = 'queued' THEN clock_timestamp() END,
+        $15, $16, $17)
 RETURNING id
 `
 
 type InsertRunParams struct {
+	ID             uuid.UUID
 	ProjectID      uuid.UUID
 	Recipe         string
 	Command        []string
@@ -199,6 +202,7 @@ type InsertRunParams struct {
 // start, so the times keep their order: requested, queued, finished.
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, insertRun,
+		arg.ID,
 		arg.ProjectID,
 		arg.Recipe,
 		arg.Command,
@@ -221,15 +225,31 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 	return id, err
 }
 
+const keepSourceFiles = `-- name: KeepSourceFiles :one
+SELECT (pruned_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = $1 FOR SHARE
+`
+
+// Holds the files of an answer's source against housekeeping (design B74, B75) for the answer's
+// transaction: the source's row of run_files FOR SHARE, which the mark's FOR UPDATE SKIP LOCKED
+// passes by; it answers whether the files are still kept. An answer waits for a mark that holds the
+// row, and then finds it marked.
+func (q *Queries) KeepSourceFiles(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, keepSourceFiles, id)
+	var kept bool
+	err := row.Scan(&kept)
+	return kept, err
+}
+
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY($1::uuid[])
 `
 
 type ListRunsByIDsRow struct {
-	Run     Run
-	Project string
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
 }
 
 func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRunsByIDsRow, error) {
@@ -274,6 +294,7 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.TreeBytes,
 			&i.Run.TreeSubmodules,
 			&i.Project,
+			&i.FilesPrunedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -286,8 +307,8 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 }
 
 const listRunsInStates = `-- name: ListRunsInStates :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project
-FROM runs JOIN projects ON projects.id = runs.project_id
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT $4
@@ -301,8 +322,9 @@ type ListRunsInStatesParams struct {
 }
 
 type ListRunsInStatesRow struct {
-	Run     Run
-	Project string
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
 }
 
 // The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
@@ -354,6 +376,7 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.Run.TreeBytes,
 			&i.Run.TreeSubmodules,
 			&i.Project,
+			&i.FilesPrunedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -546,4 +569,17 @@ func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams
 		&i.WithinAge,
 	)
 	return i, err
+}
+
+const recordSourceEnd = `-- name: RecordSourceEnd :exec
+INSERT INTO run_files (run_id, ended_at)
+SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE id = $1 AND state IN ('finished', 'cancelled')
+ON CONFLICT (run_id) DO NOTHING
+`
+
+// Records the end of an answer's source in run_files when the backfill has not yet (B75), so the
+// answer can hold its row.
+func (q *Queries) RecordSourceEnd(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, recordSourceEnd, id)
+	return err
 }

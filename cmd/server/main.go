@@ -20,10 +20,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/govengers/builder/internal/client/git"
+
 	"github.com/gin-gonic/gin"
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/jobs"
+	jobsauth "github.com/govengers/jobs/authadapter"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	jobsprometheus "github.com/govengers/jobs/prometheusadapter"
 	"github.com/govengers/jobs/wideeventadapter"
@@ -77,6 +80,7 @@ type configuration struct {
 	developmentLogs       bool
 	readinessDelaySeconds int
 	execution             executionConfiguration
+	housekeeping          housekeepingConfiguration
 }
 
 // executionConfiguration is what the git remote and the executor read (docs/deployment.md).
@@ -158,11 +162,15 @@ func run() error {
 	defer pool.Close()
 	application, err := newApplication(&applicationOptions{
 		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
+		Housekeeping: values.housekeeping,
 	})
 	if err != nil {
 		return err
 	}
 	if err := bootstrapAdmin(ctx, emitter, application.keys, values.bootstrapAdminKey); err != nil {
+		return err
+	}
+	if err := requestHousekeeping(ctx, emitter, application.housekeeping); err != nil {
 		return err
 	}
 	return serve(ctx, application, values)
@@ -192,6 +200,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
+		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
+		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
 	}, options)
 	if err != nil {
 		return nil, err
@@ -202,6 +212,9 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	// the seconds against the bound before they become a duration, which a large value overflows
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
+	}
+	if err := values.housekeeping.validate(); err != nil {
+		return nil, err
 	}
 	return values, values.execution.validate()
 }
@@ -246,6 +259,21 @@ func bootstrapAdmin(ctx context.Context, emitter wideevent.Emitter, keys *servic
 	return nil
 }
 
+// requestHousekeeping enqueues the pass after the start (B75), a startup task with its own wide
+// event (LOG-001). The pass waits for the dispatcher's reconciliation and never holds up
+// dispatching: it runs on the housekeeping worker.
+func requestHousekeeping(ctx context.Context, emitter wideevent.Emitter, housekeeping *service.HousekeepingService) error {
+	we := wideevent.Begin(emitter, "startup.housekeeping")
+	defer we.Emit()
+	job, err := housekeeping.RequestPass(wideevent.NewContext(ctx, we))
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	we.UUID("job.id", job).Success()
+	return nil
+}
+
 // applicationOptions is what the application is built from.
 type applicationOptions struct {
 	Pool           *pgxpool.Pool
@@ -254,21 +282,23 @@ type applicationOptions struct {
 	AllowedOrigins []string
 	Version        string
 	Execution      executionConfiguration
+	Housekeeping   housekeepingConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
 type application struct {
-	registry   *livewire.Registry
-	engine     *livewire.Engine
-	worker     *jobs.Worker
-	router     http.Handler
-	emitter    wideevent.Emitter
-	health     *health.Health
-	metrics    *prometheus.Registry
-	keys       *service.KeyService
-	runs       *service.RunService
-	dispatcher *service.Dispatcher
-	logStreams *controller.LogController
+	registry     *livewire.Registry
+	engine       *livewire.Engine
+	worker       *jobs.Worker
+	router       http.Handler
+	emitter      wideevent.Emitter
+	health       *health.Health
+	metrics      *prometheus.Registry
+	keys         *service.KeyService
+	runs         *service.RunService
+	dispatcher   *service.Dispatcher
+	logStreams   *controller.LogController
+	housekeeping *service.HousekeepingService
 }
 
 // stores are livewire's Postgres adapters.
@@ -283,11 +313,12 @@ type stores struct {
 // services are the business layer (ARC-001) and the repositories the execution's services add
 // to it.
 type services struct {
-	projects       *service.ProjectService
-	runs           *service.RunService
-	keys           *service.KeyService
-	runRecords     *repository.RunRepository
-	projectRecords *repository.ProjectRepository
+	projects            *service.ProjectService
+	runs                *service.RunService
+	keys                *service.KeyService
+	runRecords          *repository.RunRepository
+	projectRecords      *repository.ProjectRepository
+	housekeepingRecords *repository.HousekeepingRepository
 }
 
 // newApplication wires stores, repositories, services, the registry and the engine, the job
@@ -301,13 +332,18 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The clients before the services that use them (LAY-002): the run service counts trees in
-	// the git repositories (B92).
+	// A pass an admin requested acts as that admin, so its audit rows name them (JOB-011).
+	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
+	if err != nil {
+		return nil, err
+	}
+	// The clients before the services that use them (LAY-002): the run service pins bases and
+	// counts trees in the git repositories (B68, B92).
 	reached, err := newClients(options.Execution, options.Emitter)
 	if err != nil {
 		return nil, err
 	}
-	businessServices, err := newServices(options.Pool, livewireStores.audit, reached.remote, options.Execution.treeBounds())
+	businessServices, err := newServices(options.Pool, livewireStores.audit, jobStore, reached.remote, options.Execution.treeBounds())
 	if err != nil {
 		return nil, err
 	}
@@ -315,15 +351,15 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	engine, err := newEngine(options, livewireStores, identities, businessServices)
-	if err != nil {
-		return nil, err
-	}
 	executing, err := newExecution(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
-	worker, err := newWorker(options, livewireStores)
+	engine, err := newEngine(options, livewireStores, identities, businessServices, executing.housekeeping)
+	if err != nil {
+		return nil, err
+	}
+	worker, err := newWorker(options, livewireStores, jobStore, executing.housekeeping)
 	if err != nil {
 		return nil, err
 	}
@@ -341,6 +377,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	return &application{
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: probes,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
+		housekeeping: executing.housekeeping,
 	}, nil
 }
 
@@ -361,32 +398,37 @@ func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) 
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(pool *pgxpool.Pool, auditor repository.Auditor, trees service.Trees, bounds model.TreeBounds) (*services, error) {
+// newServices builds the business services; the run service pins commits and counts trees in
+// remote (B75, B92).
+func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories, bounds model.TreeBounds) (*services, error) {
 	var failures [3]error
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
 	runRepository, runFailure := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: auditor})
-	if err := errors.Join(keyFailure, projectFailure, runFailure); err != nil {
+	housekeepingRepository, housekeepingFailure := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: auditor, JobStore: jobStore})
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure); err != nil {
 		return nil, err
 	}
-	created := services{runRecords: runRepository, projectRecords: projectRepository}
+	created := services{runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository}
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: runRepository, ProjectRepository: projectRepository, Trees: trees, TreeBounds: bounds,
+		RunRepository: runRepository, ProjectRepository: projectRepository, Pins: remote, Trees: remote, TreeBounds: bounds,
 	})
 	return &created, errors.Join(failures[:]...)
 }
 
 // newEngine builds the registry with its Observer and StartUnit (Prometheus and wide events)
 // and the engine on livewire's Postgres stores.
-func newEngine(options *applicationOptions, livewireStores *stores, identities *authentication.Authentication, businessServices *services) (*livewire.Engine, error) {
+func newEngine(
+	options *applicationOptions, livewireStores *stores, identities *authentication.Authentication, businessServices *services, housekeeping *service.HousekeepingService,
+) (*livewire.Engine, error) {
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: options.Metrics, Namespace: server.Namespace})
 	if err != nil {
 		return nil, err
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys,
+		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter),
 	})
 	if err != nil {
@@ -399,18 +441,14 @@ func newEngine(options *applicationOptions, livewireStores *stores, identities *
 	})
 }
 
-// newWorker builds the job worker of the maintenance schedules, with one wide event per attempt
-// and the queue metrics (JOB-010).
-func newWorker(options *applicationOptions, livewireStores *stores) (*jobs.Worker, error) {
-	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool})
-	if err != nil {
-		return nil, err
-	}
+// newWorker builds the job worker of the maintenance schedules and the housekeeping passes, with
+// one wide event per attempt and the queue metrics (JOB-010).
+func newWorker(options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store, housekeeping *service.HousekeepingService) (*jobs.Worker, error) {
 	wideEvents, err := wideeventadapter.NewMiddleware(&wideeventadapter.Options{Emitter: options.Emitter})
 	if err != nil {
 		return nil, err
 	}
-	queues := []string{controller.QueueMaintenance}
+	queues := []string{controller.QueueMaintenance, model.QueueHousekeeping}
 	jobMetrics, err := jobsprometheus.New(&jobsprometheus.Options{Registerer: options.Metrics, Namespace: server.Namespace, DepthSource: jobStore, Queues: queues})
 	if err != nil {
 		return nil, err
@@ -418,16 +456,21 @@ func newWorker(options *applicationOptions, livewireStores *stores) (*jobs.Worke
 	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
 		Store:        jobStore,
 		DrainTimeout: workerDrainTimeout,
-		Queues:       map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll}},
-		Middleware:   []jobs.Middleware{wideEvents},
-		Observer:     jobMetrics,
-		Schedules:    controller.Schedules(),
+		Queues: map[string]jobs.QueueOptions{
+			controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll},
+			// one pass at a time per process (B75)
+			model.QueueHousekeeping: {Concurrency: 1, PollInterval: maintenancePoll},
+		},
+		Middleware:  []jobs.Middleware{wideEvents},
+		Observer:    jobMetrics,
+		Propagators: []jobs.Propagator{jobsauth.Identity()},
+		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next()}),
 	})
 	if err != nil {
 		return nil, err
 	}
 	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
-		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
+		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit, HousekeepingService: housekeeping,
 	})
 	if err != nil {
 		return nil, err

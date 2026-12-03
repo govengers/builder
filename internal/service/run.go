@@ -23,6 +23,7 @@ import (
 type RunService struct {
 	runs     *repository.RunRepository
 	projects *repository.ProjectRepository
+	pins     Pins
 	trees    Trees
 	bounds   model.TreeBounds
 	// walks bounds the walks of runs with ref at once (B92): each reads a whole tree.
@@ -35,6 +36,13 @@ const (
 	walksAtOnce = 4
 	walkTimeout = 60 * time.Second
 )
+
+// Pins hold the commit of a run with ref in its project's repository until housekeeping
+// releases it with the run's files (B69, B75): the git remote.
+type Pins interface {
+	// Pin answers model.ErrCommitNotFound when the repository lacks the commit.
+	Pin(ctx context.Context, project, run uuid.UUID, commit string) error
+}
 
 // Trees counts the trees of the projects' repositories (internal/client/git, B92).
 type Trees interface {
@@ -51,18 +59,19 @@ type Trees interface {
 type RunServiceOptions struct {
 	RunRepository     *repository.RunRepository
 	ProjectRepository *repository.ProjectRepository
+	Pins              Pins
 	Trees             Trees
 	TreeBounds        model.TreeBounds
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
 func NewRunService(options *RunServiceOptions) (*RunService, error) {
-	if options == nil || options.RunRepository == nil || options.ProjectRepository == nil || options.Trees == nil ||
+	if options == nil || options.RunRepository == nil || options.ProjectRepository == nil || options.Pins == nil || options.Trees == nil ||
 		options.TreeBounds.MaximumFiles < 1 || options.TreeBounds.MaximumBytes < 1 {
-		return nil, errors.New("run service: RunRepository, ProjectRepository, Trees and positive TreeBounds are required")
+		return nil, errors.New("run service: RunRepository, ProjectRepository, Pins, Trees and positive TreeBounds are required")
 	}
 	return &RunService{
-		runs: options.RunRepository, projects: options.ProjectRepository, trees: options.Trees, bounds: options.TreeBounds,
+		runs: options.RunRepository, projects: options.ProjectRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		walks: make(chan struct{}, walksAtOnce),
 	}, nil
 }
@@ -107,13 +116,20 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			return nil, err
 		}
 	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, fmt.Errorf("make a run id: %w", err)
+	}
 	created, err := s.runs.Create(ctx, run.Project, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(run.Recipe)
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
+		if err := s.pin(ctx, project.ID, id, run.Ref); err != nil {
+			return repository.NewRunParameters{}, err
+		}
 		return repository.NewRunParameters{
-			Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
+			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID, RequestedAt: requestedAt, Tree: counted.tree, TreeTotals: counted.totals, Refusal: counted.refusal,
 		}, nil
 	})
@@ -240,6 +256,20 @@ func (s *RunService) Bound(ctx context.Context, run *model.Run) error {
 
 func recordTotals(ctx context.Context, totals model.TreeTotals, method string) {
 	wideevent.FromContext(ctx).String("tree.count", method).Int64("tree.files", totals.Files).Int64("tree.bytes", totals.Bytes).Int64("tree.submodules", totals.Submodules)
+}
+
+// pin holds the commit of a run with ref before its row exists (B75); a commit the repository
+// lacks is no failure of the request: the run is errored when it checks it out (B69).
+func (s *RunService) pin(ctx context.Context, project, run uuid.UUID, ref *string) error {
+	if ref == nil {
+		return nil
+	}
+	err := s.pins.Pin(ctx, project, run, *ref)
+	if errors.Is(err, model.ErrCommitNotFound) {
+		wideevent.FromContext(ctx).Bool("run.commit_missing", true)
+		return nil
+	}
+	return err
 }
 
 // ByID answers one run, or model.ErrNotFound.

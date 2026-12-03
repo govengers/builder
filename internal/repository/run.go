@@ -18,8 +18,12 @@ import (
 )
 
 // runSQL is what the filterable reads of runs read from: the run with its project's name, which
-// never changes, so the reads list only the runs table as live.
-var runSQL = &query.ResourceSQL{From: "runs JOIN projects ON projects.id = runs.project_id", IDColumn: "runs.id"}
+// never changes, and when housekeeping took its files (run_files, B75), which is not live: a
+// subscriber sees it with the run's next change or read. The reads list only the runs table as
+// live.
+var runSQL = &query.ResourceSQL{
+	From: "runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id", IDColumn: "runs.id",
+}
 
 // RunFields are the fields of the runs resource: the API names and the SQL that reads them.
 func RunFields() query.Fields {
@@ -34,6 +38,7 @@ func RunFields() query.Fields {
 		{Name: "requestedBy", Type: query.TypeUUID, SQL: "runs.requested_by", Filter: true},
 		{Name: "createdAt", Type: query.TypeTime, SQL: "runs.created_at", Filter: true, Sort: true},
 		{Name: "finishedAt", Type: query.TypeTime, SQL: "runs.finished_at", Filter: true, Sort: true, Nullable: true},
+		{Name: "filesPrunedAt", Type: query.TypeTime, SQL: "run_files.pruned_at", Filter: true, Nullable: true},
 	}
 }
 
@@ -84,6 +89,9 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 // NewRunParameters is what Create writes: the run with the copies of its recipe and image (B61),
 // who requested it and, for a run that waits for its push, the hash of its push token.
 type NewRunParameters struct {
+	// ID is the run's id, a UUIDv7 the caller made: a run with ref pins its commit under it before
+	// the row exists (B75).
+	ID            uuid.UUID
 	Recipe        model.Recipe
 	Image         string
 	Fresh         bool
@@ -124,8 +132,13 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 			return err
 		}
 		recipe := parameters.Recipe
+		if parameters.ID == uuid.Nil {
+			if parameters.ID, err = uuid.NewV7(); err != nil {
+				return fmt.Errorf("make a run id: %w", err)
+			}
+		}
 		insert := sqlc.InsertRunParams{
-			ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
+			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
@@ -312,7 +325,7 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
 		for _, row := range rows {
-			runs = append(runs, *toRun(row.Run, row.Project))
+			runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
 		}
 		if len(rows) < openRunsPage {
 			return runs, nil
@@ -338,7 +351,7 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 	if !row.WithinAge {
 		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
 	}
-	return toRun(row.Run, row.Project), nil
+	return toRun(row.Run, row.Project, nil), nil
 }
 
 // Answer moves a queued run to its answer from the record (B74) in the one guarded statement
@@ -364,6 +377,12 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		if _, err := queries.LockQueuedRun(ctx, id); err != nil {
 			return err
 		}
+		// The source's files are held against housekeeping for this transaction (B75): an answer
+		// names only a source whose log is kept, and housekeeping keeps it while the answer is
+		// within the retention.
+		if err := keepSourceFiles(ctx, queries, *next.AnsweredFrom); err != nil {
+			return err
+		}
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
 			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom,
@@ -387,12 +406,28 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 	return answered, nil
 }
 
+// keepSourceFiles holds the source's row of run_files FOR SHARE, recording its end first when the
+// backfill has not yet; model.ErrConflict when housekeeping took its files.
+func keepSourceFiles(ctx context.Context, queries *sqlc.Queries, source uuid.UUID) error {
+	if err := queries.RecordSourceEnd(ctx, source); err != nil {
+		return err
+	}
+	kept, err := queries.KeepSourceFiles(ctx, source)
+	if err != nil {
+		return err
+	}
+	if !kept {
+		return fmt.Errorf("the files of run %s were pruned: %w", source, model.ErrConflict)
+	}
+	return nil
+}
+
 func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
 	row, err := queries.GetRun(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return toRun(row.Run, row.Project), nil
+	return toRun(row.Run, row.Project, row.FilesPrunedAt), nil
 }
 
 func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
@@ -422,12 +457,12 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 	}
 	runs := make(map[uuid.UUID]model.Run, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *toRun(row.Run, row.Project)
+		runs[row.Run.ID] = *toRun(row.Run, row.Project, row.FilesPrunedAt)
 	}
 	return runs, nil
 }
 
-func toRun(row sqlc.Run, project string) *model.Run {
+func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
@@ -435,7 +470,7 @@ func toRun(row sqlc.Run, project string) *model.Run {
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
-		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil,
+		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
 	}
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit

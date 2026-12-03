@@ -247,8 +247,8 @@ func TestTheIntakeTimesOfARefusedPushKeepTheirOrder(t *testing.T) {
 	require.False(t, run.FinishedAt.Before(*run.QueuedAt), "queued, then finished")
 }
 
-// A server that stopped after it moved a snapshot to refs/accepted, before it decided the run,
-// leaves a waiting run: the next reconciliation takes it from there (B66, B92).
+// A server that stopped after it moved a snapshot to refs/accepted with its base, before it
+// decided the run, leaves a waiting run: the next reconciliation takes it from there (B66, B92).
 func TestAWaitingRunWhoseSnapshotWasAcceptedIsTaken(t *testing.T) {
 	t.Parallel()
 	intake := newIntake(t, wideBounds)
@@ -259,7 +259,7 @@ func TestAWaitingRunWhoseSnapshotWasAcceptedIsTaken(t *testing.T) {
 	intake.caller.Git("push", "--quiet", intake.application.Execution.Remote.Path(intake.project), commit+":"+requested.RefName)
 	snapshot, err := intake.application.Execution.Remote.Snapshot(t.Context(), intake.project, requested.ID)
 	require.NoError(t, err)
-	require.NoError(t, intake.application.Execution.Remote.Accept(t.Context(), intake.project, requested.ID, snapshot, false))
+	require.NoError(t, intake.application.Execution.Remote.Accept(t.Context(), intake.project, requested.ID, snapshot, true))
 	waiting, err := intake.application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateWaiting, waiting.State)

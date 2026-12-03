@@ -19,6 +19,8 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -175,6 +177,14 @@ func (s *Sandboxes) Remove(_ context.Context, run uuid.UUID) error {
 	return nil
 }
 
+// intakeRemote is the remote the intake of a test application works with.
+func intakeRemote(options ExecutionOptions, remote *git.Repositories) service.Remote {
+	if options.IntakeRemote != nil {
+		return options.IntakeRemote(remote)
+	}
+	return remote
+}
+
 // waitingDeadline is the run's waiting deadline of a test application.
 func waitingDeadline(options ExecutionOptions) time.Duration {
 	if options.WaitingDeadline > 0 {
@@ -257,6 +267,9 @@ type Execution struct {
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
 	LogStream     *controller.LogController
+	// Housekeeping runs a pass when a test calls its Pass; nothing schedules it.
+	Housekeeping        *service.HousekeepingService
+	HousekeepingRecords *repository.HousekeepingRepository
 }
 
 // ExecutionOptions configure a test application's execution: the clock of the dispatcher's
@@ -273,6 +286,19 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+	// Retention is housekeeping's (B75), 30 days when zero;
+	// HousekeepingNow its clock, nil for the real one.
+	Retention       time.Duration
+	HousekeepingNow func() time.Time
+	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero.
+	RecoveryTimeout time.Duration
+	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
+	MaximumBaseRefs int
+	// IntakeRemote replaces the git remote the intake works with, for a test that watches or
+	// steers it; nil for the real one.
+	IntakeRemote func(remote *git.Repositories) service.Remote
+	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
+	BeforeOpen func(name string)
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 }
@@ -283,6 +309,19 @@ func treeBounds(options ExecutionOptions) model.TreeBounds {
 		return model.TreeBounds{MaximumFiles: 10000, MaximumBytes: MaximumPackBytes}
 	}
 	return options.TreeBounds
+}
+
+// newRemote is the execution of a test application with its data directory and its git remote,
+// which the run service pins with and counts trees in (B92) before the rest exists.
+func newRemote(t *testing.T, options ExecutionOptions) *Execution {
+	t.Helper()
+	data := t.TempDir()
+	remote, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
+	})
+	require.NoError(t, err)
+	require.NoError(t, remote.Prepare())
+	return &Execution{DataDirectory: data, Remote: remote, Sandboxes: &Sandboxes{}}
 }
 
 // newExecutors builds the services that execute a run and answer one from the record, under one
@@ -312,18 +351,17 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 }
 
 // newExecution wires the execution on its data directory and git remote, which execution holds
-// already: the run service counts trees in that remote (B92).
+// already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	execution.Sandboxes = &Sandboxes{}
 	metrics := telemetry.NewRegistry()
 	execution.Metrics = metrics
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: execution.Remote,
-		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
+		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote), Consolidations: repositories.Housekeeping,
+		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now, RecoveryTimeout: options.RecoveryTimeout,
 	})
 	require.NoError(t, err)
 	execution.newExecutors(t, application, repositories, options)
@@ -354,5 +392,16 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout})
 	require.NoError(t, err)
+	retention := options.Retention
+	if retention == 0 {
+		retention = 30 * 24 * time.Hour
+	}
+	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
+		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
+		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
+		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
+	})
+	require.NoError(t, err)
+	execution.Metrics, execution.HousekeepingRecords = metrics, repositories.Housekeeping
 	return execution
 }
