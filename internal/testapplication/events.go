@@ -11,8 +11,10 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 )
 
-// awaitDeadline bounds an Await: a deadline, never a poll.
-const awaitDeadline = 10 * time.Second
+// awaitDeadline bounds an Await: a deadline, never a poll. Generous, because it only ends a test
+// that already failed: on a two-core CI runner under -race, a run of the controller tests that
+// shares the processor with the 48 MiB log of the slow-reader test takes over 10 s to be judged.
+const awaitDeadline = 30 * time.Second
 
 // Events is a wide-event emitter that keeps what it got, for tests that assert what a unit of
 // work recorded (LOG-014).
