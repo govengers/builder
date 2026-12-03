@@ -131,3 +131,13 @@ func (a *Agent) Probe(nonce uint64) {
 func Shell(script string) protocol.Job {
 	return protocol.Job{Command: []string{"sh", "-c", script}}
 }
+
+// FaultSignalsScript checks in a job that the seven fault signals the runner has the kernel
+// ignore (B87) keep their default there: each ends a shell with 128 plus its number, and each can
+// be trapped, which a shell refuses for a signal ignored when it started (the shell's report of
+// each death goes to /dev/null). FaultSignalsOutput is what it prints when they do.
+const (
+	FaultSignalsScript = `(for number in 4 5 7 8 11 16 31; do sh -c "kill -$number \$\$"; printf '%s ' $?; done) 2>/dev/null; echo; ` +
+		`for number in 4 5 7 8 11 16 31; do sh -c "trap 'echo caught $number' $number; kill -$number \$\$"; done`
+	FaultSignalsOutput = "132 133 135 136 139 144 159 \ncaught 4\ncaught 5\ncaught 7\ncaught 8\ncaught 11\ncaught 16\ncaught 31\n"
+)

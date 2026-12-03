@@ -90,6 +90,22 @@ func TestTheRunnerAsPIDOneOfASandbox(t *testing.T) {
 		require.Equal(t, "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n0193 1000:1000 /workspace\n", output)
 	})
 
+	t.Run("the fault signals the runner ignores keep their default in the job", func(t *testing.T) {
+		t.Parallel()
+		agent, _ := startSandbox(t, binaries)
+		_, output, exited := agent.Run(runnertest.Shell(runnertest.FaultSignalsScript))
+		require.Equal(t, 0, exited.Status, output)
+		require.Equal(t, runnertest.FaultSignalsOutput, output, "an ignored signal would neither end a shell nor be trappable in it")
+	})
+
+	t.Run("a command that dies of SIGSEGV reports it", func(t *testing.T) {
+		t.Parallel()
+		agent, _ := startSandbox(t, binaries)
+		_, _, exited := agent.Run(runnertest.Shell(`kill -SEGV $$`))
+		require.Equal(t, 11, exited.Signal)
+		require.Equal(t, 139, exited.Status)
+	})
+
 	t.Run("the agent's connection ending kills the job and ends the sandbox", func(t *testing.T) {
 		t.Parallel()
 		agent, sandbox := startSandbox(t, binaries)

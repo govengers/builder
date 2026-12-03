@@ -234,6 +234,18 @@ func TestTheJobsEnvironmentIsAddedForTheCommandAlone(t *testing.T) {
 	require.Equal(t, "fixed job 0193 "+agent.process.Dir+"\n", output, "the job's variable wins over the container's of the same name")
 }
 
+func TestTheFaultSignalsTheRunnerIgnoresKeepTheirDefaultInTheJob(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	_, output, exited := agent.Run(runnertest.Shell(runnertest.FaultSignalsScript))
+	require.Equal(t, 0, exited.Status, output)
+	require.Equal(t, runnertest.FaultSignalsOutput, output)
+
+	segfault := startRunner(t, runnerSettings{})
+	_, _, exited = segfault.Run(runnertest.Shell(`kill -SEGV $$`))
+	require.Equal(t, protocol.Exited{Status: 139, Signal: 11, At: exited.At}, exited)
+}
+
 func TestACommandThatCannotStartIsFailedAndNothingRuns(t *testing.T) {
 	t.Parallel()
 	for _, command := range [][]string{{"builder-no-such-program"}, {"/etc/hostname"}, {"./missing"}} {
@@ -342,10 +354,11 @@ func TestAFrameThatBreaksTheProtocolEndsTheRunner(t *testing.T) {
 	require.ErrorIs(t, syscall.Kill(started.PID, 0), syscall.ESRCH)
 }
 
-// TestEveryCatchableSignalIsTakenAndReapingGoesOn sends each signal the runner can catch, by
-// kill and queued with a forged si_code (SI_QUEUE), while its command runs. Outside a pid
-// namespace the kernel delivers 32 to 34, which Go leaves at their default, so they are left to
-// the container test, where PID 1 never receives them.
+// TestEveryCatchableSignalIsTakenAndReapingGoesOn sends each signal the runner can catch while
+// its command runs: by kill, and queued with every negative si_code an unprivileged process may
+// forge, to the process and to each of its threads. Outside a pid namespace the kernel delivers
+// 32 to 34, which Go leaves at their default, so they are left to the container test, where PID
+// 1 never receives them.
 func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	t.Parallel()
 	agent := startRunner(t, runnerSettings{})
@@ -355,14 +368,20 @@ func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	runnertest.Expect[protocol.Started](agent.Agent)
 	require.Equal(t, protocol.Output("ready\n"), runnertest.Expect[protocol.Output](agent.Agent))
 	pid := agent.process.Process.Pid
+	threads := threadsOf(t, pid)
 	for number := 1; number <= 64; number++ {
 		if number == int(syscall.SIGKILL) || number == int(syscall.SIGSTOP) || (number >= 32 && number <= 34) {
 			continue
 		}
 		require.NoError(t, syscall.Kill(pid, syscall.Signal(number)), "signal %d", number)
-		require.NoError(t, queueSignal(pid, number), "queued signal %d", number)
-		agent.Send(protocol.Probe{Nonce: uint64(number)})
-		require.Equal(t, protocol.Echo{Nonce: uint64(number)}, runnertest.Expect[protocol.Echo](agent.Agent), "alive after signal %d", number)
+		for _, code := range []int32{-1, -2, -3, -4, -5, -7, -60} {
+			require.NoError(t, queueSignal(pid, 0, number, code), "signal %d with code %d", number, code)
+			for _, thread := range threads {
+				err := queueSignal(pid, thread, number, code)
+				require.True(t, err == nil || errors.Is(err, syscall.ESRCH), "signal %d with code %d to thread %d: %v", number, code, thread, err)
+			}
+		}
+		agent.Probe(uint64(number))
 	}
 	// The command waits on the gate until every signal was sent; its end and its orphans' must
 	// still be reaped.
@@ -372,12 +391,32 @@ func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	require.Empty(t, descendants(pid))
 }
 
-// queueSignal is rt_sigqueueinfo with SI_QUEUE, which an unprivileged process may send.
-func queueSignal(pid, number int) error {
+func threadsOf(t *testing.T, pid int) []int {
+	t.Helper()
+	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	require.NoError(t, err)
+	var threads []int
+	for _, entry := range entries {
+		thread, err := strconv.Atoi(entry.Name())
+		require.NoError(t, err)
+		threads = append(threads, thread)
+	}
+	require.NotEmpty(t, threads)
+	return threads
+}
+
+// queueSignal is rt_sigqueueinfo, or rt_tgsigqueueinfo to one thread, with a forged si_code.
+func queueSignal(pid, thread, number int, code int32) error {
 	var information [128]byte
-	*(*int32)(unsafe.Pointer(&information[0])) = int32(number)                                                                                               //nolint:gosec // G115: 1 to 64
-	*(*int32)(unsafe.Pointer(&information[8])) = -1                                                                                                          //nolint:gosec // G103: siginfo's si_code, SI_QUEUE
-	if _, _, errno := syscall.RawSyscall(syscall.SYS_RT_SIGQUEUEINFO, uintptr(pid), uintptr(number), uintptr(unsafe.Pointer(&information[0]))); errno != 0 { //nolint:gosec // G103: the siginfo above
+	*(*int32)(unsafe.Pointer(&information[0])) = int32(number) //nolint:gosec // G103, G115: siginfo's si_signo, 1 to 64
+	*(*int32)(unsafe.Pointer(&information[8])) = code          //nolint:gosec // G103: siginfo's si_code
+	var errno syscall.Errno
+	if thread != 0 {
+		_, _, errno = syscall.RawSyscall6(syscall.SYS_RT_TGSIGQUEUEINFO, uintptr(pid), uintptr(thread), uintptr(number), uintptr(unsafe.Pointer(&information[0])), 0, 0) //nolint:gosec // G103: the siginfo above
+	} else {
+		_, _, errno = syscall.RawSyscall(syscall.SYS_RT_SIGQUEUEINFO, uintptr(pid), uintptr(number), uintptr(unsafe.Pointer(&information[0]))) //nolint:gosec // G103: the siginfo above
+	}
+	if errno != 0 {
 		return errno
 	}
 	return nil

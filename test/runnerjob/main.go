@@ -5,8 +5,8 @@
 // the way a job of the same uid could. It prints one line per attempt and exits 1 when an
 // attempt succeeded that must not.
 //
-//	runnerjob signals   every signal 1 to 64 to PID 1 by kill, queued with SI_QUEUE to the process
-//	                    and to each of its threads; after each, an orphan must be reaped
+//	runnerjob signals   every signal 1 to 64 to PID 1 by kill, and queued with every negative si_code
+//	                    to the process and to each of its threads; after each, an orphan must be reaped
 //	runnerjob intrude   trace PID 1, read its memory, environment and descriptors, take one of
 //	                    its descriptors, reach the agent's socket
 package main
@@ -47,9 +47,16 @@ func fail(message string) {
 
 const (
 	maximumSignal = 64
-	siQueue       = -1
 	reapDeadline  = 5 * time.Second
 )
+
+// forgedCodes are the negative si_codes an unprivileged process may put into a queued signal
+// (SI_QUEUE, SI_TIMER, SI_MESGQ, SI_ASYNCIO, SI_SIGIO, SI_DETHREAD, SI_ASYNCNL); SI_TKILL (-6)
+// and every code from 0 up the kernel refuses from another process. Go's runtime counts none of
+// them as sent by a user.
+func forgedCodes() []int32 {
+	return []int32{-1, -2, -3, -4, -5, -7, -60}
+}
 
 func signals() {
 	threadSignals := 0
@@ -57,39 +64,49 @@ func signals() {
 		if err := syscall.Kill(1, syscall.Signal(number)); err != nil {
 			fail(fmt.Sprintf("kill %d: %v", number, err))
 		}
-		if err := queue(syscall.SYS_RT_SIGQUEUEINFO, number, 0); err != nil {
-			fail(fmt.Sprintf("queue %d: %v", number, err))
-		}
-		for _, thread := range threadsOfPIDOne() {
-			// ESRCH: the thread ended meanwhile, which the runtime may do
-			err := queue(syscall.SYS_RT_TGSIGQUEUEINFO, number, thread)
-			if err != nil && !errors.Is(err, syscall.ESRCH) {
-				fail(fmt.Sprintf("queue %d to thread %d: %v", number, thread, err))
-			}
-			if err == nil {
-				threadSignals++
-			}
+		for _, code := range forgedCodes() {
+			threadSignals += queueEverywhere(number, code)
 		}
 		if err := orphanIsReaped(); err != nil {
 			fail(fmt.Sprintf("after signal %d: %v", number, err))
 		}
 	}
-	if threadSignals < maximumSignal {
-		fail(fmt.Sprintf("only %d signals reached a thread of PID 1", threadSignals))
+	if threadSignals < maximumSignal*len(forgedCodes()) {
+		fail(fmt.Sprintf("only %d queued signals reached a thread of PID 1", threadSignals))
 	}
 	fmt.Printf("PID 1 took every signal from 1 to 64 and still reaps (%d queued to its threads)\n", threadSignals)
 }
 
-// queue sends a signal with a forged si_code, which an unprivileged process may do for negative codes.
-func queue(call uintptr, number, thread int) error {
+// queueEverywhere queues the signal to PID 1 and to each of its threads and counts the threads it reached.
+func queueEverywhere(number int, code int32) int {
+	if err := queue(number, code, 0); err != nil {
+		fail(fmt.Sprintf("queue %d with code %d: %v", number, code, err))
+	}
+	reached := 0
+	for _, thread := range threadsOfPIDOne() {
+		err := queue(number, code, thread)
+		if errors.Is(err, syscall.ESRCH) {
+			continue // the thread ended meanwhile, which the runtime may do
+		}
+		if err != nil {
+			fail(fmt.Sprintf("queue %d with code %d to thread %d: %v", number, code, thread, err))
+		}
+		reached++
+	}
+	return reached
+}
+
+// queue sends a signal with a forged si_code to PID 1 (rt_sigqueueinfo), or to one of its threads
+// (rt_tgsigqueueinfo) when thread is not 0.
+func queue(number int, code int32, thread int) error {
 	var information [128]byte
 	*(*int32)(unsafe.Pointer(&information[0])) = int32(number) //nolint:gosec // G103, G115: siginfo's si_signo, 1 to 64
-	*(*int32)(unsafe.Pointer(&information[8])) = siQueue       //nolint:gosec // G103: siginfo's si_code
+	*(*int32)(unsafe.Pointer(&information[8])) = code          //nolint:gosec // G103: siginfo's si_code
 	var errno syscall.Errno
-	if call == syscall.SYS_RT_TGSIGQUEUEINFO {
-		_, _, errno = syscall.RawSyscall6(call, 1, uintptr(thread), uintptr(number), uintptr(unsafe.Pointer(&information[0])), 0, 0) //nolint:gosec // G103: the siginfo above
+	if thread != 0 {
+		_, _, errno = syscall.RawSyscall6(syscall.SYS_RT_TGSIGQUEUEINFO, 1, uintptr(thread), uintptr(number), uintptr(unsafe.Pointer(&information[0])), 0, 0) //nolint:gosec // G103: the siginfo above
 	} else {
-		_, _, errno = syscall.RawSyscall(call, 1, uintptr(number), uintptr(unsafe.Pointer(&information[0]))) //nolint:gosec // G103: the siginfo above
+		_, _, errno = syscall.RawSyscall(syscall.SYS_RT_SIGQUEUEINFO, 1, uintptr(number), uintptr(unsafe.Pointer(&information[0]))) //nolint:gosec // G103: the siginfo above
 	}
 	if errno != 0 {
 		return errno
