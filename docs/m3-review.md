@@ -128,7 +128,14 @@ The findings of the review rounds of pull request #14 and the proofs its contrac
 
 | # | Finding | Change or refutation |
 |---|---------|----------------------|
-| 1 | MAJOR: the drain ends the new leader's own sessions (they carry the previous epoch or none): a loop | B81: sessions named by process, `builder:<installation id>:<process id>` (57 bytes, within PostgreSQL's 63); the drain ends every session of the installation that is not the leader's own process's and leads only when none remains; the resume path drains nothing and only checks the row; direct connections are a stated prerequisite (a pooler shares sessions, renames `application_name` and breaks the session advisory lock). |
+| 1 | MAJOR: the drain ends the new leader's own sessions (they carry the previous epoch or none): a loop | B81: sessions named by installation and process, `builder:<installation id>:<process id>` (57 bytes, within PostgreSQL's 63); after Codex round 4 the drain excludes the lock session by its backend pid and runs at takeover and resume alike; direct connections are a stated prerequisite (a pooler shares sessions, renames `application_name` and breaks the session advisory lock). |
+
+## Review findings (Codex, round 4, read at `abc8c76`)
+
+| # | Finding | Change or refutation |
+|---|---------|----------------------|
+| 1 | MAJOR: a coverage profile can decide a verdict and was shared | B96: a closed list of the four entries `saveOutput` stores per test id, with their source lines in Go 1.26.11 (input log, output, coverage profile beginning `mode: `, empty sentinel); all four go to the fixture-key namespace; the guard test covers the coverage sequence for both test ids. |
+| 2 | MAJOR: an assignment in flight commits after the resume's reconciliation | B81: one drain for takeover and resume: the lock on a connection opened first, the pool discarded (resume) or not yet open (start), every session of the installation but the lock session ended by backend pid, checked, then the pool and the reconciliation; it cannot end its own lock, so it cannot loop. |
 
 ## To prove on Linux before the package starts
 
