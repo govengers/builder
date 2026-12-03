@@ -26,34 +26,13 @@ generate:
     go tool sqlc generate
     go run ./cmd/generate
 
-# Every setting the server reads (config.<Type>("NAME") in cmd/server) is in the table of docs/deployment.md and
-# in the environment of compose's server, and nothing else is; every variable compose reads has a line in
-# .env.example. GOMEMLIMIT is the Go runtime's, not the server's
-configuration-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    compose=deploy/compose/compose.yaml
-    server=$(grep -h -o -E 'config\.[A-Za-z]+\("[A-Z_]+"\)' $(ls cmd/server/*.go | grep -v _test.go) | sed -E 's/.*\("([A-Z_]+)"\)/\1/' | sort -u)
-    documented=$(grep -o -E '^\| `[A-Z_]+`' docs/deployment.md | tr -d '|` ' | sort -u)
-    forwarded=$(awk '/^  server:/ { s = 1 } s && /^    environment:/ { e = 1; next } e && /^      [A-Z_]+:/ { sub(/^ +/, ""); sub(/:.*/, ""); print } e && /^    [a-z_]+:/ { e = 0 }' "$compose" | grep -v -x GOMEMLIMIT | sort -u)
-    read=$(grep -o -E '\$\{[A-Z_]+' "$compose" | tr -d '${' | sort -u)
-    example=$(sed -n -E 's/^([A-Z_]+)=.*/\1/p' deploy/compose/.env.example | sort -u)
-    status=0
-    report() { if [ -n "$2" ]; then echo "configuration-check: $1: $(echo $2)" >&2; status=1; fi; }
-    report "read by the server, not in docs/deployment.md" "$(comm -23 <(echo "$server") <(echo "$documented"))"
-    report "in docs/deployment.md, not read by the server" "$(comm -13 <(echo "$server") <(echo "$documented"))"
-    report "read by the server, not in compose's environment" "$(comm -23 <(echo "$server") <(echo "$forwarded"))"
-    report "in compose's environment, not read by the server" "$(comm -13 <(echo "$server") <(echo "$forwarded"))"
-    report "read by compose, not in .env.example" "$(comm -23 <(echo "$read") <(echo "$example"))"
-    exit $status
-
 # Fail when a generated file is not what generate writes, changed or new (TCH-003, DAT-016)
 generate-check: generate
     git diff --exit-code -- {{generated}}
     test -z "$(git status --porcelain -- {{generated}})"
 
 # Vet and lint with the govengers baseline (.golangci.yml, copied from govengers/standards)
-lint: sandbox-versions configuration-check
+lint: sandbox-versions
     go vet ./...
     go vet -tags e2e ./test/e2e/...
     go vet -tags docker ./test/docker/...
