@@ -141,7 +141,7 @@ A lost database pauses the leader instead of stopping it: no run is dispatched, 
 answers 503 with `Retry-After: 5`, readiness fails (check `leadership`) and liveness stays 200, so an
 orchestrator does not restart it. Running sandboxes, open WebSockets and log streams go on; a verdict waits for
 the database. When the database answers again the leader takes its lock on a fresh connection (waiting up to
-about 20 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends
+about 10 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends
 its own sessions of before the pause, reconciles and serves. A row with a raised epoch means another process led
 meanwhile: the server exits (fail-stop). A commit whose outcome the server cannot know (sent, then a timeout, a
 cancel or a lost connection) pauses the server as well, so the drain settles it; such a pause keeps the lock

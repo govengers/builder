@@ -42,7 +42,7 @@ const (
 	resumeFirst = time.Second
 	resumeCap   = 15 * time.Second
 	// resumeAttemptTimeout bounds one attempt to resume: the lock waits for the former lock
-	// session, which the database ends within about 20 s of its loss, then the drain.
+	// session, which the database ends within 10 s of its loss, then the drain.
 	resumeAttemptTimeout = 2 * time.Minute
 )
 

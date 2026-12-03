@@ -16,23 +16,27 @@ import (
 	"github.com/govengers/builder/internal/repository"
 )
 
-// The lock session's settings (B81): the database ends a lost leader's session within about 20 s
-// (5 s idle, two probes 5 s apart, and the check of the client's socket every 5 s), not after the
-// 2 hours of the defaults; the client's socket uses the same probes, so the leader learns of a
-// database that vanished without a word within the same bound.
+// The lock session's settings (B81), exactly those proof 13 measured on the deployed host: the
+// database's kernel declares a lost leader's connection dead 8 s after the last traffic the leader
+// acknowledged (5 s idle, then three probes 1 s apart; unacknowledged data: the user timeout), and
+// the check of the client's socket notices it within 1 s more, inside a query too, so the database
+// ends the session within 10 s, not after the 2 hours of the defaults. The client's socket uses the
+// same probes, so the leader learns of a database that vanished without a word within the same
+// bound.
 const (
 	keepaliveIdle     = 5 * time.Second
-	keepaliveInterval = 5 * time.Second
-	keepaliveCount    = 2
+	keepaliveInterval = 1 * time.Second
+	keepaliveCount    = 3
 	dialTimeout       = 10 * time.Second
 )
 
 // lockSettings are the runtime parameters of the lock session besides its application_name.
 var lockSettings = map[string]string{
 	"tcp_keepalives_idle":              "5",
-	"tcp_keepalives_interval":          "5",
-	"tcp_keepalives_count":             "2",
-	"client_connection_check_interval": "5s",
+	"tcp_keepalives_interval":          "1",
+	"tcp_keepalives_count":             "3",
+	"tcp_user_timeout":                 "8s",
+	"client_connection_check_interval": "1s",
 }
 
 // errLockSessionGone is what the lock session's database answers once its one connection broke:
