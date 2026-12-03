@@ -14,8 +14,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/google/uuid"
@@ -42,6 +44,9 @@ type Logs struct {
 	tail      int
 	mutex     sync.Mutex
 	entries   map[uuid.UUID]*entry
+	// pruning are the runs whose prune housekeeping announced and whose mark has not committed
+	// yet, or has but is not settled: no follower starts and no end is admitted (B75).
+	pruning map[uuid.UUID]bool
 }
 
 // entry is the live state of one run's log while it has a writer or a follower.
@@ -50,15 +55,22 @@ type entry struct {
 	writing   bool
 	ended     bool
 	followers int
-	changed   chan struct{} // closed and replaced by every change
+	// pruned: housekeeping took the log (B75); its followers end and no new one starts while
+	// the entry lives.
+	pruned  bool
+	changed chan struct{} // closed and replaced by every change
 }
+
+// ErrPruned is a log housekeeping announced it takes (B75): its followers end with it, until the
+// record says whether the mark committed.
+var ErrPruned = errors.New("runlog: the log is being pruned")
 
 // New checks the options.
 func New(options *Options) (*Logs, error) {
 	if options == nil || !filepath.IsAbs(options.DataDirectory) {
 		return nil, errors.New("runlog: Options needs an absolute DataDirectory")
 	}
-	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), head: HeadBytes, tail: TailBytes, entries: map[uuid.UUID]*entry{}}
+	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), head: HeadBytes, tail: TailBytes, entries: map[uuid.UUID]*entry{}, pruning: map[uuid.UUID]bool{}}
 	if options.Head > 0 {
 		logs.head = options.Head
 	}
@@ -118,10 +130,56 @@ func (l *Logs) End(run uuid.UUID) {
 	current.wake()
 }
 
-// Follow starts following the run's log. Close the follower when done.
+// Prune announces that housekeeping takes the run's log (B75), before the mark in the record
+// commits: every follower ends with ErrPruned, no follower starts and no end is admitted until
+// Settle (the mark committed, and the record refuses followers from then on) or Unprune (it did
+// not).
+func (l *Logs) Prune(run uuid.UUID) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.pruning[run] = true
+	if current, found := l.entries[run]; found {
+		current.pruned = true
+		current.wake()
+	}
+}
+
+// Pending answers the runs whose prune is announced and neither settled nor withdrawn: the record
+// decides them (B75).
+func (l *Logs) Pending() []uuid.UUID {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	return slices.Collect(maps.Keys(l.pruning))
+}
+
+// Settle ends the announcement of a prune whose mark committed: the record refuses the run's
+// new followers now; the followers the prune ended stay ended.
+func (l *Logs) Settle(run uuid.UUID) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	delete(l.pruning, run)
+}
+
+// Unprune withdraws the announcement of a prune whose mark did not commit: the log is served
+// again.
+func (l *Logs) Unprune(run uuid.UUID) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	delete(l.pruning, run)
+	if current, found := l.entries[run]; found {
+		current.pruned = false
+	}
+}
+
+// Follow starts following the run's log; ErrPruned while a prune of it is announced and not
+// settled (after that the record refuses a pruned run's followers). Close the follower when
+// done.
 func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	if l.pruning[run] {
+		return nil, fmt.Errorf("runlog: the log of run %s: %w", run, ErrPruned)
+	}
 	current := l.entryOf(run)
 	if !current.writing {
 		information, err := os.Stat(l.Path(run))
