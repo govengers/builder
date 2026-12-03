@@ -86,6 +86,16 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
 }
 
+// ByID answers one run, or model.ErrNotFound.
+func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	return s.runs.ByID(ctx, id)
+}
+
+// InStates answers the runs in the states, oldest first.
+func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
+	return s.runs.InStates(ctx, states...)
+}
+
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an
 // admin (model.CanCancel).
 func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, error) {
@@ -118,6 +128,18 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, imageDigest string
 // for its push ten minutes after its request ("no push received", B66).
 func (s *RunService) Abort(ctx context.Context, id uuid.UUID, reason string) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "abortRun", func(current model.Run) (model.Run, error) {
+		return current.Aborted(reason)
+	})
+}
+
+// AbortWaiting cancels a run that still waits for its push, with the reason as its summary: the
+// waiting deadline's cancel (B66). A run that moved on answers model.ErrConflict, never a cancel
+// of a queued or running run (B62).
+func (s *RunService) AbortWaiting(ctx context.Context, id uuid.UUID, reason string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "abortRun", func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
 		return current.Aborted(reason)
 	})
 }

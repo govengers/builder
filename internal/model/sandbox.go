@@ -1,0 +1,118 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// ErrCommitNotFound is a commit a run names that the project's repository does not have (B69);
+// the run is errored.
+var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
+
+// ErrWorkspaceTooLarge is a commit whose files exceed the server's bound for a workspace; the
+// run is errored.
+var ErrWorkspaceTooLarge = errors.New("the tree is larger than a workspace may be")
+
+// ErrSubmodules is a commit whose tree holds a submodule (B67, B69); the run is errored.
+var ErrSubmodules = errors.New("the tree holds a submodule, which a workspace does not take")
+
+// The failures of a sandbox before its command ran; both make a run `errored` (B63).
+var (
+	ErrImageMissing      = errors.New("the image is missing")
+	ErrSandboxNotStarted = errors.New("the sandbox did not start")
+)
+
+// Job is what a sandbox runs (B70): the run's command from its execution, in the image, with
+// the workspace and the caches mounted.
+type Job struct {
+	Run       uuid.UUID
+	Image     string
+	Command   []string
+	Timeout   time.Duration
+	Workspace string  // the directory mounted at /workspace
+	Caches    []Cache // each mounted at /cache/<name>
+}
+
+// Cache is one cache directory of a project, mounted at /cache/<Name> (B21) and named to the
+// tool that fills it by the environment variable Variable (B70).
+type Cache struct {
+	Name     string
+	Variable string
+	Path     string // the directory on the host; empty in SandboxCaches
+}
+
+// SandboxCaches are the caches every sandbox mounts (B70), the one list of them: a later package
+// makes it a setting of the project.
+var SandboxCaches = []Cache{
+	{Name: "go-build", Variable: "GOCACHE"},
+	{Name: "go-mod", Variable: "GOMODCACHE"},
+	{Name: "bun", Variable: "BUN_INSTALL_CACHE_DIR"},
+	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE"},
+}
+
+// Sandbox is a created sandbox of a job, ready to start.
+type Sandbox struct {
+	Job         Job
+	Container   string
+	ImageDigest string
+}
+
+// Leftover is what an earlier server left of a run's sandbox: the containers and networks by
+// their immutable ids, so its removal touches exactly them, never a sandbox made since (B66).
+type Leftover struct {
+	Run        uuid.UUID
+	Containers []string
+	Networks   []string
+}
+
+// TerminationKind is how a sandbox's command ended, as the runtime reports it (B63).
+type TerminationKind string
+
+// The ways a sandbox's command ends.
+const (
+	TerminationExited      TerminationKind = "exited"
+	TerminationTimedOut    TerminationKind = "timed_out"
+	TerminationOutOfMemory TerminationKind = "out_of_memory"
+	TerminationNotStarted  TerminationKind = "not_started"
+	TerminationLost        TerminationKind = "lost"
+	TerminationCancelled   TerminationKind = "cancelled"
+)
+
+// Termination is how a sandbox's command ended: the kind, the exit status where the command
+// exited, and what the runtime said.
+type Termination struct {
+	Kind     TerminationKind
+	ExitCode int
+	Detail   string
+}
+
+// Outcome is the verdict of the termination (B63): exit status 0 is green, any other and a
+// timeout are red (a timeout without exit code: the server stopped the command), a kill for memory, a command that never started and a lost container are
+// errored. A cancelled command has no outcome: its run is cancelled.
+func (t Termination) Outcome(timeout time.Duration) (Outcome, bool) {
+	switch t.Kind {
+	case TerminationExited:
+		if t.ExitCode == 0 {
+			return Outcome{Verdict: VerdictGreen, ExitCode: new(0)}, true
+		}
+		return Outcome{Verdict: VerdictRed, ExitCode: new(t.ExitCode), Summary: fmt.Sprintf("exit status %d", t.ExitCode)}, true
+	case TerminationTimedOut:
+		return TimedOut(timeout), true
+	case TerminationOutOfMemory:
+		return Errored("the sandbox was killed for memory"), true
+	case TerminationNotStarted:
+		return Errored("the sandbox did not start: " + t.Detail), true
+	case TerminationLost:
+		return Errored("the sandbox was lost: " + t.Detail), true
+	default:
+		return Outcome{}, false
+	}
+}
+
+// Errored is the outcome of a run the infrastructure failed (B14), with its one-line summary.
+func Errored(summary string) Outcome {
+	return Outcome{Verdict: VerdictErrored, Summary: SummaryLine(summary)}
+}

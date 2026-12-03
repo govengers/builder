@@ -1,0 +1,36 @@
+package model_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+)
+
+func TestTheTerminationDecidesTheVerdict(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		termination model.Termination
+		expected    model.Outcome
+		decided     bool
+	}{
+		{termination: model.Termination{Kind: model.TerminationExited}, expected: model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, decided: true},
+		{termination: model.Termination{Kind: model.TerminationExited, ExitCode: 1}, expected: model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"}, decided: true},
+		{termination: model.Termination{Kind: model.TerminationTimedOut, ExitCode: 143}, expected: model.Outcome{Verdict: model.VerdictRed, Summary: "timed out after 90 s"}, decided: true},
+		{termination: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}, expected: model.Errored("the sandbox was killed for memory"), decided: true},
+		{termination: model.Termination{Kind: model.TerminationNotStarted, Detail: "no just"}, expected: model.Errored("the sandbox did not start: no just"), decided: true},
+		{termination: model.Termination{Kind: model.TerminationLost, Detail: "gone"}, expected: model.Errored("the sandbox was lost: gone"), decided: true},
+		{termination: model.Termination{Kind: model.TerminationCancelled}},
+	}
+	for _, testCase := range cases {
+		outcome, decided := testCase.termination.Outcome(90 * time.Second)
+		require.Equal(t, testCase.decided, decided, testCase.termination.Kind)
+		require.Equal(t, testCase.expected, outcome, testCase.termination.Kind)
+		if decided {
+			_, err := model.Run{State: model.RunStateRunning}.Finished(outcome)
+			require.NoError(t, err, "every decided outcome is one a run can finish with")
+		}
+	}
+}

@@ -1,0 +1,386 @@
+package controller_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// requestRun requests a run of the project's check recipe as the admin.
+func requestRun(t *testing.T, application *testapplication.Application, project string) *api.RequestedRunItem {
+	t.Helper()
+	admin := application.Client(t, testapplication.AdminKey)
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: project, Recipe: "check"}, nil)
+	require.NoError(t, err)
+	return requested
+}
+
+func newProject(t *testing.T, application *testapplication.Application, name string) {
+	t.Helper()
+	_, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), projectRequest(name), nil)
+	require.NoError(t, err)
+}
+
+// authenticationFailed is how git reports a 401 of the remote: it asks for credentials anew,
+// which an unattended push cannot give.
+const authenticationFailed = `Authentication failed|could not read Username`
+
+func remoteOf(application *testapplication.Application, project string) string {
+	return application.Server.URL + "/git/" + project + ".git"
+}
+
+func awaitVerdict(t *testing.T, application *testapplication.Application, run uuid.UUID, verdict string) {
+	t.Helper()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "run.verdict": verdict})
+}
+
+func TestAPushedSnapshotIsQueuedRunAndJudged(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("PASS\n", 0))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	commit := caller.Snapshot()
+
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.NoError(t, err, output)
+	awaitVerdict(t, application, requested.ID, "green")
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, run.State)
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.Equal(t, commit, run.Commit, "the server read the commit from its repository")
+	require.Equal(t, caller.Git("rev-parse", commit+"^{tree}"), run.Tree)
+	require.Equal(t, testapplication.DigestOf("ghcr.io/example/sandbox:1"), run.ImageDigest)
+	require.Equal(t, []string{"just", "check"}, run.Recipe.Command)
+	push := application.Events.AwaitFields(t, map[string]string{"git.push": "accepted"})
+	require.Equal(t, requested.ID.String(), push["run"].(map[string]any)["id"])
+	require.Contains(t, application.Execution.Sandboxes.Removed(), requested.ID, "the sandbox is removed after the run")
+	job := application.Execution.Sandboxes.Jobs()[0]
+	require.NoDirExists(t, job.Workspace, "the workspace is removed after the run")
+	require.Len(t, job.Caches, len(model.SandboxCaches))
+
+	output, err = caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":refs/runs/"+uuid.NewString())
+	require.Error(t, err, "the token is valid only while its run waits")
+	require.Regexp(t, authenticationFailed, output)
+}
+
+func TestTheGitRemoteRefusesWhatB64AndB65Refuse(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	newProject(t, application, "other")
+	requested := requestRun(t, application, "builder")
+	elsewhere := requestRun(t, application, "other")
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	commit := caller.Snapshot()
+	remote := remoteOf(application, "builder")
+	run, token := requested.ID.String(), *requested.PushToken
+
+	refusals := []struct {
+		name     string
+		remote   string
+		run      string
+		token    string
+		refspecs []string
+		output   string
+	}{
+		{name: "a wrong token", remote: remote, run: run, token: "bldpush_wrong", refspecs: []string{commit + ":" + requested.RefName}, output: authenticationFailed},
+		{name: "another run's token", remote: remote, run: run, token: *elsewhere.PushToken, refspecs: []string{commit + ":" + requested.RefName}, output: authenticationFailed},
+		{name: "a run of another project", remote: remote, run: elsewhere.ID.String(), token: *elsewhere.PushToken, refspecs: []string{commit + ":" + elsewhere.RefName}, output: authenticationFailed},
+		{name: "an unknown project", remote: remoteOf(application, "missing"), run: run, token: token, refspecs: []string{commit + ":" + requested.RefName}, output: authenticationFailed},
+		{name: "another ref", remote: remote, run: run, token: token, refspecs: []string{commit + ":refs/heads/main"}, output: "pre-receive hook declined"},
+		{name: "another run's ref", remote: remote, run: run, token: token, refspecs: []string{commit + ":" + elsewhere.RefName}, output: "pre-receive hook declined"},
+		{name: "two refs", remote: remote, run: run, token: token, refspecs: []string{commit + ":" + requested.RefName, commit + ":refs/heads/main"}, output: "pre-receive hook declined"},
+	}
+	for _, refusal := range refusals {
+		output, err := caller.Push(refusal.remote, refusal.run, refusal.token, refusal.refspecs...)
+		require.Error(t, err, refusal.name)
+		require.Regexp(t, refusal.output, output, refusal.name)
+	}
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "a refused push leaves the run waiting")
+	refused := application.Events.AwaitFields(t, map[string]string{"git.push": "refused"})
+	require.Equal(t, requested.ID.String(), refused["run"].(map[string]any)["id"])
+
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("", 0))
+	output, err := caller.Push(remote, run, token, commit+":"+requested.RefName)
+	require.NoError(t, err, "the retried push after a refusal is taken: %s", output)
+	output, err = caller.Push(remote, run, token, ":"+requested.RefName)
+	require.Error(t, err, "a delete is refused")
+	require.Regexp(t, authenticationFailed, output, "the run took its push; its token is spent")
+}
+
+func TestOnlyTheTwoGitRoutesExist(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	base := remoteOf(application, "builder")
+	cases := []struct {
+		method, path, contentType string
+		status                    int
+	}{
+		{method: http.MethodGet, path: base + "/info/refs?service=git-upload-pack", status: http.StatusNotFound},
+		{method: http.MethodPost, path: base + "/git-upload-pack", contentType: "application/x-git-upload-pack-request", status: http.StatusNotFound},
+		{method: http.MethodGet, path: base + "/HEAD", status: http.StatusNotFound},
+		{method: http.MethodGet, path: application.Server.URL + "/git/builder/info/refs?service=git-receive-pack", status: http.StatusNotFound},
+		{method: http.MethodPost, path: base + "/git-receive-pack", contentType: "text/plain", status: http.StatusNotFound},
+		{method: http.MethodGet, path: base + "/info/refs?service=git-receive-pack", status: http.StatusOK},
+	}
+	for _, testCase := range cases {
+		request, err := http.NewRequestWithContext(t.Context(), testCase.method, testCase.path, strings.NewReader("0000"))
+		require.NoError(t, err)
+		request.SetBasicAuth(requested.ID.String(), *requested.PushToken)
+		if testCase.contentType != "" {
+			request.Header.Set("Content-Type", testCase.contentType)
+		}
+		response, err := application.Server.Client().Do(request)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, testCase.status, response.StatusCode, "%s %s", testCase.method, testCase.path)
+	}
+	probe, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/git-receive-pack", strings.NewReader("0000"))
+	require.NoError(t, err)
+	probe.SetBasicAuth(requested.ID.String(), *requested.PushToken)
+	probe.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	response, err := application.Server.Client().Do(probe)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "probe", "run.id": requested.ID.String()})
+	require.Empty(t, application.Events.Matching("git.push", "refused"), "git's probe of a large push is no refused push")
+
+	for _, path := range []string{base + "/info/refs?service=git-receive-pack", application.Server.URL + "/git/missing.git/info/refs?service=git-receive-pack"} {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		require.NoError(t, err)
+		response, err := application.Server.Client().Do(request)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusUnauthorized, response.StatusCode, "without credentials a project's name is not told: %s", path)
+	}
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/info/refs?service=git-receive-pack", nil)
+	require.NoError(t, err)
+	response, err = application.Server.Client().Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusUnauthorized, response.StatusCode, "no credentials")
+	require.Contains(t, response.Header.Get("WWW-Authenticate"), "Basic")
+}
+
+// logStream reads a run's log stream as the CLI does.
+type logStream struct {
+	connection *websocket.Conn
+}
+
+func dialLog(t *testing.T, application *testapplication.Application, run uuid.UUID, offset int64) *logStream {
+	t.Helper()
+	address := "ws" + strings.TrimPrefix(application.Server.URL, "http") + "/api/v1/runs/" + run.String() + "/log?offset=" + strconv.FormatInt(offset, 10)
+	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	t.Cleanup(func() { _ = connection.Close() })
+	return &logStream{connection: connection}
+}
+
+// end is the end frame of a log stream.
+type end struct {
+	Type     string  `json:"type"`
+	State    string  `json:"state"`
+	Verdict  *string `json:"verdict"`
+	ExitCode *int    `json:"exitCode"`
+	Offset   int64   `json:"offset"`
+}
+
+// readToEnd reads every binary frame up to the end frame and the close after it.
+func (s *logStream) readToEnd(t *testing.T) (string, end) {
+	t.Helper()
+	var log bytes.Buffer
+	require.NoError(t, s.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
+	for {
+		kind, data, err := s.connection.ReadMessage()
+		require.NoError(t, err)
+		if kind == websocket.BinaryMessage {
+			log.Write(data)
+			continue
+		}
+		var frame end
+		require.NoError(t, json.Unmarshal(data, &frame))
+		require.Equal(t, "end", frame.Type)
+		_, _, err = s.connection.ReadMessage()
+		var closed *websocket.CloseError
+		require.ErrorAs(t, err, &closed)
+		require.Equal(t, websocket.CloseNormalClosure, closed.Code)
+		return log.String(), frame
+	}
+}
+
+func TestTheLogStreamsBeforeDuringAndAfterTheRun(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	before := dialLog(t, application, requested.ID, 0)
+	started := make(chan uuid.UUID, 1)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("line one\nline two\n", started))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	<-started
+
+	during := dialLog(t, application, requested.ID, 5)
+	require.NoError(t, during.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
+	kind, data, err := during.connection.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.BinaryMessage, kind)
+	require.Equal(t, "one\nline two\n", string(data), "a reader resumes at its offset, live")
+
+	_, err = application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: requested.ID}, nil)
+	require.NoError(t, err)
+	log, frame := before.readToEnd(t)
+	require.Equal(t, "line one\nline two\n", log)
+	require.Equal(t, end{Type: "end", State: "cancelled", Offset: int64(len(log))}, frame, "a cancelled run has no verdict")
+	_, frame = during.readToEnd(t)
+	require.Equal(t, int64(len(log)), frame.Offset)
+
+	after := dialLog(t, application, requested.ID, 0)
+	log, frame = after.readToEnd(t)
+	require.Equal(t, "line one\nline two\n", log, "a reader after the run gets the stored log")
+	require.Equal(t, "cancelled", frame.State)
+	require.Contains(t, application.Execution.Sandboxes.Removed(), requested.ID, "a cancel removes the sandbox")
+}
+
+func TestTheEndFrameCarriesTheVerdict(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	application.Execution.Sandboxes.SetScript(testapplication.Exits("FAIL\n", 3))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	log, frame := dialLog(t, application, requested.ID, 0).readToEnd(t)
+	require.Equal(t, "FAIL\n", log)
+	require.Equal(t, "finished", frame.State)
+	require.Equal(t, "red", *frame.Verdict)
+	require.Equal(t, 3, *frame.ExitCode)
+
+	_, frame = dialLog(t, application, requested.ID, int64(len(log))).readToEnd(t)
+	require.Equal(t, int64(len(log)), frame.Offset, "a reader at the end gets the end frame alone")
+}
+
+func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		LogWriteTimeout: 50 * time.Millisecond, LogHead: 64 << 20,
+	})
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	application.Execution.Sandboxes.SetScript(testapplication.Exits(strings.Repeat("x", 48<<20), 0))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	awaitVerdict(t, application, requested.ID, "green")
+
+	slow := dialLog(t, application, requested.ID, 0)
+	dropped := application.Events.AwaitFields(t, map[string]string{"run.id": requested.ID.String(), "log.offset": "0", "name": "http.request"})
+	require.NotNil(t, dropped["log"].(map[string]any)["stream_error"], "the reader that took nothing was dropped")
+	require.NoError(t, slow.connection.Close())
+
+	beyond := dialLog(t, application, requested.ID, 49<<20)
+	_, _, err = beyond.connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.ClosePolicyViolation, closed.Code)
+
+	address := "ws" + strings.TrimPrefix(application.Server.URL, "http") + "/api/v1/runs/" + uuid.NewString() + "/log"
+	_, response, err := websocket.DefaultDialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, response.StatusCode, "an unknown run")
+	require.NoError(t, response.Body.Close())
+	_, response, err = websocket.DefaultDialer.DialContext(t.Context(), address, nil)
+	require.Error(t, err)
+	require.Equal(t, http.StatusUnauthorized, response.StatusCode, "the log needs an API key")
+	require.NoError(t, response.Body.Close())
+}
+
+func TestOfTwoConcurrentPushesForOneRunOnlyOneIsTaken(t *testing.T) {
+	t.Parallel()
+	// Idle: the run stays queued, so its refs can be read after both pushes.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	type pushed struct {
+		commit string
+		err    error
+	}
+	results := make(chan pushed, 2)
+	for _, content := range []string{"first", "second"} {
+		caller := testapplication.NewCheckout(t)
+		caller.Write("a.txt", content)
+		commit := caller.Snapshot()
+		go func() {
+			_, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+			results <- pushed{commit: commit, err: err}
+		}()
+	}
+	var taken []string
+	for range 2 {
+		result := <-results
+		if result.err == nil {
+			taken = append(taken, result.commit)
+		}
+	}
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, run.State)
+	require.Contains(t, taken, run.Commit, "the run holds a commit one push delivered")
+	project, err := application.Client(t, testapplication.AdminKey).GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: "builder"})
+	require.NoError(t, err)
+	snapshot, err := application.Execution.Remote.Snapshot(t.Context(), project.ID, requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, run.Commit, snapshot.Commit, "the accepted ref is the queued commit")
+	var advertised strings.Builder
+	require.NoError(t, application.Execution.Remote.Advertise(t.Context(), project.ID, &advertised))
+	require.NotContains(t, advertised.String(), "refs/runs/", "no second push left its ref")
+}
+
+func TestAShutdownClosesTheLogStreamsWithGoingAway(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	stream := dialLog(t, application, requested.ID, 0)
+	require.NoError(t, application.Execution.LogStream.Close(t.Context()))
+	require.NoError(t, stream.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
+	_, _, err := stream.connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.CloseGoingAway, closed.Code, "the client resumes by offset at the next server")
+
+	address := "ws" + strings.TrimPrefix(application.Server.URL, "http") + "/api/v1/runs/" + requested.ID.String() + "/log"
+	_, response, err := websocket.DefaultDialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
+	require.Error(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode, "a closing server takes no new stream")
+	require.NoError(t, response.Body.Close())
+}

@@ -212,6 +212,30 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 	return run, nil
 }
 
+// openRunsPage is how many open runs one query reads.
+const openRunsPage = 500
+
+// InStates reads every run in the states, oldest first, a page at a time.
+func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	var runs []model.Run
+	parameters := sqlc.ListRunsInStatesParams{States: enumValues(states), Maximum: openRunsPage}
+	for {
+		rows, err := queries.ListRunsInStates(ctx, parameters)
+		if err != nil {
+			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
+		}
+		for _, row := range rows {
+			runs = append(runs, *toRun(row.Run, row.Project, row.RequestedByName))
+		}
+		if len(rows) < openRunsPage {
+			return runs, nil
+		}
+		last := rows[len(rows)-1].Run
+		parameters.AfterCreatedAt, parameters.AfterID = last.CreatedAt, last.ID
+	}
+}
+
 func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Run, error) {
 	row, err := queries.GetRun(ctx, id)
 	if err != nil {

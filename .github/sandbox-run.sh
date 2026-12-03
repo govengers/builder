@@ -17,7 +17,7 @@ sudo chown -R 1000:1000 "$workspace"
 
 start=$(date +%s)
 status=0
-docker run --rm --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
     --pids-limit 4096 --cpus "$(nproc)" --memory 12g --network builder-run-ci \
     --label builder.run="ci-$name" \
     -v "$workspace":/workspace \

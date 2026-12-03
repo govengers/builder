@@ -38,16 +38,19 @@ const AdminKey = "test-admin-key-0123456789abcdefghijklmnop"
 
 // Application is builder wired on a test's database and served.
 type Application struct {
-	Pool       *pgxpool.Pool
-	Engine     *livewire.Engine
-	Registry   *livewire.Registry
-	Handler    http.Handler
-	Server     *httptest.Server
-	Events     *Events
-	Keys       *service.KeyService
-	Projects   *service.ProjectService
-	Runs       *service.RunService
-	Audit      *postgresadapter.AuditStore
+	Pool     *pgxpool.Pool
+	Engine   *livewire.Engine
+	Registry *livewire.Registry
+	Handler  http.Handler
+	Server   *httptest.Server
+	Events   *Events
+	Keys     *service.KeyService
+	Projects *service.ProjectService
+	Runs     *service.RunService
+	Audit    *postgresadapter.AuditStore
+	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
+	// Dispatcher runs.
+	Execution  *Execution
 	Identities *authentication.Authentication
 }
 
@@ -78,8 +81,14 @@ func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories
 type Option func(options *server.Options)
 
 // New wires and serves builder on a test's own database with the bootstrap admin key stored;
-// the server, the engine and the sockets stop after the test.
+// the server, the engine, the dispatcher and the sockets stop after the test.
 func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Application {
+	t.Helper()
+	return NewWithExecution(t, database, ExecutionOptions{}, changes...)
+}
+
+// NewWithExecution is New with the execution configured.
+func NewWithExecution(t *testing.T, database *postgrestest.Server, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
 	repositories, pool := NewRepositories(t, database)
 	application := &Application{Pool: pool, Events: &Events{}, Audit: repositories.Audit}
@@ -96,11 +105,13 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 	application.Identities = identities
 	application.Engine = newEngine(t, application, identities)
 	identities.AttachSockets(application.Engine)
+	application.Execution = newExecution(t, application, repositories, options)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
 	require.NoError(t, err)
 	routerOptions := &server.Options{
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
+		Public: application.Execution.Git.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	for _, change := range changes {
 		change(routerOptions)
@@ -109,7 +120,7 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 	require.NoError(t, err)
 	application.Handler = router
 	application.Server = httptest.NewServer(router)
-	run(t, application)
+	run(t, application, !options.Idle)
 	return application
 }
 
@@ -141,16 +152,24 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 }
 
 // run runs the engine until the test ends, then closes the server and the engine's sockets.
-func run(t *testing.T, application *Application) {
+func run(t *testing.T, application *Application, dispatching bool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	stopped := make(chan error, 1)
+	dispatched := make(chan error, 1)
 	go func() { stopped <- application.Engine.Run(ctx) }()
+	if dispatching {
+		go func() { dispatched <- application.Execution.Dispatcher.Run(ctx) }()
+	} else {
+		dispatched <- nil
+	}
 	t.Cleanup(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
+		require.NoError(t, application.Execution.LogStream.Close(context.Background()))
 		application.Server.Close()
 		cancel()
 		require.NoError(t, <-stopped)
+		require.NoError(t, <-dispatched)
 	})
 }
 

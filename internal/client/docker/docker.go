@@ -1,0 +1,674 @@
+// Package docker is builder's client of the container runtime (ARC-005): it creates, runs and
+// removes the sandbox of a job (design B20, B70) by driving the runtime's command line, docker
+// or a compatible one, and tells how the command ended by asking the runtime for the
+// container's state (B63), never by an exit status alone.
+package docker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
+)
+
+// The fixed parts of every sandbox (B70).
+const (
+	// RunLabel names the run a container or network belongs to; reconciliation finds them by it.
+	RunLabel = "builder.run"
+	// InstanceLabel names the server that made it: a server reconciles only its own (B66), so
+	// two servers, or a server and a test suite, can share one runtime.
+	InstanceLabel = "builder.instance"
+	user          = "1000:1000"
+	workspace     = "/workspace"
+	home          = "/home/builder"
+)
+
+// The bounds of the runtime's own work.
+const (
+	// stopGrace is how long a stopped command may take to exit before it is killed.
+	stopGrace = 5 * time.Second
+	// cleanupTimeout bounds stopping and removing a sandbox, which runs after its run's context
+	// may have ended.
+	cleanupTimeout = 30 * time.Second
+)
+
+// Options configures the Sandboxes. Runner, Program and Instance are required, the limits
+// positive; Instance names this server among the runtime's users (InstanceLabel);
+// Labels are added to every container and network (the tests mark theirs); AfterFunc is
+// time.AfterFunc unless a test replaces the clock.
+type Options struct {
+	Runner      process.Runner
+	Program     string
+	CPUs        int
+	MemoryBytes int64
+	Processes   int
+	Instance    string
+	Labels      map[string]string
+	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
+}
+
+// Sandboxes create, run and remove the sandboxes of jobs.
+type Sandboxes struct {
+	options Options
+	// watches are the event streams of the created sandboxes, opened before each create (B63).
+	mutex   sync.Mutex
+	watches map[uuid.UUID]*eventWatch
+}
+
+// New checks the options.
+func New(options *Options) (*Sandboxes, error) {
+	if options == nil || options.Runner == nil || options.Program == "" || options.Instance == "" || options.CPUs < 1 || options.MemoryBytes < 1 || options.Processes < 1 {
+		return nil, errors.New("docker: Options needs the Runner, the Program, the Instance and positive CPUs, MemoryBytes and Processes")
+	}
+	resolved := *options
+	if resolved.AfterFunc == nil {
+		resolved.AfterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+	}
+	return &Sandboxes{options: resolved, watches: map[uuid.UUID]*eventWatch{}}, nil
+}
+
+// Create makes the sandbox of a job: the image, pulled when missing, a network of the run's own
+// and the container, not started. It fails with model.ErrImageMissing or
+// model.ErrSandboxNotStarted when the job cannot run, with any other error when the runtime
+// failed. What it created before a failure stays for Remove.
+func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error) {
+	digest, err := s.image(ctx, job.Image, log)
+	if err != nil {
+		return model.Sandbox{}, err
+	}
+	network := name(job.Run)
+	if _, err := s.docker(ctx, nil, append([]string{"network", "create"}, append(s.labels(job.Run), network)...)...); err != nil {
+		return model.Sandbox{}, fmt.Errorf("create the network of run %s: %w", job.Run, err)
+	}
+	// The container's event stream is open before the container exists; its create event proves
+	// that the stream covers the container's whole life, so no oom or die can be missed (B63).
+	events := s.watchEvents(ctx, name(job.Run))
+	output, err := s.docker(ctx, nil, s.createArguments(job, network, digest)...)
+	if err == nil {
+		// Only this container's events count: an earlier container of the same name replayed by
+		// --since has another id.
+		events.own(strings.TrimSpace(string(output)))
+	}
+	if err == nil && !events.waitCreated(eventsBound) {
+		events.close()
+		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: the runtime's events never showed its creation", job.Run, model.ErrSandboxNotStarted)
+	}
+	if err != nil {
+		events.close()
+	} else {
+		s.keep(job.Run, events)
+	}
+	switch {
+	case err != nil && errors.Is(s.inspect(ctx, "image", digest, &struct{}{}), errNoSuchObject):
+		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrImageMissing, err)
+	case err != nil && process.ExitCode(err) > 0:
+		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w: %w", job.Run, model.ErrSandboxNotStarted, err)
+	case err != nil:
+		return model.Sandbox{}, fmt.Errorf("create the sandbox of run %s: %w", job.Run, err)
+	}
+	return model.Sandbox{Job: job, Container: strings.TrimSpace(string(output)), ImageDigest: digest}, nil
+}
+
+// image answers the id of the job's image, the digest of what runs, pulling it when the runtime
+// lacks it.
+func (s *Sandboxes) image(ctx context.Context, image string, log io.Writer) (string, error) {
+	digest, err := s.imageID(ctx, image)
+	if !errors.Is(err, errNoSuchObject) {
+		return digest, err
+	}
+	fmt.Fprintf(log, "[builder] pulling the image %s\n", image)
+	wideevent.FromContext(ctx).Bool("sandbox.pulled", true)
+	if _, err := s.docker(ctx, nil, "pull", "--quiet", "--", image); err != nil {
+		if process.ExitCode(err) > 0 {
+			return "", fmt.Errorf("pull %s: %w: %w", image, model.ErrImageMissing, err)
+		}
+		return "", fmt.Errorf("pull %s: %w", image, err)
+	}
+	digest, err = s.imageID(ctx, image)
+	if errors.Is(err, errNoSuchObject) {
+		return "", fmt.Errorf("inspect %s: %w: %w", image, model.ErrImageMissing, err)
+	}
+	return digest, err
+}
+
+func (s *Sandboxes) imageID(ctx context.Context, image string) (string, error) {
+	var inspected struct {
+		ID string `json:"Id"`
+	}
+	if err := s.inspect(ctx, "image", image, &inspected); err != nil {
+		return "", err
+	}
+	return inspected.ID, nil
+}
+
+// createArguments are the flags of B70; the container runs the image by its id, so the digest
+// recorded is the image that ran.
+func (s *Sandboxes) createArguments(job model.Job, network, digest string) []string {
+	arguments := []string{
+		"create", "--name", name(job.Run), "--network", network,
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--pids-limit", strconv.Itoa(s.options.Processes),
+		"--cpus", strconv.Itoa(s.options.CPUs),
+		"--memory", strconv.FormatInt(s.options.MemoryBytes, 10), "--memory-swap", strconv.FormatInt(s.options.MemoryBytes, 10),
+		// No --init (B70): the runtime's own error and the container's state are what says a
+		// command did not start or was killed for memory, never the sandbox's output.
+		"--user", user, "--workdir", workspace,
+		"--mount", "type=bind,source=" + job.Workspace + ",target=" + workspace,
+	}
+	for _, cache := range job.Caches {
+		arguments = append(arguments, "--mount", "type=bind,source="+cache.Path+",target=/cache/"+cache.Name)
+	}
+	environment := []string{"HOME=" + home, "CI=true", "BUILDER_RUN_ID=" + job.Run.String()}
+	for _, cache := range job.Caches {
+		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
+	}
+	for _, variable := range environment {
+		arguments = append(arguments, "--env", variable)
+	}
+	arguments = append(arguments, s.labels(job.Run)...)
+	arguments = append(arguments, "--entrypoint", job.Command[0], digest)
+	return append(arguments, job.Command[1:]...)
+}
+
+// Run starts the sandbox's command with its output in log and waits for its end. The job's
+// timeout is the server's: when it passes, the command is stopped and ends TimedOut. A ctx that
+// ends removes the container, and the command ends Cancelled. How the command ended is the
+// runtime's word (B63): the container's state, and the oom and die events of the container,
+// read from a stream opened before the container starts. The error is the runtime's failure.
+func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error) {
+	if ctx.Err() != nil {
+		return model.Termination{Kind: model.TerminationCancelled}, nil
+	}
+	events := s.taken(sandbox.Job.Run)
+	if events == nil {
+		return model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"}, nil
+	}
+	defer events.close()
+	attachment, endAttachment := context.WithCancel(context.WithoutCancel(ctx))
+	defer endAttachment()
+	stops := &stopper{sandboxes: s, container: sandbox.Container, attached: attachment.Done(), endAttachment: endAttachment}
+	stops.running.Add(2)
+	settleTimer := s.options.AfterFunc(sandbox.Job.Timeout, func() { stops.timedOut(ctx) })
+	settleCancel := context.AfterFunc(ctx, func() { stops.cancelled(ctx) })
+	started := time.Now()
+	// The attached start ends with the container; a timeout stops it, a cancel removes it, and
+	// either one ends the attachment after a bound if the runtime does not (stopper).
+	_, startError := s.docker(attachment, log, "start", "--attach", sandbox.Container)
+	// The deadline is settled at the command's end, before anything is asked of the runtime.
+	stops.settle(settleTimer, settleCancel)
+	wideevent.FromContext(ctx).Duration("sandbox.duration", time.Since(started))
+	if ctx.Err() != nil {
+		return model.Termination{Kind: model.TerminationCancelled}, nil
+	}
+	state, err := s.state(ctx, sandbox.Container)
+	if errors.Is(err, errNoSuchObject) {
+		return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
+	}
+	if err != nil {
+		return model.Termination{}, errors.Join(err, startError)
+	}
+	termination := classify(state, stops.hasTimedOut(), startError)
+	if termination.Kind == model.TerminationNotStarted {
+		return termination, nil
+	}
+	oom, complete := events.wait(eventsBound)
+	// The die ends the stream; an oom the runtime records after it shows in the state, which is
+	// read once more now.
+	if again, err := s.state(ctx, sandbox.Container); err == nil {
+		state.OOMKilled = state.OOMKilled || again.OOMKilled
+	}
+	switch {
+	case oom || state.OOMKilled:
+		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: state.ExitCode}, nil
+	case !complete:
+		return model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"}, nil
+	default:
+		return termination, nil
+	}
+}
+
+// attachmentGrace is how long an attachment may outlive a stop or a removal of its container
+// before it is cut: the runtime normally ends it at once.
+const attachmentGrace = stopGrace + 10*time.Second
+
+// stopper stops a container for its timeout or removes it for a cancel, on the goroutines of the
+// timer and of ctx, and lets Run wait for both before it returns, so none outlives Run or writes
+// to its event late (LOG-008). Both count in running from the start; settle counts off the ones
+// that never fired.
+type stopper struct {
+	sandboxes     *Sandboxes
+	container     string
+	attached      <-chan struct{}
+	endAttachment context.CancelFunc
+	running       sync.WaitGroup
+	timeout       atomic.Bool
+}
+
+func (s *stopper) timedOut(ctx context.Context) {
+	defer s.running.Done()
+	s.timeout.Store(true)
+	s.sandboxes.stop(ctx, s.container)
+	s.boundAttachment()
+}
+
+func (s *stopper) cancelled(ctx context.Context) {
+	defer s.running.Done()
+	if err := s.sandboxes.remove(ctx, s.container); err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.remove_error", err)
+	}
+	s.boundAttachment()
+}
+
+// boundAttachment ends the attachment once its grace passed: a runtime that does not end it on a
+// stop must not hold the execution or the server's shutdown (LAY-003).
+func (s *stopper) boundAttachment() {
+	timer := time.NewTimer(attachmentGrace)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		s.endAttachment()
+	case <-s.attached:
+	}
+}
+
+// settle disarms the timer and the cancel, ends the attachment and waits for a stop that runs.
+func (s *stopper) settle(timer func() bool, cancel func() bool) {
+	if timer() {
+		s.running.Done()
+	}
+	if cancel() {
+		s.running.Done()
+	}
+	s.endAttachment()
+	s.running.Wait()
+}
+
+func (s *stopper) hasTimedOut() bool { return s.timeout.Load() }
+
+// containerState is the part of `docker container inspect` that says how the command ended.
+type containerState struct {
+	Status    string `json:"Status"`
+	Running   bool   `json:"Running"`
+	OOMKilled bool   `json:"OOMKilled"`
+	ExitCode  int    `json:"ExitCode"`
+	Error     string `json:"Error"`
+	StartedAt string `json:"StartedAt"`
+}
+
+// neverStarted is the StartedAt of a container that never ran.
+const neverStarted = "0001-01-01T00:00:00Z"
+
+// classify reads the container's state (B63): the runtime's error or a container that never
+// ran did not start; a timeout beats an exit status.
+func classify(state containerState, timedOut bool, startError error) model.Termination {
+	switch {
+	case state.Error != "":
+		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: state.ExitCode, Detail: state.Error}
+	case state.StartedAt == neverStarted || state.Status == "created":
+		detail := "the container never ran"
+		if startError != nil {
+			detail = startError.Error()
+		}
+		return model.Termination{Kind: model.TerminationNotStarted, Detail: detail}
+	case state.Running:
+		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}
+	case timedOut:
+		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: state.ExitCode}
+	default:
+		return model.Termination{Kind: model.TerminationExited, ExitCode: state.ExitCode}
+	}
+}
+
+// errNoSuchObject is a container or image the runtime does not know.
+var errNoSuchObject = errors.New("no such object")
+
+// inspect reads `docker <kind> inspect` as JSON. An object is absent only by inspect's own
+// answer: exit status 1 and the runtime's "No such <kind>" on standard error for exactly that
+// kind; any other failure (the daemon, authorisation, a server error) is an error (ERR-005).
+func (s *Sandboxes) inspect(ctx context.Context, kind, object string, into any) error {
+	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: []string{kind, "inspect", "--", object}})
+	if err != nil {
+		if process.ExitCode(err) == 1 && strings.Contains(string(result.Stderr), "No such "+kind) {
+			return fmt.Errorf("inspect %s %s: %w", kind, object, errNoSuchObject)
+		}
+		return fmt.Errorf("inspect %s %s: %w", kind, object, err)
+	}
+	var objects []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(result.Stdout), &objects); err != nil || len(objects) == 0 {
+		return fmt.Errorf("inspect %s %s: an answer that names no object: %w", kind, object, errors.Join(err, errUnexpectedAnswer))
+	}
+	if err := json.Unmarshal(objects[0], into); err != nil {
+		return fmt.Errorf("inspect %s %s: decode: %w", kind, object, err)
+	}
+	return nil
+}
+
+// errUnexpectedAnswer is an answer of the runtime outside its contract.
+var errUnexpectedAnswer = errors.New("unexpected answer of the runtime")
+
+func (s *Sandboxes) state(ctx context.Context, container string) (containerState, error) {
+	var inspected struct {
+		State containerState `json:"State"`
+	}
+	err := s.inspect(ctx, "container", container, &inspected)
+	return inspected.State, err
+}
+
+// stop stops the container within stopGrace and kills it then; a failure is recorded, the
+// removal that follows is the cleanup that counts.
+func (s *Sandboxes) stop(ctx context.Context, container string) {
+	defer recordPanic(ctx)
+	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	if _, err := s.docker(stopping, nil, "stop", "--time", strconv.Itoa(int(stopGrace/time.Second)), "--", container); err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.stop_error", err)
+	}
+}
+
+// remove kills and removes the container, also one that was only created and never started.
+func (s *Sandboxes) remove(ctx context.Context, container string) error {
+	defer recordPanic(ctx)
+	removing, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_, err := s.docker(removing, nil, "rm", "--force", "--volumes", "--", container)
+	return err
+}
+
+// recordPanic records a panic of a stop, which runs on a goroutine of its own (CON-001).
+func recordPanic(ctx context.Context) {
+	if recovered := recover(); recovered != nil {
+		wideevent.FromContext(ctx).Err("sandbox.stop_error", fmt.Errorf("panic: %v", recovered))
+	}
+}
+
+// eventsMargin covers a clock of the runtime's that runs behind the server's.
+const eventsMargin = time.Minute
+
+// eventsBound bounds the wait for a container's create event after its create, and for its die
+// event after its attachment ended.
+const eventsBound = 30 * time.Second
+
+// eventWatch is the runtime's event stream of one container, create, oom and die, opened before
+// the container is created: whatever the kernel kills inside the container, under any process
+// tree, shows as an oom event, and the die event ends the stream.
+type eventWatch struct {
+	mutex   sync.Mutex
+	partial string
+	id      string        // the container's id, once its create answered
+	early   []streamEvent // events before the id was known
+	created chan struct{}
+	oom     bool
+	died    bool
+	cancel  context.CancelFunc
+	ended   chan struct{}
+}
+
+// watchEvents opens the event stream of the container of that name. Its standard output carries
+// the events alone; the runtime's diagnostics go elsewhere and are recorded when it fails.
+func (s *Sandboxes) watchEvents(ctx context.Context, container string) *eventWatch {
+	streaming, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	watch := &eventWatch{cancel: cancel, created: make(chan struct{}), ended: make(chan struct{})}
+	since := strconv.FormatInt(time.Now().Add(-eventsMargin).Unix(), 10)
+	go func() {
+		defer close(watch.ended)
+		defer recordPanic(ctx)
+		var diagnostics bytes.Buffer
+		_, err := s.options.Runner.Run(streaming, process.Invocation{Program: s.options.Program, Stdout: watch, Stderr: &diagnostics, Arguments: []string{
+			"events", "--since", since, "--filter", "type=container", "--filter", "container=" + container,
+			"--filter", "event=create", "--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}} {{.Actor.ID}}",
+		}})
+		if err != nil && streaming.Err() == nil {
+			wideevent.FromContext(ctx).Err("sandbox.events_error", fmt.Errorf("%w: %s", err, strings.TrimSpace(diagnostics.String())))
+		}
+	}()
+	return watch
+}
+
+// streamEvent is one line of the stream: what happened to which container.
+type streamEvent struct {
+	action string
+	id     string
+}
+
+// Write notes the events as the runtime streams them, whole lines only (a line may come in
+// parts); the container's own die ends the stream.
+func (e *eventWatch) Write(data []byte) (int, error) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	lines := strings.Split(e.partial+string(data), "\n")
+	e.partial = lines[len(lines)-1]
+	for _, line := range lines[:len(lines)-1] {
+		action, id, _ := strings.Cut(strings.TrimSpace(line), " ")
+		event := streamEvent{action: action, id: id}
+		if e.id == "" {
+			e.early = append(e.early, event)
+			continue
+		}
+		e.apply(event)
+	}
+	return len(data), nil
+}
+
+// own makes id the container whose events count and applies the ones that came before.
+func (e *eventWatch) own(id string) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.id = id
+	for _, event := range e.early {
+		e.apply(event)
+	}
+	e.early = nil
+}
+
+// apply notes an event of the owned container; the caller holds the mutex.
+func (e *eventWatch) apply(event streamEvent) {
+	if event.id != e.id {
+		return
+	}
+	switch event.action {
+	case "create":
+		select {
+		case <-e.created:
+		default:
+			close(e.created)
+		}
+	case "oom":
+		e.oom = true
+	case "die":
+		e.died = true
+		e.cancel()
+	}
+}
+
+// waitCreated waits within bound for the container's create event; false when it did not come.
+func (e *eventWatch) waitCreated(bound time.Duration) bool {
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-e.created:
+		return true
+	case <-e.ended:
+		select {
+		case <-e.created:
+			return true
+		default:
+			return false
+		}
+	case <-timer.C:
+		return false
+	}
+}
+
+// wait waits for the die event within bound and answers whether an oom was seen and whether the
+// stream reached the die.
+func (e *eventWatch) wait(bound time.Duration) (oom, complete bool) {
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-e.ended:
+	case <-timer.C:
+		e.cancel()
+		<-e.ended
+	}
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	return e.oom, e.died
+}
+
+// close ends the stream and waits for it.
+func (e *eventWatch) close() {
+	e.cancel()
+	<-e.ended
+}
+
+// keep holds a created sandbox's event stream for its Run.
+func (s *Sandboxes) keep(run uuid.UUID, watch *eventWatch) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if previous, found := s.watches[run]; found {
+		previous.cancel()
+	}
+	s.watches[run] = watch
+}
+
+// taken hands a sandbox's event stream to its Run, once; nil when the sandbox was not created
+// here.
+func (s *Sandboxes) taken(run uuid.UUID) *eventWatch {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	watch := s.watches[run]
+	delete(s.watches, run)
+	return watch
+}
+
+// Leftovers answers the containers and networks of this server's runs, by their ids, for the
+// reconciliation at a start, when none of them runs (B66).
+func (s *Sandboxes) Leftovers(ctx context.Context) ([]model.Leftover, error) {
+	filters := []string{"--filter", "label=" + RunLabel, "--filter", "label=" + InstanceLabel + "=" + s.options.Instance}
+	format := []string{"--format", `{{.ID}} {{.Label "` + RunLabel + `"}}`}
+	containers, err := s.docker(ctx, nil, append(append([]string{"ps", "--all", "--no-trunc"}, filters...), format...)...)
+	if err != nil {
+		return nil, fmt.Errorf("list the leftover containers: %w", err)
+	}
+	networks, err := s.docker(ctx, nil, append(append([]string{"network", "ls", "--no-trunc"}, filters...), format...)...)
+	if err != nil {
+		return nil, fmt.Errorf("list the leftover networks: %w", err)
+	}
+	byRun := map[uuid.UUID]*model.Leftover{}
+	collect := func(listing []byte, add func(leftover *model.Leftover, id string)) {
+		for line := range strings.Lines(string(listing)) {
+			id, label, _ := strings.Cut(strings.TrimSpace(line), " ")
+			run, err := uuid.Parse(label)
+			if err != nil || id == "" {
+				continue
+			}
+			if byRun[run] == nil {
+				byRun[run] = &model.Leftover{Run: run}
+			}
+			add(byRun[run], id)
+		}
+	}
+	collect(containers, func(leftover *model.Leftover, id string) { leftover.Containers = append(leftover.Containers, id) })
+	collect(networks, func(leftover *model.Leftover, id string) { leftover.Networks = append(leftover.Networks, id) })
+	leftovers := make([]model.Leftover, 0, len(byRun))
+	for _, run := range slices.SortedFunc(maps.Keys(byRun), func(left, right uuid.UUID) int { return strings.Compare(left.String(), right.String()) }) {
+		leftovers = append(leftovers, *byRun[run])
+	}
+	return leftovers, nil
+}
+
+// RemoveLeftover removes exactly the leftover's containers and networks by their ids, never a
+// sandbox of the same run made since; one already gone is no error.
+func (s *Sandboxes) RemoveLeftover(ctx context.Context, leftover model.Leftover) error {
+	removing, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	var failures []error
+	for _, container := range leftover.Containers {
+		failures = append(failures, s.removeGone(removing, "container", []string{"rm", "--force", "--volumes", "--", container}))
+	}
+	for _, network := range leftover.Networks {
+		failures = append(failures, s.removeGone(removing, "network", []string{"network", "rm", "--force", "--", network}))
+	}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("remove the leftover of run %s: %w", leftover.Run, err)
+	}
+	return nil
+}
+
+// removeGone runs a forced removal, which the runtime answers with success for an object that is
+// gone; an older runtime's "No such container" or "network ... not found" means gone too, so a
+// removal whose answer was lost succeeds when it is tried again.
+func (s *Sandboxes) removeGone(ctx context.Context, kind string, arguments []string) error {
+	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: arguments})
+	if err == nil || process.ExitCode(err) != 1 {
+		return err
+	}
+	stderr := string(result.Stderr)
+	if strings.Contains(stderr, "No such "+kind) || (kind == "network" && strings.Contains(stderr, "not found")) {
+		return nil
+	}
+	return err
+}
+
+// Remove removes every container and network of the run, found by its label: after the run,
+// after a failed create, and for a run the server restarted under (B66). Nothing left is no
+// error.
+func (s *Sandboxes) Remove(ctx context.Context, run uuid.UUID) error {
+	if watch := s.taken(run); watch != nil {
+		watch.close() // a sandbox created and never run
+	}
+	removing, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	filters := []string{"--filter", "label=" + RunLabel + "=" + run.String(), "--filter", "label=" + InstanceLabel + "=" + s.options.Instance}
+	containers, err := s.docker(removing, nil, append([]string{"ps", "--all", "--quiet"}, filters...)...)
+	if err != nil {
+		return fmt.Errorf("list the containers of run %s: %w", run, err)
+	}
+	if found := strings.Fields(string(containers)); len(found) > 0 {
+		if _, err := s.docker(removing, nil, append([]string{"rm", "--force", "--volumes"}, found...)...); err != nil {
+			return fmt.Errorf("remove the containers of run %s: %w", run, err)
+		}
+	}
+	networks, err := s.docker(removing, nil, append([]string{"network", "ls", "--quiet"}, filters...)...)
+	if err != nil {
+		return fmt.Errorf("list the networks of run %s: %w", run, err)
+	}
+	if found := strings.Fields(string(networks)); len(found) > 0 {
+		if _, err := s.docker(removing, nil, append([]string{"network", "rm"}, found...)...); err != nil {
+			return fmt.Errorf("remove the networks of run %s: %w", run, err)
+		}
+	}
+	return nil
+}
+
+func (s *Sandboxes) labels(run uuid.UUID) []string {
+	labels := []string{"--label", RunLabel + "=" + run.String(), "--label", InstanceLabel + "=" + s.options.Instance}
+	for _, key := range slices.Sorted(maps.Keys(s.options.Labels)) {
+		labels = append(labels, "--label", key+"="+s.options.Labels[key])
+	}
+	return labels
+}
+
+// docker runs one command of the runtime; output, when given, gets stdout and stderr.
+func (s *Sandboxes) docker(ctx context.Context, output io.Writer, arguments ...string) ([]byte, error) {
+	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: arguments, Stdout: output, Stderr: output})
+	return result.Stdout, err
+}
+
+// name is the container's and the network's name.
+func name(run uuid.UUID) string { return "builder-run-" + run.String() }

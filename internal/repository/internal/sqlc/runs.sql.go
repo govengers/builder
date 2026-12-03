@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -127,6 +128,79 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 	items := []ListRunsByIDsRow{}
 	for rows.Next() {
 		var i ListRunsByIDsRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.ProjectID,
+			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
+			&i.Run.State,
+			&i.Run.Verdict,
+			&i.Run.CommitHash,
+			&i.Run.TreeHash,
+			&i.Run.ExitCode,
+			&i.Run.Summary,
+			&i.Run.PushTokenHash,
+			&i.Run.RequestedBy,
+			&i.Run.CancelledBy,
+			&i.Run.CreatedAt,
+			&i.Run.QueuedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CancelledAt,
+			&i.Project,
+			&i.RequestedByName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunsInStates = `-- name: ListRunsInStates :many
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project, requester.name AS requested_by_name
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
+ORDER BY runs.created_at, runs.id
+LIMIT $4
+`
+
+type ListRunsInStatesParams struct {
+	States         []string
+	AfterCreatedAt time.Time
+	AfterID        uuid.UUID
+	Maximum        int32
+}
+
+type ListRunsInStatesRow struct {
+	Run             Run
+	Project         string
+	RequestedByName string
+}
+
+// The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
+// oldest first, one page after the run (after_created_at, after_id).
+func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesParams) ([]ListRunsInStatesRow, error) {
+	rows, err := q.db.Query(ctx, listRunsInStates,
+		arg.States,
+		arg.AfterCreatedAt,
+		arg.AfterID,
+		arg.Maximum,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunsInStatesRow{}
+	for rows.Next() {
+		var i ListRunsInStatesRow
 		if err := rows.Scan(
 			&i.Run.ID,
 			&i.Run.ProjectID,

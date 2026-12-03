@@ -1,0 +1,446 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// Sandboxes run jobs: the boundary an agent takes over in version 2 (design "Parts", B50);
+// internal/client/docker is the one of M1.
+type Sandboxes interface {
+	Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error)
+	Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error)
+	Remove(ctx context.Context, run uuid.UUID) error
+	// Leftovers answers the containers and networks of this server's runs, whatever their state.
+	Leftovers(ctx context.Context) ([]model.Leftover, error)
+	// RemoveLeftover removes exactly the containers and networks of a leftover; gone ones are
+	// no error.
+	RemoveLeftover(ctx context.Context, leftover model.Leftover) error
+}
+
+// errRunCancelled is the cause of an execution's end when its run was cancelled.
+var errRunCancelled = errors.New("the run was cancelled")
+
+// ExecutionService executes one queued run end to end: it moves it to running, checks out its
+// workspace, creates and runs its sandbox with the log written, records the verdict, and
+// removes the sandbox and the workspace (B20, B61 to B63, B69 to B71). The log stays.
+type ExecutionService struct {
+	runs      *RunService
+	remote    Remote
+	sandboxes Sandboxes
+	logs      *runlog.Logs
+	caches    string
+	emitter   wideevent.Emitter
+	metrics   executionMetrics
+	mutex     sync.Mutex
+	cancels   map[uuid.UUID]context.CancelCauseFunc
+}
+
+// ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
+// DataDirectory holds the caches at cache/<project id>/<name>.
+type ExecutionServiceOptions struct {
+	RunService    *RunService
+	Remote        Remote
+	Sandboxes     Sandboxes
+	Logs          *runlog.Logs
+	DataDirectory string
+	Emitter       wideevent.Emitter
+	Registerer    prometheus.Registerer
+	Namespace     string
+}
+
+// executionMetrics are the runs' RED metrics (B41 in M1).
+type executionMetrics struct {
+	finished *prometheus.CounterVec
+	duration *prometheus.HistogramVec
+}
+
+// NewExecutionService fails without a dependency or when its metrics are registered already.
+func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, error) {
+	if options == nil || options.RunService == nil || options.Remote == nil || options.Sandboxes == nil || options.Logs == nil ||
+		!filepath.IsAbs(options.DataDirectory) || options.Emitter == nil || options.Registerer == nil {
+		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, Emitter and Registerer are required")
+	}
+	metrics := executionMetrics{
+		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "finished_total",
+			Help: "Runs the server executed to their end, by verdict (green, red, errored) or cancelled.",
+		}, []string{"verdict"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "execution_duration_seconds",
+			Help:    "Time from a run's start to its verdict, checkout and sandbox included, by verdict.",
+			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 3600},
+		}, []string{"verdict"}),
+	}
+	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration} {
+		if err := options.Registerer.Register(collector); err != nil {
+			return nil, fmt.Errorf("execution service: register metrics: %w", err)
+		}
+	}
+	return &ExecutionService{
+		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
+		caches: filepath.Join(options.DataDirectory, "cache"), emitter: options.Emitter, metrics: metrics,
+		cancels: map[uuid.UUID]context.CancelCauseFunc{},
+	}, nil
+}
+
+// Cancel ends the execution of a run that was cancelled; a run that does not execute here is
+// left alone.
+func (s *ExecutionService) Cancel(run uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if cancel, found := s.cancels[run]; found {
+		cancel(errRunCancelled)
+	}
+}
+
+// Execute executes a queued run, a unit of work with its own wide event (LOG-001). The run stays
+// queued while its workspace is checked out and its sandbox created, and becomes running with
+// the sandbox's image digest (B61). A run that is no longer queued is left alone; a run cancelled
+// meanwhile stops and leaves nothing behind (B62). When ctx ends, the server is stopping: the
+// sandbox is removed and the run stays as it is for the reconciliation at the next start (B66).
+func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
+	we := wideevent.Begin(s.emitter, "run.execute")
+	defer we.Emit()
+	we.UUID("run.id", id)
+	ctx = wideevent.NewContext(ctx, we)
+	started := time.Now()
+	runContext, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	s.track(id, cancel)
+	defer s.untrack(id)
+	run, err := s.runs.ByID(ctx, id)
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	if run.State != model.RunStateQueued {
+		we.String("run.skipped", "no longer queued").String("run.state", string(run.State)).Success()
+		return
+	}
+	we.String("project.name", run.Project).String("run.recipe", run.Recipe.Name).String("run.commit", run.Commit)
+	verdict := s.execute(runContext, ctx, run)
+	we.String("run.verdict", verdict)
+	s.metrics.finished.WithLabelValues(verdict).Inc()
+	s.metrics.duration.WithLabelValues(verdict).Observe(time.Since(started).Seconds())
+	if !we.HasError() {
+		we.Success()
+	}
+}
+
+// Executing answers the runs this server executes now.
+func (s *ExecutionService) Executing() []uuid.UUID {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Collect(maps.Keys(s.cancels))
+}
+
+func (s *ExecutionService) track(run uuid.UUID, cancel context.CancelCauseFunc) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.cancels[run] = cancel
+}
+
+func (s *ExecutionService) untrack(run uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.cancels, run)
+}
+
+// The verdict label of an execution that ended without one.
+const (
+	verdictCancelled = "cancelled"
+	verdictStopped   = "stopped"
+)
+
+// execute runs the queued run and answers the label of how it ended. ctx is the run's own,
+// ended by a cancel; server lives as long as the server does.
+func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) string {
+	we := wideevent.FromContext(ctx)
+	if outcome, found := loadOutcome(s.logs.Directory(run.ID)); found {
+		// An earlier attempt decided this run (its setup failed) and the record never got it:
+		// that verdict stands; a run never goes back to queued once decided (B62, B66).
+		we.Bool("run.recovered_verdict", true)
+		return s.finish(ctx, server, run, nil, outcome)
+	}
+	log, err := s.logs.Create(run.ID)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("run.error", err)
+		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
+	}
+	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
+	defer s.removeWorkspace(ctx, workspace)
+	termination, err := s.sandbox(ctx, run, workspace, log)
+	// The sandbox goes before anything is written: a container a failed stop left alive never
+	// waits behind the database (B71).
+	s.removeSandbox(server, run.ID)
+	switch {
+	case errors.Is(context.Cause(ctx), errRunCancelled):
+		closeLog(ctx, log)
+		s.logs.End(run.ID)
+		return verdictCancelled
+	case ctx.Err() != nil:
+		closeLog(ctx, log)
+		we.String("run.stopped", "the server stopped")
+		return verdictStopped
+	case err != nil:
+		we.Err("run.error", err)
+		return s.finish(ctx, server, run, log, failureOutcome(err))
+	}
+	outcome, decided := termination.Outcome(run.Recipe.Timeout)
+	if !decided {
+		closeLog(ctx, log)
+		s.logs.End(run.ID)
+		return verdictCancelled
+	}
+	we.String("sandbox.termination", string(termination.Kind))
+	return s.finish(ctx, server, run, log, outcome)
+}
+
+// removeSandbox removes the run's container and network, retrying until it succeeds or the
+// server stops: the run keeps its slot meanwhile, so a sandbox the runtime cannot remove never
+// lets more sandboxes run than RUNS_AT_ONCE. What a stopping server could not remove, the next
+// start removes (B66).
+func (s *ExecutionService) removeSandbox(server context.Context, run uuid.UUID) {
+	attempts, err := retry(server, func() error { return s.sandboxes.Remove(server, run) }, func(error) bool { return false })
+	we := wideevent.FromContext(server)
+	if attempts > 1 {
+		we.Int("sandbox.remove_attempts", attempts)
+	}
+	if err != nil {
+		we.Err("sandbox.remove_error", err).Bool("degraded", true)
+	}
+}
+
+// sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
+// and runs the sandbox. A sandbox an earlier server left for the run is removed first.
+func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
+	// A server that stopped during an earlier attempt may have left a partial checkout.
+	if err := removeTree(workspace); err != nil {
+		return model.Termination{}, err
+	}
+	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
+		return model.Termination{}, err
+	}
+	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
+	caches, err := s.ensureCaches(run.ProjectID)
+	if err != nil {
+		return model.Termination{}, err
+	}
+	job.Caches = caches
+	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
+		return model.Termination{}, err
+	}
+	sandbox, err := s.sandboxes.Create(ctx, job, log)
+	if err != nil {
+		return model.Termination{}, err
+	}
+	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
+	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, sandbox.ImageDigest); err != nil {
+		if errors.Is(err, model.ErrConflict) {
+			return model.Termination{Kind: model.TerminationCancelled}, nil
+		}
+		return model.Termination{}, err
+	}
+	if ctx.Err() != nil {
+		// The run was cancelled meanwhile, or the server stops: the launch ends here (B62).
+		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
+	}
+	return s.sandboxes.Run(ctx, sandbox, log)
+}
+
+// ensureCaches creates the project's cache directories, owned by the server's user, which is
+// the sandbox's (B70).
+func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error) {
+	caches := make([]model.Cache, 0, len(model.SandboxCaches))
+	for _, cache := range model.SandboxCaches {
+		cache.Path = filepath.Join(s.caches, project.String(), cache.Name)
+		if err := os.MkdirAll(cache.Path, 0o750); err != nil {
+			return nil, fmt.Errorf("create the cache %s: %w", cache.Name, err)
+		}
+		caches = append(caches, cache)
+	}
+	return caches, nil
+}
+
+// failureOutcome is the errored outcome of a run that failed before its command ended (B63,
+// B69).
+func failureOutcome(err error) model.Outcome {
+	switch {
+	case errors.Is(err, model.ErrCommitNotFound):
+		return model.Errored(model.ErrCommitNotFound.Error())
+	case errors.Is(err, model.ErrSubmodules):
+		return model.Errored(model.ErrSubmodules.Error())
+	case errors.Is(err, model.ErrWorkspaceTooLarge):
+		return model.Errored(model.ErrWorkspaceTooLarge.Error() + ": " + err.Error())
+	case errors.Is(err, model.ErrImageMissing):
+		return model.Errored("the image is missing: " + err.Error())
+	case errors.Is(err, model.ErrSandboxNotStarted):
+		return model.Errored("the sandbox did not start: " + err.Error())
+	default:
+		return model.Errored("the infrastructure failed: " + err.Error())
+	}
+}
+
+// finish closes the log, so its every byte is written before the verdict is, and records the
+// outcome (B72). A run cancelled meanwhile keeps its cancel.
+func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, log *runlog.Writer, outcome model.Outcome) string {
+	we := wideevent.FromContext(ctx)
+	if log != nil {
+		if outcome.Verdict == model.VerdictErrored {
+			fmt.Fprintf(log, "\n[builder] errored: %s\n", outcome.Summary)
+		}
+		closeLog(ctx, log)
+	}
+	we.String("run.summary", outcome.Summary)
+	// The verdict is kept beside the log before the record gets it: a server that stops before
+	// the write succeeds finishes the run from it at its next start (B66).
+	if err := saveOutcome(s.logs.Directory(run.ID), outcome); err != nil {
+		we.Err("run.outcome_error", err).Bool("degraded", true)
+	}
+	attempts, err := retry(server, func() error {
+		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
+		// the server could not write over to its next start.
+		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
+		defer cancel()
+		_, err := s.runs.Finish(attempt, run.ID, outcome)
+		return err
+	}, finalError)
+	if attempts > 1 {
+		we.Int("run.finish_attempts", attempts)
+	}
+	if err != nil && !errors.Is(err, model.ErrConflict) {
+		we.Failure(err)
+		return string(outcome.Verdict)
+	}
+	removeOutcome(s.logs.Directory(run.ID))
+	// The run ended in the record (finished, or cancelled meanwhile): its log's followers end
+	// here too, not only through the change feed, which may miss a change while it reconnects
+	// (B72).
+	s.logs.End(run.ID)
+	if err != nil {
+		return verdictCancelled
+	}
+	return string(outcome.Verdict)
+}
+
+func closeLog(ctx context.Context, log *runlog.Writer) {
+	if err := log.Close(); err != nil {
+		wideevent.FromContext(ctx).Err("log.error", err).Bool("degraded", true)
+	}
+}
+
+func (s *ExecutionService) removeWorkspace(ctx context.Context, workspace string) {
+	if err := removeTree(workspace); err != nil {
+		wideevent.FromContext(ctx).Err("workspace.remove_error", err).Bool("degraded", true)
+	}
+}
+
+// recordAttemptTimeout bounds one write of a verdict to the record.
+const recordAttemptTimeout = 10 * time.Second
+
+// finalError says whether a write of the record failed for good: the run moved on, the write
+// broke a rule or names nothing. Anything else (the database, the network) is tried again.
+func finalError(err error) bool {
+	return errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrInvalid) || errors.Is(err, model.ErrNotFound)
+}
+
+// outcomeFile holds a verdict between its decision and its write to the record.
+const outcomeFile = "outcome.json"
+
+// saveOutcome writes the outcome into the run's directory, replacing it whole and durably: the
+// file is synced before its rename and the directory after it, so a crash leaves the old state or
+// the new one.
+func saveOutcome(directory string, outcome model.Outcome) error {
+	encoded, err := json.Marshal(outcome)
+	if err != nil {
+		return fmt.Errorf("encode the outcome: %w", err)
+	}
+	staged := filepath.Join(directory, outcomeFile+".new")
+	if err := writeSynced(staged, encoded); err != nil {
+		return fmt.Errorf("write the outcome: %w", err)
+	}
+	if err := os.Rename(staged, filepath.Join(directory, outcomeFile)); err != nil {
+		return fmt.Errorf("write the outcome: %w", err)
+	}
+	return syncDirectory(directory)
+}
+
+func writeSynced(path string, content []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the run's own directory
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(content)
+	return errors.Join(err, file.Sync(), file.Close())
+}
+
+func syncDirectory(path string) error {
+	directory, err := os.Open(path) //nolint:gosec // G304: the run's own directory
+	if err != nil {
+		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	return errors.Join(directory.Sync(), directory.Close())
+}
+
+// loadOutcome reads an outcome a stopped server left; found is false without one.
+func loadOutcome(directory string) (model.Outcome, bool) {
+	encoded, err := os.ReadFile(filepath.Join(directory, outcomeFile)) //nolint:gosec // G304: the run's own directory
+	if err != nil {
+		return model.Outcome{}, false
+	}
+	var outcome model.Outcome
+	if json.Unmarshal(encoded, &outcome) != nil || outcome.Verdict == "" {
+		return model.Outcome{}, false
+	}
+	return outcome, true
+}
+
+func removeOutcome(directory string) {
+	_ = os.Remove(filepath.Join(directory, outcomeFile)) // the record holds the verdict; a leftover file is read only for a running run
+}
+
+// removeTree removes a workspace the sandbox wrote, read-only directories included (Go's module
+// cache makes its files and directories read-only): it gives the owner write permission on every
+// directory first, inside the tree only (os.Root: a symlink the sandbox left cannot lead out),
+// then removes the tree. A missing tree is no error.
+func removeTree(path string) error {
+	root, err := os.OpenRoot(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	walkError := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return nil //nolint:nilerr // what cannot be walked, RemoveAll reports
+		}
+		information, err := entry.Info()
+		if err != nil {
+			return nil //nolint:nilerr // the same
+		}
+		return root.Chmod(name, information.Mode().Perm()|0o700)
+	})
+	if err := errors.Join(walkError, root.Close()); err != nil {
+		return fmt.Errorf("make %s writable: %w", path, err)
+	}
+	return os.RemoveAll(path)
+}

@@ -1,0 +1,98 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// LogService serves the log of a run to its readers (B72): from an offset, then live, until the
+// run ended and every byte was read. Any API key reads any run's log, as it reads the run.
+type LogService struct {
+	runs    *RunService
+	logs    *runlog.Logs
+	readers prometheus.Gauge
+	dropped prometheus.Counter
+}
+
+// LogServiceOptions are the dependencies of a LogService; all are required.
+type LogServiceOptions struct {
+	RunService *RunService
+	Logs       *runlog.Logs
+	Registerer prometheus.Registerer
+	Namespace  string
+}
+
+// NewLogService fails without a dependency or when its metrics are registered already.
+func NewLogService(options *LogServiceOptions) (*LogService, error) {
+	if options == nil || options.RunService == nil || options.Logs == nil || options.Registerer == nil {
+		return nil, errors.New("log service: RunService, Logs and Registerer are required")
+	}
+	service := &LogService{
+		runs: options.RunService, logs: options.Logs,
+		readers: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: options.Namespace, Subsystem: "log", Name: "readers", Help: "Readers following a run's log now.",
+		}),
+		dropped: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "log", Name: "readers_dropped_total",
+			Help: "Readers dropped because they fell behind; they resume by offset (B72).",
+		}),
+	}
+	for _, collector := range []prometheus.Collector{service.readers, service.dropped} {
+		if err := options.Registerer.Register(collector); err != nil {
+			return nil, fmt.Errorf("log service: register metrics: %w", err)
+		}
+	}
+	return service, nil
+}
+
+// LogReader follows one run's log; Close it when done.
+type LogReader struct {
+	*runlog.Follower
+	run     uuid.UUID
+	service *LogService
+	closing sync.Once
+}
+
+// Follow starts reading a run's log; model.ErrNotFound for an unknown run. The reader follows
+// before the run is read, so an end between the two is not missed.
+func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, error) {
+	wideevent.FromContext(ctx).UUID("run.id", run)
+	follower, err := s.logs.Follow(run)
+	if err != nil {
+		return nil, err
+	}
+	current, err := s.runs.ByID(ctx, run)
+	if err != nil {
+		return nil, errors.Join(err, follower.Close())
+	}
+	if current.State == model.RunStateFinished || current.State == model.RunStateCancelled {
+		s.logs.End(run)
+	}
+	s.readers.Inc()
+	return &LogReader{Follower: follower, run: run, service: s}, nil
+}
+
+// Ended answers the run of a complete log, for its end frame.
+func (r *LogReader) Ended(ctx context.Context) (*model.Run, error) {
+	return r.service.runs.ByID(ctx, r.run)
+}
+
+// Dropped records that the reader fell behind and was dropped.
+func (r *LogReader) Dropped() {
+	r.service.dropped.Inc()
+}
+
+// Close stops reading; closing twice is harmless.
+func (r *LogReader) Close() error {
+	r.closing.Do(r.service.readers.Dec)
+	return r.Follower.Close()
+}

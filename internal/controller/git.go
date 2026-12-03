@@ -1,0 +1,180 @@
+package controller
+
+import (
+	"compress/gzip"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/govengers/auth"
+	"github.com/govengers/livewire"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+)
+
+// The two routes of the git remote (B64); every other path under /git answers 404 through the
+// router's NoRoute.
+const (
+	GitAdvertiseRoute = "/git/:repository/info/refs"
+	GitReceiveRoute   = "/git/:repository/git-receive-pack"
+)
+
+// The content types of git's smart HTTP protocol for receive-pack (gitprotocol-http).
+const (
+	receivePackService       = "git-receive-pack"
+	advertisementContentType = "application/x-git-receive-pack-advertisement"
+	requestContentType       = "application/x-git-receive-pack-request"
+	resultContentType        = "application/x-git-receive-pack-result"
+)
+
+// pushDuration bounds one push, its upload included: the server's read and write timeouts are
+// for API requests, a pack of 500 MiB takes longer.
+const pushDuration = service.PushDuration
+
+// GitController serves the git remote (B10, B64): discovery and receive-pack for the push of a
+// run, authenticated by the run id and push token of HTTP basic authentication, outside the
+// API key's middleware.
+type GitController struct {
+	intake       *service.IntakeService
+	maximumBytes int64
+}
+
+// GitControllerOptions configures the GitController; IntakeService is required and
+// MaximumPackBytes positive.
+type GitControllerOptions struct {
+	IntakeService    *service.IntakeService
+	MaximumPackBytes int64
+}
+
+// NewGitController checks the options.
+func NewGitController(options *GitControllerOptions) (*GitController, error) {
+	if options == nil || options.IntakeService == nil || options.MaximumPackBytes < 1 {
+		return nil, errors.New("controller: GitControllerOptions needs the IntakeService and a positive MaximumPackBytes")
+	}
+	// A request carries the pack and the commands before it.
+	const commandBytes = 1 << 20
+	return &GitController{intake: options.IntakeService, maximumBytes: options.MaximumPackBytes + commandBytes}, nil
+}
+
+// Register adds the two routes to the router, outside the API key's middleware.
+func (c *GitController) Register(router gin.IRouter) {
+	router.GET(GitAdvertiseRoute, c.advertise)
+	router.POST(GitReceiveRoute, c.receive)
+}
+
+func (c *GitController) advertise(ginContext *gin.Context) {
+	if ginContext.Query("service") != receivePackService {
+		writeRouteError(ginContext, livewire.NotFound())
+		return
+	}
+	push, ok := c.authenticate(ginContext, false)
+	if !ok {
+		return
+	}
+	header := ginContext.Writer.Header()
+	header.Set("Content-Type", advertisementContentType)
+	header.Set("Cache-Control", "no-cache")
+	ginContext.Status(http.StatusOK)
+	ctx := ginContext.Request.Context()
+	if err := c.intake.Advertise(ctx, push, ginContext.Writer); err != nil {
+		wideevent.FromContext(ctx).Failure(err)
+	}
+}
+
+func (c *GitController) receive(ginContext *gin.Context) {
+	if ginContext.ContentType() != requestContentType {
+		writeRouteError(ginContext, livewire.NotFound())
+		return
+	}
+	push, ok := c.authenticate(ginContext, true)
+	if !ok {
+		return
+	}
+	defer c.intake.Done(push) // the push's registration against its run's deadline
+	ctx := ginContext.Request.Context()
+	we := wideevent.FromContext(ctx)
+	controller := http.NewResponseController(ginContext.Writer)
+	// receive-pack reads the whole request before it reports; full duplex keeps the body
+	// readable once the report starts. A failure leaves the server's own bounds in place.
+	// The push's own budget bounds the connection: a stalled client's body read ends with it, so
+	// receive-pack and the run's admission are released (B66).
+	budget := push.Began.Add(pushDuration)
+	if err := errors.Join(controller.EnableFullDuplex(), controller.SetReadDeadline(budget), controller.SetWriteDeadline(budget)); err != nil {
+		we.Err("git.deadline_error", err)
+	}
+	body := &countingReader{reader: http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, c.maximumBytes)}
+	input := io.Reader(body)
+	if ginContext.GetHeader("Content-Encoding") == "gzip" {
+		decompressed, err := gzip.NewReader(body)
+		if err != nil {
+			writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
+			return
+		}
+		defer func() { _ = decompressed.Close() }() // a read error already reached receive-pack
+		input = decompressed
+	}
+	header := ginContext.Writer.Header()
+	header.Set("Content-Type", resultContentType)
+	header.Set("Cache-Control", "no-cache")
+	ginContext.Status(http.StatusOK)
+	err := c.intake.Receive(ctx, push, input, ginContext.Writer)
+	we.Int64("git.request_bytes", body.count)
+	if err != nil {
+		we.Failure(err)
+	}
+}
+
+// authenticate checks the push's basic authentication and answers 404 for a path that names
+// no project's repository, 401 for wrong credentials.
+func (c *GitController) authenticate(ginContext *gin.Context, forPush bool) (service.Push, bool) {
+	repository := ginContext.Param("repository")
+	project, isRepository := strings.CutSuffix(repository, ".git")
+	if !isRepository || project == "" {
+		writeRouteError(ginContext, livewire.NotFound())
+		return service.Push{}, false
+	}
+	user, token, present := ginContext.Request.BasicAuth()
+	if !present {
+		writeRouteError(ginContext, auth.ErrUnauthenticated)
+		return service.Push{}, false
+	}
+	push, err := c.intake.Authenticate(ginContext.Request.Context(), project, user, token, forPush)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		writeRouteError(ginContext, livewire.NotFound())
+	case err != nil:
+		writeRouteError(ginContext, err)
+	default:
+		return push, true
+	}
+	return service.Push{}, false
+}
+
+// writeRouteError answers the API's error body for a route outside livewire's; a 401 names the
+// basic scheme git answers with credentials.
+func writeRouteError(ginContext *gin.Context, err error) {
+	status, body := livewire.ResponseFor(responseError(err))
+	if status == http.StatusUnauthorized {
+		ginContext.Header("WWW-Authenticate", `Basic realm="builder", charset="UTF-8"`)
+	}
+	if status >= http.StatusInternalServerError {
+		wideevent.FromContext(ginContext.Request.Context()).Failure(err)
+	}
+	ginContext.AbortWithStatusJSON(status, body)
+}
+
+// countingReader counts the bytes read through it, for the push's wide event.
+type countingReader struct {
+	reader io.Reader
+	count  int64
+}
+
+func (c *countingReader) Read(data []byte) (int, error) {
+	read, err := c.reader.Read(data)
+	c.count += int64(read)
+	return read, err
+}

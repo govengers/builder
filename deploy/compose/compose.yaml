@@ -43,11 +43,11 @@ services:
     user: "1000:1000"
     group_add:
       - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
-    # govengers/config looks for a .env in the working directory; the image's own (the home of uid 65532)
-    # is unreadable for another user and fails the start, so the server starts in /.
+    # govengers/config looks for a .env in the working directory; the server starts in /, where none is.
     working_dir: /
-    # Nothing in the server writes outside /var/lib/builder; it needs no capability (the socket is reached
-    # through its group) and no privilege change.
+    # Nothing in the server writes outside /var/lib/builder and /tmp (git's and the Docker client's own files,
+    # HOME=/tmp in the image); it needs no capability (the socket is reached through its group) and no privilege
+    # change.
     read_only: true
     tmpfs:
       - /tmp

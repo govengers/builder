@@ -1,0 +1,539 @@
+package git_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+// remote is a project's repository served over smart HTTP by a bare test handler: the client's
+// protocol, without the server's authentication (the controller's tests cover that).
+type remote struct {
+	repositories *git.Repositories
+	project      uuid.UUID
+	server       *httptest.Server
+	run          uuid.UUID // the run the next push is for
+	received     atomic.Int64
+}
+
+func newRepositories(t *testing.T) *git.Repositories {
+	t.Helper()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20, MaximumWorkspaceFiles: 10000})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	return repositories
+}
+
+func newRemote(t *testing.T) *remote {
+	t.Helper()
+	served := &remote{repositories: newRepositories(t), project: uuid.Must(uuid.NewV7())}
+	served.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/info/refs"):
+			writer.Header().Set("Content-Type", "application/x-git-receive-pack-advertisement")
+			if err := served.repositories.Advertise(request.Context(), served.project, writer); err != nil {
+				t.Errorf("advertise: %v", err)
+			}
+		case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/git-receive-pack"):
+			counted := &countingReader{reader: request.Body}
+			writer.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+			if err := served.repositories.Receive(request.Context(), served.project, served.run, counted, writer); err != nil {
+				t.Errorf("receive: %v", err)
+			}
+			served.received.Store(counted.count)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	t.Cleanup(served.server.Close)
+	return served
+}
+
+// advertisement is what a push sees: the refs receive-pack advertises.
+func (r *remote) advertisement(t *testing.T) string {
+	t.Helper()
+	var output strings.Builder
+	require.NoError(t, r.repositories.Advertise(t.Context(), r.project, &output))
+	return output.String()
+}
+
+func (r *remote) url() string { return r.server.URL + "/git/project.git" }
+
+type countingReader struct {
+	reader io.Reader
+	count  int64
+}
+
+func (c *countingReader) Read(data []byte) (int, error) {
+	read, err := c.reader.Read(data)
+	c.count += int64(read)
+	return read, err
+}
+
+// checkout is a caller's working tree.
+type checkout struct {
+	t         *testing.T
+	directory string
+}
+
+func newCheckout(t *testing.T) *checkout {
+	t.Helper()
+	created := &checkout{t: t, directory: t.TempDir()}
+	created.git("init", "--quiet")
+	return created
+}
+
+func (c *checkout) git(arguments ...string) string {
+	c.t.Helper()
+	output, err := c.run(arguments...)
+	require.NoError(c.t, err, output)
+	return strings.TrimSpace(output)
+}
+
+func (c *checkout) run(arguments ...string) (string, error) {
+	return c.runInput("", arguments...)
+}
+
+func (c *checkout) runInput(input string, arguments ...string) (string, error) {
+	command := exec.CommandContext(c.t.Context(), "git", append([]string{"-C", c.directory}, arguments...)...)
+	command.Stdin = strings.NewReader(input)
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=builder@example.com")
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+func (c *checkout) write(name, content string) {
+	c.t.Helper()
+	path := filepath.Join(c.directory, name)
+	require.NoError(c.t, os.MkdirAll(filepath.Dir(path), 0o750))
+	require.NoError(c.t, os.WriteFile(path, []byte(content), 0o600))
+}
+
+// snapshot commits the working tree as a parentless commit, as the CLI does (B67).
+func (c *checkout) snapshot() string {
+	c.t.Helper()
+	c.git("add", "-A")
+	return c.git("commit-tree", "-m", "snapshot", c.git("write-tree"))
+}
+
+// tree stages the working tree and answers its tree.
+func (c *checkout) tree() string {
+	c.t.Helper()
+	c.git("add", "-A")
+	return c.git("write-tree")
+}
+
+// commit writes a snapshot commit as the CLI does (B67): the fixed identity, time and message,
+// with the parents given; without parents it is P(T), the base of the tree.
+func (c *checkout) commit(tree string, parents ...string) string {
+	c.t.Helper()
+	content := string(git.BaseCommit(tree))
+	for _, parent := range parents {
+		content = strings.Replace(content, "\nauthor ", "\nparent "+parent+"\nauthor ", 1)
+	}
+	output, err := c.runInput(content, "hash-object", "-w", "-t", "commit", "--stdin")
+	require.NoError(c.t, err, output)
+	return strings.TrimSpace(output)
+}
+
+func (c *checkout) push(url, refspec string) (string, error) {
+	return c.run("push", "--porcelain", url, refspec)
+}
+
+func TestAPushOfARunIsTakenReadAndAccepted(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	commit := caller.snapshot()
+
+	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	snapshot, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
+	require.NoError(t, err)
+	require.Equal(t, commit, snapshot.Commit)
+	require.Equal(t, caller.git("rev-parse", commit+"^{tree}"), snapshot.Tree)
+
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot))
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, snapshot), "accepting twice is harmless")
+	again, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
+	require.NoError(t, err)
+	require.Equal(t, snapshot, again, "the accepted ref still names the pushed commit")
+
+	// P(T) as the CLI writes it with git commit-tree and the fixed identity: the same bytes, the
+	// same id, so the base the server advertises is the one the caller holds.
+	fixed := []string{
+		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=snapshot@builder.invalid", "GIT_AUTHOR_DATE=946684800 +0000",
+		"GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=snapshot@builder.invalid", "GIT_COMMITTER_DATE=946684800 +0000",
+	}
+	command := exec.CommandContext(t.Context(), "git", "-C", caller.directory, "commit-tree", "-m", "builder snapshot", snapshot.Tree)
+	command.Env = append(os.Environ(), append(fixed, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)...)
+	base, err := command.Output()
+	require.NoError(t, err)
+	advertised := served.advertisement(t)
+	require.Contains(t, advertised, strings.TrimSpace(string(base))+" refs/bases/"+served.run.String(), "the base is P(T), never the pushed commit")
+	require.NotContains(t, advertised, "refs/runs/")
+	require.NotContains(t, advertised, "refs/accepted/")
+}
+
+func TestTheHookRefusesEveryPushButTheCreationOfTheRunsRef(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("a.txt", "a")
+	commit := caller.snapshot()
+	runRef := "refs/runs/" + served.run.String()
+
+	refused := map[string]string{
+		"another ref":       commit + ":refs/heads/main",
+		"another run's ref": commit + ":refs/runs/" + uuid.NewString(),
+		"two refs at once":  commit + ":" + runRef,
+	}
+	for name, refspec := range refused {
+		arguments := []string{refspec}
+		if name == "two refs at once" {
+			arguments = append(arguments, commit+":refs/heads/other")
+		}
+		output, err := caller.run(append([]string{"push", "--porcelain", served.url()}, arguments...)...)
+		require.Error(t, err, name)
+		require.Contains(t, output, "pre-receive hook declined", name)
+	}
+	_, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
+	require.ErrorIs(t, err, model.ErrNotFound, "nothing of a refused push landed")
+
+	output, err := caller.push(served.url(), commit+":"+runRef)
+	require.NoError(t, err, output)
+	caller.write("a.txt", "b")
+	second := caller.snapshot()
+	output, err = caller.push(served.url(), "+"+second+":"+runRef)
+	require.Error(t, err, "a second push to the run's ref is refused")
+	require.Contains(t, output, runRef)
+	output, err = caller.push(served.url(), ":"+runRef)
+	require.Error(t, err, "a delete is refused: %s", output)
+
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: caller.git("rev-parse", commit+"^{tree}")}))
+	output, err = caller.push(served.url(), second+":"+runRef)
+	require.Error(t, err, "an accepted run takes no second push")
+	require.Contains(t, output, "pushed already")
+	snapshot, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
+	require.NoError(t, err)
+	require.Equal(t, commit, snapshot.Commit)
+
+	served.run = uuid.Must(uuid.NewV7())
+	tree := caller.tree()
+	for name, pushed := range map[string]string{
+		"a parent that is no base": caller.commit(tree, commit),
+		"two parents":              caller.commit(tree, caller.commit(tree), caller.commit(caller.git("rev-parse", commit+"^{tree}"))),
+	} {
+		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
+		require.Error(t, err, name)
+		require.Contains(t, output, "pre-receive hook declined", name)
+	}
+	// a real gitlink, deep in the tree
+	caller.git("update-index", "--add", "--cacheinfo", "160000,"+commit+",vendor/module/sub")
+	withGitlink := caller.commit(caller.git("write-tree"))
+	caller.git("update-index", "--force-remove", "vendor/module/sub")
+	output, err = caller.push(served.url(), withGitlink+":refs/runs/"+served.run.String())
+	require.Error(t, err, "a gitlink is refused")
+	require.Contains(t, output, "holds no submodule")
+	output, err = caller.push(served.url(), caller.commit(tree, caller.commit(caller.git("rev-parse", commit+"^{tree}")))+":refs/runs/"+served.run.String())
+	require.NoError(t, err, "a snapshot on an advertised base is taken: %s", output)
+}
+
+func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	hook := filepath.Join(filepath.Dir(filepath.Dir(repositories.Path(project))), "hooks", "pre-receive")
+	zero := strings.Repeat("0", 40)
+	empty, err := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "hash-object", "-w", "-t", "tree", os.DevNull).Output()
+	require.NoError(t, err)
+	writer := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "hash-object", "-w", "-t", "commit", "--stdin")
+	writer.Stdin = bytes.NewReader(git.BaseCommit(strings.TrimSpace(string(empty))))
+	written, err := writer.Output()
+	require.NoError(t, err)
+	commit := strings.TrimSpace(string(written))
+	run := "refs/runs/" + uuid.NewString()
+	cases := []struct {
+		name     string
+		expected string
+		input    string
+		accepted bool
+	}{
+		{name: "the creation of the run's ref", expected: run, input: zero + " " + commit + " " + run + "\n", accepted: true},
+		{name: "no ref named by the server", expected: "", input: zero + " " + commit + " " + run + "\n"},
+		{name: "an update", expected: run, input: commit + " " + commit + " " + run + "\n"},
+		{name: "a delete", expected: run, input: commit + " " + zero + " " + run + "\n"},
+		{name: "another ref", expected: run, input: zero + " " + commit + " refs/heads/main\n"},
+		{name: "no command", expected: run, input: ""},
+		{name: "two commands", expected: run, input: zero + " " + commit + " " + run + "\n" + zero + " " + commit + " " + run + "\n"},
+	}
+	for _, testCase := range cases {
+		command := exec.CommandContext(t.Context(), hook)
+		command.Dir = repositories.Path(project)
+		command.Env = append(os.Environ(), "BUILDER_PUSH_REF="+testCase.expected, "GIT_DIR="+repositories.Path(project))
+		command.Stdin = strings.NewReader(testCase.input)
+		output, err := command.CombinedOutput()
+		if testCase.accepted {
+			require.NoError(t, err, "%s: %s", testCase.name, output)
+		} else {
+			require.Error(t, err, testCase.name)
+			require.Contains(t, string(output), "builder:", testCase.name)
+		}
+	}
+}
+
+// Bases are P(T) of the newest 50 accepted trees and never chain: after 60 runs whose snapshots
+// each sit on the newest base, the base refs reach at most 50 commits in all (B68).
+func TestBaseRefsKeepTheNewestFiftyTreesWithoutChains(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	caller := newCheckout(t)
+	var runs []uuid.UUID
+	parent := ""
+	for index := range 60 {
+		caller.write("file", fmt.Sprintf("content %d", index))
+		tree := caller.tree()
+		var pushed string
+		if parent == "" {
+			pushed = caller.commit(tree)
+		} else {
+			pushed = caller.commit(tree, parent)
+		}
+		served.run = uuid.Must(uuid.NewV7())
+		runs = append(runs, served.run)
+		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
+		require.NoError(t, err, output)
+		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: pushed, Tree: tree}))
+		parent = caller.commit(tree) // P(T), the base the server now advertises
+	}
+	advertised := served.advertisement(t)
+	require.Equal(t, 50, strings.Count(advertised, "refs/bases/"))
+	require.NotContains(t, advertised, runs[9].String())
+	require.Contains(t, advertised, runs[10].String())
+	require.Contains(t, advertised, runs[59].String())
+	listed, err := exec.CommandContext(t.Context(), "git", "-C", served.repositories.Path(served.project), "rev-list", "--count", "--glob=refs/bases/*").Output()
+	require.NoError(t, err)
+	require.Equal(t, "50", strings.TrimSpace(string(listed)), "the bases reach their own 50 commits, no chain behind them")
+}
+
+// A snapshot whose parent is an advertised base, P(T) of an accepted tree, and that differs
+// from it in one file sends a pack in proportion to the change (B68). git excludes objects along commit ancestry only: a
+// parentless snapshot sends its whole tree whatever the server advertises.
+func TestAOneFileChangeOnABaseSendsASmallPack(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	caller := newCheckout(t)
+	for index := range 40 {
+		caller.write(fmt.Sprintf("package%d/file.bin", index), randomText(t, 16<<10))
+	}
+	firstTree := caller.tree()
+	first := caller.commit(firstTree)
+	served.run = uuid.Must(uuid.NewV7())
+	output, err := caller.push(served.url(), first+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: first, Tree: firstTree}))
+	full := served.received.Load()
+	require.Greater(t, full, int64(300<<10), "the first push sends the whole tree")
+
+	caller.write("package7/file.bin", randomText(t, 16<<10))
+	tree := caller.tree()
+	onBase := caller.commit(tree, first)
+	served.run = uuid.Must(uuid.NewV7())
+	output, err = caller.push(served.url(), onBase+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	require.Less(t, served.received.Load(), int64(40<<10), "the push sends the changed file and its trees, not the tree")
+
+	parentless := caller.git("commit-tree", "-m", "another snapshot", tree)
+	served.run = uuid.Must(uuid.NewV7())
+	output, err = caller.push(served.url(), parentless+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	require.Greater(t, served.received.Load(), full/2, "a parentless snapshot shares no ancestry with a base")
+}
+
+func TestCheckoutIsAStandaloneShallowRepository(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("cmd/main.go", "package main\n")
+	caller.write(".gitmodules", "[submodule \"x\"]\n\tpath = x\n\turl = https://example.com/x.git\n")
+	commit := caller.snapshot()
+	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	tree, err := served.repositories.Checkout(t.Context(), served.project, commit, workspace)
+	require.NoError(t, err)
+	require.Equal(t, caller.git("rev-parse", commit+"^{tree}"), tree)
+	content, err := os.ReadFile(filepath.Join(workspace, "cmd", "main.go")) //nolint:gosec // G304: the test's own workspace
+	require.NoError(t, err)
+	require.Equal(t, "package main\n", string(content))
+	checkedOut := &checkout{t: t, directory: workspace}
+	require.Empty(t, checkedOut.git("remote"), "no link to the bare repository")
+	require.NoFileExists(t, filepath.Join(workspace, ".git", "FETCH_HEAD"))
+	require.Equal(t, "true", checkedOut.git("rev-parse", "--is-shallow-repository"))
+	require.NoDirExists(t, filepath.Join(workspace, "x"), "no submodule")
+
+	_, err = served.repositories.Checkout(t.Context(), served.project, strings.Repeat("b", 40), filepath.Join(t.TempDir(), "other"))
+	require.ErrorIs(t, err, model.ErrCommitNotFound)
+}
+
+func TestACheckoutLargerThanTheBoundIsRefusedBeforeItIsWritten(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1000, MaximumWorkspaceFiles: 3})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("small.txt", strings.Repeat("s", 600))
+	small := caller.commit(caller.tree())
+	caller.write("large.txt", strings.Repeat("l", 600))
+	large := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), small+":refs/bases/small", large+":refs/bases/large")
+
+	caller.write("a/1", "1")
+	caller.write("a/2", "2")
+	many := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), many+":refs/bases/many")
+	_, err = repositories.Checkout(t.Context(), project, many, filepath.Join(t.TempDir(), "many"))
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "four files over a bound of three")
+
+	_, err = repositories.Checkout(t.Context(), project, small, filepath.Join(t.TempDir(), "small"))
+	require.NoError(t, err)
+	workspace := filepath.Join(t.TempDir(), "large")
+	_, err = repositories.Checkout(t.Context(), project, large, workspace)
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "1200 bytes of files over a bound of 1000")
+	require.NoDirExists(t, workspace)
+}
+
+func TestNewNeedsItsOptions(t *testing.T) {
+	t.Parallel()
+	_, err := git.New(nil)
+	require.Error(t, err)
+	_, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: "relative", MaximumPackBytes: 1, MaximumWorkspaceBytes: 1, MaximumWorkspaceFiles: 1})
+	require.Error(t, err)
+}
+
+func randomText(t *testing.T, size int) string {
+	t.Helper()
+	random := make([]byte, size/2)
+	_, err := rand.Read(random)
+	require.NoError(t, err)
+	return fmt.Sprintf("%x", random)
+}
+
+// A checkout holds exactly the blobs: no attribute of the tree or of any configuration
+// transforms them (B69), and a tree with a submodule is refused (B67).
+func TestACheckoutHoldsTheBlobsAsTheyAreAndNoSubmodule(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write(".gitattributes", "*.txt ident text eol=crlf filter=evil\n")
+	caller.write("a.txt", "$Id$\nline\n")
+	plain := caller.commit(caller.tree())
+	caller.git("update-index", "--add", "--cacheinfo", "160000,"+plain+",vendor/sub")
+	withSubmodule := caller.commit(caller.git("write-tree"))
+	caller.git("push", "--quiet", repositories.Path(project), plain+":refs/bases/plain", withSubmodule+":refs/bases/submodule")
+
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	_, err := repositories.Checkout(t.Context(), project, plain, workspace)
+	require.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(workspace, "a.txt")) //nolint:gosec // G304: the test's own workspace
+	require.NoError(t, err)
+	require.Equal(t, "$Id$\nline\n", string(content), "no ident, no filter, no end-of-line conversion")
+
+	other := filepath.Join(t.TempDir(), "other")
+	_, err = repositories.Checkout(t.Context(), project, withSubmodule, other)
+	require.ErrorIs(t, err, model.ErrSubmodules)
+	require.NoDirExists(t, other, "nothing is checked out")
+}
+
+// recordingRunner runs git and keeps the environment of every call.
+type recordingRunner struct {
+	mutex        sync.Mutex
+	environments [][]string
+}
+
+func (r *recordingRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	r.mutex.Lock()
+	r.environments = append(r.environments, invocation.Environment)
+	r.mutex.Unlock()
+	return process.Exec{}.Run(ctx, invocation)
+}
+
+// Every git process ignores the system's attributes as it ignores the system's configuration
+// (B69): a system gitattributes cannot transform a checkout.
+func TestEveryGitProcessIgnoresTheSystemsAttributes(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{}
+	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 100})
+	require.NoError(t, err)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("a.txt", "a")
+	commit := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/a")
+	_, err = repositories.Checkout(t.Context(), project, commit, filepath.Join(t.TempDir(), "workspace"))
+	require.NoError(t, err)
+	runner.mutex.Lock()
+	defer runner.mutex.Unlock()
+	require.NotEmpty(t, runner.environments)
+	for _, environment := range runner.environments {
+		require.Contains(t, environment, "GIT_ATTR_NOSYSTEM=1")
+		require.Contains(t, environment, "GIT_CONFIG_NOSYSTEM=1")
+	}
+}
+
+func TestAcceptStopsWaitingForTheProjectWithItsContext(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("a.txt", "a")
+	tree := caller.tree()
+	commit := caller.commit(tree)
+	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	release := served.repositories.HoldProject(served.project)
+	waiting, cancel := context.WithCancel(t.Context())
+	accepted := make(chan error, 1)
+	go func() {
+		accepted <- served.repositories.Accept(waiting, served.project, served.run, model.Snapshot{Commit: commit, Tree: tree})
+	}()
+	cancel()
+	require.ErrorIs(t, <-accepted, context.Canceled, "an Accept waiting for the held project gives up with its context")
+	release()
+	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: tree}), "the released lock is taken")
+}

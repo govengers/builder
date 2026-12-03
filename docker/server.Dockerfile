@@ -33,11 +33,21 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/server ./cmd/server
 
-# No shell, no package manager, not root (DEP-003). The user is numeric (distroless "nonroot" is 65532), so a
-# pod with runAsNonRoot: true can verify it; a user name cannot be verified and fails the pod.
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99
+# The server drives git (its remote's receive-pack, the pre-receive hook in sh, the checkout of a run) and the
+# container runtime's CLI (the sandboxes), so the runtime image is Alpine with git and the Docker client instead
+# of distroless: a DEP-003 exception in .govengers.yml. Still not root: the user is numeric, uid 1000, the
+# sandbox's own user (design B70), so the workspaces and caches the server creates are the sandbox's. The
+# Docker socket's group is added at run time (docker run --group-add <gid>), see docs/deployment.md.
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+# Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
+# breaks the build at its next security fix; the base digest pins the rest.
+RUN apk add --no-cache git=~2.49 docker-cli=~28.3
 COPY --from=build /out/server /server
-USER 65532:65532
+# uid 1000 has no home in the image and the root file system may be read-only (deploy/compose): git and the
+# Docker client keep what they write under /tmp, a tmpfs there. git reads no global configuration anyway: the
+# server runs it with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1.
+ENV HOME=/tmp DOCKER_CONFIG=/tmp/.docker
+USER 1000:1000
 # 8080 serves the API, 9090 the internal listener for /metrics (MET-001).
 EXPOSE 8080 9090
 ENTRYPOINT ["/server"]
