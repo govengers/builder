@@ -499,38 +499,103 @@ func TestAFactWrittenAgainWhileItsDayIsStagedIsReadOnce(t *testing.T) {
 	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", run), "and once after the attach")
 }
 
+// role creates a role without login for the test, granted what grants say (each a GRANT's
+// privileges and object, "SELECT ON run_facts_all"), and drops it after the test.
+func (f *factFixture) role(t *testing.T, name string, grants ...string) string {
+	t.Helper()
+	var database string
+	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
+	role := pgx.Identifier{name + "_" + strings.ReplaceAll(database, "-", "_")}.Sanitize() // roles belong to the cluster
+	_, err := f.pool.Exec(t.Context(), "CREATE ROLE "+role+" NOLOGIN")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		_, _ = f.pool.Exec(ctx, "DROP OWNED BY "+role)
+		_, _ = f.pool.Exec(ctx, "DROP ROLE "+role)
+	})
+	for _, grant := range grants {
+		_, err := f.pool.Exec(t.Context(), "GRANT "+grant+" TO "+role)
+		require.NoError(t, err, grant)
+	}
+	return role
+}
+
+// as runs read in a transaction acting as role, rolled back after it.
+func (f *factFixture) as(t *testing.T, role string, options pgx.TxOptions, read func(pgx.Tx) error) error {
+	t.Helper()
+	transaction, err := f.pool.BeginTx(t.Context(), options)
+	require.NoError(t, err)
+	defer func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = transaction.Exec(t.Context(), "SET LOCAL ROLE "+role)
+	require.NoError(t, err)
+	return read(transaction)
+}
+
 // The read-only role docs/deployment.md recommends reads run_facts_all, a staged day included,
-// with SELECT on the view alone: the staged days are read as the view's owner (B41).
-func TestARoleGrantedTheViewAloneReadsTheStagedDays(t *testing.T) {
+// with SELECT on the view and EXECUTE on its function alone: the staged days are read as the
+// view's owner. A role without those grants reads neither, not by a call of the function either
+// (B41).
+func TestTheReaderRoleReadsTheStagedDaysAndNoOtherRoleDoes(t *testing.T) {
 	t.Parallel()
 	fixture := newFactFixture(t)
 	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
 	fixture.insertFact(t, day, "01a23dee-0000-7000-8000-000000000002")
 	fixture.stageDay(t, day)
 	fixture.insertFact(t, time.Now().UTC().Format(time.DateOnly), "01a23dee-0000-7000-8000-000000000003")
-	var database string
-	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
-	role := "facts_reader_" + strings.ReplaceAll(database, "-", "_") // roles belong to the cluster, databases to the test
-	_, err := fixture.pool.Exec(t.Context(), fmt.Sprintf("CREATE ROLE %s NOLOGIN", pgx.Identifier{role}.Sanitize()))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		ctx := context.WithoutCancel(t.Context())
-		_, _ = fixture.pool.Exec(ctx, fmt.Sprintf("DROP OWNED BY %s", pgx.Identifier{role}.Sanitize()))
-		_, _ = fixture.pool.Exec(ctx, fmt.Sprintf("DROP ROLE %s", pgx.Identifier{role}.Sanitize()))
-	})
-	_, err = fixture.pool.Exec(t.Context(), fmt.Sprintf("GRANT SELECT ON run_facts_all TO %s", pgx.Identifier{role}.Sanitize()))
-	require.NoError(t, err)
+	reader := fixture.role(t, "facts_reader", "SELECT ON run_facts_all", "EXECUTE ON FUNCTION builder_run_facts_staged_rows()")
+	stranger := fixture.role(t, "facts_stranger")
 
-	transaction, err := fixture.pool.Begin(t.Context())
-	require.NoError(t, err)
-	defer func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) }()
-	_, err = transaction.Exec(t.Context(), fmt.Sprintf("SET LOCAL ROLE %s", pgx.Identifier{role}.Sanitize()))
-	require.NoError(t, err)
-	var read int
-	require.NoError(t, transaction.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_all").Scan(&read))
-	require.Equal(t, 2, read, "the staged day and today's partition")
-	_, err = transaction.Exec(t.Context(), "SELECT count(*) FROM run_facts_staged")
-	require.Error(t, err, "the role has no grant beyond the view")
+	require.NoError(t, fixture.as(t, reader, pgx.TxOptions{}, func(transaction pgx.Tx) error {
+		var read int
+		require.NoError(t, transaction.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_all").Scan(&read))
+		require.Equal(t, 2, read, "the staged day and today's partition")
+		_, err := transaction.Exec(t.Context(), "SELECT count(*) FROM run_facts_staged")
+		require.Error(t, err, "the role has no grant beyond the view")
+		return nil
+	}))
+	for _, read := range []string{"SELECT count(*) FROM builder_run_facts_staged_rows()", "SELECT count(*) FROM run_facts_all"} {
+		err := fixture.as(t, stranger, pgx.TxOptions{}, func(transaction pgx.Tx) error {
+			_, err := transaction.Exec(t.Context(), read)
+			return err
+		})
+		var refused *pgconn.PgError
+		require.ErrorAs(t, err, &refused, read)
+		require.Equal(t, "42501", refused.Code, read)
+	}
+}
+
+// A reader whose snapshot still holds the mark of a day whose table retention dropped since, and
+// who created a temporary view named like that table, reads nothing of it: the staged rows look in
+// the migration's schema only, never in the caller's temporary one, so no expression of the
+// caller's runs with the owner's privileges.
+func TestATemporaryViewNamedLikeADroppedStagedDayIsNeverRead(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	partition := "run_facts_" + strings.ReplaceAll(day, "-", "")
+	fixture.insertFact(t, day, "01a23dee-0000-7000-8000-000000000004")
+	fixture.stageDay(t, day)
+	reader := fixture.role(t, "facts_shadow", "SELECT ON run_facts_all", "EXECUTE ON FUNCTION builder_run_facts_staged_rows()")
+	var owner string
+	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT current_user").Scan(&owner))
+
+	require.NoError(t, fixture.as(t, reader, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(transaction pgx.Tx) error {
+		_, err := transaction.Exec(t.Context(), "SELECT 1") // the snapshot that keeps the mark
+		require.NoError(t, err)
+		_, err = fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_drop($1)", partition) // retention
+		require.NoError(t, err)
+		_, err = transaction.Exec(t.Context(), fmt.Sprintf(`CREATE TEMPORARY VIEW %s AS SELECT (jsonb_populate_record(NULL::run_facts, jsonb_build_object(
+			'run_id', '01a23dee-0000-7000-8000-0000000000ff', 'finished_on', %s, 'project', current_user))).*`,
+			pgx.Identifier{partition}.Sanitize(), "'"+day+"'"))
+		require.NoError(t, err)
+		rows, err := transaction.Query(t.Context(), "SELECT project FROM run_facts_all WHERE finished_on = $1::date", day)
+		require.NoError(t, err)
+		projects, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		require.NoError(t, err)
+		require.NotContains(t, projects, owner, "the caller's view ran as the owner")
+		require.Empty(t, projects, "the day is gone, its shadow never read")
+		return nil
+	}))
 }
 
 // A transaction whose snapshot predates an attach still sees the day's mark, while the planner

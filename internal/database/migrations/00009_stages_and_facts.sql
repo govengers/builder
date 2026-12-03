@@ -144,28 +144,35 @@ CREATE TRIGGER run_facts_default_reroute BEFORE INSERT ON run_facts_default
 --     count it twice. The one window left: a statement planned before an attach commits and run
 --     after it (READ COMMITTED takes a new snapshot without the mark) sees the day in neither
 --     place and misses it; the next statement sees it.
---   - It runs as its owner (SECURITY DEFINER, its search_path pinned below): a read-only role
---     granted run_facts_all reads it without grants on run_facts_staged and on every day's table.
+--   - It runs as its owner (SECURITY DEFINER): a reader role reads it with SELECT on run_facts_all
+--     and EXECUTE on it (revoked from PUBLIC below), without grants on run_facts_staged and on
+--     every day's table. Every relation it reads is named with the schema it was created in
+--     (current_schema() under its pinned search_path), and a day's table counts only as an
+--     ordinary table of that schema: a caller's temporary relation never stands in for one, even
+--     where the caller's snapshot still holds the mark of a day whose table retention dropped.
 -- +goose StatementBegin
 CREATE FUNCTION builder_run_facts_staged_rows() RETURNS SETOF run_facts
     LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
 DECLARE
+    home constant text := current_schema();
     staged date;
     partition regclass;
 BEGIN
-    FOR staged IN SELECT day FROM run_facts_staged ORDER BY day LOOP
-        partition := to_regclass('run_facts_' || to_char(staged, 'YYYYMMDD'));
-        IF partition IS NOT NULL AND pg_partition_root(partition) IS NULL THEN
-            RETURN QUERY EXECUTE format('SELECT * FROM %s AS staged WHERE NOT EXISTS ('
-                'SELECT FROM run_facts_default AS caught WHERE caught.finished_on = staged.finished_on AND caught.run_id = staged.run_id)', partition);
+    FOR staged IN EXECUTE format('SELECT day FROM %I.run_facts_staged ORDER BY day', home) LOOP
+        partition := to_regclass(format('%I.%I', home, 'run_facts_' || to_char(staged, 'YYYYMMDD')));
+        IF partition IS NOT NULL AND pg_partition_root(partition) IS NULL
+           AND EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = partition AND relkind = 'r' AND relnamespace = home::regnamespace) THEN
+            RETURN QUERY EXECUTE format('SELECT * FROM %I.%I AS staged WHERE NOT EXISTS ('
+                'SELECT FROM %I.run_facts_default AS caught WHERE caught.finished_on = staged.finished_on AND caught.run_id = staged.run_id)',
+                home, 'run_facts_' || to_char(staged, 'YYYYMMDD'), home);
         END IF;
     END LOOP;
 END;
 $$;
 -- +goose StatementEnd
 
--- A SECURITY DEFINER function resolves names in the schema the migration ran in, pg_temp last, so
--- no caller's search_path or temporary table can stand in for the tables it reads.
+-- The search_path is the schema the migration ran in, pg_temp last; only a reader role granted it
+-- runs the function.
 -- +goose StatementBegin
 DO $$
 BEGIN
@@ -173,6 +180,7 @@ BEGIN
 END;
 $$;
 -- +goose StatementEnd
+REVOKE EXECUTE ON FUNCTION builder_run_facts_staged_rows() FROM PUBLIC;
 
 -- run_facts_all is what a reader of the fact records reads: run_facts and the staged days.
 CREATE VIEW run_facts_all AS
