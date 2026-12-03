@@ -210,3 +210,49 @@ func (f *blockingFeed) Run(ctx context.Context, _ func(livewire.Change), _ func(
 	<-ctx.Done()
 	return ctx.Err()
 }
+
+func TestAResyncDuringARebuildWaitsForItsEnd(t *testing.T) {
+	t.Parallel()
+	figures := newFigures(t, time.Time{})
+	started, release := figures.HoldRebuilds()
+	arms := make(chan time.Duration, 64)
+	figures.OnArm(func(wait time.Duration) {
+		select {
+		case arms <- wait:
+		default: // a busy loop overflows it; the assertions below see that
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	ran := make(chan error, 1)
+	figures.Resync(ctx)
+	go func() { ran <- figures.Run(ctx) }()
+	<-started
+	drain(arms)
+
+	figures.Resync(ctx) // while the first rebuild reads
+	require.Greater(t, <-arms, time.Minute, "no rebuild deadline while a rebuild is active: Run waits for its end (B1)")
+	require.Empty(t, arms, "one wait armed, no loop")
+	release <- struct{}{}
+	<-started // the due rebuild starts once the active one returned
+	drain(arms)
+	release <- struct{}{}
+	<-arms // Run armed its wait after the second rebuild
+	require.False(t, figures.Snapshot("").Rebuilding)
+	select {
+	case <-started:
+		t.Fatal("a third rebuild started: one resync asks for one")
+	default:
+	}
+	cancel()
+	require.NoError(t, <-ran)
+}
+
+func drain(waits chan time.Duration) {
+	for {
+		select {
+		case <-waits:
+		default:
+			return
+		}
+	}
+}

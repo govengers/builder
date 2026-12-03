@@ -71,6 +71,11 @@ type FiguresService struct {
 
 	changed chan struct{} // an announcement for the engine's feed (Feed)
 	wake    chan struct{} // Run recomputes its deadline or rebuilds
+
+	// read is the rebuild's read of the record (RunRepository.ForFigures); armed, when set, is
+	// told every wait Run arms. Tests replace them.
+	read  func(ctx context.Context, endedSince, slotSince time.Time, each func([]model.Run) error) error
+	armed func(wait time.Duration)
 }
 
 // FiguresServiceOptions are the dependencies of a FiguresService. RunRepository, Slots, TimeZone
@@ -92,11 +97,13 @@ func NewFiguresService(options *FiguresServiceOptions) (*FiguresService, error) 
 	if now == nil {
 		now = time.Now
 	}
-	return &FiguresService{
+	service := &FiguresService{
 		runs: options.RunRepository, slots: options.Slots, zone: options.TimeZone, now: now, emitter: options.Emitter,
 		state:   newFiguresState(startOfDay(now(), options.TimeZone), options.TimeZone),
 		changed: make(chan struct{}, 1), wake: make(chan struct{}, 1), backoff: rebuildFirstRetry,
-	}, nil
+	}
+	service.read = service.runs.ForFigures
+	return service, nil
 }
 
 // Observe applies the runs the Dispatcher read after a batch of changes and announces the new
@@ -156,7 +163,11 @@ func (s *FiguresService) Run(ctx context.Context) error {
 			rebuilt = make(chan struct{})
 			go s.rebuild(ctx, rebuilt)
 		}
-		timer := time.NewTimer(max(s.nextDeadline().Sub(s.now()), 0))
+		wait := max(s.nextDeadline(rebuilt != nil).Sub(s.now()), 0)
+		if s.armed != nil {
+			s.armed(wait)
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -176,7 +187,7 @@ func (s *FiguresService) Snapshot(project string) model.RunFigures {
 	now := s.now()
 	figures := model.RunFigures{Day: now.In(s.zone).Format(time.DateOnly), TimeZone: s.zone.String()}
 	s.mutex.Lock()
-	figures.Rebuilding, figures.Truncated = s.rebuilding, s.state.truncated
+	figures.Rebuilding, figures.Truncated = s.rebuilding, s.state.truncated(now)
 	if scope, found := s.state.scopes[project]; found {
 		figures.Waiting, figures.Queued, figures.Running = scope.waiting, scope.queued, scope.running
 		figures.Green, figures.Red, figures.Errored = scope.verdicts[model.VerdictGreen], scope.verdicts[model.VerdictRed], scope.verdicts[model.VerdictErrored]
@@ -299,7 +310,7 @@ func (s *FiguresService) rebuild(ctx context.Context, done chan<- struct{}) {
 	fresh := newFiguresState(startOfDay(now, s.zone), s.zone)
 	fresh.loading = true
 	read := 0
-	err := s.runs.ForFigures(attempt, startOfDay(fresh.day.Add(-time.Hour), s.zone), now.Add(-queueWaitWindow),
+	err := s.read(attempt, startOfDay(fresh.day.Add(-time.Hour), s.zone), now.Add(-queueWaitWindow),
 		func(page []model.Run) error {
 			fresh.apply(page, now.Add(-queueWaitWindow))
 			read += len(page)
@@ -335,15 +346,16 @@ func (s *FiguresService) rebuildFailed(we *wideevent.Event, err error) {
 }
 
 // nextDeadline is the next moment the figures change without a change of the record: the next
-// midnight, the first queue wait to leave the last hour, or a failed rebuild's retry.
-func (s *FiguresService) nextDeadline() time.Time {
+// midnight, the first queue wait to leave the last hour, or a due rebuild, unless one is active:
+// Run starts the due one when the active one returned, an event, not a deadline.
+func (s *FiguresService) nextDeadline(rebuildActive bool) time.Time {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	next := nextStartOfDay(s.state.day, s.zone)
 	if s.state.expiries.Len() > 0 && s.state.expiries[0].leaves.Before(next) {
 		next = s.state.expiries[0].leaves
 	}
-	if s.rebuildDue && s.rebuildRetry.Before(next) {
+	if s.rebuildDue && !rebuildActive && s.rebuildRetry.Before(next) {
 		next = s.rebuildRetry
 	}
 	return next
@@ -353,13 +365,23 @@ func (s *FiguresService) nextDeadline() time.Time {
 // and the counted queue waits by when they leave the window. The service guards the one it
 // shows with its mutex; a rebuild builds a new one alone and swaps it in.
 type figuresState struct {
-	zone      *time.Location
-	day       time.Time // the start of today
-	entries   map[uuid.UUID]figureRun
-	scopes    map[string]*aggregate // by project; "" is every project
-	expiries  waitExpiries          // the counted queue waits by when they leave the window
-	truncated bool                  // a sample was left out at capacity since the day or the rebuild began
-	loading   bool                  // samples are appended unsorted until loaded sorts them once
+	zone     *time.Location
+	day      time.Time // the start of today
+	nextDay  time.Time // the start of tomorrow, from the calendar
+	entries  map[uuid.UUID]figureRun
+	scopes   map[string]*aggregate // by project; "" is every project
+	expiries waitExpiries          // the counted queue waits by when they leave the window
+	loading  bool                  // samples are appended unsorted until loaded sorts them once
+	// verdictsTruncated says a time to verdict of today was left out at capacity; a new day
+	// starts without. waitsOmittedUntil is when the last queue wait left out at capacity leaves
+	// the hour: the figures say they are truncated until then, a new day or not.
+	verdictsTruncated bool
+	waitsOmittedUntil time.Time
+}
+
+// truncated answers whether a sample the figures hold no more room for still counts at now.
+func (f *figuresState) truncated(now time.Time) bool {
+	return f.verdictsTruncated || now.Before(f.waitsOmittedUntil)
 }
 
 // figureRun is what the figures need of one run, and which of its durations are sampled.
@@ -385,7 +407,9 @@ type aggregate struct {
 }
 
 func newFiguresState(today time.Time, zone *time.Location) *figuresState {
-	return &figuresState{zone: zone, day: today, entries: map[uuid.UUID]figureRun{}, scopes: map[string]*aggregate{}}
+	return &figuresState{
+		zone: zone, day: today, nextDay: nextStartOfDay(today, zone), entries: map[uuid.UUID]figureRun{}, scopes: map[string]*aggregate{},
+	}
 }
 
 // apply puts each run's newest state into the aggregates, merged with what is known of it: a
@@ -420,8 +444,12 @@ func (f *figuresState) apply(runs []model.Run, windowStart time.Time) {
 // contribute adds a run's state and its verdict of today to the aggregates of its scopes, or
 // takes them away (sign -1).
 func (f *figuresState) contribute(run *figureRun, sign int) {
-	finishedToday := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day)
-	sample := sign > 0 && finishedToday && f.hasRoom(func(scope *aggregate) *sortedDurations { return &scope.toVerdict })
+	// Today is [day, nextDay): a rebuild after the clock went back may read a run that ended after it.
+	finishedToday := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day) && run.endedAt.Before(f.nextDay)
+	sample := sign > 0 && finishedToday
+	if sample && f.full(func(scope *aggregate) *sortedDurations { return &scope.toVerdict }) {
+		sample, f.verdictsTruncated = false, true
+	}
 	for _, scope := range f.scopesOf(run.project) {
 		switch run.state {
 		case model.RunStateWaiting:
@@ -450,7 +478,10 @@ func (f *figuresState) contribute(run *figureRun, sign int) {
 
 // addWait samples a run's queue wait, room left, and queues when it leaves the window.
 func (f *figuresState) addWait(run *figureRun) {
-	if !f.hasRoom(func(scope *aggregate) *sortedDurations { return &scope.waits }) {
+	if f.full(func(scope *aggregate) *sortedDurations { return &scope.waits }) {
+		if leaves := run.slotGranted.Add(queueWaitWindow); leaves.After(f.waitsOmittedUntil) {
+			f.waitsOmittedUntil = leaves
+		}
 		return
 	}
 	for _, scope := range f.scopesOf(run.project) {
@@ -466,14 +497,11 @@ func (f *figuresState) removeWait(run figureRun) {
 	}
 }
 
-// hasRoom answers whether every project's sample set (the largest, a superset of each project's)
-// takes another sample, and marks the figures truncated when it does not.
-func (f *figuresState) hasRoom(samples func(scope *aggregate) *sortedDurations) bool {
-	if all, found := f.scopes[""]; found && samples(all).len() >= maximumSamples {
-		f.truncated = true
-		return false
-	}
-	return true
+// full answers whether every project's sample set (the largest, a superset of each project's)
+// holds no room for another sample.
+func (f *figuresState) full(samples func(scope *aggregate) *sortedDurations) bool {
+	all, found := f.scopes[""]
+	return found && samples(all).len() >= maximumSamples
 }
 
 // scopesOf answers the aggregates a run of the project counts in: every project's and its own.
@@ -512,8 +540,9 @@ func (f *figuresState) expire(now time.Time) bool {
 // yesterday leave (yesterday's stay a day, so a late read of one is still known as ended). Once a
 // day, so it may walk the runs.
 func (f *figuresState) startDay(today time.Time) {
-	entries, expiries := f.entries, f.expiries
+	entries, expiries, waitsOmittedUntil := f.entries, f.expiries, f.waitsOmittedUntil
 	*f = *newFiguresState(today, f.zone)
+	f.waitsOmittedUntil = waitsOmittedUntil // the waits left out are still within the hour
 	f.loading = true
 	yesterday := startOfDay(today.Add(-time.Hour), f.zone)
 	for id, run := range entries {

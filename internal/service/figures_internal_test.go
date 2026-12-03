@@ -91,7 +91,7 @@ func TestFiguresStopSamplingAtCapacityAndSaySo(t *testing.T) {
 
 	figures.apply([]model.Run{run}, now.Add(-queueWaitWindow))
 	figures.apply([]model.Run{run}, now.Add(-queueWaitWindow)) // a second read of it takes no other run's sample
-	require.True(t, figures.truncated, "the figures say their durations leave runs out")
+	require.True(t, figures.truncated(now), "the figures say their durations leave runs out")
 	require.Equal(t, 1, figures.scopes[""].verdicts[model.VerdictGreen], "the counts stay exact")
 	require.Equal(t, maximumSamples, figures.scopes[""].toVerdict.len(), "no sample past the capacity")
 	require.Zero(t, figures.scopes["builder"].toVerdict.len(), "a project's samples are within every project's")
@@ -161,4 +161,35 @@ func TestABackwardClockAcrossMidnightAsksForARebuild(t *testing.T) {
 	service.expire()
 	require.True(t, service.rebuildDue, "yesterday's figures are not kept to restore: a rebuild reads them")
 	require.True(t, service.rebuilding, "and the figures say they may lag")
+}
+
+func TestFiguresCountOnlyTheRunsThatEndedWithinToday(t *testing.T) {
+	t.Parallel()
+	day := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	figures := newFiguresState(day, time.UTC)
+	requested := day.Add(time.Hour)
+	tomorrow := day.Add(24*time.Hour + 5*time.Minute) // read by a rebuild after the clock went back
+	today := day.Add(2 * time.Hour)
+	figures.apply([]model.Run{
+		{ID: uuid.New(), Project: "builder", State: model.RunStateFinished, Verdict: model.VerdictGreen, CreatedAt: requested, FinishedAt: &tomorrow},
+		{ID: uuid.New(), Project: "builder", State: model.RunStateFinished, Verdict: model.VerdictRed, CreatedAt: requested, FinishedAt: &today},
+	}, day)
+	require.Zero(t, figures.scopes[""].verdicts[model.VerdictGreen], "a run that ended tomorrow is not today's")
+	require.Equal(t, 1, figures.scopes[""].verdicts[model.VerdictRed])
+	require.Equal(t, 1, figures.scopes[""].toVerdict.len())
+}
+
+func TestFiguresStayTruncatedWhileAnOmittedWaitIsWithinTheHour(t *testing.T) {
+	t.Parallel()
+	day := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	now := day.Add(24*time.Hour - 10*time.Minute)
+	figures := newFiguresState(day, time.UTC)
+	figures.scopesOf("")[0].waits = fullSamples(maximumSamples)
+	queued, granted := now.Add(-2*time.Minute), now.Add(-time.Minute)
+	figures.apply([]model.Run{{ID: uuid.New(), Project: "builder", State: model.RunStateRunning, CreatedAt: queued, QueuedAt: &queued, Stages: model.Stages{SlotGranted: &granted}}}, now.Add(-queueWaitWindow))
+	require.True(t, figures.truncated(now), "a wait left out at capacity")
+
+	figures.startDay(day.Add(24 * time.Hour))
+	require.True(t, figures.truncated(now.Add(20*time.Minute)), "midnight keeps the flag: the omitted wait is still within the hour")
+	require.False(t, figures.truncated(granted.Add(queueWaitWindow)), "and drops it once that wait left the hour")
 }

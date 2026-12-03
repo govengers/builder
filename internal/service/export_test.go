@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // Admit holds the admission of a run's pushes, as a push does, for tests outside the package.
@@ -26,4 +28,25 @@ func (d *Dispatcher) TakeSlot(run uuid.UUID) {
 // TurnAway runs the turn-away of a run whose leftover was held when its start came.
 func (d *Dispatcher) TurnAway(ctx context.Context, run uuid.UUID) {
 	d.turnAway(ctx, run)
+}
+
+// HoldRebuilds makes every rebuild's read wait: started gets a value as a read begins, and the
+// read ends, with no runs, at a value sent to release. Set it before Run.
+func (s *FiguresService) HoldRebuilds() (started <-chan struct{}, release chan<- struct{}) {
+	begun, ended := make(chan struct{}, 4), make(chan struct{})
+	s.read = func(ctx context.Context, _, _ time.Time, _ func([]model.Run) error) error {
+		begun <- struct{}{}
+		select {
+		case <-ended:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return begun, ended
+}
+
+// OnArm calls hook with every wait Run arms. Set it before Run.
+func (s *FiguresService) OnArm(hook func(wait time.Duration)) {
+	s.armed = hook
 }

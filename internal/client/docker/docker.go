@@ -86,19 +86,21 @@ func New(options *Options) (*Sandboxes, error) {
 // and the container, not started. It fails with model.ErrImageMissing or
 // model.ErrSandboxNotStarted when the job cannot run, with any other error when the runtime
 // failed. What it created before a failure stays for Remove. The sandbox carries the times of its
-// steps (B8), a failed creation those it measured before it failed.
+// steps (B8): each step's boundary is its return, stamped before its error counts, so a failed
+// creation carries the steps it attempted.
 func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error) {
 	measured := model.Sandbox{Job: job}
 	digest, err := s.image(ctx, job.Image, log)
+	measured.ImageDigest, measured.ImageReady = digest, time.Now()
 	if err != nil {
 		return measured, err
 	}
-	measured.ImageDigest, measured.ImageReady = digest, time.Now()
 	network := name(job.Run)
-	if _, err := s.docker(ctx, nil, append([]string{"network", "create"}, append(s.labels(job.Run), network)...)...); err != nil {
+	_, err = s.docker(ctx, nil, append([]string{"network", "create"}, append(s.labels(job.Run), network)...)...)
+	measured.NetworkCreated = time.Now()
+	if err != nil {
 		return measured, fmt.Errorf("create the network of run %s: %w", job.Run, err)
 	}
-	measured.NetworkCreated = time.Now()
 	// The container's event stream is open before the container exists; its create event proves
 	// that the stream covers the container's whole life, so no oom or die can be missed (B63).
 	events := s.watchEvents(ctx, name(job.Run))
