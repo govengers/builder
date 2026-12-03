@@ -18,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/actor"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
 	"github.com/govengers/builder/internal/secret"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
@@ -476,4 +477,83 @@ func anotherQueuedRun(t *testing.T, repositories *testapplication.Repositories) 
 	})
 	require.NoError(t, err)
 	return run.ID
+}
+
+// A cancel that holds the run's row and rolls back after the source expired: the answer waits for
+// the row before it checks the age, so it no longer goes through (B74).
+func TestAnAnswerChecksTheAgeAfterTheRowIsItsOwn(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	green, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: source.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+	queued := anotherQueuedRun(t, repositories)
+	holding, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = holding.Exec(t.Context(), "UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1", queued)
+	require.NoError(t, err, "a cancel holds the row")
+
+	answered := make(chan error, 1)
+	go func() {
+		// the source is younger than this when the answer begins, older when the cancel ends
+		_, err := repositories.Runs.Answer(system, queued, key, time.Since(*green.FinishedAt)+500*time.Millisecond, func(current model.Run) (model.Run, error) {
+			return current.Answered(*green, key, time.Now())
+		})
+		answered <- err
+	}()
+	time.Sleep(time.Second) // the cancel holds the row past the source's age: a deadline of the test, the server polls nothing
+	require.NoError(t, holding.Rollback(t.Context()))
+	require.ErrorIs(t, <-answered, model.ErrConflict, "the evidence expired while the answer waited for the row")
+	run, err := repositories.Runs.ByID(system, queued)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, run.State)
+}
+
+// An executed finish is stamped after it holds the key's lock: a red whose transaction began
+// before a green but took the lock after it is the newer verdict (B74).
+func TestAFinishIsStampedAfterTheKeysLock(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	red := queuedRun(t, repositories).ID
+	_, err := repositories.Runs.Move(system, red, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: uuid.Nil, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+	running, err := repositories.Runs.ByID(system, red)
+	require.NoError(t, err)
+	key.Project = running.ProjectID
+
+	early, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = early.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = early.Exec(t.Context(), "SELECT now()") // the red's transaction begins first
+	require.NoError(t, err)
+	green := anotherRun(t, repositories, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}) // and the green commits meanwhile
+	queries := sqlc.New(early)
+	require.NoError(t, queries.LockAnswerKey(t.Context(), key.LockID()))
+	written, err := queries.MoveRun(t.Context(), sqlc.MoveRunParams{
+		ID: red, ExpectedState: "running", State: "finished", Verdict: new("red"), ExitCode: new(int32(1)), Summary: "exit status 1",
+		CommitHash: new(commitHash), TreeHash: new(commitHash), ImageDigest: new(imageDigest), WorkspaceCommit: new(commitHash), ExecutionPolicy: new(policy),
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), written)
+	require.NoError(t, early.Commit(t.Context()))
+
+	newest, err := repositories.Runs.NewestJudgedRun(system, key, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, red, newest.ID, "the red took the lock after the green (%s), so it is the newer verdict", green)
 }

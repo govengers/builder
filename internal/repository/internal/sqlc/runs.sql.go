@@ -319,6 +319,19 @@ func (q *Queries) LockAnswerKey(ctx context.Context, key int64) error {
 	return err
 }
 
+const lockQueuedRun = `-- name: LockQueuedRun :one
+SELECT state FROM runs WHERE id = $1 FOR UPDATE
+`
+
+// Takes the row lock of a run an answer is about to move (design B74), before its guarded
+// statement checks the source's age: a move that holds the row (a cancel) is waited for first.
+func (q *Queries) LockQueuedRun(ctx context.Context, id uuid.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, lockQueuedRun, id)
+	var state string
+	err := row.Scan(&state)
+	return state, err
+}
+
 const moveRun = `-- name: MoveRun :execrows
 UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
@@ -327,7 +340,10 @@ UPDATE runs SET
     workspace_commit = $11, execution_policy = $12,
     queued_at = CASE WHEN $1::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN $1::text = 'running' THEN now() ELSE started_at END,
-    finished_at = CASE WHEN $1::text = 'finished' THEN now() ELSE finished_at END,
+    -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
+    -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
+    -- before it (design B74).
+    finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN now() ELSE cancelled_at END
 WHERE id = $13 AND state = $14
 `

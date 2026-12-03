@@ -25,7 +25,10 @@ UPDATE runs SET
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     queued_at = CASE WHEN @state::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN now() ELSE started_at END,
-    finished_at = CASE WHEN @state::text = 'finished' THEN now() ELSE finished_at END,
+    -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
+    -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
+    -- before it (design B74).
+    finished_at = CASE WHEN @state::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
     cancelled_at = CASE WHEN @state::text = 'cancelled' THEN now() ELSE cancelled_at END
 WHERE id = @id AND state = @expected_state;
 
@@ -83,3 +86,8 @@ WHERE runs.id = @id AND runs.state = 'queued'
 -- Orders, within one transaction, an answer from the record and the finish of an executed run of
 -- the same key (design B74): the answer's re-check then sees a red that finished before it.
 SELECT pg_advisory_xact_lock(@key::bigint);
+
+-- name: LockQueuedRun :one
+-- Takes the row lock of a run an answer is about to move (design B74), before its guarded
+-- statement checks the source's age: a move that holds the row (a cancel) is waited for first.
+SELECT state FROM runs WHERE id = @id FOR UPDATE;

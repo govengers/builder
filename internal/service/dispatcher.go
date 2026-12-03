@@ -795,15 +795,29 @@ func (d *Dispatcher) drainOffers() {
 		return
 	}
 	d.offering = true
-	for len(d.toOffer) > 0 {
+	d.mutex.Unlock()
+	drained := false
+	defer func() {
+		if !drained { // a panic in Offer: the next caller drains, or every later run waits for ever
+			d.mutex.Lock()
+			d.offering = false
+			d.mutex.Unlock()
+		}
+	}()
+	for {
+		d.mutex.Lock()
+		if len(d.toOffer) == 0 {
+			// Ends in the same hold of the lock that saw nothing left: a run queued after it
+			// finds no drainer and drains itself.
+			d.offering, drained = false, true
+			d.mutex.Unlock()
+			return
+		}
 		next := d.toOffer[0]
 		d.toOffer = d.toOffer[1:]
 		d.mutex.Unlock()
 		d.scheduler.Offer(next.ID, queuedAt(next))
-		d.mutex.Lock()
 	}
-	d.offering = false
-	d.mutex.Unlock()
 }
 
 // forget drops what offer noted about an ended run; a lookup still under way is not offered.

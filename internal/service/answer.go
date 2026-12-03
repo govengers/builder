@@ -124,6 +124,14 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 		// verdict stands, and the execution records it.
 		return nil, fmt.Errorf("%w: an earlier attempt decided the run", errNoAnswer)
 	}
+	if information, err := os.Stat(s.logs.Path(run.ID)); err == nil && information.Size() > 0 {
+		// An earlier attempt began the run's log: an answer would give it a second one, its
+		// line for a later reader and the bytes for an earlier one. It executes, and its log
+		// goes on (B74).
+		return nil, fmt.Errorf("%w: an earlier attempt began the run's log", errNoAnswer)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
 	key, err := s.keyOf(ctx, run)
 	if err != nil {
 		return nil, err

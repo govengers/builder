@@ -94,3 +94,32 @@ func TestAnAnswerClaimedFirstIsWaitedFor(t *testing.T) {
 		})
 	}
 }
+
+// A panic in an offer ends that drain, not the draining: the next release is offered.
+func TestAPanicInAnOfferLeavesTheNextDrainToItsCaller(t *testing.T) {
+	t.Parallel()
+	offered := make(chan uuid.UUID, 4)
+	first := true
+	dispatcher := &Dispatcher{lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}}
+	scheduler, err := NewScheduler(&SchedulerOptions{Slots: 4, Start: func(run uuid.UUID) {
+		if first {
+			first = false
+			panic("the scheduler's start broke")
+		}
+		offered <- run
+	}})
+	require.NoError(t, err)
+	dispatcher.scheduler = scheduler
+	broken, next := queuedRun(), queuedRun()
+	dispatcher.toOffer = append(dispatcher.toOffer, broken)
+	func() {
+		defer func() { require.NotNil(t, recover()) }()
+		dispatcher.drainOffers()
+	}()
+
+	dispatcher.mutex.Lock()
+	dispatcher.toOffer = append(dispatcher.toOffer, next)
+	dispatcher.mutex.Unlock()
+	dispatcher.drainOffers()
+	require.Equal(t, next.ID, <-offered)
+}

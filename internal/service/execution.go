@@ -188,6 +188,9 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		wideevent.FromContext(ctx).Err("run.error", err)
 		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
 	}
+	// Closed on every way out, a panic too: an open writer would refuse the run's next attempt
+	// (runlog.ErrWriting). Closing twice is harmless.
+	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
 	termination, err := s.sandbox(ctx, run, workspace, log)

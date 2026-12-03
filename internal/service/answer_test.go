@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 
 	gitclient "github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -421,22 +424,7 @@ func claimed() bool { return true }
 // readLog reads a run's whole log as the log stream serves it (B72).
 func readLog(t *testing.T, application *testapplication.Application, run uuid.UUID) string {
 	t.Helper()
-	reader, err := application.Execution.LogService.Follow(t.Context(), run)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, reader.Close()) }()
-	var read bytes.Buffer
-	for offset := int64(0); ; {
-		size, complete, err := reader.Wait(t.Context(), offset)
-		require.NoError(t, err)
-		chunk := make([]byte, size-offset)
-		count, err := reader.ReadAt(chunk, offset)
-		require.NoError(t, err)
-		read.Write(chunk[:count])
-		offset += int64(count)
-		if complete && offset == size {
-			return read.String()
-		}
-	}
+	return readLogFrom(t, application, run, 0)
 }
 
 func TestACommitTheRecordCannotCheckOutIsNeverAnswered(t *testing.T) {
@@ -591,4 +579,85 @@ func counterValue(t *testing.T, application *testapplication.Application, name s
 	}
 	t.Fatalf("no metric %s", name)
 	return 0
+}
+
+// A queued run whose log an earlier attempt began (the image's pull, then the server stopped
+// before the start) is never answered: it executes, and its log goes on, the same for a reader
+// that followed it early and one that resumes by offset (B72, B74).
+func TestARunWithABegunLogExecutesAndItsLogGoesOn(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	source := project.request("check", commit, false)
+	application.Execution.Executions.Execute(t.Context(), source)
+	run, err := application.Runs.ByID(t.Context(), project.request("check", commit, false))
+	require.NoError(t, err)
+	begun, err := application.Execution.Logs.Create(run.ID)
+	require.NoError(t, err)
+	_, err = io.WriteString(begun, "pulling the image\n")
+	require.NoError(t, err)
+	require.NoError(t, begun.Close()) // the server stopped
+	early, err := application.Execution.LogService.Follow(t.Context(), run.ID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, early.Close()) }()
+
+	require.False(t, application.Execution.Answers.Answer(asAdmin(t, application), *run, claimed), "an answer would be a second log")
+	application.Execution.Executions.Execute(t.Context(), run.ID)
+
+	executed, err := application.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Nil(t, executed.AnsweredFrom)
+	require.Equal(t, "pulling the image\nok\n", readFrom(t, early, 0), "the early reader")
+	require.Equal(t, "ok\n", readLogFrom(t, application, run.ID, int64(len("pulling the image\n"))), "a reader that resumes")
+}
+
+// A panic inside an execution leaves no writer open: the run's next attempt writes its log.
+func TestAnExecutionThatPanickedLeavesTheLogToTheNextAttempt(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project := newAnswerProject(t, application)
+	run := project.request("check", project.commit("package main\n"), false)
+	application.Execution.Sandboxes.OnCreate(func(model.Job) { panic("the runtime client broke") })
+	func() {
+		defer func() { require.NotNil(t, recover()) }()
+		application.Execution.Executions.Execute(t.Context(), run)
+	}()
+	application.Execution.Sandboxes.OnCreate(func(model.Job) {})
+
+	application.Execution.Executions.Execute(t.Context(), run)
+
+	executed, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, executed.Verdict, "not errored: the log could be written")
+}
+
+// readFrom reads a log reader from offset to the log's end.
+func readFrom(t *testing.T, reader *service.LogReader, offset int64) string {
+	t.Helper()
+	var read bytes.Buffer
+	for {
+		size, complete, err := reader.Wait(t.Context(), offset)
+		require.NoError(t, err)
+		chunk := make([]byte, size-offset)
+		count, err := reader.ReadAt(chunk, offset)
+		if count == 0 && errors.Is(err, io.EOF) {
+			err = nil
+		}
+		require.NoError(t, err)
+		read.Write(chunk[:count])
+		offset += int64(count)
+		if complete && offset == size {
+			return read.String()
+		}
+	}
+}
+
+// readLogFrom reads a run's log from offset as the log stream serves it (B72).
+func readLogFrom(t *testing.T, application *testapplication.Application, run uuid.UUID, offset int64) string {
+	t.Helper()
+	reader, err := application.Execution.LogService.Follow(t.Context(), run)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close()) }()
+	return readFrom(t, reader, offset)
 }

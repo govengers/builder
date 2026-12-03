@@ -278,8 +278,13 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		if err != nil {
 			return err
 		}
-		// After the lock, a red of the key that finished before is committed and seen.
+		// After the key's lock, a red of the key that finished before is committed and seen;
+		// after the run's row lock, a move that held the row (a cancel that rolls back) is over,
+		// so the age is checked now, not before the wait.
 		if err := queries.LockAnswerKey(ctx, key.LockID()); err != nil {
+			return err
+		}
+		if _, err := queries.LockQueuedRun(ctx, id); err != nil {
 			return err
 		}
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
