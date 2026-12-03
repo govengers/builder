@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -28,6 +29,10 @@ type Invocation struct {
 	// running behind it. Run returns once the program is reaped and every process that holds its
 	// output has gone (B75).
 	OwnGroup bool
+	// ExtraFiles are handed to the program as descriptors 3 and up, and to every process it
+	// starts that keeps them: a lock the program's whole group holds (B75). Every other
+	// descriptor of the server is closed on exec.
+	ExtraFiles []*os.File
 }
 
 // Result is what a program printed where the invocation did not name a writer.
@@ -72,6 +77,7 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
+	command.ExtraFiles = invocation.ExtraFiles
 	var group *Group
 	if invocation.OwnGroup {
 		group = &Group{}

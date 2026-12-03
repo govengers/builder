@@ -129,7 +129,7 @@ func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete
 		f.logs.mutex.Lock()
 		current := f.logs.entries[f.run]
 		size, complete = current.size, current.ended && !current.writing
-		changed, pruned := current.changed, current.pruned
+		changed, pruned := current.changed, current.pruned || f.logs.pruning[f.run]
 		f.logs.mutex.Unlock()
 		if pruned {
 			return size, false, ErrPruned
@@ -151,14 +151,14 @@ func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete
 func (f *Follower) AdmitEnd() bool {
 	f.logs.mutex.Lock()
 	defer f.logs.mutex.Unlock()
-	return !f.logs.entries[f.run].pruned
+	return !f.logs.entries[f.run].pruned && !f.logs.pruning[f.run]
 }
 
 // Pruned says whether housekeeping took the log (B75).
 func (f *Follower) Pruned() bool {
 	f.logs.mutex.Lock()
 	defer f.logs.mutex.Unlock()
-	return f.logs.entries[f.run].pruned
+	return f.logs.entries[f.run].pruned || f.logs.pruning[f.run]
 }
 
 // ReadAt reads the log's bytes at offset (io.ReaderAt).

@@ -30,6 +30,7 @@ const backfillRunFiles = `-- name: BackfillRunFiles :one
 WITH batch AS (
     SELECT id, coalesce(finished_at, cancelled_at) AS ended_at FROM runs
     WHERE id > $1::uuid AND state IN ('finished', 'cancelled')
+      AND NOT EXISTS (SELECT FROM run_files WHERE run_files.run_id = runs.id)
     ORDER BY id
     LIMIT $2
 ), inserted AS (
@@ -53,8 +54,9 @@ type BackfillRunFilesRow struct {
 	Inserted int64
 }
 
-// Records the ends of the next ended runs after after_id in id order; answers the last id read
-// and how many it read and recorded (B75).
+// Records the ends of the next ended runs without their row after after_id, in id order;
+// answers the last id read and how many it read and recorded (B75). Only runs still missing are
+// read, so every pass makes progress, wherever the last one stopped.
 func (q *Queries) BackfillRunFiles(ctx context.Context, arg BackfillRunFilesParams) (BackfillRunFilesRow, error) {
 	row := q.db.QueryRow(ctx, backfillRunFiles, arg.AfterID, arg.Maximum)
 	var i BackfillRunFilesRow

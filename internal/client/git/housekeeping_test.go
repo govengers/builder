@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -256,6 +257,20 @@ func TestAPinHoldsACommitHiddenAndTellsAMissingCommitFromAFailure(t *testing.T) 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, model.ErrCommitNotFound, "a repository git cannot read is the infrastructure's failure, not a missing commit")
 
+	// The loose commit's prefix directory cannot be searched: git says "not there", the object
+	// store says otherwise.
+	loose := uuid.Must(uuid.NewV7())
+	caller.write("main.go", "package main // loose\n")
+	looseCommit := caller.snapshot()
+	caller.git("push", "--quiet", repositories.Path(project), looseCommit+":refs/other/second")
+	prefix := filepath.Join(objects, looseCommit[:2])
+	require.FileExists(t, filepath.Join(prefix, looseCommit[2:]), "a small push to a path lands loose")
+	require.NoError(t, os.Chmod(prefix, 0o600))
+	err = repositories.Pin(t.Context(), project, loose, looseCommit)
+	require.NoError(t, os.Chmod(prefix, 0o750)) //nolint:gosec // G302: the repository's own directory
+	require.Error(t, err)
+	require.NotErrorIs(t, err, model.ErrCommitNotFound, "an unsearchable object directory is no proof of absence")
+
 	runs, err := repositories.RunRefs(t.Context(), project)
 	require.NoError(t, err)
 	require.Equal(t, []uuid.UUID{run}, runs)
@@ -295,4 +310,60 @@ func gitInput(t *testing.T, repository, input string, arguments ...string) strin
 	output, err := command.Output()
 	require.NoError(t, err)
 	return strings.TrimSpace(string(output))
+}
+
+// pidGit is git, except that repack starts a child that holds every descriptor repack got and
+// never ends, and writes repack's process id, the id of its group, to started.
+func pidGit(t *testing.T, started string) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), "git")
+	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = repack ]; then\n        sleep 600 &\n        echo $$ > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
+	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	return program
+}
+
+// TestHelperServerThatConsolidates is the server of TestAConsolidationOutlivingItsServerKeepsTheLock,
+// in a process of its own that the test kills: it consolidates with pidGit until it dies.
+func TestHelperServerThatConsolidates(t *testing.T) {
+	data, program, project := os.Getenv("HELPER_DATA"), os.Getenv("HELPER_GIT"), os.Getenv("HELPER_PROJECT")
+	if data == "" {
+		t.Skip("the helper of TestAConsolidationOutlivingItsServerKeepsTheLock")
+	}
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: data, MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 10})
+	require.NoError(t, err)
+	_ = repositories.Consolidate(t.Context(), uuid.MustParse(project)) // it never returns: the test kills this process
+}
+
+func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 10})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	started := fifo(t, "started")
+	server := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHelperServerThatConsolidates$") //nolint:gosec // G204: this test binary
+	server.Env = append(os.Environ(), "HELPER_DATA="+data, "HELPER_GIT="+pidGit(t, started), "HELPER_PROJECT="+project.String())
+	require.NoError(t, server.Start())
+	pipe, err := os.Open(started) //nolint:gosec // G304: the test's own pipe
+	require.NoError(t, err)
+	written, err := io.ReadAll(pipe)
+	require.NoError(t, errors.Join(err, pipe.Close()))
+	group, err := strconv.Atoi(strings.TrimSpace(string(written)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL) })
+
+	// The server dies; its repack and the child of that repack live on.
+	require.NoError(t, server.Process.Kill())
+	_ = server.Wait() // killed: its exit is the test's doing
+	require.ErrorIs(t, repositories.Consolidate(t.Context(), project), model.ErrConflict, "the surviving group holds the lock")
+
+	require.NoError(t, syscall.Kill(-group, syscall.SIGKILL))
+	lock, err := os.OpenFile(filepath.Join(repositories.Path(project), "builder-consolidation.lock"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	// A blocking lock waits for the group's last process to end, an event, not a poll.
+	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX))
+	require.NoError(t, errors.Join(syscall.Flock(int(lock.Fd()), syscall.LOCK_UN), lock.Close()))
+	require.NoError(t, repositories.Consolidate(t.Context(), project), "free once the group has ended")
 }

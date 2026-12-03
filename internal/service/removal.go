@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+
+	"github.com/google/uuid"
 )
 
 // errNotADirectory is an entry housekeeping expected to be a directory the server wrote: a link
@@ -21,13 +23,102 @@ var errReplaced = errors.New("replaced while it was removed")
 // in bounded steps, the context checked between them.
 const readBatch = 256
 
-// remover removes entries below a directory handle (os.Root) that no link leads out of (B75): a
-// workspace is what a sandbox wrote. Nothing is named by a path string: every step works on the
-// handle of the directory above it, a link is removed itself, never followed, and a directory is
+// trashDirectory is the directory of the data directory into which housekeeping moves what it
+// removes: only the server writes there, and nothing mounts it.
+const trashDirectory = "trash"
+
+// remover removes entries below directory handles (os.Root) that no link leads out of (B75): a
+// workspace is what a sandbox wrote. An entry decided on is moved into the trash directory of the
+// data directory (data) by one rename on the same file system, its inode checked there against
+// the one inspected, and only then emptied and unlinked there, through handles: whatever takes its
+// name meanwhile is never what goes. A link is removed itself, never followed, and a directory is
 // used only when the opened one is the one inspected. beforeOpen is a test's seam between the
-// inspection and the opening of a directory.
+// inspection and the opening of a directory, beforeMove one before the move into the trash.
 type remover struct {
+	data       *os.Root
+	trash      *os.Root
 	beforeOpen func(name string)
+	beforeMove func(path string)
+}
+
+// errNoTrash is a removal before the remover has its data directory's handles (within).
+var errNoTrash = errors.New("the remover has no trash directory")
+
+// within answers the remover of one pass: data is the data directory's handle, and its trash
+// directory is created when missing and opened.
+func (m remover) within(data *os.Root) (remover, error) {
+	if err := data.MkdirAll(trashDirectory, 0o750); err != nil {
+		return remover{}, fmt.Errorf("create the trash directory: %w", err)
+	}
+	trash, _, err := m.openDirectory(data, trashDirectory, false)
+	if err != nil {
+		return remover{}, err
+	}
+	m.data, m.trash = data, trash
+	return m, nil
+}
+
+// close closes the trash directory's handle.
+func (m remover) close() error {
+	if m.trash == nil {
+		return nil
+	}
+	return m.trash.Close()
+}
+
+// discard removes the entry at path, relative to the data directory, which was inspected as
+// inspected: it is moved into the trash under a new name, checked to be the inspected entry, and
+// removed there. An entry that is not the inspected one is moved back, or kept in the trash under
+// a name no pass empties, and errReplaced answered. It answers the bytes of the regular files the
+// entry held; a missing entry holds none.
+func (m remover) discard(ctx context.Context, path string, inspected fs.FileInfo) (int64, error) {
+	if m.trash == nil {
+		return 0, errNoTrash
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if m.beforeMove != nil {
+		m.beforeMove(path)
+	}
+	name := uuid.NewString()
+	if err := m.data.Rename(path, trashDirectory+"/"+name); err != nil {
+		return 0, ignoreMissing(err)
+	}
+	moved, err := m.trash.Lstat(name)
+	if err != nil || !os.SameFile(inspected, moved) {
+		if backError := m.data.Rename(trashDirectory+"/"+name, path); backError != nil {
+			backError = m.trash.Rename(name, name+keptSuffix)
+			err = errors.Join(err, backError)
+		}
+		return 0, errors.Join(fmt.Errorf("%s: %w", path, errReplaced), err)
+	}
+	return m.remove(ctx, m.trash, name)
+}
+
+// keptSuffix marks an entry of the trash that a removal moved there although it was not the one
+// decided on, and could not move back: no pass removes it.
+const keptSuffix = ".replaced"
+
+// emptyTrash removes what a pass that stopped left in the trash, a bounded batch of names at a
+// time; only the names a removal gives are touched.
+func (m remover) emptyTrash(ctx context.Context) (int64, error) {
+	if m.trash == nil {
+		return 0, errNoTrash
+	}
+	ids, err := directoryIDs(ctx, m.trash)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, id := range ids {
+		size, err := m.remove(ctx, m.trash, id.String())
+		total += size
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 // openDirectory opens the directory name of parent as a handle of its own: a link or a file in
@@ -80,7 +171,8 @@ func restorePermissions(parent *os.Root, name string, inspected fs.FileInfo) (fs
 
 // remove removes the entry name of parent, a directory with everything in it, and answers the
 // bytes of the regular files it held. A missing entry holds none. It stops between two entries
-// when ctx ends; what is left is removed by the next pass.
+// when ctx ends; what is left is removed by the next pass. It serves for what lies in the trash,
+// which only the server writes.
 func (m remover) remove(ctx context.Context, parent *os.Root, name string) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -94,24 +186,9 @@ func (m remover) remove(ctx context.Context, parent *os.Root, name string) (int6
 	case err != nil:
 		return 0, err
 	}
-	size, err := m.removeOpened(ctx, parent, name, directory, inspected)
-	return size, errors.Join(err, directory.Close())
-}
-
-// removeOpened empties directory, the opened entry name of parent as it was inspected, and then
-// removes name, after checking that name is still that directory: what was decided on is what
-// goes. The caller closes directory.
-func (m remover) removeOpened(ctx context.Context, parent *os.Root, name string, directory *os.Root, inspected fs.FileInfo) (int64, error) {
 	size, err := m.removeContents(ctx, directory)
-	if err != nil {
+	if err = errors.Join(err, directory.Close()); err != nil {
 		return size, err
-	}
-	current, err := parent.Lstat(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return size, nil
-	}
-	if err != nil || !os.SameFile(inspected, current) {
-		return size, errors.Join(fmt.Errorf("%s: %w", name, errReplaced), err)
 	}
 	return size, ignoreMissing(parent.Remove(name))
 }

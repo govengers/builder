@@ -98,7 +98,10 @@ type Run struct {
 
 // The summaries of a run the server ended on its own (B66).
 const (
-	SummaryNoPush          = "no push received"
+	SummaryNoPush = "no push received"
+	// SummaryNotAccepted is a push that landed but could not be taken by the run's deadline: its
+	// accept kept failing (B66, B68).
+	SummaryNotAccepted     = "the push could not be taken"
 	SummaryServerRestarted = "the server restarted"
 )
 

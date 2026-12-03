@@ -228,6 +228,8 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
+	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero.
+	RecoveryTimeout time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
@@ -256,7 +258,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: execution.Remote, Consolidations: repositories.Housekeeping,
-		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
+		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now, RecoveryTimeout: options.RecoveryTimeout,
 	})
 	require.NoError(t, err)
 	execution.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{

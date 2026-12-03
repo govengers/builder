@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -136,15 +138,34 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 	return nil
 }
 
-// objectExists asks git whether the repository holds the object: cat-file -e exits 1 for an
-// object it does not have, and with another status when it could not look.
+// objectExists asks git whether the repository holds the object. git's cat-file -e exits 1 also
+// when it could not look (an object directory it may not search), so an answer of absence is
+// believed only when the server's own look at the object store finds nothing wrong: the loose
+// object's entry is not there (ENOENT, no other error) and the pack directory can be listed
+// (B75). Anything else is the infrastructure's failure, never a missing commit.
 func (r *Repositories) objectExists(ctx context.Context, path, object string) (bool, error) {
 	_, err := r.git(ctx, path, gitCall{arguments: []string{"cat-file", "-e", object}})
-	if process.ExitCode(err) == 1 {
+	if process.ExitCode(err) != 1 {
+		return err == nil, err
+	}
+	if !objectIDPattern.MatchString(object) {
 		return false, nil
 	}
-	return err == nil, err
+	objects := filepath.Join(path, "objects")
+	if _, err := os.Lstat(filepath.Join(objects, object[:2], object[2:])); !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("git: the object store of %s answers for %s: %w", path, object, errors.Join(err, errAmbiguousAbsence))
+	}
+	if _, err := os.ReadDir(filepath.Join(objects, "pack")); err != nil {
+		return false, fmt.Errorf("git: the packs of %s: %w", path, errors.Join(err, errAmbiguousAbsence))
+	}
+	return false, nil
 }
+
+// errAmbiguousAbsence is git's "not there" that the object store does not confirm.
+var errAmbiguousAbsence = errors.New("git found no object, but the object store could not be read")
+
+// objectIDPattern is a full object id as git prints it.
+var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // PackCount answers how many packs the project's repository holds: every push lands as one
 // (receive.unpackLimit=1, B75).
@@ -159,8 +180,11 @@ func (r *Repositories) PackCount(project uuid.UUID) (int, error) {
 // Consolidate merges the project's packs geometrically (git repack -d --geometric=2) and removes
 // no object that is not in the new pack: nothing unreachable is pruned (B75). One consolidation
 // runs per repository at a time, across processes: a repository whose lock another holds answers
-// model.ErrConflict at once, never a wait. repack runs in a process group of its own, which is
-// killed and drained on every way out before the lock is released.
+// model.ErrConflict at once, never a wait. The lock is the whole group's: repack gets its
+// descriptor and passes it on to every process it starts, so a group that outlives a server
+// that died keeps the repository locked until its last process has ended. repack runs in a
+// process group of its own, which is killed and drained on every way out; only then is the lock
+// released.
 func (r *Repositories) Consolidate(ctx context.Context, project uuid.UUID) error {
 	path := r.Path(project)
 	lock, err := os.OpenFile(filepath.Join(path, consolidationLock), os.O_RDWR|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
@@ -174,9 +198,10 @@ func (r *Repositories) Consolidate(ctx context.Context, project uuid.UUID) error
 		}
 		return fmt.Errorf("git: lock the consolidation of %s: %w", project, err)
 	}
-	// An explicit unlock, not the close alone: a process forked meanwhile holds a copy of the
-	// descriptor until it executes its program, and the lock would live on with that copy.
+	// An explicit unlock once the group is gone, not the close alone: a process forked meanwhile
+	// holds a copy of the descriptor until it executes its program (then close-on-exec drops it),
+	// and the lock would live on with that copy for that instant.
 	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }() // a closed descriptor's lock is gone anyway
-	_, err = r.git(ctx, path, gitCall{arguments: []string{"repack", "-d", "-q", "--geometric=2"}, ownGroup: true})
+	_, err = r.git(ctx, path, gitCall{arguments: []string{"repack", "-d", "-q", "--geometric=2"}, ownGroup: true, extraFiles: []*os.File{lock}})
 	return err
 }

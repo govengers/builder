@@ -42,6 +42,9 @@ type Logs struct {
 	tail      int
 	mutex     sync.Mutex
 	entries   map[uuid.UUID]*entry
+	// pruning are the runs whose prune housekeeping announced and whose mark has not committed
+	// yet, or has but is not settled: no follower starts and no end is admitted (B75).
+	pruning map[uuid.UUID]bool
 }
 
 // entry is the live state of one run's log while it has a writer or a follower.
@@ -64,7 +67,7 @@ func New(options *Options) (*Logs, error) {
 	if options == nil || !filepath.IsAbs(options.DataDirectory) {
 		return nil, errors.New("runlog: Options needs an absolute DataDirectory")
 	}
-	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), head: HeadBytes, tail: TailBytes, entries: map[uuid.UUID]*entry{}}
+	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), head: HeadBytes, tail: TailBytes, entries: map[uuid.UUID]*entry{}, pruning: map[uuid.UUID]bool{}}
 	if options.Head > 0 {
 		logs.head = options.Head
 	}
@@ -121,17 +124,37 @@ func (l *Logs) End(run uuid.UUID) {
 	current.wake()
 }
 
-// Prune says housekeeping takes the run's log (B75): every follower ends with ErrPruned, and
-// so does a follow that starts while one is still ending. Call it before the log is removed.
+// Prune announces that housekeeping takes the run's log (B75), before the mark in the record
+// commits: every follower ends with ErrPruned, no follower starts and no end is admitted until
+// Settle (the mark committed, and the record refuses followers from then on) or Unprune (it did
+// not).
 func (l *Logs) Prune(run uuid.UUID) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	current, found := l.entries[run]
-	if !found {
-		return
+	l.pruning[run] = true
+	if current, found := l.entries[run]; found {
+		current.pruned = true
+		current.wake()
 	}
-	current.pruned = true
-	current.wake()
+}
+
+// Settle ends the announcement of a prune whose mark committed: the record refuses the run's
+// new followers now; the followers the prune ended stay ended.
+func (l *Logs) Settle(run uuid.UUID) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	delete(l.pruning, run)
+}
+
+// Unprune withdraws the announcement of a prune whose mark did not commit: the log is served
+// again.
+func (l *Logs) Unprune(run uuid.UUID) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	delete(l.pruning, run)
+	if current, found := l.entries[run]; found {
+		current.pruned = false
+	}
 }
 
 // Follow starts following the run's log; ErrPruned while followers of a pruned log are still
@@ -139,7 +162,7 @@ func (l *Logs) Prune(run uuid.UUID) {
 func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	if current, found := l.entries[run]; found && current.pruned {
+	if current, found := l.entries[run]; l.pruning[run] || found && current.pruned {
 		return nil, fmt.Errorf("runlog: the log of run %s: %w", run, ErrPruned)
 	}
 	current := l.entryOf(run)

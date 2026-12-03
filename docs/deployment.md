@@ -60,6 +60,7 @@ health check of the compose deployment.
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
 A restored or copied data directory carries the original's `installation-id`: before a copy is started beside

@@ -10,28 +10,56 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestADirectorySwappedAfterItsDecisionIsNotTheOneRemoved(t *testing.T) {
-	t.Parallel()
-	parent := t.TempDir()
-	decided := filepath.Join(parent, "run")
-	require.NoError(t, os.MkdirAll(filepath.Join(decided, "workspace"), 0o750))
-	root, err := os.OpenRoot(parent)
+// passRemover is the remover of a pass over the data directory data, with its trash.
+func passRemover(t *testing.T, data string, beforeMove func(path string)) remover {
+	t.Helper()
+	root, err := os.OpenRoot(data)
 	require.NoError(t, err)
-	defer func() { _ = root.Close() }()
-	directory, inspected, err := remover{}.openDirectory(root, "run", true)
+	t.Cleanup(func() { _ = root.Close() })
+	removing, err := remover{beforeMove: beforeMove}.within(root)
 	require.NoError(t, err)
-	defer func() { _ = directory.Close() }()
-	// After the decision, another directory takes the name.
-	require.NoError(t, os.Rename(decided, decided+".moved"))
-	require.NoError(t, os.Mkdir(decided, 0o750))
-	other := filepath.Join(decided, "other")
-	require.NoError(t, os.WriteFile(other, []byte("not decided on"), 0o600))
+	t.Cleanup(func() { _ = removing.close() })
+	return removing
+}
 
-	_, err = remover{}.removeOpened(t.Context(), root, "run", directory, inspected)
+func TestAnEntrySwappedAtTheLastMomentIsNotTheOneRemoved(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	decided := filepath.Join(data, "runs", "run")
+	require.NoError(t, os.MkdirAll(filepath.Join(decided, "workspace"), 0o750))
+	inspected, err := os.Lstat(decided)
+	require.NoError(t, err)
+	other := filepath.Join(data, "other")
+	removing := passRemover(t, data, func(string) {
+		// Between the decision and the move, a file takes the name.
+		require.NoError(t, os.Rename(decided, decided+".moved"))
+		require.NoError(t, os.WriteFile(decided, []byte("not decided on"), 0o600))
+		require.NoError(t, os.WriteFile(other, nil, 0o600))
+	})
+
+	_, err = removing.discard(t.Context(), "runs/run", inspected)
 
 	require.ErrorIs(t, err, errReplaced)
-	require.FileExists(t, other, "the directory that took the name is left alone")
-	require.NoDirExists(t, filepath.Join(decided+".moved", "workspace"), "the decided directory was emptied through its handle")
+	require.FileExists(t, decided, "what took the name is moved back, never removed")
+	require.DirExists(t, filepath.Join(decided+".moved", "workspace"))
+}
+
+func TestWhatAStoppedPassLeftInTheTrashGoesWithTheNext(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	removing := passRemover(t, data, nil)
+	left := filepath.Join(data, "trash", "01a23c00-0000-7000-8000-000000000000", "workspace")
+	require.NoError(t, os.MkdirAll(left, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(left, "file"), []byte("xy"), 0o600))
+	kept := filepath.Join(data, "trash", "01a23c00-0000-7000-8000-000000000001"+keptSuffix)
+	require.NoError(t, os.WriteFile(kept, nil, 0o600))
+
+	removed, err := removing.emptyTrash(t.Context())
+
+	require.NoError(t, err)
+	require.Equal(t, int64(2), removed)
+	require.NoDirExists(t, filepath.Dir(left))
+	require.FileExists(t, kept, "an entry that was not decided on stays for a person to look at")
 }
 
 func TestDirectoriesWithModeZeroAtSeveralDepthsAreRemoved(t *testing.T) {

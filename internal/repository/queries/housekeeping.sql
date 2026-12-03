@@ -44,11 +44,13 @@ SELECT EXISTS (
 ) AS missing;
 
 -- name: BackfillRunFiles :one
--- Records the ends of the next ended runs after after_id in id order; answers the last id read
--- and how many it read and recorded (B75).
+-- Records the ends of the next ended runs without their row after after_id, in id order;
+-- answers the last id read and how many it read and recorded (B75). Only runs still missing are
+-- read, so every pass makes progress, wherever the last one stopped.
 WITH batch AS (
     SELECT id, coalesce(finished_at, cancelled_at) AS ended_at FROM runs
     WHERE id > @after_id::uuid AND state IN ('finished', 'cancelled')
+      AND NOT EXISTS (SELECT FROM run_files WHERE run_files.run_id = runs.id)
     ORDER BY id
     LIMIT @maximum
 ), inserted AS (

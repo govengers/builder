@@ -49,8 +49,9 @@ func NewHousekeepingRepository(options *HousekeepingRepositoryOptions) (*Houseke
 // transaction, whose snapshot is taken after the locks are held: a writer that holds one of those
 // rows (an answer that names it as its source, B74) is either skipped or seen. A second pass
 // skips the rows this one holds (SKIP LOCKED). run_files is no live table, so the dispatcher never
-// reads what a pass marks (B75).
-func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.Duration, maximum int) ([]model.PrunedRun, error) {
+// reads what a pass marks (B75). announce gets the marked runs before the commit; the caller
+// withdraws the announcement when MarkPruned fails.
+func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.Duration, maximum int, announce func(runs []uuid.UUID)) ([]model.PrunedRun, error) {
 	var marked []model.PrunedRun
 	// The audit row is written after the work, so it names every field the work changed
 	// (INT-002).
@@ -69,10 +70,14 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.
 		if err != nil {
 			return err
 		}
+		ids := make([]uuid.UUID, 0, len(rows))
 		for _, row := range rows {
 			marked = append(marked, model.PrunedRun{ID: row.RunID, PrunedAt: *row.PrunedAt})
 			audited.Runs = append(audited.Runs, prunedRun{ID: row.RunID, Fields: []auditedField{{Field: "filesPrunedAt", Before: nil, After: row.PrunedAt}}})
+			ids = append(ids, row.RunID)
 		}
+		// Before the commit: from it on, nothing in memory may still serve these logs (B75).
+		announce(ids)
 		return nil
 	})
 	if err != nil {
@@ -162,9 +167,10 @@ func (r *HousekeepingRepository) MissingRunFiles(ctx context.Context) (bool, err
 	return missing, nil
 }
 
-// BackfillRunFiles records the ends of at most maximum ended runs after the run id after, in id
-// order, and answers the last id it read, uuid.Nil once none is left, and how many it recorded.
-// Each call is a statement of its own: the backfill is bounded and resumable.
+// BackfillRunFiles records the ends of at most maximum ended runs without their row after the run
+// id after, in id order, and answers the last id it read, uuid.Nil once none is left, and how many
+// it recorded. Each call is a statement of its own: the backfill is bounded, and a pass that
+// starts again reads only what is still missing.
 func (r *HousekeepingRepository) BackfillRunFiles(ctx context.Context, after uuid.UUID, maximum int) (uuid.UUID, int, error) {
 	row, err := sqlc.New(r.transactions.database(ctx)).BackfillRunFiles(ctx, sqlc.BackfillRunFilesParams{
 		AfterID: after, Maximum: int32(maximum), //nolint:gosec // G115: a batch is small

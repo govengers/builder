@@ -299,12 +299,16 @@ func (r *Repositories) writeBase(ctx context.Context, path, tree string) (string
 }
 
 // Discard drops a push that is not taken (its run no longer waits): the run's pushed ref, its
-// accepted ref and its base, whichever exist. A run that was never queued gets no base (B65,
-// B68); a base the accept retired stays retired.
+// accepted ref and its base, whichever exist, each on its own, so one that cannot go keeps none of
+// the others. A run that was never queued gets no base (B65, B68); a base the accept retired
+// stays retired.
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
-	commands := fmt.Sprintf("start\ndelete %s%s\ndelete %s%s\ndelete %s%s\nprepare\ncommit\n", runRefs, run, acceptedRefs, run, baseRefs, run)
-	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands)})
-	return err
+	var failures []error
+	for _, ref := range []string{runRefs, acceptedRefs, baseRefs} {
+		_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", ref + run.String()}})
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
 }
 
 // Checkout makes workspace a repository of its own holding commit, fetched shallow from the
@@ -414,6 +418,8 @@ type gitCall struct {
 	stdout        io.Writer
 	// ownGroup runs git in a process group of its own, killed whole when ctx ends.
 	ownGroup bool
+	// extraFiles are handed to git and the processes it starts (process.Invocation).
+	extraFiles []*os.File
 }
 
 // git runs one git process in directory with an empty configuration (package comment), no
@@ -428,7 +434,7 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	}
 	result, err := r.runner.Run(ctx, process.Invocation{
 		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(), call.environment...),
-		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup,
+		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: call.extraFiles,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w", call.arguments[0], err)

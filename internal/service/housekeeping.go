@@ -22,7 +22,7 @@ import (
 
 // HousekeepingRecord is what housekeeping reads and writes in the record (B75).
 type HousekeepingRecord interface {
-	MarkPruned(ctx context.Context, retention time.Duration, maximum int) ([]model.PrunedRun, error)
+	MarkPruned(ctx context.Context, retention time.Duration, maximum int, announce func(runs []uuid.UUID)) ([]model.PrunedRun, error)
 	RunFiles(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]model.RunFiles, error)
 	ExistingProjects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error)
 	OldestRetainedAge(ctx context.Context) (time.Duration, bool, error)
@@ -191,6 +191,15 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport) error
 		return fmt.Errorf("open the data directory: %w", err)
 	}
 	defer func() { _ = data.Close() }() // a directory handle
+	removing, err := s.remover.within(data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = removing.close() }() // a directory handle
+	// What a pass that stopped left in the trash goes first.
+	if _, err := removing.emptyTrash(ctx); err != nil {
+		report.failures = append(report.failures, fmt.Errorf("empty the trash: %w", err))
+	}
 	complete, err := s.backfill(ctx, report)
 	if err != nil {
 		return err
@@ -200,13 +209,13 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport) error
 			return err
 		}
 	}
-	if err := s.sweepRuns(ctx, data, report); err != nil {
+	if err := s.sweepRuns(ctx, removing, report); err != nil {
 		return err
 	}
 	if err := s.deleteRefs(ctx, report); err != nil {
 		return err
 	}
-	return s.sweepCaches(ctx, data, report)
+	return s.sweepCaches(ctx, removing, report)
 }
 
 // backfill records the ends of the runs that ended before run_files existed, in bounded
@@ -239,15 +248,26 @@ func (s *HousekeepingService) backfill(ctx context.Context, report *passReport) 
 // files without saying so.
 func (s *HousekeepingService) markPruned(ctx context.Context, report *passReport) error {
 	for report.marked < maximumPrunedRuns {
-		marked, err := s.record.MarkPruned(ctx, s.retention, min(pruneBatch, maximumPrunedRuns-report.marked))
+		var announced []uuid.UUID
+		announce := func(runs []uuid.UUID) {
+			announced = runs
+			for _, run := range runs {
+				s.logs.Prune(run)
+			}
+		}
+		marked, err := s.record.MarkPruned(ctx, s.retention, min(pruneBatch, maximumPrunedRuns-report.marked), announce)
+		for _, run := range announced {
+			if err != nil {
+				s.logs.Unprune(run)
+			} else {
+				s.logs.Settle(run)
+			}
+		}
 		if err != nil {
 			return err
 		}
 		if len(marked) == 0 {
 			return nil
-		}
-		for _, run := range marked {
-			s.logs.Prune(run.ID)
 		}
 		report.marked += len(marked)
 	}
@@ -266,8 +286,8 @@ const (
 // (model.RunDirectory.Decide) and removes what goes. A run executing here or with a container
 // of this installation may be in use; while the runtime cannot be asked, every run may. A link
 // or a file in place of a run's directory is never the server's and goes itself.
-func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, report *passReport) error {
-	runs, _, err := s.remover.openDirectory(data, runsDirectory, false)
+func (s *HousekeepingService) sweepRuns(ctx context.Context, removing remover, report *passReport) error {
+	runs, _, err := removing.openDirectory(removing.data, runsDirectory, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -279,7 +299,7 @@ func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, repo
 	if err != nil {
 		return err
 	}
-	sweep := &runSweep{runs: runs, inUse: s.runsInUse(ctx, report), report: report}
+	sweep := &runSweep{removing: removing, runs: runs, inUse: s.runsInUse(ctx, report), report: report}
 	for batch := range slices.Chunk(ids, recordBatch) {
 		sweep.records, err = s.record.RunFiles(ctx, batch)
 		if err != nil {
@@ -298,19 +318,21 @@ func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, repo
 // runSweep is one sweep of runs/: its handle, the record's runs of the batch at hand, the runs in
 // use (nil: every run may be) and the pass's report.
 type runSweep struct {
-	runs    *os.Root
-	records map[uuid.UUID]model.RunFiles
-	inUse   map[uuid.UUID]bool
-	report  *passReport
+	removing remover
+	runs     *os.Root
+	records  map[uuid.UUID]model.RunFiles
+	inUse    map[uuid.UUID]bool
+	report   *passReport
 }
 
 // sweepRun decides and removes the directory of one run.
 func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id uuid.UUID) {
-	name, report := id.String(), sweep.report
-	directory, inspected, err := s.remover.openDirectory(sweep.runs, name, true)
+	name, report, removing := id.String(), sweep.report, sweep.removing
+	path := runsDirectory + "/" + name
+	directory, inspected, err := removing.openDirectory(sweep.runs, name, true)
 	switch {
 	case errors.Is(err, errNotADirectory):
-		report.remove(ctx, s.remover, sweep.runs, name, model.RemovedOrphan)
+		report.discard(ctx, removing, path, inspected, model.RemovedOrphan)
 		return
 	case err != nil:
 		report.failures = append(report.failures, err)
@@ -320,19 +342,19 @@ func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id 
 	if record, known := sweep.records[id]; known {
 		found.Record = &record
 	}
-	if information, err := directory.Lstat(workspaceDirectory); err == nil && information.IsDir() {
+	workspace, err := directory.Lstat(workspaceDirectory)
+	if err == nil && workspace.IsDir() {
 		found.HasWorkspace = true
 	}
 	action, kind := found.Decide()
 	switch action {
 	case model.RemoveDirectory:
+		// A mark that committed in an earlier pass: its followers end before its log goes.
 		s.logs.Prune(id)
-		// The directory decided on is the one removed: through its handle, and its name only
-		// while it still is that directory.
-		removed, err := s.remover.removeOpened(ctx, sweep.runs, name, directory, inspected)
-		report.count(kind, removed, err, name)
+		s.logs.Settle(id)
+		report.discard(ctx, removing, path, inspected, kind)
 	case model.RemoveWorkspaceOnly:
-		report.remove(ctx, s.remover, directory, workspaceDirectory, kind)
+		report.discard(ctx, removing, path+"/"+workspaceDirectory, workspace, kind)
 	case model.KeepDirectory:
 	}
 	if err := directory.Close(); err != nil {
@@ -439,8 +461,8 @@ func (s *HousekeepingService) Consolidate(ctx context.Context, project uuid.UUID
 }
 
 // sweepCaches removes the cache directories of projects the record does not hold.
-func (s *HousekeepingService) sweepCaches(ctx context.Context, data *os.Root, report *passReport) error {
-	caches, _, err := s.remover.openDirectory(data, cachesDirectory, false)
+func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover, report *passReport) error {
+	caches, _, err := removing.openDirectory(removing.data, cachesDirectory, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -459,7 +481,12 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, data *os.Root, re
 		}
 		for _, id := range batch {
 			if !existing[id] {
-				report.remove(ctx, s.remover, caches, id.String(), model.RemovedCache)
+				inspected, err := caches.Lstat(id.String())
+				if err != nil {
+					report.failures = append(report.failures, err)
+					continue
+				}
+				report.discard(ctx, removing, cachesDirectory+"/"+id.String(), inspected, model.RemovedCache)
 			}
 		}
 	}
@@ -542,9 +569,9 @@ func newPassReport() *passReport {
 
 // remove removes the entry name of parent and counts it as kind; a failure is kept and the pass
 // goes on.
-func (r *passReport) remove(ctx context.Context, removing remover, parent *os.Root, name string, kind model.RemovedKind) {
-	removed, err := removing.remove(ctx, parent, name)
-	r.count(kind, removed, err, name)
+func (r *passReport) discard(ctx context.Context, removing remover, path string, inspected fs.FileInfo, kind model.RemovedKind) {
+	removed, err := removing.discard(ctx, path, inspected)
+	r.count(kind, removed, err, path)
 }
 
 // count records a removal of kind that freed removed bytes, or its failure.
