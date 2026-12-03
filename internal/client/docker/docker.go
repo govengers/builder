@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,7 +51,8 @@ const (
 // Options configures the Sandboxes. Runner, Program and Instance are required, the limits
 // positive; Instance names this server among the runtime's users (InstanceLabel);
 // Labels are added to every container and network (the tests mark theirs); AfterFunc is
-// time.AfterFunc unless a test replaces the clock.
+// time.AfterFunc unless a test replaces the clock; ExitBound is eventsBound unless a test
+// shortens the wait for an exit after the attachment's end (B63).
 type Options struct {
 	Runner      process.Runner
 	Program     string
@@ -60,6 +62,7 @@ type Options struct {
 	Instance    string
 	Labels      map[string]string
 	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
+	ExitBound   time.Duration
 }
 
 // Sandboxes create, run and remove the sandboxes of jobs.
@@ -78,6 +81,9 @@ func New(options *Options) (*Sandboxes, error) {
 	resolved := *options
 	if resolved.AfterFunc == nil {
 		resolved.AfterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+	}
+	if resolved.ExitBound <= 0 {
+		resolved.ExitBound = eventsBound
 	}
 	return &Sandboxes{options: resolved, watches: map[uuid.UUID]*eventWatch{}}, nil
 }
@@ -234,30 +240,201 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 	if ctx.Err() != nil {
 		return model.Termination{Kind: model.TerminationCancelled}, nil
 	}
-	state, err := s.state(ctx, sandbox.Container)
-	if errors.Is(err, errNoSuchObject) {
-		return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
+	return s.verdict(ctx, events, &ending{
+		container: sandbox.Container, deadline: started.Add(sandbox.Job.Timeout), startError: startError, timedOut: stops.hasTimedOut(),
+	})
+}
+
+// ending is what a run's verdict is read from once its attachment ended (B63): the container,
+// the recipe's deadline, the attachment's error, and, as the verdict is read, the container's
+// state and whether the run timed out or was cancelled.
+type ending struct {
+	container  string
+	deadline   time.Time
+	startError error
+	state      containerState
+	timedOut   bool
+	cancelled  bool
+}
+
+// verdict gathers the evidence of how the attached command ended (B63) and hands it to decide:
+// the runtime's state once the attachment ended, the exit awaited when the state does not show
+// it yet (awaitExit), the state read once more when the bound passed, what the stream showed, and
+// whether the deadline stopped the container. It decides nothing itself.
+func (s *Sandboxes) verdict(ctx context.Context, events *eventWatch, end *ending) (model.Termination, error) {
+	// One bound from the attachment's end for everything that follows, every runtime call in it
+	// included: a runtime that stops answering ends the run errored, never holds it.
+	bounded, cancel := context.WithTimeout(ctx, s.options.ExitBound)
+	defer cancel()
+	var err error
+	end.state, err = s.state(bounded, end.container)
+	if err == nil && !end.state.notStarted() && end.state.Status != exitedStatus {
+		err = s.awaitExit(bounded, events, end)
 	}
-	if err != nil {
-		return model.Termination{}, errors.Join(err, startError)
+	if err != nil && ctx.Err() != nil && !end.cancelled {
+		end.cancelled = true // the run's cancel or the server's stop came during a runtime call
+		s.removeCancelled(ctx, end.container)
 	}
-	termination := classify(state, stops.hasTimedOut(), startError)
-	if termination.Kind == model.TerminationNotStarted {
-		return termination, nil
+	if !end.cancelled && ctx.Err() == nil && bounded.Err() != nil && (err != nil || end.state.Status != exitedStatus) {
+		// The bound passed: the state is read once more, under a budget of its own, so an exit
+		// that came without its die still decides.
+		err = s.readAtTheBound(ctx, end)
 	}
-	oom, complete := events.wait(eventsBound)
-	// The die ends the stream; an oom the runtime records after it shows in the state, which is
-	// read once more now.
-	if again, err := s.state(ctx, sandbox.Container); err == nil {
-		state.OOMKilled = state.OOMKilled || again.OOMKilled
-	}
+	return decide(evidence{
+		cancelled: end.cancelled, state: end.state, stateRead: err == nil, removed: errors.Is(err, errNoSuchObject),
+		unanswered: errors.Is(err, errStoppedAnswering), sawOOM: events.sawOOM(), stopped: end.timedOut,
+		deadline: end.deadline, startError: end.startError, failure: err,
+	})
+}
+
+// evidence is what the verdict of a run's sandbox is decided from (B63).
+type evidence struct {
+	cancelled  bool           // the run's cancel or the server's stop
+	state      containerState // the deciding state, when stateRead
+	stateRead  bool
+	removed    bool // the container was gone when its state was read
+	unanswered bool // the runtime did not answer within the bound and the read at its end
+	sawOOM     bool // the stream showed an oom event of the container
+	stopped    bool // the recipe's deadline stopped the container (the attachment's timer or the exit wait)
+	deadline   time.Time
+	startError error
+	failure    error // the last read's error, when it failed
+}
+
+// decide is the one precedence of a run's verdict (B63): cancelled; a kill for memory
+// (State.OOMKilled of the deciding state or an oom event the stream showed), errored; a container
+// that did not start; timed out (by the runtime's FinishedAt against the deadline when the state
+// is exited, by the deadline's stop otherwise); the exit; then lost (removed, unanswered, still
+// running, any other state). A read that failed otherwise is the runtime's failure, after every
+// kind its evidence allows.
+func decide(found evidence) (model.Termination, error) {
 	switch {
-	case oom || state.OOMKilled:
-		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: state.ExitCode}, nil
-	case !complete:
-		return model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"}, nil
+	case found.cancelled:
+		return model.Termination{Kind: model.TerminationCancelled}, nil
+	case found.sawOOM || found.stateRead && found.state.OOMKilled:
+		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: found.state.ExitCode}, nil
+	case found.stateRead && found.state.Error != "":
+		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: found.state.ExitCode, Detail: found.state.Error}, nil
+	case found.stateRead && found.state.notStarted():
+		detail := "the container never ran"
+		if found.startError != nil {
+			detail = found.startError.Error()
+		}
+		return model.Termination{Kind: model.TerminationNotStarted, Detail: detail}, nil
+	case found.timedOut():
+		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: found.state.ExitCode}, nil
+	case found.stateRead && found.state.Status == exitedStatus:
+		return model.Termination{Kind: model.TerminationExited, ExitCode: found.state.ExitCode}, nil
+	case found.removed:
+		return model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}, nil
+	case found.unanswered:
+		return model.Termination{Kind: model.TerminationLost, Detail: errStoppedAnswering.Error()}, nil
+	case !found.stateRead:
+		return model.Termination{}, errors.Join(found.failure, found.startError)
+	case found.state.Running:
+		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}, nil
 	default:
-		return termination, nil
+		// removing, dead, paused, ...: no exit the recipe's verdict can come from (B14)
+		return model.Termination{Kind: model.TerminationLost, Detail: "the container is " + found.state.Status + ", not exited"}, nil
+	}
+}
+
+// timedOut is timed out by evidence, not by which timer fired first: an exited state with its
+// FinishedAt is timed out when that is after the deadline (the runtime and the server share the
+// host's clock, B63); otherwise the deadline's stop decides.
+func (found evidence) timedOut() bool {
+	if found.stateRead && found.state.Status == exitedStatus {
+		if finished, read := found.state.finishedAt(); read {
+			return finished.After(found.deadline)
+		}
+	}
+	return found.stopped
+}
+
+// exitedStatus is the state of a container whose process ended.
+const exitedStatus = "exited"
+
+// awaitExit waits for the exit of a container the attachment left before the runtime recorded
+// it (B63), until ctx's deadline (the verdict's one bound, every runtime call included): on the container's die it reads the state,
+// which decides; on the stream's end without a die it reads the state and, still not exited,
+// waits on without the stream; at the recipe's deadline, inside the bound, it reads the state,
+// and a container still not exited is stopped and timed out; the context's end removes the
+// container and the run is cancelled. It never polls: every read follows an event, the deadline
+// or the bound.
+func (s *Sandboxes) awaitExit(ctx context.Context, events *eventWatch, end *ending) error {
+	bound, _ := ctx.Deadline()
+	streamOpen := true
+	for end.state.Status != exitedStatus && time.Now().Before(bound) {
+		wake := bound
+		if !end.timedOut && end.deadline.Before(wake) {
+			wake = end.deadline
+		}
+		ended, done := events.waitUntil(ctx, wake, streamOpen)
+		if done {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil // the bound: the last state read decides
+			}
+			s.removeCancelled(ctx, end.container)
+			end.cancelled = true
+			return nil
+		}
+		streamOpen = streamOpen && !ended
+		if err := s.readAndStopAtDeadline(ctx, end); err != nil {
+			return err
+		}
+		if ended && events.sawDie() {
+			return nil // the state read after the container's die decides, whatever it says
+		}
+	}
+	return nil
+}
+
+// readAndStopAtDeadline reads the container's state; one that has not exited when the recipe's
+// deadline has passed is stopped and read again: the run timed out (B63).
+func (s *Sandboxes) readAndStopAtDeadline(ctx context.Context, end *ending) error {
+	var err error
+	if end.state, err = s.state(ctx, end.container); err != nil {
+		return err
+	}
+	if end.state.Status == exitedStatus || end.timedOut || time.Now().Before(end.deadline) {
+		return nil
+	}
+	end.timedOut = true
+	// ctx, not stop's own cleanup context: the stop is a call inside the verdict's bound.
+	if _, err := s.docker(ctx, nil, "stop", "--time", strconv.Itoa(int(stopGrace/time.Second)), "--", end.container); err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.stop_error", err)
+	}
+	end.state, err = s.state(ctx, end.container)
+	return err
+}
+
+// finalReadBudget bounds the one read of the state at the end of the verdict's bound (B63).
+const finalReadBudget = 5 * time.Second
+
+// readAtTheBound reads the container's state once more after the verdict's bound passed;
+// errStoppedAnswering when the runtime does not answer within finalReadBudget.
+func (s *Sandboxes) readAtTheBound(ctx context.Context, end *ending) error {
+	reading, cancel := context.WithTimeout(ctx, finalReadBudget)
+	defer cancel()
+	state, err := s.state(reading, end.container)
+	if err != nil {
+		if errors.Is(err, errNoSuchObject) {
+			return err
+		}
+		return errors.Join(errStoppedAnswering, err)
+	}
+	end.state = state
+	return nil
+}
+
+// errStoppedAnswering is a runtime that did not answer within the verdict's bound (B63).
+var errStoppedAnswering = errors.New("the runtime stopped answering")
+
+// removeCancelled removes the container of a run whose context ended, as every cancel does; its
+// own bound, the removal's.
+func (s *Sandboxes) removeCancelled(ctx context.Context, container string) {
+	if err := s.remove(context.WithoutCancel(ctx), container); err != nil {
+		wideevent.FromContext(ctx).Err("sandbox.remove_error", err)
 	}
 }
 
@@ -321,36 +498,30 @@ func (s *stopper) hasTimedOut() bool { return s.timeout.Load() }
 
 // containerState is the part of `docker container inspect` that says how the command ended.
 type containerState struct {
-	Status    string `json:"Status"`
-	Running   bool   `json:"Running"`
-	OOMKilled bool   `json:"OOMKilled"`
-	ExitCode  int    `json:"ExitCode"`
-	Error     string `json:"Error"`
-	StartedAt string `json:"StartedAt"`
+	Status     string `json:"Status"`
+	Running    bool   `json:"Running"`
+	OOMKilled  bool   `json:"OOMKilled"`
+	ExitCode   int    `json:"ExitCode"`
+	Error      string `json:"Error"`
+	StartedAt  string `json:"StartedAt"`
+	FinishedAt string `json:"FinishedAt"`
+}
+
+// finishedAt is the container's exit time, when the runtime recorded one.
+func (c containerState) finishedAt() (time.Time, bool) {
+	finished, err := time.Parse(time.RFC3339Nano, c.FinishedAt)
+	if err != nil || c.FinishedAt == neverStarted {
+		return time.Time{}, false
+	}
+	return finished, true
 }
 
 // neverStarted is the StartedAt of a container that never ran.
 const neverStarted = "0001-01-01T00:00:00Z"
 
-// classify reads the container's state (B63): the runtime's error or a container that never
-// ran did not start; a timeout beats an exit status.
-func classify(state containerState, timedOut bool, startError error) model.Termination {
-	switch {
-	case state.Error != "":
-		return model.Termination{Kind: model.TerminationNotStarted, ExitCode: state.ExitCode, Detail: state.Error}
-	case state.StartedAt == neverStarted || state.Status == "created":
-		detail := "the container never ran"
-		if startError != nil {
-			detail = startError.Error()
-		}
-		return model.Termination{Kind: model.TerminationNotStarted, Detail: detail}
-	case state.Running:
-		return model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}
-	case timedOut:
-		return model.Termination{Kind: model.TerminationTimedOut, ExitCode: state.ExitCode}
-	default:
-		return model.Termination{Kind: model.TerminationExited, ExitCode: state.ExitCode}
-	}
+// notStarted says whether the state is one of a container that never ran.
+func (c containerState) notStarted() bool {
+	return c.Error != "" || c.StartedAt == neverStarted || c.Status == "created"
 }
 
 // errNoSuchObject is a container or image the runtime does not know.
@@ -533,20 +704,38 @@ func (e *eventWatch) waitCreated(bound time.Duration) bool {
 	}
 }
 
-// wait waits for the die event within bound and answers whether an oom was seen and whether the
-// stream reached the die.
-func (e *eventWatch) wait(bound time.Duration) (oom, complete bool) {
-	timer := time.NewTimer(bound)
+// waitUntil waits until the instant, the stream's end (its die, when watchEnd: a stream that
+// ended once is not waited on again) or ctx's end, and answers whether the stream ended and
+// whether ctx did.
+func (e *eventWatch) waitUntil(ctx context.Context, instant time.Time, watchEnd bool) (ended, cancelled bool) {
+	timer := time.NewTimer(time.Until(instant))
 	defer timer.Stop()
-	select {
-	case <-e.ended:
-	case <-timer.C:
-		e.cancel()
-		<-e.ended
+	end := e.ended
+	if !watchEnd {
+		end = nil
 	}
+	select {
+	case <-end:
+		return true, false
+	case <-ctx.Done():
+		return false, true
+	case <-timer.C:
+		return false, false
+	}
+}
+
+// sawDie says whether the stream showed the container's die.
+func (e *eventWatch) sawDie() bool {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	return e.oom, e.died
+	return e.died
+}
+
+// sawOOM says whether the stream showed an oom event of the container so far.
+func (e *eventWatch) sawOOM() bool {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	return e.oom
 }
 
 // close ends the stream and waits for it.
@@ -687,6 +876,56 @@ func (s *Sandboxes) labels(run uuid.UUID) []string {
 func (s *Sandboxes) docker(ctx context.Context, output io.Writer, arguments ...string) ([]byte, error) {
 	result, err := s.options.Runner.Run(ctx, process.Invocation{Program: s.options.Program, Arguments: arguments, Stdout: output, Stderr: output})
 	return result.Stdout, err
+}
+
+// MinimumReliableEngine is the oldest Docker Engine whose evidence of a kill for memory was
+// measured complete (B63): on Engine 29.6.1 (containerd 2.2.5, cgroup v2) every one of 340 kills,
+// of PID 1 and of a child, at once and later, came as an oom event before the exit and as
+// State.OOMKilled at the first inspect after it; Engine 28.0.4 lost 15 to 27 % of them (no event,
+// OOMKilled false, exit 137). Raise it when a newer measurement says so.
+const MinimumReliableEngine = "29.6.1"
+
+// EngineVersion answers the version of the runtime's engine.
+func (s *Sandboxes) EngineVersion(ctx context.Context) (string, error) {
+	output, err := s.docker(ctx, nil, "version", "--format", "{{.Server.Version}}")
+	if err != nil {
+		return "", fmt.Errorf("read the engine's version: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+// ReportsEveryMemoryKill says whether an engine of version is at least MinimumReliableEngine. A
+// version is major.minor.patch, then at most one of: build metadata after "+" ("29.6.1+dfsg1") or
+// a distribution's revision after "-" and a digit ("29.6.1-0ubuntu3~24.04.2"), which keep the
+// number; or a pre-release after "-" and a letter ("29.6.1-rc1"), which is below its release.
+// Anything else is unreadable, and an unreadable version is below.
+func ReportsEveryMemoryKill(version string) bool {
+	have, preRelease, readable := versionOf(version)
+	least, _, _ := versionOf(MinimumReliableEngine)
+	if !readable {
+		return false
+	}
+	order := slices.Compare(have, least)
+	return order > 0 || order == 0 && !preRelease
+}
+
+// engineVersion is the form ReportsEveryMemoryKill reads.
+var engineVersion = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.~+-]+|-\d[0-9A-Za-z.~+-]*|(-[A-Za-z][0-9A-Za-z.-]*))?$`)
+
+// versionOf reads a version's numbers and whether it is a pre-release.
+func versionOf(version string) (numbers []int, preRelease, readable bool) {
+	match := engineVersion.FindStringSubmatch(version)
+	if match == nil {
+		return nil, false, false
+	}
+	for _, part := range match[1:4] {
+		number, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, false, false
+		}
+		numbers = append(numbers, number)
+	}
+	return numbers, match[4] != "", true
 }
 
 // name is the container's and the network's name.
