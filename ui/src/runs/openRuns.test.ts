@@ -392,3 +392,60 @@ test('a server that never answers gets replacements at growing intervals up to t
   scope.stop()
   connection.end()
 })
+
+test('after a second page runs into its deadline no subscribe of the list reaches the server before the recovery delay', async () => {
+  const server = new Server(() => 0.5)
+  const clock = new ManualClock()
+  const arrivals: { at: number; offset: number }[] = []
+  const receive = server.receive.bind(server)
+  server.receive = (socket, frame) => {
+    if (frame.op === 'subscribe') arrivals.push({ at: clock.now(), offset: Number(frame.params?.['offset'] ?? 0) })
+    receive(socket, frame)
+  }
+  const connection = new LiveConnection({
+    url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
+    requestTimeout: deadline, clock,
+    WebSocket: class extends ServerSocket {
+      constructor() {
+        super(server)
+      }
+    },
+  })
+  server.total = 150
+  let replacedAt = -1
+  const scope = effectScope()
+  const open = scope.run(() => useOpenRuns(connection, 100, 10, () => {
+    replacedAt = clock.now()
+    server.replace()
+  }, { clock, random: () => 1, recoveryDelay: 1000, maximumRecoveryDelay: 30_000 }))!
+  await tick()
+  server.answer(0) // the first page answers
+  await tick()
+  expect(arrivals.map((arrival) => arrival.offset)).toEqual([0, 100])
+  clock.advance(deadline + 1) // the second page runs into its deadline: the socket is replaced
+  await tick()
+  expect(replacedAt).toBeGreaterThan(0)
+  // the client reconnects at once with its own backoff, but nothing of the list goes out on it
+  for (let step = 0; step < 199; step++) {
+    clock.advance(5)
+    await tick()
+  }
+  expect(clock.now() - replacedAt).toBeLessThan(1000)
+  expect(arrivals).toHaveLength(2)
+  expect(open.error.value?.message).toContain('no answer')
+  // the delay expires: the first page first, the second once it answered
+  clock.advance(10)
+  await tick()
+  expect(arrivals).toHaveLength(3)
+  expect(arrivals[2]).toEqual({ at: arrivals[2]!.at, offset: 0 })
+  expect(arrivals[2]!.at - replacedAt).toBeGreaterThanOrEqual(1000)
+  server.answer(0)
+  await tick()
+  expect(arrivals.map((arrival) => arrival.offset)).toEqual([0, 100, 0, 100])
+  server.answer(0)
+  await tick()
+  expect(open.items.value).toHaveLength(150)
+  expect(open.error.value).toBeUndefined()
+  scope.stop()
+  connection.end()
+})

@@ -120,7 +120,7 @@ function retry(): void {
           </div>
         </div>
         <Skeleton v-if="open.loading.value && !open.error.value" :lines="3" />
-        <EmptyState v-else-if="open.items.value.length === 0" icon="play" title="No open run"
+        <EmptyState v-else-if="open.items.value.length === 0 && !open.error.value" icon="play" title="No open run"
           description="A run shows here the moment it is requested: builder run, or requestRun over the API." />
         <div v-else class="runs">
           <p v-if="openTotal > open.items.value.length" class="sub cut-notice">Showing the {{ open.items.value.length }} oldest of {{ openTotal }} open runs.</p>

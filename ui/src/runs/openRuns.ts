@@ -12,10 +12,9 @@
 // - `unanswered`: its subscribe ran into the client's deadline. The server may still hold it (it
 //   may answer late, and the client then unsubscribes, an acknowledgement nobody outside the
 //   client sees), so the page keeps its slot and nothing is added, retried or cancelled. The
-//   machine then replaces the socket (`replaceSocket`, socket.ts): the server ends every
-//   subscription of a socket that goes, the client reconnects with its own backoff (a deadline
-//   that leads to a reconnect, not a poll), and the pages come back one at a time as after any
-//   loss. So `unanswered` ends by itself, and the reservation is never re-admitted while the
+//   machine then drops every page and replaces the socket (`replaceSocket`, socket.ts): the server
+//   ends every subscription of a socket that goes, and after the recovery delay the pages start
+//   afresh, the first page first, then one at a time. So `unanswered` ends by itself, and the reservation is never re-admitted while the
 //   server may hold it: the bound of `maximumPages` on the server holds in every state. (The
 //   alternative, freeing the reservation once the client's late unsubscribe is acknowledged,
 //   needs what the generated client keeps private.)
@@ -29,8 +28,10 @@
 // refused or unanswered first page is subscribed again by the machine, which also makes the client
 // connect), the others come back one at a time (a socket generation).
 //
-// A replacement waits (RES-003): between a socket replaced for a deadline and the next subscribe the
-// machine waits a recovery delay of its own, exponential from `recoveryDelay`, capped at
+// A replacement waits (RES-003): the machine unsubscribes every page of this list before it closes
+// the socket, so the client has nothing of the list to subscribe again by itself on the next socket
+// (the connection's other subscriptions are the client's business and come back as usual); between
+// the replacement and the next subscribe it waits a recovery delay of its own, exponential from `recoveryDelay`, capped at
 // `maximumRecoveryDelay`, with jitter; the first answered snapshot resets it, stop cancels it.
 // It is a deadline on the client's clock, never a poll. Meanwhile the page keeps its last error
 // (with Retry), so the list says that it waits instead of showing a skeleton for ever.
@@ -88,6 +89,8 @@ export class OpenRunPages {
   private recoveries = 0
   /** The pending recovery wait: nothing is subscribed while it runs. */
   private recoveryTimer: unknown
+  /** The error that made the machine replace the socket, shown until an answer arrives. */
+  private lastError: ApiError | NetworkError | undefined
   private readonly recovery: Required<RecoveryOptions>
 
   constructor(
@@ -134,9 +137,16 @@ export class OpenRunPages {
     this.changed()
   }
 
-  /** Replaces the socket and starts the recovery wait, unless one runs already. */
+  /**
+   * Replaces the socket and starts the recovery wait, unless one runs already. Every page of this
+   * list is unsubscribed first, so the client has nothing of it to subscribe again on the next
+   * socket by itself; the pages start afresh once the wait expired, the first page first.
+   */
   private replace(): void {
     if (this.stopped || this.recoveryTimer !== undefined) return
+    this.lastError = this.pages.map((page) => page.error).find((error) => error !== undefined) ?? this.lastError
+    for (const page of this.pages) page.subscription?.unsubscribe()
+    this.pages = []
     this.recoveries++
     const delay = Math.min(this.recovery.maximumRecoveryDelay, this.recovery.recoveryDelay * 2 ** (this.recoveries - 1))
     const wait = delay * (0.5 + this.recovery.random() / 2)
@@ -209,6 +219,7 @@ export class OpenRunPages {
     page.state = 'live'
     page.data = data
     page.error = undefined
+    this.lastError = undefined
     this.recoveries = 0
     this.step()
     this.changed()
@@ -257,6 +268,11 @@ export class OpenRunPages {
     }
   }
 
+  /** The error the list shows: a page's, or the one that replaced the socket until an answer. */
+  error(): ApiError | NetworkError | undefined {
+    return this.pages.map((page) => page.error).find((error) => error !== undefined) ?? this.lastError
+  }
+
   /** The loaded runs, the oldest first, each once. */
   items(): RunItem[] {
     const seen = new Set<string>()
@@ -290,8 +306,8 @@ export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSi
   return {
     items: computed(() => machine.value?.items() ?? []),
     total: computed(() => machine.value?.pages[0]?.data?.total),
-    loading: computed(() => machine.value?.pages[0]?.data === undefined && machine.value?.pages[0]?.error === undefined),
-    error: computed(() => machine.value?.pages.map((page) => page.error).find((error) => error !== undefined)),
+    loading: computed(() => machine.value?.pages[0]?.data === undefined && machine.value?.error() === undefined),
+    error: computed(() => machine.value?.error()),
     subscriptions: computed(() => machine.value?.slots ?? 0),
     retry: () => machine.value?.retry(),
   }
