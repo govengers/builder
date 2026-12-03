@@ -118,7 +118,10 @@ These bind W1 to W4. They come from a review of the design before any code exist
 ## API of M1
 
 Authentication: `Authorization: Bearer <API key>` on every route. The git remote takes the run's
-push token as the password of HTTP basic authentication.
+push token as the password of HTTP basic authentication. A browser signs in once with a key and
+then carries a session cookie instead (HttpOnly, SameSite=Strict, re-checked against its key every
+minute), which also authenticates its WebSockets, since a browser cannot set a header on one
+(`docs/ui.md`).
 
 | Kind | Name | Meaning |
 |------|------|---------|
@@ -129,6 +132,7 @@ push token as the password of HTTP basic authentication.
 | mutation | `cancelRun` | |
 | stream | `GET /api/v1/runs/{id}/log` (WebSocket) | the log from its start, then live, then a closing frame with the verdict |
 | git | `/git/<project>.git` | smart HTTP, receive-pack limited as B10 says |
+| session | `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | a browser's sign-in with an API key in the body (same-origin JSON only), its sign-out, and who the session is |
 
 ## Layout of a host's data
 

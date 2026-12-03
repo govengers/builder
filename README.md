@@ -13,15 +13,15 @@ Module `github.com/govengers/builder`, Apache 2.0. Built to the
 
 ## Development
 
-Go 1.26 or later, [just](https://just.systems), golangci-lint v2 and Bun (for squawk in `just db-check`).
+Go 1.26 or later, [just](https://just.systems), golangci-lint v2 and Bun (squawk in `just db-check`, the UI).
 Tests start their own PostgreSQL (govengers/postgrestest); nothing else is needed.
 
 ```sh
-just check      # lint, generated files, migrations, unit tests, end-to-end suite, vulnerability scan
-just generate   # after a change to the API or a query: sqlc, pkg/apiclient, pkg/command, openapi.yaml
+just check      # lint, generated files, migrations, unit tests, end-to-end suite, UI checks and journeys, vulnerability scan
+just generate   # after a change to the API or a query: sqlc, pkg/apiclient, pkg/command, ui/src/api, openapi.yaml
 DATABASE_URL=postgres://... BOOTSTRAP_ADMIN_KEY=$(openssl rand -base64 32) go run ./cmd/server
 BUILDER_BASE_URL=http://localhost:8080/api/v1 BUILDER_API_KEY=... go run ./cmd/builder runs list
 ```
 
-`docs/deployment.md` lists every configuration variable, `docs/dependencies.md` the library features
+The UI (`ui/`, served by the server at `/`) is described in `docs/ui.md`. `docs/deployment.md` lists every configuration variable, `docs/dependencies.md` the library features
 builder works around.

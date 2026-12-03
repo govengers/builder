@@ -21,7 +21,7 @@ instance and exits with the verdict.
 | Package | Scope | Status |
 |---------|-------|--------|
 | W5 | Verdict by tree (B3): a run whose tree, recipe and image were green is answered without a sandbox. Trust computation and the origin mirror (B12). | open |
-| W6 | The UI: shell, login by API key, the Live page from `docs/mockups/live.html` on live subscriptions (B43), the Run page with the live log. | open |
+| W6 | The UI: shell, login by API key, the Live page from `docs/mockups/live.html` on live subscriptions (B43), the Run page with the live log. | in review |
 | W7 | Fact records and stage times of a run (B8, B41), Prometheus metrics, the rollups Live reads. | open |
 
 ## M3: agent, pool, cache
