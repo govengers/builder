@@ -28,7 +28,11 @@ type runnerBinaries struct {
 // TestTheRunnerAsPIDOneOfASandbox runs `builder runner` the way the agent will (design B87, B90):
 // the binary mounted read-only, PID 1 under uid 1000 with every capability dropped,
 // no-new-privileges, limits, no health check, the socket's directory mounted read-only. The
-// image is alpine: the runner needs nothing of an image but a shell for the jobs here.
+// image is the small alpine, not the sandbox image, and proves the same: what the runner relies
+// on and what a job can try against it are the kernel's and the runtime's (the pid namespace,
+// uid 1000 without capabilities, no-new-privileges, Docker's default seccomp profile, the
+// limits), all set by these flags and none by the image; the runner reads nothing of the image
+// but the shell and PATH of the jobs here, and the hostile job is a static binary mounted in.
 func TestTheRunnerAsPIDOneOfASandbox(t *testing.T) {
 	t.Parallel()
 	binaries := buildRunnerBinaries(t)
@@ -104,6 +108,35 @@ func TestTheRunnerAsPIDOneOfASandbox(t *testing.T) {
 		_, _, exited := agent.Run(runnertest.Shell(`kill -SEGV $$`))
 		require.Equal(t, 11, exited.Signal)
 		require.Equal(t, 139, exited.Status)
+	})
+
+	t.Run("the command inherits only its standard descriptors", func(t *testing.T) {
+		t.Parallel()
+		agent, _ := startSandbox(t, binaries)
+		_, output, exited := agent.Run(runnertest.Shell(runnertest.DescriptorsScript))
+		require.Equal(t, 0, exited.Status, output)
+		require.Equal(t, runnertest.DescriptorsOutput, output)
+	})
+
+	t.Run("a command that traces itself and stops is not an end", func(t *testing.T) {
+		t.Parallel()
+		agent, sandbox := startSandbox(t, binaries)
+		agent.Send(protocol.Job{Command: []string{"/opt/test/runnerjob", "traceme"}})
+		runnertest.Expect[protocol.Started](agent)
+		require.Eventually(t, func() bool { return sandbox.hasStopped(t, "runnerjob") }, 30*time.Second, 50*time.Millisecond,
+			"the runner detached its tracee, which stays stopped")
+		agent.Probe(3) // the runner goes on meanwhile
+		agent.Send(protocol.Stop{GraceSeconds: 30})
+		_, exited := agent.Collect()
+		require.Equal(t, 15, exited.Signal, "stop continued it after SIGTERM")
+	})
+
+	t.Run("processes forking as the command ends are all gone before exited", func(t *testing.T) {
+		t.Parallel()
+		agent, sandbox := startSandbox(t, binaries)
+		_, _, exited := agent.Run(runnertest.Shell(`(while :; do (sleep 100 &); done) & (while :; do (sleep 100 &); done) & sleep 0.3; exit 0`))
+		require.Equal(t, 0, exited.Status)
+		require.Equal(t, 1, sandbox.processes(t), "the kill was repeated until nothing was left")
 	})
 
 	t.Run("the agent's connection ending kills the job and ends the sandbox", func(t *testing.T) {
@@ -185,4 +218,18 @@ func (s sandbox) processes(t *testing.T) int {
 	output, err := exec.CommandContext(t.Context(), "docker", "top", s.name, "-o", "pid").CombinedOutput()
 	require.NoError(t, err, string(output))
 	return len(strings.Fields(string(output))) - 1 // the header PID
+}
+
+// hasStopped says whether a process of that command name is in a group stop (T), not a trace stop (t).
+func (s sandbox) hasStopped(t *testing.T, name string) bool {
+	t.Helper()
+	output, err := exec.CommandContext(t.Context(), "docker", "top", s.name, "-o", "stat,comm").CombinedOutput()
+	require.NoError(t, err, string(output))
+	for line := range strings.Lines(string(output)) {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == name && strings.HasPrefix(fields[0], "T") {
+			return true
+		}
+	}
+	return false
 }

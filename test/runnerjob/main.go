@@ -7,6 +7,7 @@
 //
 //	runnerjob signals   every signal 1 to 64 to PID 1 by kill, and queued with every negative si_code
 //	                    to the process and to each of its threads; after each, an orphan must be reaped
+//	runnerjob traceme   make itself the runner's tracee and stop (runnertest.TraceMeAndStop)
 //	runnerjob intrude   trace PID 1, read its memory, environment and descriptors, take one of
 //	                    its descriptors, reach the agent's socket
 package main
@@ -24,17 +25,25 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/govengers/builder/internal/runner/runnertest"
 )
 
 func main() {
 	if len(os.Args) != 2 {
-		fail("usage: runnerjob signals|intrude")
+		fail("usage: runnerjob signals|intrude|traceme")
 	}
 	switch os.Args[1] {
 	case "signals":
 		signals()
 	case "intrude":
 		intrude()
+	case "traceme":
+		os.Exit(runnertest.TraceMeAndStop())
+	case "orphan":
+		leaveOrphan()
+	case "adopted":
+		adopted()
 	default:
 		fail("unknown attack " + os.Args[1])
 	}
@@ -128,22 +137,51 @@ func threadsOfPIDOne() []int {
 	return threads
 }
 
-// orphanIsReaped leaves a process that ends at once to PID 1 and waits until it is gone from
-// /proc: a zombie stays there until its parent reaps it.
+// orphanIsReaped leaves an orphan to PID 1 and waits until it is gone from /proc: the orphan
+// ends only once its parent has ended and PID 1 has adopted it, so only PID 1 can reap it, and
+// a zombie stays in /proc until it is reaped.
 func orphanIsReaped() error {
-	output, err := exec.CommandContext(context.Background(), "sh", "-c", `sh -c 'exit 0' & echo $!`).Output()
+	output, err := exec.CommandContext(context.Background(), os.Args[0], "orphan").Output() //nolint:gosec // G204: this program itself
 	if err != nil {
 		return fmt.Errorf("leave an orphan: %w", err)
 	}
-	orphan := filepath.Join("/proc", strings.TrimSpace(string(output)))
+	pid := strings.TrimSpace(string(output))
 	deadline := time.Now().Add(reapDeadline)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(orphan); errors.Is(err, os.ErrNotExist) {
+		_, adoptedErr := os.Stat("adopted-" + pid)                                          //nolint:gosec // G703: a pid this program printed
+		if _, err := os.Stat(filepath.Join("/proc", pid)); errors.Is(err, os.ErrNotExist) { //nolint:gosec // G703: a pid this program printed
+			if adoptedErr != nil {
+				return fmt.Errorf("the orphan %s ended before PID 1 adopted it", pid)
+			}
 			return nil
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return fmt.Errorf("the orphan %s was not reaped within %s", orphan, reapDeadline)
+	return fmt.Errorf("the orphan %s was not reaped within %s", pid, reapDeadline)
+}
+
+// leaveOrphan starts `adopted`, prints its pid and ends without waiting for it.
+func leaveOrphan() {
+	child := exec.CommandContext(context.Background(), os.Args[0], "adopted") //nolint:gosec // G204: this program itself
+	if err := child.Start(); err != nil {
+		fail(fmt.Sprintf("start the orphan: %v", err))
+	}
+	fmt.Println(child.Process.Pid)
+}
+
+// adopted waits until its parent has ended and PID 1 is its parent, marks that in the working
+// directory, and ends.
+func adopted() {
+	deadline := time.Now().Add(reapDeadline)
+	for os.Getppid() != 1 {
+		if time.Now().After(deadline) {
+			fail("never adopted by PID 1")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := os.WriteFile(fmt.Sprintf("adopted-%d", os.Getpid()), nil, 0o600); err != nil {
+		fail(fmt.Sprintf("mark the adoption: %v", err))
+	}
 }
 
 const (
