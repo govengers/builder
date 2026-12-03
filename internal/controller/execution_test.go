@@ -323,3 +323,64 @@ func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, response.StatusCode, "the log needs an API key")
 	require.NoError(t, response.Body.Close())
 }
+
+func TestOfTwoConcurrentPushesForOneRunOnlyOneIsTaken(t *testing.T) {
+	t.Parallel()
+	// Idle: the run stays queued, so its refs can be read after both pushes.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	type pushed struct {
+		commit string
+		err    error
+	}
+	results := make(chan pushed, 2)
+	for _, content := range []string{"first", "second"} {
+		caller := testapplication.NewCheckout(t)
+		caller.Write("a.txt", content)
+		commit := caller.Snapshot()
+		go func() {
+			_, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+			results <- pushed{commit: commit, err: err}
+		}()
+	}
+	var taken []string
+	for range 2 {
+		result := <-results
+		if result.err == nil {
+			taken = append(taken, result.commit)
+		}
+	}
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, run.State)
+	require.Contains(t, taken, run.Commit, "the run holds a commit one push delivered")
+	project, err := application.Client(t, testapplication.AdminKey).GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: "builder"})
+	require.NoError(t, err)
+	snapshot, err := application.Execution.Remote.Snapshot(t.Context(), project.ID, requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, run.Commit, snapshot.Commit, "the accepted ref is the queued commit")
+	var advertised strings.Builder
+	require.NoError(t, application.Execution.Remote.Advertise(t.Context(), project.ID, &advertised))
+	require.NotContains(t, advertised.String(), "refs/runs/", "no second push left its ref")
+}
+
+func TestAShutdownClosesTheLogStreamsWithGoingAway(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	stream := dialLog(t, application, requested.ID, 0)
+	require.NoError(t, application.Execution.LogStream.Close(t.Context()))
+	require.NoError(t, stream.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
+	_, _, err := stream.connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.CloseGoingAway, closed.Code, "the client resumes by offset at the next server")
+
+	address := "ws" + strings.TrimPrefix(application.Server.URL, "http") + "/api/v1/runs/" + requested.ID.String() + "/log"
+	_, response, err := websocket.DefaultDialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + testapplication.AdminKey}})
+	require.Error(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode, "a closing server takes no new stream")
+	require.NoError(t, response.Body.Close())
+}

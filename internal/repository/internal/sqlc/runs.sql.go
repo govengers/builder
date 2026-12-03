@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -160,14 +161,16 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 const listRunsInStates = `-- name: ListRunsInStates :many
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
-WHERE runs.state = ANY($1::text[])
+WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
-LIMIT $2
+LIMIT $4
 `
 
 type ListRunsInStatesParams struct {
-	States  []string
-	Maximum int32
+	States         []string
+	AfterCreatedAt time.Time
+	AfterID        uuid.UUID
+	Maximum        int32
 }
 
 type ListRunsInStatesRow struct {
@@ -176,9 +179,14 @@ type ListRunsInStatesRow struct {
 }
 
 // The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
-// oldest first.
+// oldest first, one page after the run (after_created_at, after_id).
 func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesParams) ([]ListRunsInStatesRow, error) {
-	rows, err := q.db.Query(ctx, listRunsInStates, arg.States, arg.Maximum)
+	rows, err := q.db.Query(ctx, listRunsInStates,
+		arg.States,
+		arg.AfterCreatedAt,
+		arg.AfterID,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}

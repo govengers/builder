@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -235,10 +236,16 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
 	projectID, commit := project(t, application)
-	started := make(chan uuid.UUID, 1)
+	started := make(chan uuid.UUID, 2)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	running := requestRef(t, application, commit)
 	<-started
+	decided := requestRef(t, application, commit)
+	<-started
+	// the verdict of decided was kept beside its log, its write to the record never happened
+	encoded, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(decided), "outcome.json"), encoded, 0o600))
 	pushed, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
@@ -255,7 +262,10 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
-	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.running_errored": "1", "reconcile.waiting_queued": "1"})
+	application.Events.AwaitFields(t, map[string]string{
+		"name": "startup.reconcile", "reconcile.running_finished": "2", "reconcile.running_with_verdict": "1", "reconcile.waiting_queued": "1",
+		"reconcile.leftover_sandboxes": "2",
+	})
 	stop()
 	require.NoError(t, <-stopped)
 
@@ -264,6 +274,10 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	require.Equal(t, model.VerdictErrored, errored.Verdict)
 	require.Equal(t, model.SummaryServerRestarted, errored.Summary)
 	require.Contains(t, application.Execution.Sandboxes.Removed(), running, "its container was removed")
+	kept, err := application.Runs.ByID(t.Context(), decided)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictRed, kept.Verdict, "the verdict kept beside the log is the one recorded")
+	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(decided), "outcome.json"))
 	green := awaitExecution(t, application, pushed.ID)
 	require.Equal(t, model.VerdictGreen, green.Verdict, "the waiting run whose push arrived was queued and ran")
 }

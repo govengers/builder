@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -21,9 +23,14 @@ import (
 // LogRoute is the WebSocket of a run's log (B72), behind the API key.
 const LogRoute = BasePath + "/runs/:id/log"
 
+// offsetBeyondTheLog is the reason of the close (1008) of a stream asked for an offset past the
+// end of a complete log: final, asking again is answered the same.
+const offsetBeyondTheLog = "offset beyond the log"
+
 // The rhythm of a log stream (B72).
 const (
 	pingInterval     = 30 * time.Second
+	pongWait         = 15 * time.Second
 	frameBytes       = 32 << 10
 	controlReadLimit = 512
 )
@@ -38,6 +45,11 @@ type LogController struct {
 	allowedOrigins []string
 	writeTimeout   time.Duration
 	upgrader       websocket.Upgrader
+	// closing ends every stream at the server's shutdown, which Close waits for (LAY-003).
+	mutex   sync.Mutex
+	closing chan struct{}
+	closed  bool
+	streams sync.WaitGroup
 }
 
 // LogControllerOptions configures the LogController. LogService is required; AllowedOrigins
@@ -56,7 +68,7 @@ func NewLogController(options *LogControllerOptions) (*LogController, error) {
 	if options == nil || options.LogService == nil {
 		return nil, errors.New("controller: LogControllerOptions needs the LogService")
 	}
-	controller := &LogController{logs: options.LogService, allowedOrigins: options.AllowedOrigins, writeTimeout: options.WriteTimeout}
+	controller := &LogController{logs: options.LogService, allowedOrigins: options.AllowedOrigins, writeTimeout: options.WriteTimeout, closing: make(chan struct{})}
 	if controller.writeTimeout <= 0 {
 		controller.writeTimeout = defaultWriteTimeout
 	}
@@ -94,6 +106,11 @@ func (c *LogController) stream(ginContext *gin.Context) {
 		return
 	}
 	defer func() { _ = reader.Close() }() // only the follower's file handle
+	if !c.begin() {
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable) // the server is stopping
+		return
+	}
+	defer c.streams.Done()
 	connection, err := c.upgrader.Upgrade(ginContext.Writer, ginContext.Request, nil)
 	if err != nil {
 		we.Err("log.upgrade_error", err)
@@ -102,8 +119,10 @@ func (c *LogController) stream(ginContext *gin.Context) {
 	defer func() { _ = connection.Close() }() // the stream ended; its close says how
 	streaming, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+	stopOnClose := c.cancelOnClose(cancel)
+	defer stopOnClose()
 	go c.readControlFrames(connection, cancel)
-	stopPinging := c.ping(streaming, connection)
+	stopPinging := c.ping(streaming, connection, cancel)
 	defer stopPinging()
 	sent, err := c.send(streaming, connection, reader, offset)
 	we.Int64("log.sent_bytes", sent-offset)
@@ -123,7 +142,7 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 			return offset, err
 		}
 		if offset > size {
-			c.close(connection, websocket.ClosePolicyViolation, "the offset is beyond the log")
+			c.close(connection, websocket.ClosePolicyViolation, offsetBeyondTheLog)
 			return offset, nil
 		}
 		for offset < size {
@@ -182,6 +201,13 @@ func (c *LogController) readControlFrames(connection *websocket.Conn, cancel con
 	defer cancel()
 	defer func() { _ = recover() }() // a panic only ends this reader's stream (CON-001)
 	connection.SetReadLimit(controlReadLimit)
+	// A client that answers no ping within pongWait is gone (B72); every pong extends the
+	// deadline.
+	extend := func() error { return connection.SetReadDeadline(time.Now().Add(pingInterval + pongWait)) }
+	if extend() != nil {
+		return
+	}
+	connection.SetPongHandler(func(string) error { return extend() })
 	for {
 		if _, _, err := connection.NextReader(); err != nil {
 			return
@@ -190,7 +216,7 @@ func (c *LogController) readControlFrames(connection *websocket.Conn, cancel con
 }
 
 // ping sends a ping every 30 s (B72), a schedule, not a poll; the returned function stops it.
-func (c *LogController) ping(ctx context.Context, connection *websocket.Conn) func() {
+func (c *LogController) ping(ctx context.Context, connection *websocket.Conn, failed context.CancelFunc) func() {
 	ticker := time.NewTicker(pingInterval)
 	done := make(chan struct{})
 	go func() {
@@ -202,13 +228,62 @@ func (c *LogController) ping(ctx context.Context, connection *websocket.Conn) fu
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(c.writeTimeout)) // a failed ping shows as a failed frame
+				if connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(c.writeTimeout)) != nil {
+					failed() // a client that takes no ping is gone
+					return
+				}
 			}
 		}
 	}()
 	return func() {
 		ticker.Stop()
 		close(done)
+	}
+}
+
+// begin counts a new stream in, unless the server is closing.
+func (c *LogController) begin() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.closed {
+		return false
+	}
+	c.streams.Add(1)
+	return true
+}
+
+// cancelOnClose cancels a stream when the server closes; the returned function stops watching.
+func (c *LogController) cancelOnClose(cancel context.CancelFunc) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-c.closing:
+			cancel()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+
+// Close ends every log stream with 1001 (going away) and waits for them within ctx, at the
+// server's shutdown (LAY-003): the clients resume by offset at the next server.
+func (c *LogController) Close(ctx context.Context) error {
+	c.mutex.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.closing)
+	}
+	c.mutex.Unlock()
+	ended := make(chan struct{})
+	go func() {
+		c.streams.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("close the log streams: %w", ctx.Err())
 	}
 }
 

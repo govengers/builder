@@ -88,6 +88,7 @@ type executionConfiguration struct {
 	sandboxProcesses          int
 	packMaximumMebibytes      int
 	workspaceMaximumMebibytes int
+	workspaceMaximumFiles     int
 	waitingDeadlineSeconds    int
 }
 
@@ -179,7 +180,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
 		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
-		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(10240).Into(&values.execution.workspaceMaximumMebibytes),
+		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
+		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 	}, options)
 	if err != nil {
@@ -257,6 +259,7 @@ type application struct {
 	keys       *service.KeyService
 	runs       *service.RunService
 	dispatcher *service.Dispatcher
+	logStreams *controller.LogController
 }
 
 // stores are livewire's Postgres adapters.
@@ -322,7 +325,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}
 	return &application{
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: probes,
-		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher,
+		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 	}, nil
 }
 
@@ -451,7 +454,7 @@ func serve(ctx context.Context, application *application, values *configuration)
 			return err
 		}
 		api := drainer{health: application.health, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
-		return api.drain(context.WithoutCancel(groupContext), apiServer, application.engine)
+		return api.drain(context.WithoutCancel(groupContext), apiServer, socketClosers{application.engine, application.logStreams})
 	}))
 	group.Go(recovering(func() error {
 		if err := listen(groupContext, metricsServer, metricsListener); err != nil {
@@ -472,6 +475,18 @@ type httpServer interface {
 // socketCloser is what drain ends the sockets with: the engine.
 type socketCloser interface {
 	Close(ctx context.Context) error
+}
+
+// socketClosers close the sockets of the livewire engine and of the log streams together.
+type socketClosers []socketCloser
+
+// Close closes each within ctx and answers their failures.
+func (c socketClosers) Close(ctx context.Context) error {
+	var failures []error
+	for _, closer := range c {
+		failures = append(failures, closer.Close(ctx))
+	}
+	return errors.Join(failures...)
 }
 
 // drainer stops serving in order (LAY-003).

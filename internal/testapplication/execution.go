@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +42,7 @@ type Sandboxes struct {
 	onCreate    func(job model.Job)
 	jobs        []model.Job
 	removed     []uuid.UUID
+	live        map[uuid.UUID]bool // created and not removed since
 }
 
 // Ends is a Script whose command ends as termination says, without output.
@@ -114,6 +117,10 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 		return model.Sandbox{}, s.createError
 	}
 	s.jobs = append(s.jobs, job)
+	if s.live == nil {
+		s.live = map[uuid.UUID]bool{}
+	}
+	s.live[job.Run] = true
 	return model.Sandbox{Job: job, Container: "container-" + job.Run.String(), ImageDigest: DigestOf(job.Image)}, nil
 }
 
@@ -133,6 +140,7 @@ func (s *Sandboxes) Remove(_ context.Context, run uuid.UUID) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.removed = append(s.removed, run)
+	delete(s.live, run)
 	return nil
 }
 
@@ -140,6 +148,14 @@ func (s *Sandboxes) Remove(_ context.Context, run uuid.UUID) error {
 func DigestOf(image string) string {
 	sum := sha256.Sum256([]byte(image))
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// Leftovers implements service.Sandboxes: the runs whose sandbox was created and not removed
+// since.
+func (s *Sandboxes) Leftovers(context.Context) ([]uuid.UUID, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Collect(maps.Keys(s.live)), nil
 }
 
 // Execution is the git remote, the executor and the log stream of a test application.
@@ -173,7 +189,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution := &Execution{DataDirectory: t.TempDir(), Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
 	var err error
-	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes})
+	execution.Remote, err = git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: execution.DataDirectory, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes, MaximumWorkspaceFiles: 10000})
 	require.NoError(t, err)
 	require.NoError(t, execution.Remote.Prepare())
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})

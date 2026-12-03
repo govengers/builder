@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -185,29 +187,43 @@ func (d *Dispatcher) goOwned(work func()) {
 	}()
 }
 
-// reconcile settles what a previous server left (B66): a running run is finished errored after
-// its sandbox is removed, a waiting run whose push arrived is queued, every other waiting run
-// gets its deadline back. Queued runs reach the Scheduler with the feed's first resync.
+// reconcile settles what a previous server left (B66), before anything is dispatched: every
+// container and network of a run is removed (none runs yet), and so is every workspace; a
+// running run is finished with the verdict its execution kept beside the log, else errored "the
+// server restarted"; a waiting run whose push arrived is queued, every other waiting run gets its
+// deadline back. Queued runs reach the Scheduler with the feed's first resync.
 func (d *Dispatcher) reconcile(ctx context.Context) error {
 	we := wideevent.Begin(d.emitter, "startup.reconcile")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	var failures []error
+	leftovers, err := d.sandboxes.Leftovers(ctx)
+	failures = append(failures, err)
+	for _, run := range leftovers {
+		failures = append(failures, d.sandboxes.Remove(ctx, run))
+	}
+	workspaces, err := filepath.Glob(filepath.Join(d.logs.Root(), "*", "workspace"))
+	failures = append(failures, err)
+	for _, workspace := range workspaces {
+		failures = append(failures, removeTree(workspace))
+	}
 	running, err := d.runs.InStates(ctx, model.RunStateRunning)
 	if err != nil {
 		we.Failure(err)
 		return err
 	}
-	var failures []error
+	kept := 0
 	for _, run := range running {
-		if err := d.sandboxes.Remove(ctx, run.ID); err != nil {
+		outcome, found := loadOutcome(d.logs.Directory(run.ID))
+		if found {
+			kept++
+		} else {
+			outcome = model.Errored(model.SummaryServerRestarted)
+		}
+		if _, err := d.runs.Finish(ctx, run.ID, outcome); err != nil && !errors.Is(err, model.ErrConflict) {
 			failures = append(failures, err)
 		}
-		if err := removeTree(filepath.Join(d.logs.Directory(run.ID), "workspace")); err != nil {
-			failures = append(failures, err)
-		}
-		if _, err := d.runs.Finish(ctx, run.ID, model.Errored(model.SummaryServerRestarted)); err != nil && !errors.Is(err, model.ErrConflict) {
-			failures = append(failures, err)
-		}
+		removeOutcome(d.logs.Directory(run.ID))
 	}
 	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)
 	if err != nil {
@@ -217,18 +233,18 @@ func (d *Dispatcher) reconcile(ctx context.Context) error {
 	queued := 0
 	for _, run := range waiting {
 		taken, err := d.intake.Reconcile(ctx, run)
-		if err != nil {
-			failures = append(failures, err)
-		}
+		failures = append(failures, err)
 		if taken {
 			queued++
-		} else {
+		} else if err == nil {
 			d.arm(ctx, run)
 		}
 	}
-	we.Int("reconcile.running_errored", len(running)).Int("reconcile.waiting", len(waiting)).Int("reconcile.waiting_queued", queued)
+	we.Int("reconcile.leftover_sandboxes", len(leftovers)).Int("reconcile.workspaces", len(workspaces)).
+		Int("reconcile.running_finished", len(running)).Int("reconcile.running_with_verdict", kept).
+		Int("reconcile.waiting", len(waiting)).Int("reconcile.waiting_queued", queued)
 	if err := errors.Join(failures...); err != nil {
-		we.Err("reconcile.error", err).Int("reconcile.failures", len(failures)).Bool("degraded", true)
+		we.Err("reconcile.error", err).Bool("degraded", true)
 	}
 	we.Success()
 	return nil
@@ -280,9 +296,7 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 		if resync {
 			d.resynchronise(ctx)
 		}
-		for run := range pending {
-			d.handle(ctx, run)
-		}
+		d.handleAll(ctx, slices.Collect(maps.Keys(pending)))
 	}
 }
 
@@ -298,6 +312,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		we.Failure(err)
 		return
 	}
+	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range open {
 		d.dispatch(ctx, run)
 	}
@@ -313,19 +328,41 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
 }
 
-// handle reads one changed run and acts on its state (a unit of work of its own).
-func (d *Dispatcher) handle(ctx context.Context, id uuid.UUID) {
+// handleAll reads the changed runs, each a unit of work of its own, and acts on them oldest first,
+// so queued runs get the free slots in the order they were queued (B71).
+func (d *Dispatcher) handleAll(ctx context.Context, ids []uuid.UUID) {
+	runs := make([]model.Run, 0, len(ids))
+	for _, id := range ids {
+		if run, found := d.read(ctx, id); found {
+			runs = append(runs, run)
+		}
+	}
+	slices.SortFunc(runs, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
+	for _, run := range runs {
+		d.dispatch(ctx, run)
+	}
+}
+
+// read reads one changed run (a unit of work of its own).
+func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, bool) {
 	we := wideevent.Begin(d.emitter, "run.change")
 	defer we.Emit()
 	we.UUID("run.id", id)
 	run, err := d.runs.ByID(wideevent.NewContext(ctx, we), id)
 	if err != nil {
 		we.Failure(err)
-		return
+		return model.Run{}, false
 	}
-	we.String("run.state", string(run.State))
-	d.dispatch(ctx, *run)
-	we.Success()
+	we.String("run.state", string(run.State)).Success()
+	return *run, true
+}
+
+// queuedAt is when a run was queued, or requested before that.
+func queuedAt(run model.Run) time.Time {
+	if run.QueuedAt != nil {
+		return *run.QueuedAt
+	}
+	return run.CreatedAt
 }
 
 // dispatch acts on a run's state.
@@ -335,11 +372,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.arm(ctx, run)
 	case model.RunStateQueued:
 		d.disarm(run.ID)
-		queuedAt := run.CreatedAt
-		if run.QueuedAt != nil {
-			queuedAt = *run.QueuedAt
-		}
-		d.scheduler.Offer(run.ID, queuedAt)
+		d.scheduler.Offer(run.ID, queuedAt(run))
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
 		d.scheduler.Withdraw(run.ID)

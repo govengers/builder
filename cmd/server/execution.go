@@ -29,8 +29,8 @@ func (c executionConfiguration) validate() error {
 	if !filepath.IsAbs(c.dataDirectory) || c.dockerProgram == "" {
 		return errors.New("DATA_DIRECTORY must be an absolute path and DOCKER_BINARY not empty")
 	}
-	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.waitingDeadlineSeconds < 1 {
-		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES and WAITING_DEADLINE_SECONDS must be at least 1")
+	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.workspaceMaximumFiles < 1 || c.waitingDeadlineSeconds < 1 {
+		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
 	return nil
 }
@@ -42,7 +42,7 @@ func newClients(values executionConfiguration) (*clients, error) {
 	var err error
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
-		MaximumWorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte,
+		MaximumWorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, MaximumWorkspaceFiles: int64(values.workspaceMaximumFiles),
 	})
 	if err != nil {
 		return nil, err

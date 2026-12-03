@@ -68,6 +68,9 @@ func New(options *Options) (*Logs, error) {
 	return logs, nil
 }
 
+// Root is the directory of every run's directory.
+func (l *Logs) Root() string { return l.directory }
+
 // Directory is the run's directory, which holds its log and, while it runs, its workspace.
 func (l *Logs) Directory(run uuid.UUID) string {
 	return filepath.Join(l.directory, run.String())

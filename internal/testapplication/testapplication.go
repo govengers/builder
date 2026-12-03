@@ -162,6 +162,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	}
 	t.Cleanup(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
+		require.NoError(t, application.Execution.LogStream.Close(context.Background()))
 		application.Server.Close()
 		cancel()
 		require.NoError(t, <-stopped)
