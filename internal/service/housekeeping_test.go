@@ -305,8 +305,9 @@ func TestGitCollectsThePrunedRunsObjectsAfterTheGraceAndKeepsTheBases(t *testing
 	require.NotEqual(t, old, again)
 }
 
+// Not parallel: git collects back to back for the whole test, which would starve the other
+// tests of the package of CPU and push them past their deadlines.
 func TestPushesAndRunsDuringACollectionLoseNothing(t *testing.T) {
-	t.Parallel()
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
 	pushedRun(t, application, "package seed\n")
