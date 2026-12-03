@@ -8,6 +8,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// canWatchLeader: Linux has waitid with WNOWAIT.
+const canWatchLeader = true
+
 // waitForLeaderExit blocks until the process pid has exited, without reaping it: as a zombie it
 // keeps its id, so the id of its process group cannot be reused before Wait reaps it.
 func waitForLeaderExit(pid int) error {

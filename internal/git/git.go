@@ -84,17 +84,17 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 }
 
 // runInGroup runs command and kills what is left of its group when git has exited: a helper
-// that outlived git is an orphan nobody else stops. The group is killed while git is a zombie,
-// not yet reaped, so the group's id cannot have been reused by then.
+// that outlived git is an orphan nobody else stops. The group gets that kill while git is an
+// unreaped zombie, so its id cannot have been reused; after the reap no kill goes out.
 func runInGroup(command *exec.Cmd, group *processGroup) error {
 	if err := command.Start(); err != nil {
 		return err
 	}
 	group.started(command)
-	killedAtExit := group.killWhenLeaderExits()
+	watchError := group.awaitExit()
 	err := command.Wait()
-	if !killedAtExit {
-		group.lastKill() // without an unreaped wait on this system: the best that is left
+	if watchError != nil {
+		return fmt.Errorf("watch the exit of git: %w", watchError)
 	}
 	return err
 }
