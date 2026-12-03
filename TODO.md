@@ -8,5 +8,15 @@ it came from.
 - CLI: a 1008 close that arrives inside a fragmented message is retried instead of being final; classify close errors on all three read paths of `internal/follow` (review of W3, round 9).
 - CI: the hot path cap is hit when runners queue and the image builds cold (558 s and 610 s against 540 s on two pull requests); give the image build a cache that survives between runs.
 - Dispatcher test: `internal/service/execution_test.go:630` starts its worker with `go work()`, which can run after the stop already refuses new workers, so the regression test for the startup hang can pass without exercising it; call `work()` synchronously (review of W2, round 7).
-- CI template: the Go build cache misses on the self-hosted runners ("Cache not found for input keys"), so every run compiles cold (about 40 to 60 s) and the time budgets depend on runner load (seen on two repositories on 03.12.2026).
+- CI template: a job whose cache key is new (a new recipe job, a changed Dockerfile) starts cold ("Cache not found for input keys: go-recipe-...-Linux-..."), because its restore keys fall back only to caches of the same job; on `main` at `984c3ab` every job restored its cache (PR #13).
 - Settings check (`cmd/server/configuration_test.go`): a changed fixed value in compose (`LISTEN_ADDRESS`) or a composed expression (`${RUNS_AT_ONCE:-4}0`) passes, and a documented default written without backticks parses as empty; validate fixed settings and reject unexpected forms (review of pull request #10).
+
+## For the shared workflow (govengers/.github go-service.yml), to its owner
+
+Measured on builder's runs on 03.12.2026 (PR #13); none of it can be changed from this repository.
+
+- The image job pulls BuildKit (`moby/buildkit:buildx-stable-1`) from Docker Hub in every run: 20 to 87 s; a `driver-opts: image=` from a mirror, as for BusyBox, would remove the Docker Hub limit the runners share.
+- The compile cache is injected into and extracted from the builder file by file (8,500 files, 267 MB): 40 to 74 s in and 21 to 100 s out; one archive each way would do.
+- On `main` the extraction and the save of the compile cache run inside the image job, on the hot path (44 s on `984c3ab`); a job after the push would take them off it.
+- The hot path counts from the run's creation, so a push to `main` that waits behind the previous one (the concurrency group) carries the wait: 224 s of 659 s on `984c3ab`.
+- The module cache mount (`/go/pkg/mod`) is not carried between runs like the compile cache: every image build downloads the server's modules again (about 190 MB).
