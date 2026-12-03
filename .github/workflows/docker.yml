@@ -63,12 +63,15 @@ jobs:
             !~/.embedded-postgres-go/postgrestest
           key: embedded-postgres-${{ runner.os }}-${{ steps.postgrestest.outputs.version }}-${{ hashFiles('hack/postgres.lock') }}
       - name: Fetch PostgreSQL, verified against hack/postgres.lock
+        id: fetch
         run: hack/fetch-postgres.sh
       - name: Docker
         run: docker version
       - name: just test-docker
         run: just test-docker
+      # also after failed tests, which must not hide a lock that drifted from the launcher
       - name: The launcher used the pinned PostgreSQL
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
         run: hack/fetch-postgres.sh check
       - name: Nothing left behind
         if: always()

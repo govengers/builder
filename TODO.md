@@ -12,6 +12,7 @@ it came from.
 - Settings check (`cmd/server/configuration_test.go`): a changed fixed value in compose (`LISTEN_ADDRESS`) or a composed expression (`${RUNS_AT_ONCE:-4}0`) passes, and a documented default written without backticks parses as empty; validate fixed settings and reject unexpected forms (review of pull request #10).
 - Runner: the drain's 5 s bound (B87) does not cover a stalled agent socket: the output pump blocks in a write the agent does not read, so `exited` waits for the agent; B88's deadlines end such a run, but the runner could bound its writes as well (W8a).
 - Runner protocol: `encoding/json` matches field names without regard to case (`"Nonce"` decodes as `nonce`) and keeps the last of duplicate keys; the strict decoder of `encoding/json/v2` refuses both once it is part of a Go release the module requires (W8a).
+- `hack/fetch-postgres.sh`: a signal that arrives during the EXIT cleanup, or an `rm` that fails under `set -e`, skips the staged file's removal and replaces the exit status; save the status, ignore INT and TERM during cleanup, guard both removals, exit with the saved status (review of pull request #16).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 
@@ -20,5 +21,5 @@ Measured on builder's runs on 03.12.2026 (PR #13); none of it can be changed fro
 - The image job pulls BuildKit (`moby/buildkit:buildx-stable-1`) from Docker Hub in every run: 20 to 87 s; a `driver-opts: image=` from a mirror, as for BusyBox, would remove the Docker Hub limit the runners share.
 - The compile cache is injected into and extracted from the builder file by file (8,500 files, 267 MB): 40 to 74 s in and 21 to 100 s out; one archive each way would do.
 - On `main` the extraction and the save of the compile cache run inside the image job, on the hot path (44 s on `984c3ab`); a job after the push would take them off it.
-- The hot path counts from the run's creation, so a push to `main` that waits behind the previous one (the concurrency group) carries the wait: 224 s of 659 s on `984c3ab`.
+- The hot path counts from the run's creation, so a push to `main` that waits behind the previous one (the concurrency group) carries the wait: 224 s of 659 s on `984c3ab`; it also counts every wait for a runner: with eight branches open on 03.12.2026 the required check failed its budget on pull requests whose jobs were all green (the check job alone waited 397 to 472 s for a runner). Measuring from the first job's start, or the jobs' own durations, would keep the budget a statement about the pipeline.
 - The module cache mount (`/go/pkg/mod`) is not carried between runs like the compile cache: every image build downloads the server's modules again (about 190 MB).
