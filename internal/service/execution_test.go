@@ -686,7 +686,9 @@ func TestAVerdictTheRecordRefusesIsSyncedBeforeTheNextAttempt(t *testing.T) {
 	require.NoError(t, err)
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: broken.Runs, Pins: pinsNothing{}, Trees: application.Execution.Remote, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: runs, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
@@ -720,7 +722,9 @@ func TestARecoveredVerdictTheRecordRefusesIsSynced(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: broken.Runs, Pins: pinsNothing{}, Trees: application.Execution.Remote, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
