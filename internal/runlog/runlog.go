@@ -81,8 +81,8 @@ func (l *Logs) Path(run uuid.UUID) string {
 	return filepath.Join(l.Directory(run), "log")
 }
 
-// Create opens the run's log for its one writer. A run executes once; a log left by an earlier
-// attempt is appended to.
+// Create opens the run's log for its one writer: ErrWriting while another writer has it open. A
+// run executes once; a log left by an earlier attempt is appended to.
 func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 	if err := os.MkdirAll(l.Directory(run), 0o750); err != nil {
 		return nil, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
@@ -98,6 +98,9 @@ func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 	current := l.entryOf(run)
+	if current.writing {
+		return nil, errors.Join(fmt.Errorf("runlog: the log of run %s has a writer already: %w", run, ErrWriting), file.Close())
+	}
 	current.writing, current.size = true, information.Size()
 	return &Writer{logs: l, run: run, file: file, written: information.Size(), head: l.head, tail: newWindow(l.tail)}, nil
 }
@@ -134,6 +137,11 @@ func (l *Logs) Follow(run uuid.UUID) (*Follower, error) {
 	return &Follower{logs: l, run: run}, nil
 }
 
+// Bounds are the log's live head and kept tail in bytes (B71), part of the execution policy (B74).
+func (l *Logs) Bounds() (head, tail int) {
+	return l.head, l.tail
+}
+
 // Followed answers the runs whose logs have followers now.
 func (l *Logs) Followed() []uuid.UUID {
 	l.mutex.Lock()
@@ -168,7 +176,10 @@ func (l *Logs) release(run uuid.UUID, current *entry) {
 func (l *Logs) grew(run uuid.UUID, size int64) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	current := l.entries[run]
+	current, found := l.entries[run]
+	if !found {
+		return // no follower, and the writer's entry is gone: nobody waits for the size
+	}
 	current.size = size
 	current.wake()
 }
@@ -177,7 +188,10 @@ func (l *Logs) grew(run uuid.UUID, size int64) {
 func (l *Logs) closed(run uuid.UUID, size int64) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	current := l.entries[run]
+	current, found := l.entries[run]
+	if !found {
+		return
+	}
 	current.size, current.writing = size, false
 	current.wake()
 	l.release(run, current)

@@ -118,6 +118,24 @@ func TestAMissingImageIsMissing(t *testing.T) {
 	require.Contains(t, output, "pulling the image")
 }
 
+func TestTheLocalDigestIsTheOneARunRecords(t *testing.T) {
+	t.Parallel()
+	sandboxes := newSandboxes(t, 64<<20)
+	held := job(t, time.Minute, "true")
+	t.Cleanup(func() { require.NoError(t, sandboxes.Remove(context.WithoutCancel(t.Context()), held.Run)) })
+	sandbox, err := sandboxes.Create(t.Context(), held, &bytes.Buffer{})
+	require.NoError(t, err)
+
+	digest, present, err := sandboxes.LocalImageDigest(t.Context(), image)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, sandbox.ImageDigest, digest, "the answer's key and the run's record name one image (B74)")
+
+	_, present, err = sandboxes.LocalImageDigest(t.Context(), "ghcr.io/govengers/builder-test-image-that-does-not-exist:1")
+	require.NoError(t, err)
+	require.False(t, present, "never pulled")
+}
+
 func TestACancelStopsTheSandbox(t *testing.T) {
 	t.Parallel()
 	sandboxes := newSandboxes(t, 64<<20)
@@ -204,7 +222,7 @@ func TestARestartRemovesTheContainerOfARunningRunAndErrorsIt(t *testing.T) { //n
 
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-		Sandboxes: sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		AnswerService: application.Execution.Answers, Sandboxes: sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
 		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)

@@ -1025,6 +1025,9 @@
       },
       "RequestRunRequest": {
         "properties": {
+          "fresh": {
+            "type": "boolean"
+          },
           "project": {
             "type": "string"
           },
@@ -1110,6 +1113,9 @@
             "nullable": true,
             "type": "string"
           },
+          "fresh": {
+            "type": "boolean"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -1135,8 +1141,21 @@
           "recipe": {
             "type": "string"
           },
+          "replayed": {
+            "type": "boolean"
+          },
           "requestedBy": {
             "format": "uuid",
+            "type": "string"
+          },
+          "savedSeconds": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "sourceRun": {
+            "format": "uuid",
+            "nullable": true,
             "type": "string"
           },
           "startedAt": {
@@ -1189,7 +1208,11 @@
           "queuedAt",
           "startedAt",
           "finishedAt",
-          "cancelledAt"
+          "cancelledAt",
+          "fresh",
+          "replayed",
+          "sourceRun",
+          "savedSeconds"
         ],
         "type": "object"
       },

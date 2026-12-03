@@ -128,6 +128,9 @@ func humanSummary(outcome runOutcome) string {
 			parts = append(parts, stage.name+" "+roundDuration(*stage.duration).String())
 		}
 	}
+	if run.SavedSeconds != nil {
+		parts = append(parts, "saved "+(time.Duration(*run.SavedSeconds)*time.Second).String())
+	}
 	line := strings.Join(parts, "  ")
 	if run.Summary != "" {
 		line += "  " + run.Summary
@@ -190,6 +193,7 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"event": "end", "run": run.ID, "state": run.State, "verdict": nullable(string(run.Verdict)),
 		"exitCode": run.ExitCode, "summary": run.Summary, "exit": outcome.Exit,
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
+		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	j.emit(event)
 }
