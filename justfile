@@ -112,11 +112,12 @@ e2e-build:
     mkdir -p sandbox/e2e-build
     go build -cover -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
     go test -c -tags e2e -trimpath -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
+    go build -trimpath -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
 
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
 test-e2e-all *flags: e2e-build
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
-    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
+    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
     go tool covdata percent -i=sandbox/coverage
     "{{just_executable()}}" test-budget sandbox/e2e.json
 

@@ -1,7 +1,9 @@
 //go:build e2e
 
 // Package e2e runs the built server binary (E2E_BINARY) against a PostgreSQL of the test run
-// and drives it through the generated Go client and its WebSocket, as a caller would (TST-011).
+// and drives it through the generated Go client, its WebSocket, git and the log stream, as a
+// caller would (TST-011). Sandboxes run on the fake runtime E2E_FAKEDOCKER (test/fakedocker):
+// CI has no Docker for the suite; `just test-docker` runs the real one.
 package e2e
 
 import (
@@ -34,7 +36,8 @@ func TestMain(m *testing.M) {
 
 // builder is one started server.
 type builder struct {
-	baseURL string
+	serverURL string
+	baseURL   string
 }
 
 // listenEvent is the wide event the server records once its listeners are bound.
@@ -53,9 +56,13 @@ func start(t *testing.T) *builder {
 	binary := os.Getenv("E2E_BINARY")
 	require.NotEmpty(t, binary, "E2E_BINARY names the server binary: just test-e2e")
 	command := exec.CommandContext(context.WithoutCancel(t.Context()), binary) //nolint:gosec // G702: the suite runs the binary the recipe built
+	fakeDocker := os.Getenv("E2E_FAKEDOCKER")
+	require.NotEmpty(t, fakeDocker, "E2E_FAKEDOCKER names the fake container runtime: just test-e2e")
 	command.Env = append(os.Environ(),
 		"DATABASE_URL="+postgres.Database(t), "BOOTSTRAP_ADMIN_KEY="+adminKey,
 		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
+		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker).
+		"DATA_DIRECTORY="+t.TempDir(), "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
 	)
 	events, err := command.StderrPipe()
 	require.NoError(t, err)
@@ -69,7 +76,7 @@ func start(t *testing.T) *builder {
 	})
 	select {
 	case api := <-address:
-		return &builder{baseURL: "http://" + api + "/api/v1"}
+		return &builder{serverURL: "http://" + api, baseURL: "http://" + api + "/api/v1"}
 	case err := <-stopped:
 		t.Fatalf("the server stopped before it listened: %v", err)
 		return nil
