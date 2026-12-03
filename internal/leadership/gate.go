@@ -1,6 +1,7 @@
 package leadership
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -60,11 +61,15 @@ type fencedConnection struct {
 }
 
 func (c *fencedConnection) Write(data []byte) (int, error) {
-	if c.live.Load() != c.generation {
+	if c.live.Load() != c.generation && !bytes.Equal(data, terminate) {
 		return 0, ErrNotLeading
 	}
 	return c.Conn.Write(data)
 }
+
+// terminate is the protocol's Terminate message, the one a session's close sends: it writes
+// nothing and lets the backend end at once, as before the withdrawal.
+var terminate = []byte{'X', 0, 0, 0, 4}
 
 func (l *Leader) isAdmitted() bool {
 	l.mutex.Lock()
