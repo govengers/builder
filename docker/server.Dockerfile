@@ -4,7 +4,7 @@
 # One Dockerfile per executable, named after it (DEP-006). Base images are pinned by digest with a readable
 # tag (DEP-004); Dependabot proposes the bumps.
 
-# The builder runs on the build platform and cross-compiles, so the arm64 binary needs no emulation. The Alpine
+# The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go build. The Alpine
 # variant: CI's builder is empty at every run, so the base is pulled every time, and this one is 68 MiB to the
 # Debian one's 298 MiB (a static binary does not care which C library the builder has).
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build

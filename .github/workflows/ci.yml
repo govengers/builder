@@ -36,6 +36,10 @@ jobs:
     with:
       image: ghcr.io/govengers/builder
       dockerfile: docker/server.Dockerfile
+      # One platform: version 1 runs on one Linux host on amd64 (design B50); arm64 returns with the agents of
+      # version 2. Each further platform doubles the compile cache the image job injects and extracts (267 MB
+      # for two, about a minute each way on the self-hosted runners), the compile and the push.
+      platforms: linux/amd64
       full: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
       # Bun on every job's PATH for squawk in db-check; no UI, so no TypeScript job
       bun-version: "1.4.4"
