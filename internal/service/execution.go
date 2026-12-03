@@ -52,6 +52,8 @@ type ExecutionService struct {
 	metrics   executionMetrics
 	mutex     sync.Mutex
 	cancels   map[uuid.UUID]context.CancelCauseFunc
+	// unreadable is the last read of a run to execute that failed for good (readiness).
+	unreadable error
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required.
@@ -71,8 +73,9 @@ type ExecutionServiceOptions struct {
 
 // executionMetrics are the runs' RED metrics (B41 in M1).
 type executionMetrics struct {
-	finished *prometheus.CounterVec
-	duration *prometheus.HistogramVec
+	finished     *prometheus.CounterVec
+	duration     *prometheus.HistogramVec
+	readFailures prometheus.Counter
 }
 
 // NewExecutionService fails without a dependency or when its metrics are registered already.
@@ -91,8 +94,12 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 			Help:    "Time from a run's start to its verdict, checkout and sandbox included, by verdict.",
 			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 3600},
 		}, []string{"verdict"}),
+		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "execution_read_failures_total",
+			Help: "Reads of a run to execute that failed for good; the run stays queued for the next resynchronisation.",
+		}),
 	}
-	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration} {
+	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration, metrics.readFailures} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("execution service: register metrics: %w", err)
 		}
@@ -129,21 +136,8 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	defer cancel(nil)
 	s.track(id, cancel)
 	defer s.untrack(id)
-	// The run holds its slot while its read is tried again with backoff: a run whose read failed
-	// once would stay queued with nobody to offer it again.
-	var run *model.Run
-	attempts, err := retry(ctx, func() error {
-		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
-		defer cancel()
-		var err error
-		run, err = s.runs.ByID(read, id)
-		return err
-	}, finalError)
-	if attempts > 1 {
-		we.Int("run.read_attempts", attempts)
-	}
-	if err != nil {
-		we.Failure(err)
+	run, read := s.read(runContext, id)
+	if !read {
 		return
 	}
 	if run.State != model.RunStateQueued {
@@ -158,6 +152,55 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	if !we.HasError() {
 		we.Success()
 	}
+}
+
+// read reads the run to execute. The run holds its slot while a transient failure is tried again
+// with backoff, under the run's own context: a cancel meanwhile ends it and frees the slot (B62).
+// A permanent failure is reported (the event, a metric, readiness) and not tried again: the slot
+// is freed, the run stays queued until the dispatcher's next resynchronisation offers it.
+func (s *ExecutionService) read(ctx context.Context, id uuid.UUID) (*model.Run, bool) {
+	we := wideevent.FromContext(ctx)
+	var run *model.Run
+	attempts, err := retry(ctx, func() error {
+		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		run, err = s.runs.ByID(read, id)
+		return err
+	}, func(err error) bool { return finalError(err) || !transientFailure(err) })
+	if attempts > 1 {
+		we.Int("run.read_attempts", attempts)
+	}
+	switch {
+	case err == nil:
+		s.setUnreadable(nil)
+		return run, true
+	case errors.Is(context.Cause(ctx), errRunCancelled):
+		we.String("run.skipped", "cancelled while its read failed").Success()
+	case ctx.Err() != nil:
+		we.String("run.stopped", "the server stopped while its read failed").Success()
+	case !finalError(err):
+		we.Failure(err).Bool("read.permanent", true)
+		s.metrics.readFailures.Inc()
+		s.setUnreadable(err)
+	default:
+		we.Failure(err)
+	}
+	return nil, false
+}
+
+func (s *ExecutionService) setUnreadable(err error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.unreadable = err
+}
+
+// unreadableError is the last read of a run to execute that failed for good, until a read
+// succeeds (readiness).
+func (s *ExecutionService) unreadableError() error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.unreadable
 }
 
 // Executing answers the runs this server executes now.
