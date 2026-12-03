@@ -82,7 +82,7 @@ func (c *configuration) readinessDelay() time.Duration {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "probe" {
-		os.Exit(probe())
+		os.Exit(probe(os.Stderr, probeTimeout))
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

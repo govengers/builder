@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/govengers/config/v2"
@@ -14,40 +14,47 @@ import (
 // probeTimeout bounds one health check of a container runtime (compose healthcheck).
 const probeTimeout = 3 * time.Second
 
-// probe is `server probe`: it asks the server in the same container for /api/ready and exits 0
-// when it answers 200, 1 otherwise. The runtime image has no shell and no curl (DEP-003), so a
-// compose healthcheck runs the binary itself (deploy/compose).
-func probe() int {
+// probe is `server probe`: it asks the server in the same container for /api/ready and returns the
+// exit code, 0 when the server answers 200 within timeout and 1 otherwise, with the reason on
+// stderr. The runtime image has no shell and no curl (DEP-003), so a compose healthcheck runs the
+// binary itself (deploy/compose). It reads only LISTEN_ADDRESS from the environment, never a .env
+// file: the probe must judge the server as it runs, not a file beside it.
+func probe(stderr io.Writer, timeout time.Duration) int {
 	var listenAddress string
-	if err := config.LoadConfig([]config.Value{
+	err := config.LoadConfigWithOptions([]config.Value{
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&listenAddress),
-	}); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	}, &config.LoadConfigOptions{DisableDotEnv: true})
+	if err == nil {
+		err = checkReady(listenAddress, timeout)
 	}
-	url, err := readinessURL(listenAddress)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "not ready:", response.Status)
+		fmt.Fprintln(stderr, "probe:", err)
 		return 1
 	}
 	return 0
+}
+
+// checkReady fails unless the readiness endpoint behind listenAddress answers 200 within timeout.
+func checkReady(listenAddress string, timeout time.Duration) error {
+	url, err := readinessURL(listenAddress)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return err
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s answered %s", url, response.Status)
+	}
+	return nil
 }
 
 // readinessURL is the readiness endpoint behind LISTEN_ADDRESS, on loopback when the server
