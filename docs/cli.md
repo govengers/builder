@@ -119,8 +119,8 @@ Prints the CLI's version.
 ## JSON events
 
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else
-is written to standard output. Only a command line the CLI cannot parse is reported as text on
-standard error (exit 4), since the CLI cannot know yet that `--json` was meant.
+is written to standard output. A command line the CLI cannot parse is an `error` event when
+`--json` stands before the fault, and text on standard error otherwise (exit 4 either way).
 
 | `event` | Fields | When |
 |---------|--------|------|

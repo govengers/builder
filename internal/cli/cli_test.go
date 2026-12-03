@@ -363,6 +363,16 @@ func TestUnknownVerbFails(t *testing.T) {
 	require.Equal(t, cli.ExitFailure, harness.run("explode"))
 }
 
+func TestAWrongCommandLineKeepsStandardOutputForEvents(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("run", "check", "--json", "--bogus"))
+	events := decodeEvents(t, harness.stdout.String())
+	require.Len(t, events, 1, "no help on standard output")
+	require.Equal(t, "error", events[0]["event"])
+	require.Contains(t, events[0]["message"], "bogus")
+}
+
 func TestNewRefusesMissingCollaborators(t *testing.T) {
 	_, err := cli.New(&cli.Options{})
 	require.ErrorContains(t, err, "are required")
