@@ -15,6 +15,7 @@ it came from.
 
 Measured on builder's runs on 03.12.2026 (PR #13); none of it can be changed from this repository.
 
+- A lane with Docker Engine 29.6.1 or later for the Docker suite: GitHub's runners have 28.0.4, which loses 15 to 27 % of kills for memory (B63), so `TestAKillForMemoryIsReported`'s strict branch runs only on the deployed host (PR #23).
 - The image job pulls BuildKit (`moby/buildkit:buildx-stable-1`) from Docker Hub in every run: 20 to 87 s; a `driver-opts: image=` from a mirror, as for BusyBox, would remove the Docker Hub limit the runners share.
 - The compile cache is injected into and extracted from the builder file by file (8,500 files, 267 MB): 40 to 74 s in and 21 to 100 s out; one archive each way would do.
 - On `main` the extraction and the save of the compile cache run inside the image job, on the hot path (44 s on `984c3ab`); a job after the push would take them off it.
