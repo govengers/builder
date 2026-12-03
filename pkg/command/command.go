@@ -100,6 +100,9 @@ func Command() *cli.Command {
 				readCommand("list", "GET /api/v1/runs, the socket target runs", "/runs", runsListQuery()),
 				readCommand("item", "GET /api/v1/runs/{id}, the socket target runs.item", "/runs/{id}", runsItemParameters()),
 			}},
+			{Name: "run-figures", Usage: "the reads of runFigures", Commands: []*cli.Command{
+				readCommand("get", "GET /api/v1/run-figures, the socket target runFigures", "/run-figures", runFiguresParameters()),
+			}},
 			{Name: "keys", Usage: "the reads of keys", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/keys, the socket target keys", "/keys", nil),
 			}},
@@ -119,6 +122,9 @@ func Command() *cli.Command {
 				{Name: "runs", Usage: "the live reads of runs", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to runs (GET /api/v1/runs)", "runs", runsListQuery()),
 					subscribeCommand("item", "subscribes to runs.item (GET /api/v1/runs/{id})", "runs.item", runsItemParameters()),
+				}},
+				{Name: "run-figures", Usage: "the live reads of runFigures", Commands: []*cli.Command{
+					subscribeCommand("get", "subscribes to runFigures (GET /api/v1/run-figures)", "runFigures", runFiguresParameters()),
 				}},
 				{Name: "keys", Usage: "the live reads of keys", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to keys (GET /api/v1/keys)", "keys", nil),
@@ -649,6 +655,12 @@ func runsListQuery() []parameter {
 func runsItemParameters() []parameter {
 	return []parameter{
 		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func runFiguresParameters() []parameter {
+	return []parameter{
+		{flag: "project", wire: "project", kind: kindString, usage: "query parameter"},
 	}
 }
 

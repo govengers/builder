@@ -16,7 +16,7 @@ coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testda
 test_budget := "5s"
 e2e_inputs := "test/e2e"
 # Generated files, committed; generate-check fails when they differ from what generate writes (TCH-003)
-generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml"
+generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api"
 
 default:
     @just --list

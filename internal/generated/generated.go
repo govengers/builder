@@ -17,7 +17,9 @@ const modulePath = "github.com/govengers/builder"
 // Options are the generator's options with every path below root, the module's directory.
 func Options(root string) *generate.Options {
 	return &generate.Options{
-		OpenAPIFile: filepath.Join(root, "openapi.yaml"),
+		// The TypeScript client of the UI's live reads, runFigures included (design B43).
+		TypeScriptDirectory: filepath.Join(root, "ui", "src", "api"),
+		OpenAPIFile:         filepath.Join(root, "openapi.yaml"),
 		OpenAPI: generate.OpenAPIOptions{
 			Title:       "builder",
 			Version:     "1.0.0",
@@ -30,7 +32,7 @@ func Options(root string) *generate.Options {
 		CommandLine: generate.CommandLineOptions{Directory: filepath.Join(root, "pkg", "command"), Package: "command", Name: "builder", EnvironmentPrefix: "BUILDER"},
 		Enums: []generate.Enum{
 			generate.EnumOf(api.Roles()...), generate.EnumOf(api.RecipeKinds()...),
-			generate.EnumOf(api.RunStates()...), generate.EnumOf(api.Verdicts()...),
+			generate.EnumOf(api.RunStates()...), generate.EnumOf(api.Verdicts()...), generate.EnumOf(api.Stages()...),
 		},
 	}
 }

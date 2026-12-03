@@ -133,6 +133,88 @@ type RunItem struct {
 	StartedAt      *time.Time `json:"startedAt"`
 	FinishedAt     *time.Time `json:"finishedAt"`
 	CancelledAt    *time.Time `json:"cancelledAt"`
+	ServerVersion  *string    `json:"serverVersion"`
+	// Stages are the boundaries the run passed between its states and what was measured on the
+	// way; stageDurations how long it spent in each stage both of whose ends it reached (design
+	// B8), in the order a run passes them.
+	Stages         RunStages       `json:"stages"`
+	StageDurations []StageDuration `json:"stageDurations"`
+}
+
+// Stage names one timed stretch of a run (design B8).
+type Stage string
+
+// The stages of a run, in the order a run passes them; verdict spans them all, from the request
+// to the verdict.
+const (
+	StagePush          Stage = "push"
+	StageIntake        Stage = "intake"
+	StageQueue         Stage = "queue"
+	StageCheckout      Stage = "checkout"
+	StageSandboxCreate Stage = "sandbox_create"
+	StageLaunch        Stage = "launch"
+	StageCommand       Stage = "command"
+	StageSandboxRemove Stage = "sandbox_remove"
+	StageRecord        Stage = "record"
+	StageVerdict       Stage = "verdict"
+)
+
+// Stages are every stage, in the order a run passes them.
+func Stages() []Stage {
+	return []Stage{StagePush, StageIntake, StageQueue, StageCheckout, StageSandboxCreate, StageLaunch, StageCommand, StageSandboxRemove, StageRecord, StageVerdict}
+}
+
+// RunStages are the boundaries a run passed between its states, null for one it did not reach:
+// its push (with the request's bytes and the pack's objects), its slot, its checkout (with the
+// files and bytes written), its sandbox and command, and its log's size.
+type RunStages struct {
+	PushBeganAt      *time.Time `json:"pushBeganAt"`
+	PushReceivedAt   *time.Time `json:"pushReceivedAt"`
+	PackBytes        *int64     `json:"packBytes"`
+	PackObjects      *int64     `json:"packObjects"`
+	SlotGrantedAt    *time.Time `json:"slotGrantedAt"`
+	CheckoutBeganAt  *time.Time `json:"checkoutBeganAt"`
+	CheckoutEndedAt  *time.Time `json:"checkoutEndedAt"`
+	CheckoutFiles    *int64     `json:"checkoutFiles"`
+	CheckoutBytes    *int64     `json:"checkoutBytes"`
+	SandboxCreatedAt *time.Time `json:"sandboxCreatedAt"`
+	CommandStartedAt *time.Time `json:"commandStartedAt"`
+	CommandEndedAt   *time.Time `json:"commandEndedAt"`
+	SandboxRemovedAt *time.Time `json:"sandboxRemovedAt"`
+	LogBytes         *int64     `json:"logBytes"`
+}
+
+// StageDuration is how long a run spent in one stage, in milliseconds.
+type StageDuration struct {
+	Stage        Stage `json:"stage"`
+	Milliseconds int64 `json:"milliseconds"`
+}
+
+// RunFiguresItem are the figures of the Live page (design B43), of one project or of every
+// project: the runs open now, today's finished runs by verdict, the median and 90th percentile of
+// their time from request to verdict, the median queue wait of the runs that got their slot in the
+// last hour, the seconds answered runs saved today and the slots. Today is day in timeZone.
+type RunFiguresItem struct {
+	ID                          string `json:"id"` // the scope: a project's name, or "all"
+	Waiting                     int    `json:"waiting"`
+	Queued                      int    `json:"queued"`
+	Running                     int    `json:"running"`
+	Green                       int    `json:"green"`
+	Red                         int    `json:"red"`
+	Errored                     int    `json:"errored"`
+	TimeToVerdictMedianMs       *int64 `json:"timeToVerdictMedianMs"`
+	TimeToVerdictPercentile90Ms *int64 `json:"timeToVerdictPercentile90Ms"`
+	QueueWaitMedianMs           *int64 `json:"queueWaitMedianMs"`
+	SavedSeconds                int64  `json:"savedSeconds"`
+	SlotsInUse                  int    `json:"slotsInUse"`
+	SlotsTotal                  int    `json:"slotsTotal"`
+	Day                         string `json:"day"`
+	TimeZone                    string `json:"timeZone"`
+}
+
+// RunFiguresParameters narrow the figures to one project.
+type RunFiguresParameters struct {
+	Project *string `query:"project"`
 }
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's
