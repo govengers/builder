@@ -55,3 +55,11 @@ func (s *FiguresService) OnArm(hook func(wait time.Duration)) {
 func (s *ExecutionService) RecordCancelledStages(server context.Context, run uuid.UUID, stages model.Stages) {
 	s.recordCancelledStages(server, run, stages)
 }
+
+// KeepVerdict leaves the outcome file an execution writes before the record has its verdict.
+func (s *ExecutionService) KeepVerdict(run uuid.UUID, outcome model.Outcome, stages model.Stages) error {
+	return saveOutcome(s.logs.Directory(run), keptOutcome{Outcome: outcome, Stages: &stages})
+}
+
+// SettleCancelled writes the pending stages as the change feed's return does.
+func (s *ExecutionService) SettleCancelled(ctx context.Context) { s.settleCancelled(ctx) }

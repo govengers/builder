@@ -356,6 +356,9 @@ func (s *FiguresService) nextDeadline(rebuildActive bool) time.Time {
 	if s.state.expiries.Len() > 0 && s.state.expiries[0].leaves.Before(next) {
 		next = s.state.expiries[0].leaves
 	}
+	if !s.state.waitsOmittedUntil.IsZero() && s.state.waitsOmittedUntil.Before(next) {
+		next = s.state.waitsOmittedUntil // the figures stop saying truncated then
+	}
 	if s.rebuildDue && !rebuildActive && s.rebuildRetry.Before(next) {
 		next = s.rebuildRetry
 	}
@@ -522,10 +525,14 @@ func (f *figuresState) scopesOf(project string) []*aggregate {
 	return scopes
 }
 
-// expire takes out the queue waits that left the window by now and answers whether any did. An
-// expiry of a wait no longer counted with that boundary is stale and skipped.
+// expire takes out the queue waits that left the window by now and answers whether any did, or
+// whether the last wait left out at capacity did. An expiry of a wait no longer counted with that
+// boundary is stale and skipped.
 func (f *figuresState) expire(now time.Time) bool {
 	changed := false
+	if !f.waitsOmittedUntil.IsZero() && !now.Before(f.waitsOmittedUntil) {
+		f.waitsOmittedUntil, changed = time.Time{}, true
+	}
 	for f.expiries.Len() > 0 && !f.expiries[0].leaves.After(now) {
 		due, _ := heap.Pop(&f.expiries).(waitExpiry)
 		run, found := f.entries[due.run]

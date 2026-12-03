@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -266,4 +267,49 @@ func TestTheStagesOfACancelOutlastAnOutageAndARestart(t *testing.T) {
 	require.Equal(t, int64(42), *cancelled.Stages.LogBytes, "the stages arrived beside the cancel")
 	require.NotNil(t, cancelled.Stages.CommandEnded)
 	require.NoFileExists(t, filepath.Join(directory, "outcome.json"), "and the file went once the record had them")
+}
+
+// An execution kept its verdict with the stages, the cancel won, and the server stopped before
+// the file became the stages-only form; at the next start the record refuses the stages once: the
+// verdict file stays pending and the change feed's return writes its stages (B8, B66).
+func TestTheStagesOfAVerdictFileOfACancelledRunArriveAfterARefusal(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	require.NoError(t, os.MkdirAll(application.Execution.Logs.Directory(run), 0o750))
+	ended := time.Now()
+	require.NoError(t, application.Execution.Executions.KeepVerdict(run, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)},
+		model.Stages{CommandEnded: &ended, LogBytes: new(int64(7))}))
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	_, err = application.Pool.Exec(t.Context(), "CREATE FUNCTION test_refuse_stages() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+	require.NoError(t, err)
+	_, err = application.Pool.Exec(t.Context(), fmt.Sprintf("CREATE TRIGGER refuse BEFORE UPDATE ON runs FOR EACH ROW WHEN (OLD.id = '%s') EXECUTE FUNCTION test_refuse_stages()", run))
+	require.NoError(t, err)
+
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{ // the next start
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		AnswerService: application.Execution.Answers, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour,
+		Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(ctx) }()
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
+	cancel()
+	require.NoError(t, <-stopped)
+	require.FileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"), "refused: the file stays")
+
+	_, err = application.Pool.Exec(t.Context(), "DROP TRIGGER refuse ON runs")
+	require.NoError(t, err)
+	application.Execution.Executions.SettleCancelled(t.Context()) // the change feed is back
+	cancelled, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, cancelled.State)
+	require.Equal(t, int64(7), *cancelled.Stages.LogBytes, "the verdict file's stages arrived beside the cancel")
+	require.NotNil(t, cancelled.Stages.CommandEnded)
+	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"))
 }

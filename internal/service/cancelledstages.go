@@ -66,8 +66,10 @@ func (s *ExecutionService) settleCancelled(ctx context.Context) {
 	defer we.Emit()
 	var failures []error
 	for _, run := range pending {
+		// Either form is a source of stages: a verdict file whose run was cancelled before the
+		// execution replaced it with the stages-only form (a crash between) is pending too.
 		kept, found := loadOutcome(s.logs.Directory(run))
-		if !found || !kept.Cancelled {
+		if !found {
 			s.forgetPending(run)
 			continue
 		}

@@ -192,4 +192,15 @@ func TestFiguresStayTruncatedWhileAnOmittedWaitIsWithinTheHour(t *testing.T) {
 	figures.startDay(day.Add(24 * time.Hour))
 	require.True(t, figures.truncated(now.Add(20*time.Minute)), "midnight keeps the flag: the omitted wait is still within the hour")
 	require.False(t, figures.truncated(granted.Add(queueWaitWindow)), "and drops it once that wait left the hour")
+	require.False(t, figures.expire(granted.Add(queueWaitWindow-time.Second)))
+	require.True(t, figures.expire(granted.Add(queueWaitWindow)), "the omitted wait's leaving is a change to announce")
+	require.True(t, figures.waitsOmittedUntil.IsZero())
+}
+
+func TestTheLeavingOfAnOmittedWaitIsADeadline(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 3, 22, 0, 0, 0, time.UTC) // the omitted wait leaves before midnight
+	service := &FiguresService{zone: time.UTC, now: func() time.Time { return now }, state: newFiguresState(startOfDay(now, time.UTC), time.UTC)}
+	service.state.waitsOmittedUntil = now.Add(time.Hour)
+	require.Equal(t, now.Add(time.Hour), service.nextDeadline(false), "no wait counted and no change: the deadline still comes")
 }
