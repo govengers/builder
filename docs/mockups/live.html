@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>builder - Live (mockup, invented data)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #09090b; --surface: #18181b; --surface-2: #27272a; --sunk: #0f0f12;
+  --ink: #fafafa; --ink-2: #d4d4d8; --muted: #a1a1aa; --border: #2e2e33; --grid: #2a2a2f; --axis: #47474d;
+  --accent: #3b82f6; --accent-soft: #1e3a8a;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #9887ef; --neutral: #52525b;
+  --cell-queued: #3f3f46; --cell-replayed: #52525b;
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fafafa; --surface: #ffffff; --surface-2: #f4f4f5; --sunk: #f4f4f5;
+  --ink: #18181b; --ink-2: #3f3f46; --muted: #52525b; --border: #e4e4e7; --grid: #ececef; --axis: #c2c2c8;
+  --accent: #2563eb; --accent-soft: #dbeafe;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #6a4ce2; --neutral: #a1a1aa;
+  --cell-queued: #d4d4d8; --cell-replayed: #a1a1aa;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
+.num { font-variant-numeric: tabular-nums; }
+header { display: flex; align-items: center; gap: 28px; padding: 0 28px; height: 56px; border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; z-index: 5; }
+.brand { font-weight: 650; font-size: 17px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 9px; }
+.brand i { width: 18px; height: 18px; border-radius: 5px; background: var(--accent); display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 4px; }
+.brand i b { background: #fff; border-radius: 1px; opacity: .95; } .brand i b:nth-child(4) { opacity: .45; }
+nav { display: flex; gap: 2px; height: 100%; }
+nav a { color: var(--muted); text-decoration: none; padding: 0 12px; display: flex; align-items: center; border-bottom: 2px solid transparent; font-weight: 500; }
+nav a.on { color: var(--ink); border-bottom-color: var(--accent); }
+.right { margin-left: auto; display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 13px; }
+.pill { border: 1px solid var(--border); border-radius: 999px; padding: 4px 11px; display: inline-flex; align-items: center; gap: 7px; background: var(--surface); color: var(--ink-2); font: inherit; font-size: 13px; }
+button.pill { cursor: pointer; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+main { padding: 22px 28px 40px; max-width: 1680px; margin: 0 auto; display: grid; gap: 16px; }
+.mock { font-size: 12px; color: var(--muted); }
+.kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 16px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; min-width: 0; }
+.kpi .label { color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.kpi .value { font-size: 30px; font-weight: 620; letter-spacing: -0.02em; margin: 4px 0 2px; line-height: 1.15; }
+.kpi .value small { font-size: 15px; font-weight: 500; color: var(--muted); margin-left: 3px; letter-spacing: 0; }
+.kpi .foot { display: flex; justify-content: space-between; align-items: end; gap: 8px; color: var(--muted); font-size: 12px; }
+.kpi svg { width: 96px; height: 30px; overflow: visible; flex: none; }
+.delta.good { color: #53c556; } :root[data-theme="light"] .delta.good { color: #006c10; }
+.cols { display: grid; grid-template-columns: minmax(0, 2.15fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.cols3 { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1.25fr); gap: 16px; align-items: start; }
+h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.head .sub { color: var(--muted); font-size: 12.5px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 10px; height: 10px; border-radius: 2.5px; flex: none; }
+/* runs */
+.run { padding: 14px 0 16px; border-top: 1px solid var(--border); }
+.run:first-of-type { border-top: 0; padding-top: 2px; }
+.runtop { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.state { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px; padding: 3px 9px; border-radius: 6px; }
+.state.running { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--ink); }
+.state.red { background: color-mix(in srgb, var(--critical) 20%, transparent); color: var(--ink); }
+.state.green { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--ink); }
+.state svg { width: 12px; height: 12px; }
+.rid { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+.what { font-weight: 600; }
+.what span { color: var(--muted); font-weight: 400; }
+.chip { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--ink-2); }
+.elapsed { margin-left: auto; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+.elapsed small { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 6px; }
+.stages { display: flex; gap: 2px; height: 8px; margin: 11px 0 9px; border-radius: 3px; overflow: hidden; }
+.stages b { display: block; height: 100%; }
+.strip { display: flex; flex-wrap: wrap; gap: 2px; }
+.u { width: 11px; height: 11px; border-radius: 2.5px; background: var(--cell-queued); position: relative; }
+.u.replayed { background: transparent; box-shadow: inset 0 0 0 1.5px var(--cell-replayed); }
+.u.running { background: var(--accent); animation: pulse 1.1s ease-in-out infinite; }
+.u.green { background: var(--good); }
+.u.flaky { background: var(--good); box-shadow: inset 0 0 0 2px var(--warning); }
+.u.retry { background: var(--warning); animation: pulse 1.1s ease-in-out infinite; }
+.u.red { background: var(--critical); border-radius: 50%; outline: 2px solid var(--surface); transform: scale(1.3); z-index: 1; }
+@keyframes pulse { 50% { opacity: .45; } }
+.counts { margin-top: 9px; color: var(--muted); font-size: 12.5px; display: flex; gap: 16px; flex-wrap: wrap; }
+.counts b { color: var(--ink); font-weight: 600; }
+.alert { margin-top: 11px; padding: 9px 12px; border-radius: 8px; background: color-mix(in srgb, var(--critical) 11%, var(--surface)); border: 1px solid color-mix(in srgb, var(--critical) 38%, var(--border)); font-size: 13px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.alert code { font-family: var(--mono); font-size: 12.5px; }
+.alert .tag { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border)); color: var(--ink-2); }
+/* runners */
+.sbx { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.sb { border: 1px solid var(--border); border-radius: 8px; padding: 8px 9px; min-height: 58px; background: var(--sunk); min-width: 0; }
+.sb .t { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; gap: 4px; }
+.sb .n { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 5px; color: var(--ink-2); }
+.sb.busy { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 9%, var(--sunk)); }
+.sb.ready .n { color: var(--muted); font-family: var(--font); }
+.sb.refill { border-style: dashed; }
+.bar { height: 3px; border-radius: 2px; background: var(--surface-2); margin-top: 7px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+.minis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.mini .l { font-size: 12px; color: var(--muted); }
+.mini .v { font-size: 18px; font-weight: 600; margin: 1px 0 4px; }
+.mini svg { width: 100%; height: 34px; overflow: visible; display: block; }
+/* charts */
+#stage svg { width: 100%; height: 232px; display: block; overflow: visible; }
+.axis text { fill: var(--muted); font-size: 11px; font-family: var(--font); }
+details { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+details table { border-collapse: collapse; margin-top: 8px; width: 100%; }
+details td, details th { text-align: right; padding: 2px 6px; font-variant-numeric: tabular-nums; font-weight: 400; }
+details th:first-child, details td:first-child { text-align: left; }
+.seg { display: flex; gap: 2px; height: 26px; border-radius: 6px; overflow: hidden; margin: 6px 0 10px; }
+.seg b { display: block; height: 100%; }
+.rows { display: grid; gap: 9px; margin-top: 16px; }
+.rowbar { display: grid; grid-template-columns: 150px 1fr 52px; gap: 10px; align-items: center; font-size: 12.5px; color: var(--ink-2); }
+.rowbar .track { height: 10px; }
+.rowbar .track i { display: block; height: 100%; background: var(--s1); border-radius: 0 4px 4px 0; }
+.rowbar .n { text-align: right; color: var(--muted); }
+.big { font-size: 30px; font-weight: 620; letter-spacing: -0.02em; line-height: 1.1; }
+.big small { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 8px; letter-spacing: 0; }
+table.flaky { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+table.flaky th { text-align: left; color: var(--muted); font-weight: 500; padding: 0 8px 8px 0; font-size: 12px; }
+table.flaky td { padding: 8px 8px 8px 0; border-top: 1px solid var(--border); vertical-align: middle; }
+table.flaky td:last-child, table.flaky .chip { white-space: nowrap; }
+table.flaky td:first-child { font-family: var(--mono); font-size: 12px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist { display: flex; gap: 1.5px; }
+.hist { align-items: flex-end; height: 16px; }
+.hist i { width: 3.5px; height: 6px; border-radius: 1px; background: var(--good); }
+.hist i.f { background: var(--critical); height: 16px; }
+#tip { position: fixed; pointer-events: none; background: var(--surface-2); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 8px 24px rgb(0 0 0 / .35); opacity: 0; transition: opacity .08s; z-index: 20; max-width: 280px; }
+#tip b { font-weight: 600; } #tip .r { display: flex; justify-content: space-between; gap: 18px; color: var(--ink-2); } #tip .r span:first-child { display: inline-flex; gap: 6px; align-items: center; }
+@media (max-width: 1250px) { .kpis { grid-template-columns: repeat(3, 1fr); } .cols, .cols3 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i><b></b><b></b><b></b><b></b></i>builder</div>
+  <nav><a class="on" href="#">Live</a><a href="#">Runs</a><a href="#">Tests</a><a href="#">Flakiness</a><a href="#">Cache</a><a href="#">Fleet</a><a href="#">Insights</a></nav>
+  <div class="right">
+    <span class="pill">All projects</span>
+    <span class="pill"><span class="dot"></span>live · <span class="num">12 ms</span></span>
+    <button class="pill" id="theme" type="button">Light</button>
+  </div>
+</header>
+<main>
+  <div class="mock">Mockup with invented data. Project, branch and test names are examples.</div>
+  <section class="kpis" id="kpis"></section>
+
+  <section class="cols">
+    <div class="card">
+      <div class="head"><h2>Live runs</h2>
+        <div class="legend">
+          <span><i class="u replayed"></i>replayed</span><span><i class="u"></i>queued</span><span><i class="u running" style="animation:none"></i>running</span>
+          <span><i class="u green"></i>green</span><span><i class="u flaky"></i>green on retry</span><span><i class="u retry" style="animation:none"></i>retrying</span><span><i class="u red" style="transform:none;outline:0"></i>red</span>
+        </div>
+      </div>
+      <div id="runs"></div>
+    </div>
+    <div class="card">
+      <div class="head"><h2>Runners · host-01</h2><span class="sub num">ready 5 of 6 · 32 CPU</span></div>
+      <div class="sbx" id="sbx"></div>
+      <div class="minis" id="minis"></div>
+    </div>
+  </section>
+
+  <section class="cols3">
+    <div class="card" id="stage">
+      <div class="head"><h2>Runner time by stage</h2><span class="sub">minutes per hour, last 24 h</span></div>
+      <div class="legend" id="stagelegend" style="margin-bottom:10px"></div>
+      <div id="stagechart"></div>
+      <details><summary>Show as table</summary><div id="stagetable"></div></details>
+    </div>
+    <div class="card">
+      <div class="head"><h2>Build cache</h2><span class="sub">last 24 h</span></div>
+      <div class="big num">96.4 %<small>of 1.82 M lookups answered</small></div>
+      <div class="seg" id="cacheseg" style="margin-top:14px"></div>
+      <div class="legend" id="cachelegend"></div>
+      <div class="rows" id="missrows"></div>
+    </div>
+    <div class="card">
+      <div class="head"><h2>Flaky tests</h2><span class="sub">last 30 executions each</span></div>
+      <table class="flaky" id="flaky"></table>
+    </div>
+  </section>
+</main>
+<div id="tip"></div>
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const el = (h) => { const t = document.createElement('template'); t.innerHTML = h.trim(); return t.content.firstChild; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const tip = $('#tip');
+function hover(node, html) {
+  node.addEventListener('mousemove', (e) => { tip.innerHTML = typeof html === 'function' ? html() : html; tip.style.opacity = 1;
+    const w = tip.offsetWidth, x = Math.min(e.clientX + 14, innerWidth - w - 10); tip.style.left = x + 'px'; tip.style.top = (e.clientY + 16) + 'px'; });
+  node.addEventListener('mouseleave', () => tip.style.opacity = 0);
+}
+function spark(values, color, w = 96, h = 30) {
+  const max = Math.max(...values), min = Math.min(...values), span = max - min || 1;
+  const pts = values.map((v, i) => [i * (w / (values.length - 1)), h - 3 - ((v - min) / span) * (h - 8)]);
+  const line = pts.map(p => p.map(n => n.toFixed(1)).join(',')).join(' ');
+  const last = pts[pts.length - 1];
+  return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polygon points="0,${h} ${line} ${w},${h}" fill="${color}" opacity=".1"/><polyline points="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/><circle cx="${last[0]}" cy="${last[1]}" r="3.5" fill="${color}" stroke="var(--surface)" stroke-width="2"/></svg>`;
+}
+const series = (n, base, amp, trend = 0) => Array.from({ length: n }, (_, i) => base + trend * i + (rnd() - .5) * amp);
+
+// KPI tiles
+const kpis = [
+  ['Active runs', '4', '', 'now', '17 units running', series(24, 3, 4)],
+  ['Queue wait', '0.4', 's', 'median, 1 h', 'p95 2.1 s', series(24, .5, .5)],
+  ['Time to first failure', '11', 's', 'median, 24 h', '4 s faster than last week', series(24, 15, 5, -.18), 'good'],
+  ['Time to verdict', '48', 's', 'median, 24 h', '9 s faster than last week', series(24, 58, 9, -.4), 'good'],
+  ['Saved by replay', '6 h 12', 'min', 'today', '81 % of units replayed', series(24, 8, 6, .7)],
+  ['Flaky tests', '7', '', 'in 30 days', '2 new this week', series(24, 5, 2, .08)],
+];
+kpis.forEach(([label, value, unit, when, foot, s, cls]) => $('#kpis').append(el(
+  `<div class="card kpi"><div class="label">${label} · ${when}</div><div class="value num">${value}<small>${unit}</small></div><div class="foot"><span class="delta ${cls || ''}">${foot}</span>${spark(s, css('--s1'))}</div></div>`)));
+
+// Live runs
+const runs = [
+  { id: 'r-8f31c2', state: 'red', project: 'shop-api', branch: 'agent/checkout-retry', caller: 'agent', mode: 'diff', t: 23.4, units: 96, replayed: 61, done: 22, running: 9, red: [70], retry: [74], flaky: [66],
+    stages: [[3, '--s5'], [9, '--s2'], [2, '--s4'], [58, '--s1'], [28, '--neutral']],
+    alert: '<b>First red after 9.2 s</b><code>TestInviteExpires</code><span>internal/service · retry 1 of 3 running</span><span class="tag">known flaky: 4 of last 50</span>' },
+  { id: 'r-8f31d0', state: 'running', project: 'shop-web', branch: 'feature/cart-drawer', caller: 'person', mode: 'diff', t: 12.1, units: 64, replayed: 40, done: 9, running: 6, red: [], retry: [], flaky: [],
+    stages: [[4, '--s5'], [22, '--s2'], [3, '--s4'], [31, '--s1'], [40, '--neutral']] },
+  { id: 'r-8f31b7', state: 'running', project: 'billing', branch: 'main', caller: 'schedule', mode: 'full', t: 184.0, units: 420, replayed: 0, done: 301, running: 2, red: [], retry: [], flaky: [118, 240],
+    stages: [[1, '--s5'], [8, '--s2'], [5, '--s4'], [66, '--s1'], [20, '--neutral']] },
+  { id: 'r-8f31c9', state: 'green', project: 'shop-api', branch: 'main', caller: 'CI', mode: 'diff', t: 0.21, units: 96, replayed: 96, done: 0, running: 0, red: [], retry: [], flaky: [],
+    note: 'answered by tree: this tree was green 14 min ago', stages: [[100, '--s5']] },
+];
+const icons = { running: '<svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="14 8"><animateTransform attributeName="transform" type="rotate" from="0 6 6" to="360 6 6" dur="1.2s" repeatCount="indefinite"/></circle></svg>',
+  red: '<svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  green: '<svg viewBox="0 0 12 12"><path d="M2.5 6.5l2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>' };
+const labels = { running: 'Running', red: 'Red, still running', green: 'Green' };
+const names = ['TestCreateOrder', 'TestRefundPartial', 'cart.spec.ts', 'TestInviteExpires', 'checkout.spec.ts', 'TestLedgerClose', 'pricing.test.ts', 'TestWebhookRetry'];
+runs.forEach((r) => {
+  const node = el(`<div class="run"><div class="runtop"><span class="state ${r.state}">${icons[r.state]}${labels[r.state]}</span><span class="what">${r.project} <span>· ${r.branch}</span></span><span class="chip">${r.caller}</span><span class="chip">${r.mode}</span><span class="rid">${r.id}</span><span class="elapsed num"><span class="clock"></span><small>${r.state === 'green' ? 'total' : 'elapsed'}</small></span></div><div class="stages"></div><div class="strip"></div><div class="counts"></div></div>`);
+  const stageName = { '--s5': 'Push and checkout', '--s2': 'Compile and link', '--s4': 'Fixtures', '--s1': 'Tests', '--neutral': 'Still to run (estimate)' };
+  r.stages.forEach(([w, c]) => { const b = el(`<b style="width:${w}%;background:var(${c})"></b>`); hover(b, `<b>${stageName[c]}</b><div class="r"><span>share of this run</span><span>${w} %</span></div>`); $('.stages', node).append(b); });
+  r.cells = [];
+  for (let i = 0; i < r.units; i++) {
+    let s = 'queued';
+    if (i < r.replayed) s = 'replayed'; else if (i < r.replayed + r.done) s = 'green'; else if (i < r.replayed + r.done + r.running) s = 'running';
+    if (r.red.includes(i)) s = 'red'; if (r.retry.includes(i)) s = 'retry'; if (r.flaky.includes(i)) s = 'flaky';
+    const c = el(`<i class="u ${s === 'queued' ? '' : s}"></i>`); c.dataset.s = s; r.cells.push(c);
+    const name = names[i % names.length], d = (0.4 + rnd() * 7).toFixed(1);
+    hover(c, () => `<b>${name}</b><div class="r"><span>unit ${i + 1} of ${r.units}</span><span>${c.dataset.s === 'flaky' ? 'green on retry 2' : c.dataset.s === 'retry' ? 'retrying' : c.dataset.s}</span></div><div class="r"><span>${c.dataset.s === 'replayed' ? 'saved' : 'duration'}</span><span>${d} s</span></div>`);
+    $('.strip', node).append(c);
+  }
+  if (r.alert) node.append(el(`<div class="alert">${r.alert}</div>`));
+  r.node = node; r.start = performance.now() - r.t * 1000; $('#runs').append(node);
+});
+function paintRuns() {
+  runs.forEach((r) => {
+    const n = (s) => r.cells.filter(c => c.dataset.s === s).length;
+    const t = r.state === 'green' ? r.t : (performance.now() - r.start) / 1000;
+    $('.clock', r.node).textContent = t < 60 ? t.toFixed(r.state === 'green' ? 2 : 1) + ' s' : Math.floor(t / 60) + ' min ' + String(Math.floor(t % 60)).padStart(2, '0') + ' s';
+    const parts = [[n('replayed'), 'replayed'], [n('green') + n('flaky'), 'green'], [n('running') + n('retry'), 'running'], [n('queued'), 'queued'], [n('red'), 'red']].filter(p => p[0]);
+    $('.counts', r.node).innerHTML = parts.map(([v, l]) => `<span><b class="num">${v}</b> ${l}</span>`).join('') + (r.note ? `<span>${r.note}</span>` : '');
+  });
+}
+setInterval(paintRuns, 100); paintRuns();
+setInterval(() => runs.forEach((r) => {            // simulated live feed
+  if (r.state === 'green') return;
+  const running = r.cells.filter(c => c.dataset.s === 'running'), queued = r.cells.filter(c => c.dataset.s === 'queued');
+  if (running.length && rnd() < .75) { const c = running[0]; c.dataset.s = 'green'; c.className = 'u green'; }
+  if (queued.length && running.length < 9) { const c = queued[0]; c.dataset.s = 'running'; c.className = 'u running'; }
+}), 900);
+
+// Runners
+const boxes = [['busy', 'r-8f31c2', 'TestInviteExpires', 62, '4.1 s'], ['busy', 'r-8f31c2', 'TestRefundPartial', 30, '1.9 s'], ['busy', 'r-8f31d0', 'cart.spec.ts', 78, '6.3 s'], ['busy', 'r-8f31b7', 'TestLedgerClose', 45, '11.0 s'],
+  ['busy', 'r-8f31d0', 'checkout.spec.ts', 22, '2.2 s'], ['busy', 'r-8f31c2', 'TestWebhookRetry', 88, '7.7 s'], ['busy', 'r-8f31b7', 'pricing.test.ts', 51, '0.8 s'], ['busy', 'r-8f31d0', 'TestCreateOrder', 12, '0.4 s'],
+  ['ready', '', 'ready for 41 s'], ['ready', '', 'ready for 12 s'], ['ready', '', 'ready for 3 s'], ['ready', '', 'ready for 58 s'], ['ready', '', 'ready for 7 s'], ['refill', '', 'services starting'], ['refill', '', 'mounting caches'], ['busy', 'r-8f31b7', 'TestCreateOrder', 67, '3.5 s']];
+boxes.forEach(([k, run, name, pct, d], i) => {
+  const b = el(`<div class="sb ${k}"><div class="t"><span>sb-${String(i + 1).padStart(2, '0')}</span><span class="num">${d || (k === 'ready' ? 'ready' : 'refilling')}</span></div><div class="n">${name}</div>${k === 'busy' ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}</div>`);
+  hover(b, k === 'busy' ? `<b>${name}</b><div class="r"><span>run</span><span>${run}</span></div><div class="r"><span>of its estimate</span><span>${pct} %</span></div>` : `<b>sb-${i + 1}</b><div class="r"><span>${name}</span></div>`);
+  $('#sbx').append(b);
+});
+[['CPU pressure', '6 %', series(30, 6, 5)], ['Memory pressure', '0 %', series(30, .4, .6)], ['IO pressure', '2 %', series(30, 2, 3)]].forEach(([l, v, s]) =>
+  $('#minis').append(el(`<div class="mini"><div class="l">${l}</div><div class="v num">${v}</div>${spark(s.map(x => Math.max(0, x)), css('--s1'), 120, 34)}</div>`)));
+
+// Runner time by stage (stacked columns)
+const stageDefs = [['Tests', '--s1'], ['Compile and link', '--s2'], ['Dependencies', '--s3'], ['Fixtures', '--s4'], ['Push and checkout', '--s5'], ['Retries', '--s6'], ['Waiting in queue', '--neutral']];
+const hours = Array.from({ length: 24 }, (_, h) => { const load = .25 + .75 * Math.max(0, Math.sin((h - 6) / 24 * Math.PI * 1.6)); return [26, 9, 2.5, 4, 2, 1.5, 3].map(b => +(b * load * (.7 + rnd() * .6)).toFixed(1)); });
+function drawStage() {
+  $('#stagelegend').innerHTML = stageDefs.map(([n, c]) => `<span><i class="sw" style="background:var(${c})"></i>${n}</span>`).join('');
+  const W = 560, H = 232, L = 30, B = 22, T = 6, ph = H - B - T, max = 60, band = (W - L) / 24, bw = Math.min(14, band - 6);
+  let s = `<svg viewBox="0 0 ${W} ${H}"><g class="axis">`;
+  [0, 20, 40, 60].forEach(v => { const y = T + ph - v / max * ph; s += `<line x1="${L}" x2="${W}" y1="${y}" y2="${y}" stroke="var(${v ? '--grid' : '--axis'})"/><text x="${L - 6}" y="${y + 3.5}" text-anchor="end">${v}</text>`; });
+  hours.forEach((vals, h) => {
+    const x = L + h * band + (band - bw) / 2; let y = T + ph;
+    if (h % 4 === 0) s += `<text x="${x + bw / 2}" y="${H - 6}" text-anchor="middle">${String(h).padStart(2, '0')}:00</text>`;
+    const top = vals.length - 1;
+    vals.forEach((v, i) => { const hh = v / max * ph; if (hh < .6) return; const yy = y - hh, gap = i ? 2 : 0, r = i === top ? 4 : 0, hgt = Math.max(1, hh - gap);
+      s += r ? `<path d="M${x},${yy + hgt}V${yy + r}a${r},${r} 0 0 1 ${r},-${r}h${bw - 2 * r}a${r},${r} 0 0 1 ${r},${r}V${yy + hgt}z" fill="var(${stageDefs[i][1]})"/>` : `<rect x="${x}" y="${yy}" width="${bw}" height="${hgt}" fill="var(${stageDefs[i][1]})"/>`; y -= hh; });
+    s += `<rect class="hit" data-h="${h}" x="${L + h * band}" y="${T}" width="${band}" height="${ph}" fill="transparent"/>`;
+  });
+  $('#stagechart').innerHTML = s + '</g></svg>';
+  document.querySelectorAll('#stagechart .hit').forEach((n) => { const h = +n.dataset.h, v = hours[h];
+    hover(n, `<b>${String(h).padStart(2, '0')}:00 to ${String(h + 1).padStart(2, '0')}:00 · ${v.reduce((a, b) => a + b, 0).toFixed(0)} min</b>` + stageDefs.map(([nm, c], i) => `<div class="r"><span><i class="sw" style="background:var(${c})"></i>${nm}</span><span>${v[i].toFixed(1)} min</span></div>`).join('')); });
+  $('#stagetable').innerHTML = '<table><tr><th>Hour</th>' + stageDefs.map(d => `<th>${d[0]}</th>`).join('') + '</tr>' + hours.map((v, h) => `<tr><td>${String(h).padStart(2, '0')}:00</td>${v.map(x => `<td>${x.toFixed(1)}</td>`).join('')}</tr>`).join('') + '</table>';
+}
+drawStage();
+
+// Build cache
+const cache = [['Own directory', 71.2, '--s1'], ['Clean base', 19.8, '--s2'], ['Remote', 5.4, '--s3'], ['Miss', 3.6, '--neutral']];
+cache.forEach(([n, v, c]) => { const b = el(`<b style="width:${v}%;background:var(${c})"></b>`); hover(b, `<b>${n}</b><div class="r"><span>share of lookups</span><span>${v} %</span></div>`); $('#cacheseg').append(b); });
+$('#cachelegend').innerHTML = cache.map(([n, v, c]) => `<span><i class="sw" style="background:var(${c})"></i>${n} <b class="num" style="color:var(--ink-2);font-weight:500">${v} %</b></span>`).join('');
+$('#missrows').append(el('<div class="sub" style="color:var(--muted);font-size:12.5px">Why a lookup missed</div>'));
+[['Never seen', 41200], ['Evicted', 14900], ['Other class only', 7300], ['Purged epoch', 2100]].forEach(([n, v], _, a) => {
+  const r = el(`<div class="rowbar"><span>${n}</span><span class="track"><i style="width:${v / a[0][1] * 100}%"></i></span><span class="n num">${(v / 1000).toFixed(1)}K</span></div>`);
+  hover(r, `<b>${n}</b><div class="r"><span>lookups</span><span>${v.toLocaleString('en')}</span></div>`); $('#missrows').append(r); });
+
+// Flaky tests
+const flaky = [['TestInviteExpires', 'load-sensitive', 8], ['checkout.spec.ts › pays with saved card', 'timing', 6], ['TestLedgerClose', 'order-dependent', 4], ['cart.spec.ts › restores cart', 'isolation', 3], ['TestWebhookRetry', 'time-dependent', 2]];
+$('#flaky').innerHTML = '<tr><th>Test</th><th>Class</th><th>Outcomes, oldest to newest</th><th style="text-align:right">Rate</th></tr>';
+flaky.forEach(([name, cls, fails]) => {
+  const at = new Set(); while (at.size < fails) at.add(Math.floor(rnd() * 30));
+  const tr = el(`<tr><td title="${name}">${name}</td><td><span class="chip">${cls}</span></td><td><div class="hist">${Array.from({ length: 30 }, (_, i) => `<i class="${at.has(i) ? 'f' : ''}"></i>`).join('')}</div></td><td class="num" style="text-align:right">${(fails / 30 * 100).toFixed(0)} %</td></tr>`);
+  hover(tr, `<b>${name}</b><div class="r"><span>red first, green on retry</span><span>${fails} of 30</span></div><div class="r"><span>class</span><span>${cls}</span></div>`); $('#flaky').append(tr); });
+
+$('#theme').addEventListener('click', (e) => { const r = document.documentElement, d = r.dataset.theme === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; e.target.textContent = d ? 'Dark' : 'Light';
+  document.querySelectorAll('.kpi svg, .mini svg').forEach(s => s.querySelectorAll('[fill^="#"],[stroke^="#"]').forEach(n => { const c = css('--s1'); if (n.getAttribute('stroke')?.startsWith('#')) n.setAttribute('stroke', c); if (n.getAttribute('fill')?.startsWith('#')) n.setAttribute('fill', c); })); });
+</script>
+</body>
+</html>
