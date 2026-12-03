@@ -103,10 +103,21 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 
 func TestAKillForMemoryIsReported(t *testing.T) {
 	t.Parallel()
-	sandboxes := newSandboxes(t, 16<<20)
-	termination, _, err := execute(t.Context(), t, sandboxes, job(t, time.Minute, "sh", "-c", `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`))
-	require.NoError(t, err)
-	require.Equal(t, model.TerminationOutOfMemory, termination.Kind)
+	hogs := map[string]string{
+		// the shell itself grows: PID 1 is killed
+		"pid 1": `x=a; while :; do x="$x$x"; done`,
+		// a child grows and is killed; the shell goes on and exits on its own (B63: errored all the same)
+		"a child": `x=$(head -c 268435456 /dev/zero | tr '\0' a); echo ${#x}`,
+	}
+	for name, hog := range hogs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sandboxes := newSandboxes(t, 16<<20)
+			termination, _, err := execute(t.Context(), t, sandboxes, job(t, time.Minute, "sh", "-c", hog))
+			require.NoError(t, err)
+			require.Equal(t, model.TerminationOutOfMemory, termination.Kind)
+		})
+	}
 }
 
 func TestAMissingImageIsMissing(t *testing.T) {
