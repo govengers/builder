@@ -1,5 +1,6 @@
 // Package generated names the artifacts the generator writes from the registry (design B40):
-// the OpenAPI document, the Go client in pkg/apiclient and the CLI's commands in pkg/command.
+// the OpenAPI document, the Go client in pkg/apiclient, the CLI's commands in pkg/command and the
+// TypeScript client of the UI in ui/src/api.
 // cmd/generate writes them; the tests fail while a committed one is not current.
 package generated
 
@@ -17,7 +18,8 @@ const modulePath = "github.com/govengers/builder"
 // Options are the generator's options with every path below root, the module's directory.
 func Options(root string) *generate.Options {
 	return &generate.Options{
-		OpenAPIFile: filepath.Join(root, "openapi.yaml"),
+		TypeScriptDirectory: filepath.Join(root, "ui", "src", "api"),
+		OpenAPIFile:         filepath.Join(root, "openapi.yaml"),
 		OpenAPI: generate.OpenAPIOptions{
 			Title:       "builder",
 			Version:     "1.0.0",
