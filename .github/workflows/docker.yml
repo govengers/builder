@@ -1,0 +1,58 @@
+name: Docker
+
+# The sandboxes on a real Docker daemon (`just test-docker`, build tag docker): the verdicts of design B63 as the
+# runtime reports them, cancel and the restart reconciliation of B66. The CI service workflow has no Docker for its
+# suites, so this job runs on a GitHub-hosted runner, which has one, on every pull request that touches the
+# executor, the git remote, the services that drive them or the Dockerfiles, and on every push to main. It pulls
+# the small public image alpine; what it creates carries the label builder.test=1 and is removed by the suite.
+on:
+  pull_request:
+    paths:
+      - internal/client/docker/**
+      - internal/client/git/**
+      - internal/process/**
+      - internal/service/**
+      - internal/model/sandbox.go
+      - docker/**
+      - test/docker/**
+      - .github/workflows/docker.yml
+      - go.mod
+      - go.sum
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-docker:
+    name: just test-docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Go minor version from go.mod
+        id: go
+        run: echo "version=$(awk '/^go / { split($2, parts, "."); print parts[1] "." parts[2] ".x" }' go.mod)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          check-latest: true
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Docker
+        run: docker version
+      - name: just test-docker
+        run: just test-docker
+      - name: Nothing left behind
+        if: always()
+        run: |
+          left="$(docker ps --all --quiet --filter label=builder.test=1; docker network ls --quiet --filter label=builder.test=1)"
+          if [ -n "$left" ]; then
+            echo "::error::the suite left containers or networks labelled builder.test=1: $left"
+            exit 1
+          fi
