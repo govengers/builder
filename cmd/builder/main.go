@@ -1,19 +1,103 @@
-// Command builder is the command-line client of the API, configured by BUILDER_BASE_URL and
-// BUILDER_API_KEY or the flags --base-url and --api-key. In M1 it is the generated commands
-// (pkg/command), one per declaration; the verbs of the design (run, watch, log) come with W3.
+// Command builder is the CLI of a builder server (docs/cli.md): `builder run <recipe>`
+// snapshots the working tree, pushes it and follows the run to its verdict; `builder api` is the
+// generated command of every API route (pkg/command).
 package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
+	"strings"
+	"syscall"
 
+	"github.com/govengers/builder/internal/cli"
+	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/push"
+	"github.com/govengers/builder/internal/snapshot"
 	"github.com/govengers/builder/pkg/command"
 )
 
+// version is set at build time (-ldflags "-X main.version=...").
+var version = "dev"
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	code := command.Run(ctx, os.Args, os.Stdin, os.Stdout, os.Stderr)
-	stop()
-	os.Exit(code)
+	os.Exit(run())
+}
+
+func run() int {
+	// The first interrupt ends ctx: the CLI stops following and says how to re-attach; the run
+	// goes on unless --cancel-on-interrupt.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// After the first interrupt the default handling returns: a second Ctrl-C ends the process
+	// at once, also during the cleanup of the first.
+	context.AfterFunc(ctx, stop)
+	// A closed pipe on standard output is a write error the CLI reports with exit 4 (B63),
+	// not a SIGPIPE that kills it with another code. Notify rather than Ignore: an ignored signal
+	// would stay ignored in the git processes the CLI starts.
+	brokenPipes := make(chan os.Signal, 1)
+	signal.Notify(brokenPipes, syscall.SIGPIPE)
+
+	application, err := newCLI()
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "builder: %v\n", err) // nowhere else to report it
+		return int(cli.ExitFailure)
+	}
+	return int(application.Run(ctx, os.Args))
+}
+
+func newCLI() (*cli.CLI, error) {
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("working directory: %w", err)
+	}
+	homeDirectory, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("home directory: %w", err)
+	}
+	pusher, err := push.New(&push.Options{})
+	if err != nil {
+		return nil, err
+	}
+	return cli.New(&cli.Options{
+		Version:          version,
+		Environment:      environment(),
+		HomeDirectory:    homeDirectory,
+		WorkingDirectory: workingDirectory,
+		Stdout:           os.Stdout,
+		Stderr:           os.Stderr,
+		NewAPI: func(connection cli.Connection) (cli.API, error) {
+			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
+		},
+		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
+			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
+		},
+		TakeSnapshot: snapshot.Take,
+		PushSnapshot: pusher.Push,
+		APICommands:  apiCommands,
+	})
+}
+
+// apiCommands runs the generated commands (pkg/command). They read BUILDER_BASE_URL, the API's
+// base with its path; it defaults to BUILDER_URL's, so one variable configures both.
+func apiCommands(ctx context.Context, arguments []string) int {
+	serverURL := os.Getenv("BUILDER_URL")
+	if os.Getenv("BUILDER_BASE_URL") == "" && serverURL != "" {
+		if err := os.Setenv("BUILDER_BASE_URL", strings.TrimSuffix(serverURL, "/")+"/api/v1"); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "builder: %v\n", err) // nowhere else to report it
+			return int(cli.ExitFailure)
+		}
+	}
+	return command.Run(ctx, arguments, os.Stdin, os.Stdout, os.Stderr)
+}
+
+// environment is the process environment as a map, the one place the CLI reads it (CFG-006).
+func environment() map[string]string {
+	variables := make(map[string]string)
+	for _, variable := range os.Environ() {
+		name, value, _ := strings.Cut(variable, "=")
+		variables[name] = value
+	}
+	return variables
 }
