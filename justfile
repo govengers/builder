@@ -41,10 +41,22 @@ generate-check: generate
     test -z "$(git status --porcelain -- {{generated}})"
 
 # Vet and lint with the govengers baseline (.golangci.yml, copied from govengers/standards)
-lint:
+lint: sandbox-versions
     go vet ./...
     go vet -tags e2e ./test/e2e/...
     golangci-lint run ./...
+
+# The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
+# the other would make every run download and unpack PostgreSQL again (design B73)
+sandbox-versions:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    module="$(go list -m -f '{{{{.Version}}' github.com/govengers/postgrestest)"
+    image="$(sed -n 's/^ARG POSTGRESTEST_VERSION=//p' docker/sandbox.Dockerfile)"
+    if [ "$module" != "$image" ]; then
+        echo "docker/sandbox.Dockerfile bakes postgrestest $image, go.mod requires $module: set POSTGRESTEST_VERSION=$module" >&2
+        exit 1
+    fi
 
 # Migrations and queries, offline: squawk, sqlc generate, build (DAT-006, DAT-016)
 db-lint:
@@ -316,3 +328,9 @@ ui-e2e-all *flags:
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check test test-e2e test-typescript ui-e2e vulncheck
+
+# What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
+# branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69), and without
+# ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
+# the image and its packages come through the mounted /cache/bun.
+check-sandbox: lint generate-check db-check test test-e2e test-typescript vulncheck
