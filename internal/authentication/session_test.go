@@ -202,3 +202,64 @@ func TestARepeatedRevocationKeepsOneMark(t *testing.T) {
 	require.Equal(t, 1, browser.auth.Marks())
 	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, time.Second, 5*time.Millisecond)
 }
+
+// heldRequest is a log stream's upgrade request as the API's middleware passes it on: the
+// session's identity in its context and the cookies given, in order.
+func heldRequest(t *testing.T, browser *browser, cookies ...*http.Cookie) *http.Request {
+	t.Helper()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/runs/x/log", nil)
+	for _, cookie := range cookies {
+		request.AddCookie(cookie)
+	}
+	identity, err := browser.auth.Identify(t.Context(), request)
+	require.NoError(t, err)
+	return request.WithContext(auth.WithIdentity(request.Context(), identity))
+}
+
+// sessionOf signs the browser in with the key and answers its cookie.
+func sessionOf(t *testing.T, browser *browser, key string) *http.Cookie {
+	t.Helper()
+	response := browser.login(t, key)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	cookies := (&http.Response{Header: response.Header}).Cookies()
+	require.NotEmpty(t, cookies)
+	return cookies[0]
+}
+
+// ended says whether gone is closed.
+func ended(gone <-chan struct{}) bool {
+	select {
+	case <-gone:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestAStreamWhoseSessionSignedOutBeforeItRegisteredEnds(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	cookie := sessionOf(t, browser, testapplication.AdminKey)
+	request := heldRequest(t, browser, cookie)
+	// the sign-out completes after the stream authenticated and before it registers
+	browser.auth.BeforeHold(func() {
+		require.Equal(t, http.StatusNoContent, browser.do(t, http.MethodPost, authentication.LogoutPath, "", map[string]string{"Cookie": cookie.String()}).StatusCode)
+	})
+	gone, release := browser.auth.Hold(request)
+	defer release()
+	require.True(t, ended(gone), "a stream of a session that signed out meanwhile ends at once")
+}
+
+func TestAStreamIsHeldUnderExactlyTheSessionCookie(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	real := sessionOf(t, browser, testapplication.AdminKey)
+	require.Equal(t, browser.auth.CookieName(), real.Name)
+	// a sibling site's cookie whose name ends like the session's comes first
+	decoy := &http.Cookie{Name: "x_" + real.Name, Value: "decoy"}
+	gone, release := browser.auth.Hold(heldRequest(t, browser, decoy, real))
+	defer release()
+	require.False(t, ended(gone))
+	require.Equal(t, http.StatusNoContent, browser.do(t, http.MethodPost, authentication.LogoutPath, "", map[string]string{"Cookie": real.String()}).StatusCode)
+	require.True(t, ended(gone), "the sign-out with the real cookie ends the stream")
+}

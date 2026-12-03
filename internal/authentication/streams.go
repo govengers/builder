@@ -1,8 +1,8 @@
 package authentication
 
 import (
+	"context"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -30,13 +30,22 @@ type heldStreams struct {
 // Hold registers the stream of an authenticated request until release: gone closes when the
 // stream's key is revoked or, for a stream opened with the session cookie, when that session
 // signs out. The stream then closes with 4401, as the live socket does.
+//
+// A sign-out may complete between the request's authentication and this registration, where its
+// own sweep found nothing to end: so after registering, the session is looked up once more, and a
+// stream whose session is gone ends at once. A sign-out after the registration ends it by its
+// sweep; one of the two always sees the other.
 func (a *Authentication) Hold(request *http.Request) (gone <-chan struct{}, release func()) {
 	stream := &heldStream{gone: make(chan struct{})}
-	if identity := auth.IdentityFrom(request.Context()); identity != nil {
+	identity := auth.IdentityFrom(request.Context())
+	if identity != nil {
 		stream.key = identity.UserID
 	}
 	if presentedKey(request) == "" {
-		stream.session = sessionCookie(request)
+		stream.session = a.sessionCookie(request)
+	}
+	if a.beforeHold != nil {
+		a.beforeHold()
 	}
 	a.streams.mutex.Lock()
 	if a.streams.open == nil {
@@ -44,7 +53,7 @@ func (a *Authentication) Hold(request *http.Request) (gone <-chan struct{}, rele
 	}
 	a.streams.open[stream] = struct{}{}
 	a.streams.mutex.Unlock()
-	if a.isRevoked(auth.IdentityFrom(request.Context())) {
+	if a.isRevoked(identity) || stream.session != "" && !a.sessionLives(request) {
 		stream.end()
 	}
 	return stream.gone, func() {
@@ -65,12 +74,18 @@ func (a *Authentication) endStreams(matches func(stream *heldStream) bool) {
 	}
 }
 
-// sessionCookie is the value of the request's session cookie, "" without one.
-func sessionCookie(request *http.Request) string {
-	for _, cookie := range request.Cookies() {
-		if strings.HasSuffix(cookie.Name, cookieName) {
-			return cookie.Value
-		}
+// sessionCookie is the value of the request's session cookie, "" without one: the cookie of
+// exactly the store's name, never one whose name only ends like it (a sibling site may set one).
+func (a *Authentication) sessionCookie(request *http.Request) string {
+	cookie, err := request.Cookie(a.cookie)
+	if err != nil {
+		return ""
 	}
-	return ""
+	return cookie.Value
+}
+
+// sessionLives says whether the request's session still names an identity in the store.
+func (a *Authentication) sessionLives(request *http.Request) bool {
+	_, err := a.guard.Identify(context.WithoutCancel(request.Context()), request)
+	return err == nil
 }

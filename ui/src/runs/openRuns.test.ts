@@ -1,12 +1,14 @@
 // The open-run pages as a model, against the generated client itself (api/runtime.ts
-// LiveConnection) on a socket that plays the server: a randomised run of total changes, answers
-// in any order, lost sockets and reconnects, with the invariants checked after every step:
-// never more than ten subscriptions on the server, never more than one subscribe in flight, and,
-// once settled, the list equal to the pages' rows without duplicates. Fixed seeds always run; a
+// LiveConnection) on a socket that plays the server, on a clock the model moves: a randomised run
+// of total changes, answers in any order, refusals, error pushes, silences that run into the
+// client's deadline, Retry, lost sockets and reconnects, with the invariants checked after every
+// step against the fake server's own count: never more than ten subscriptions on the server and
+// never more than one subscribe held unanswered, and, once settled, the list equal to the pages'
+// rows without duplicates. Fixed seeds always run; a
 // few random ones too, printed when they fail (BUILDER_MODEL_SEEDS=1,2,3 replays them).
 import { expect, test } from 'bun:test'
 import { effectScope, nextTick } from 'vue'
-import { LiveConnection, type WebSocketLike } from '@/api/runtime'
+import { LiveConnection, type Clock, type WebSocketLike } from '@/api/runtime'
 import { useOpenRuns } from './openRuns'
 
 /** A small, seeded random source (mulberry32). */
@@ -21,6 +23,34 @@ function randomSource(seed: number): () => number {
 }
 
 interface Frame { id: string; op: string; target: string; params?: Record<string, string> }
+
+/** A clock the model moves: the client's deadlines, reconnect delays and pings run on it. */
+class ManualClock implements Clock {
+  private time = 0
+  private timers: { at: number; callback: () => void; handle: number }[] = []
+  private next = 0
+  now(): number {
+    return this.time
+  }
+  setTimeout(callback: () => void, milliseconds: number): unknown {
+    const handle = ++this.next
+    this.timers.push({ at: this.time + milliseconds, callback, handle })
+    return handle
+  }
+  clearTimeout(handle: unknown): void {
+    this.timers = this.timers.filter((timer) => timer.handle !== handle)
+  }
+  /** Moves the time on and runs every timer due, in order. */
+  advance(milliseconds: number): void {
+    this.time += milliseconds
+    for (;;) {
+      const due = this.timers.filter((timer) => timer.at <= this.time).sort((a, b) => a.at - b.at)[0]
+      if (due === undefined) return
+      this.timers = this.timers.filter((timer) => timer !== due)
+      due.callback()
+    }
+  }
+}
 
 /** The server: subscriptions per socket, subscribes held until the model answers them. */
 class Server {
@@ -39,6 +69,22 @@ class Server {
     }
     if (frame.op === 'unsubscribe') this.subscriptions.delete(frame.target) // handled at once, in order
     socket.reply({ id: frame.id, ok: true, status: 200 })
+  }
+
+  /** Refuses the held subscribe at index: the server holds nothing for it. */
+  refuse(index: number): void {
+    const [{ socket, frame }] = this.held.splice(index, 1) as [{ socket: ServerSocket; frame: Frame }]
+    socket.reply({ id: frame.id, ok: false, status: 400, error: { code: 'invalid_request', message: 'refused by the model' } })
+  }
+
+  /** Ends a live subscription with an error push, as the engine does when its read fails. */
+  failPush(index: number): void {
+    const id = [...this.subscriptions.keys()][index]
+    if (id === undefined) return
+    const subscription = this.subscriptions.get(id)!
+    this.subscriptions.delete(id)
+    subscription.seq++
+    subscription.socket.reply({ sub: id, seq: subscription.seq, kind: 'error', payload: { code: 'internal', message: 'failed by the model' } })
   }
 
   /** Answers the held subscribe at index. */
@@ -113,13 +159,18 @@ const tick = async (): Promise<void> => {
   await nextTick()
 }
 
+/** The client's deadline of a request in the model. */
+const deadline = 1000
+
 const totals = [0, 1, 40, 99, 100, 101, 250, 999, 1000, 1001, 1050, 1100, 2000]
 
 async function model(seed: number, steps: number): Promise<void> {
   const random = randomSource(seed)
   const server = new Server()
+  const clock = new ManualClock()
   const connection = new LiveConnection({
     url: 'ws://builder.example.com/api/v1/socket', reconnectDelay: 1, maximumReconnectDelay: 2, random: () => 0.5, pingInterval: 3_600_000,
+    requestTimeout: deadline, clock,
     WebSocket: class extends ServerSocket {
       constructor() {
         super(server)
@@ -134,21 +185,30 @@ async function model(seed: number, steps: number): Promise<void> {
   }
   for (let step = 0; step < steps; step++) {
     const choice = random()
-    if (choice < 0.3) server.move(totals[Math.floor(random() * totals.length)]!)
-    else if (choice < 0.75 && server.held.length > 0) server.answer(Math.floor(random() * server.held.length))
-    else if (choice < 0.8) server.lose()
+    if (choice < 0.25) server.move(totals[Math.floor(random() * totals.length)]!)
+    else if (choice < 0.6 && server.held.length > 0) server.answer(Math.floor(random() * server.held.length))
+    else if (choice < 0.66 && server.held.length > 0) server.refuse(Math.floor(random() * server.held.length))
+    else if (choice < 0.7) server.failPush(Math.floor(random() * 10))
+    else if (choice < 0.76) clock.advance(deadline + 1) // silence: the held subscribes run into the deadline
+    else if (choice < 0.84) open.retry()
+    else if (choice < 0.88) server.lose()
+    else clock.advance(5) // reconnect delays
     await tick()
     check(`step ${step}`)
   }
-  // settled: every held subscribe answered until nothing is held for a while
+  // settled: a fresh socket (it ends what deadlines left), every held subscribe answered and every
+  // refused page retried, until nothing is held for a while
+  server.lose()
   server.move(totals[Math.floor(random() * totals.length)]!)
   for (let quiet = 0; quiet < 20;) {
+    clock.advance(5)
     await tick()
     check('settling')
     if (server.held.length > 0) {
       server.answer(0)
       quiet = 0
     } else {
+      open.retry()
       quiet++
     }
   }

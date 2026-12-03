@@ -376,11 +376,11 @@ func TestTheLogStreamTakesTheCookieOnlyFromItsOwnOriginAndTheKeyFromAnyClient(t 
 // openLog opens the log stream of a waiting run with the headers, which stays open; the channel
 // gets its close code once it closes (a read with a deadline would break the connection, so one
 // reader reads until the end).
-func openLog(t *testing.T, application *testapplication.Application, run uuid.UUID, header http.Header) <-chan int {
+func openLog(t *testing.T, application *testapplication.Application, run uuid.UUID, header http.Header) <-chan websocket.CloseError {
 	t.Helper()
 	connection, status := dialPath(t, application, "/api/v1/runs/"+run.String()+"/log?offset=0", header)
 	require.Equal(t, http.StatusSwitchingProtocols, status)
-	closed := make(chan int, 1)
+	closed := make(chan websocket.CloseError, 1)
 	go func() {
 		for {
 			_, _, err := connection.ReadMessage()
@@ -389,9 +389,9 @@ func openLog(t *testing.T, application *testapplication.Application, run uuid.UU
 			}
 			var closing *websocket.CloseError
 			if errors.As(err, &closing) {
-				closed <- closing.Code
+				closed <- *closing
 			} else {
-				closed <- 0
+				closed <- websocket.CloseError{Text: err.Error()}
 			}
 			return
 		}
@@ -399,23 +399,24 @@ func openLog(t *testing.T, application *testapplication.Application, run uuid.UU
 	return closed
 }
 
-// closesWith fails unless the stream closes with code within a second.
-func closesWith(t *testing.T, closed <-chan int, code int) {
+// closesGone fails unless the stream closes within a second with the live socket's code and
+// reason of a gone identity.
+func closesGone(t *testing.T, closed <-chan websocket.CloseError) {
 	t.Helper()
 	select {
 	case got := <-closed:
-		require.Equal(t, code, got)
+		require.Equal(t, websocket.CloseError{Code: 4401, Text: "the identity is gone"}, got)
 	case <-time.After(time.Second):
 		t.Fatal("the stream did not close within a second")
 	}
 }
 
 // staysOpen fails when the stream closes within 200 ms.
-func staysOpen(t *testing.T, closed <-chan int) {
+func staysOpen(t *testing.T, closed <-chan websocket.CloseError) {
 	t.Helper()
 	select {
-	case code := <-closed:
-		t.Fatalf("the stream closed with %d", code)
+	case got := <-closed:
+		t.Fatalf("the stream closed: %v", got)
 	case <-time.After(200 * time.Millisecond):
 	}
 }
@@ -440,14 +441,14 @@ func TestAnOpenLogStreamEndsWhenItsIdentityIsGone(t *testing.T) {
 	_, otherKey := application.IssueKey(t, "other", model.RoleMember)
 	otherStream := openLog(t, application, run, http.Header{"Authorization": {"Bearer " + otherKey}})
 	require.Equal(t, http.StatusNoContent, send(t, application, browserRequest{method: http.MethodPost, path: "/auth/logout", cookie: leaving}))
-	closesWith(t, leavingStream, 4401)
+	closesGone(t, leavingStream)
 	staysOpen(t, stayingStream)
 
 	// a revocation ends every stream of the key, by cookie and by bearer key; another key's stays
 	bearerStream := openLog(t, application, run, http.Header{"Authorization": {"Bearer " + key}})
 	_, err = admin.RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
-	closesWith(t, stayingStream, 4401)
-	closesWith(t, bearerStream, 4401)
+	closesGone(t, stayingStream)
+	closesGone(t, bearerStream)
 	staysOpen(t, otherStream)
 }

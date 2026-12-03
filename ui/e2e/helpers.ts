@@ -75,3 +75,11 @@ export async function signIn(page: Page, key = adminKey()): Promise<void> {
   const response = await page.request.post('/auth/login', { data: { key } })
   expect(response.status()).toBe(200)
 }
+
+/**
+ * Waits through the API until the run reached the state: how long the server's executor takes is
+ * not the page's to judge, what the page shows after it is (then within the default 5 s).
+ */
+export async function awaitState(client: APIRequestContext, id: string, state: string): Promise<void> {
+  await expect.poll(async () => ((await (await client.get(`runs/${id}`)).json()) as { state: string }).state, { timeout: 30_000 }).toBe(state)
+}

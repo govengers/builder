@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Run ui/src/log
 import { expect, test } from '@playwright/test'
-import { api, builderRun, createProject, requestRun, signIn, unique } from './helpers'
+import { api, awaitState, builderRun, createProject, requestRun, signIn, unique } from './helpers'
 
 test('a waiting run streams its empty log live, and its requester cancels it: the real stream ends', async ({ page }) => {
   const admin = await api()
@@ -32,8 +32,8 @@ test('a run whose commit the server lacks is errored live, its stream ends', asy
   await signIn(page)
   const id = await requestRun(admin, project, 'b'.repeat(40))
   await page.goto(`/runs/${id}`)
-  // the executor's work (a fetch that finds no such commit) takes its time on a busy runner
-  await expect(page.getByText('Errored', { exact: true }).first()).toBeVisible({ timeout: 30_000 })
+  await awaitState(admin, id, 'finished')
+  await expect(page.getByText('Errored', { exact: true }).first()).toBeVisible()
   await expect(page.getByRole('region', { name: 'Log' }).getByRole('status')).toHaveText('complete')
 })
 

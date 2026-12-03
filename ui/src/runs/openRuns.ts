@@ -1,19 +1,28 @@
 // The open runs the Live page lists: the oldest first, at most `maximumPages` pages of the live
 // list, each page one subscription at its own offset, within the engine's per-socket limits of
 // subscriptions and of requests in flight (design B43). The pages are one small state machine
-// with one owner (OpenRunPages), which makes one transition at a time:
+// with one owner (OpenRunPages), which makes one transition at a time. A page is
 //
-// - the desired number of pages comes from the first page's total (one page until it answered);
-// - a page is `subscribing` from its subscribe to its first answer on the current socket, then
-//   `live`;
-// - while a page is subscribing nothing changes: no page is added, so at most one subscribe is in
-//   flight, and none is cancelled, since the client can only send the unsubscribe of a
-//   subscription the server has named; a page no longer wanted goes once it answered;
-// - live pages past the desired count are cancelled at once, from the last (their unsubscribes go
-//   out before any later request on the socket, and the engine handles them in order);
-// - when the socket goes, every page but the first is dropped (the server dropped them with the
-//   socket) and the first is `subscribing` again, since the client subscribes it again on the next
-//   socket; the pages come back one at a time after it answered (a socket generation).
+// - `subscribing`: its subscribe went out and is unanswered; it holds a slot;
+// - `live`: the server answered and pushes it; it holds a slot;
+// - `refused`: the server answered with a refusal (or ended it with an error push); the server
+//   holds nothing for it, so it holds no slot; it waits there until Retry;
+// - `retrying`: Retry was asked for it; it holds no slot until the machine subscribes it again,
+//   one page at a time, as `subscribing`;
+// - `unanswered`: its subscribe ran into the client's deadline. The server may still hold it (it
+//   may answer late, and the client then unsubscribes), so the page keeps its slot, and nothing is
+//   added, retried or cancelled until the socket is replaced: the server ends every subscription
+//   of a socket that goes. This is the choice for a deadline: the reservation stays until the
+//   socket is replaced, never re-admitted while the server may hold it.
+//
+// The rules: the desired number of pages comes from the first page's total (one page until it is
+// live); while a page is subscribing or unanswered nothing changes, so at most one subscribe is in
+// flight and the pages' slots never exceed `maximumPages`; refused pages are retried only when
+// asked, one at a time, before any page is added; live and refused pages past the desired count
+// are cancelled from the last; when the socket goes, every page but the first is dropped and the
+// first is subscribing again (the client subscribes a live page again on the next socket; a
+// refused or unanswered first page is subscribed again by the machine, which also makes the client
+// connect), the others come back one at a time (a socket generation).
 //
 // The pages update one by one: a row that moves between two pages shows once (deduplicated by id),
 // and when an older run ends a row can be missing from both neighbouring pages for one update,
@@ -21,12 +30,12 @@
 import { computed, onScopeDispose, shallowRef, toValue, triggerRef, watch, type MaybeRefOrGetter } from 'vue'
 import { live } from '@/api/api'
 import type { RunsFilter } from '@/api/filters'
-import type { ApiError, ListResponse, LiveConnection, LiveSubscription, NetworkError } from '@/api/runtime'
+import { ApiError, EndedError, type ListResponse, type LiveConnection, type LiveSubscription, type NetworkError } from '@/api/runtime'
 import type { RunItem } from '@/api/types'
 
 const openFilter: RunsFilter = { where: { field: 'state', op: 'in', value: ['waiting', 'queued', 'running'] } }
 
-type PageState = 'subscribing' | 'live'
+export type PageState = 'subscribing' | 'live' | 'refused' | 'retrying' | 'unanswered'
 
 interface Page {
   readonly offset: number
@@ -35,6 +44,9 @@ interface Page {
   data: ListResponse<RunItem> | undefined
   error: ApiError | NetworkError | undefined
 }
+
+/** The states in which a page holds a slot on the server, or may. */
+const holdsSlot = (page: Page): boolean => page.state === 'subscribing' || page.state === 'live' || page.state === 'unanswered'
 
 /** The page set of the open runs on one connection: the state machine described above. */
 export class OpenRunPages {
@@ -55,21 +67,29 @@ export class OpenRunPages {
     this.step()
   }
 
-  /** How many pages the first page's total asks for; one until it answered. */
+  /** How many pages the first page's total asks for; one until it is live. */
   get desired(): number {
-    const total = this.pages[0]?.data?.total
+    const first = this.pages[0]
+    const total = first?.state === 'live' ? first.data?.total : undefined
     if (total === undefined) return 1
     return Math.min(this.maximumPages, Math.max(1, Math.ceil(total / this.pageSize)))
   }
 
-  /** Whether a page's subscribe is outstanding: then nothing changes. */
+  /** Whether a page's subscribe is outstanding or may be held: then nothing changes. */
   get outstanding(): boolean {
-    return this.pages.some((page) => page.state === 'subscribing')
+    return this.pages.some((page) => page.state === 'subscribing' || page.state === 'unanswered')
   }
 
-  /** The slots the pages hold on the server or will once answered. */
+  /** The slots the pages hold on the server, or may. */
   get slots(): number {
-    return this.pages.length
+    return this.pages.filter(holdsSlot).length
+  }
+
+  /** Asks to subscribe the refused pages again; the machine does it one page at a time. */
+  retry(): void {
+    for (const page of this.pages) if (page.state === 'refused') page.state = 'retrying'
+    this.step()
+    this.changed()
   }
 
   /** Ends every page. */
@@ -80,17 +100,35 @@ export class OpenRunPages {
     this.pages = []
   }
 
-  /** One transition toward the desired pages: cancels live pages past it, or adds one page. */
+  /** One transition at a time toward the desired pages. */
   private step(): void {
     if (this.stopped) return
     if (this.pages.length === 0) {
       this.add()
       return
     }
-    while (!this.outstanding && this.pages.length > this.desired) {
+    if (!this.socketOpen) {
+      // without a socket only the first page may ask for one: the client connects for it
+      const first = this.pages[0]!
+      if (first.state === 'retrying') this.resubscribe(first)
+      return
+    }
+    if (this.outstanding) return
+    while (this.pages.length > this.desired) {
       this.pages.pop()!.subscription?.unsubscribe()
     }
-    if (!this.outstanding && this.pages.length < this.desired) this.add()
+    const retried = this.pages.find((page) => page.state === 'retrying')
+    if (retried !== undefined) {
+      this.resubscribe(retried)
+      return
+    }
+    if (this.pages.length < this.desired) this.add()
+  }
+
+  private resubscribe(page: Page): void {
+    page.state = 'subscribing'
+    page.error = undefined
+    page.subscription?.retry()
   }
 
   private add(): void {
@@ -98,8 +136,8 @@ export class OpenRunPages {
     this.pages.push(page)
     const query = { filter: openFilter, sort: ['createdAt'] as const, limit: this.pageSize, ...(page.offset > 0 ? { offset: page.offset } : {}) }
     page.subscription = this.connection.subscribe(live.runs, query, {
-      next: (state) => this.answer(page, state.data, undefined),
-      error: (refusal) => this.answer(page, page.data, refusal),
+      next: (state) => this.answered(page, state.data),
+      error: (failure) => this.failed(page, failure),
       end: () => {
         page.data = undefined
         this.changed()
@@ -107,26 +145,48 @@ export class OpenRunPages {
     })
   }
 
-  /** A page's answer or push: the page is live; then the next transition. */
-  private answer(page: Page, data: ListResponse<RunItem> | undefined, error: ApiError | NetworkError | undefined): void {
+  /** A page's answer or push: the page is live. */
+  private answered(page: Page, data: ListResponse<RunItem>): void {
     if (this.stopped || !this.pages.includes(page)) return
     page.state = 'live'
     page.data = data
-    page.error = error
+    page.error = undefined
     this.step()
     this.changed()
   }
 
-  /** A socket that went drops every page but the first, which the client subscribes again. */
+  /** A refusal frees the page's slot; a deadline keeps it until the socket is replaced. */
+  private failed(page: Page, failure: ApiError | NetworkError): void {
+    if (this.stopped || !this.pages.includes(page) || failure instanceof EndedError) return
+    page.error = failure
+    page.state = failure instanceof ApiError ? 'refused' : 'unanswered'
+    this.step()
+    this.changed()
+  }
+
+  /** A socket that went: every page but the first goes, the first subscribes again. */
   private status(status: string): void {
     const open = status === 'open'
     if (this.socketOpen && !open) {
       for (const page of this.pages.slice(1)) page.subscription?.unsubscribe()
       this.pages = this.pages.slice(0, 1)
-      if (this.pages[0] !== undefined) this.pages[0].state = 'subscribing'
+      const first = this.pages[0]
+      if (first !== undefined) {
+        // a live or subscribing page the client sends again on the next socket; one that ended
+        // (refused, unanswered) the machine retries once the socket is open
+        first.state = first.state === 'live' || first.state === 'subscribing' ? 'subscribing' : 'retrying'
+      }
       this.changed()
     }
     this.socketOpen = open
+    if (open) {
+      // after the client finished opening: it sends every subscription that is not ended as it
+      // opens, so a page retried within its status call would go out twice
+      queueMicrotask(() => {
+        this.step()
+        this.changed()
+      })
+    }
   }
 
   /** The loaded runs, the oldest first, each once. */
@@ -143,8 +203,9 @@ export interface OpenRuns {
   total: Readonly<{ value: number | undefined }>
   loading: Readonly<{ value: boolean }>
   error: Readonly<{ value: ApiError | NetworkError | undefined }>
-  /** The slots the pages hold, subscribing ones included. */
+  /** The slots the pages hold on the server, or may. */
   subscriptions: Readonly<{ value: number }>
+  /** Subscribes the refused pages again, one at a time. */
   retry(): void
 }
 
@@ -164,8 +225,6 @@ export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSi
     loading: computed(() => machine.value?.pages[0]?.data === undefined && machine.value?.pages[0]?.error === undefined),
     error: computed(() => machine.value?.pages.map((page) => page.error).find((error) => error !== undefined)),
     subscriptions: computed(() => machine.value?.slots ?? 0),
-    retry: () => {
-      for (const page of machine.value?.pages ?? []) page.subscription?.retry()
-    },
+    retry: () => machine.value?.retry(),
   }
 }

@@ -96,8 +96,11 @@ No page polls (B43). The only timers redraw the ticking clocks and move the Live
 the next local midnight; neither fetches. Live loads at most the 1 000 oldest open runs (ten
 offset pages, each one of the engine's subscriptions, which are bounded per socket). The pages are
 one state machine (`ui/src/runs/openRuns.ts`): one subscribe in flight at most, a page no longer
-wanted cancelled only once it answered, every page but the first dropped when the socket goes and
-added back one at a time; a randomised model test against the generated client checks it and says "showing the
+wanted cancelled only once it answered, a refused page retried only on Retry and one at a time, a
+page whose subscribe ran into the client's deadline holding its slot until the socket is
+replaced, every page but the first dropped when the socket goes and added back one at a time; a
+randomised model test against the generated client (answers in any order, refusals, error
+pushes, deadlines, Retry, lost sockets) checks it and says "showing the
 1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
 and their totals), exact for any number. Each count is a subscription of its own, so while a run
 changes state it can be counted in both states, or in neither, for a moment. Likewise the pages of

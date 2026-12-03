@@ -21,3 +21,10 @@ func (a *Authentication) StartSession(writer http.ResponseWriter, request *http.
 
 // ForgetMark drops the key's mark before its deadline.
 func (a *Authentication) ForgetMark(id uuid.UUID) { a.retire(id) }
+
+// BeforeHold runs hook inside Hold, after the request authenticated and before the stream
+// registers.
+func (a *Authentication) BeforeHold(hook func()) { a.beforeHold = hook }
+
+// CookieName is the session cookie's name as the store sets it.
+func (a *Authentication) CookieName() string { return a.cookie }

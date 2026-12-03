@@ -59,6 +59,10 @@ type Authentication struct {
 
 	revocations revocations
 	streams     heldStreams
+	// cookie is the session cookie's name as the store sets it.
+	cookie string
+	// beforeHold runs inside Hold before the stream registers; tests put a sign-out there.
+	beforeHold func()
 }
 
 // Options configures Authentication. KeyService is required; Observer receives every
@@ -90,6 +94,11 @@ func New(options *Options) (*Authentication, error) {
 	authentication.sessions, err = newStore(options.InsecureCookie)
 	if err != nil {
 		return nil, err
+	}
+	// session.Store names a Secure, host-only cookie on "/" with the "__Host-" prefix
+	authentication.cookie = cookieName
+	if !options.InsecureCookie {
+		authentication.cookie = "__Host-" + cookieName
 	}
 	authentication.guard, err = session.NewGuard(&session.GuardOptions{
 		Store: authentication.sessions, Refreshers: []session.Refresher{keyRefresher{keys: options.KeyService}},
@@ -228,7 +237,7 @@ func (a *Authentication) endIssued(writer http.ResponseWriter, request *http.Req
 // of the key's other sessions and scripts stay.
 func (a *Authentication) logout(writer http.ResponseWriter, request *http.Request) {
 	ending, _ := a.guard.Identify(request.Context(), request) // nobody: nothing to re-validate
-	session := sessionCookie(request)
+	session := a.sessionCookie(request)
 	err := a.sessions.End(request.Context(), writer, request)
 	a.report(request.Context(), auth.ActionLogout, ending, err)
 	if err != nil {

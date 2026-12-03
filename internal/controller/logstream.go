@@ -71,8 +71,11 @@ type StreamHolder interface {
 	Hold(request *http.Request) (gone <-chan struct{}, release func())
 }
 
-// closeIdentityGone is the close code of a stream whose identity is gone, as the live socket's.
-const closeIdentityGone = 4401
+// The close of a stream whose identity is gone, code and reason as the live socket's (livewire).
+const (
+	closeIdentityGone  = 4401
+	identityGoneReason = "the identity is gone"
+)
 
 const defaultWriteTimeout = 10 * time.Second
 
@@ -293,7 +296,7 @@ func (c *LogController) closeWhenGone(request *http.Request, connection *websock
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
 		select {
 		case <-gone:
-			c.close(connection, closeIdentityGone, "identity gone")
+			c.close(connection, closeIdentityGone, identityGoneReason)
 			cancel()
 		case <-done:
 		}

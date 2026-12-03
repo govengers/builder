@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Live ui/src/charts ui/src/runs ui/src/clock.ts
 import { expect, test } from '@playwright/test'
-import { api, cancelRun, createProject, requestRun, signIn, unique } from './helpers'
+import { api, awaitState, cancelRun, createProject, requestRun, signIn, unique } from './helpers'
 
 test('@smoke the Live page shows a run and follows it as it changes state', async ({ page }) => {
   const admin = await api()
@@ -34,8 +34,8 @@ test('a run with a commit goes to the executor and ends errored live when the co
   await page.goto('/')
   const id = await requestRun(admin, project, 'a'.repeat(40))
   const ended = page.locator('section', { has: page.getByRole('heading', { name: 'Ended today' }) }).locator(`[data-run="${id}"]`)
-  // the executor's work (a fetch that finds no such commit) takes its time on a busy runner
-  await expect(ended.getByText('Errored')).toBeVisible({ timeout: 30_000 })
+  await awaitState(admin, id, 'finished')
+  await expect(ended.getByText('Errored')).toBeVisible()
   await expect(ended).toContainText('not in the project')
 })
 
