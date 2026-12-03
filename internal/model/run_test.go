@@ -161,6 +161,7 @@ func TestSummaryLine(t *testing.T) {
 		{name: "cuts at 500 bytes", text: strings.Repeat("a", 600), want: strings.Repeat("a", 500)},
 		{name: "never splits a character", text: strings.Repeat("a", 499) + "ü", want: strings.Repeat("a", 499)},
 		{name: "replaces invalid UTF-8", text: "a\xffb", want: "a�b"},
+		{name: "drops NUL", text: "a\x00b", want: "ab"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {

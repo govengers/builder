@@ -92,6 +92,8 @@ const (
 	uniqueViolation     = "23505"
 	foreignKeyViolation = "23503"
 	checkViolation      = "23514"
+	// characterNotInRepertoire is text PostgreSQL cannot store: invalid UTF-8 or U+0000.
+	characterNotInRepertoire = "22021"
 )
 
 // mapError maps the driver's errors to the domain's once (DAT-004).
@@ -104,6 +106,8 @@ func mapError(err error) error {
 		return model.ErrConflict
 	case errors.As(err, &postgresError) && (postgresError.Code == checkViolation || postgresError.Code == foreignKeyViolation):
 		return fmt.Errorf("%s: %w", postgresError.ConstraintName, model.ErrInvalid)
+	case errors.As(err, &postgresError) && postgresError.Code == characterNotInRepertoire:
+		return fmt.Errorf("text the database cannot store: %w", model.ErrInvalid)
 	default:
 		return err
 	}

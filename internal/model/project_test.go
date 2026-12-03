@@ -36,6 +36,13 @@ func TestNewProjectValidate(t *testing.T) {
 		{name: "upper case", change: func(project *model.NewProject) { project.Name = "Builder" }, broken: []string{"name"}},
 		{name: "no image", change: func(project *model.NewProject) { project.Image = "" }, broken: []string{"image"}},
 		{name: "an image with a space", change: func(project *model.NewProject) { project.Image = "a b" }, broken: []string{"image"}},
+		{name: "an origin with a credential", change: func(project *model.NewProject) {
+			project.OriginURL = new("https://user:secret@example.com/builder.git")
+		}, broken: []string{"originUrl"}},
+		{name: "an image with NUL", change: func(project *model.NewProject) { project.Image = "sandbox\x00:1" }, broken: []string{"image"}},
+		{name: "an argument of invalid UTF-8", change: func(project *model.NewProject) {
+			project.Recipes = []model.Recipe{{Name: "check", Command: []string{"go", "test", "\xff"}, Timeout: time.Minute, Kind: model.RecipeKindCheck}}
+		}, broken: []string{"recipes[0].command"}},
 		{name: "a file origin", change: func(project *model.NewProject) { project.OriginURL = new("file:///etc") }, broken: []string{"originUrl"}},
 		{name: "two recipes of one name", change: func(project *model.NewProject) {
 			project.Recipes = []model.Recipe{checkRecipe(), checkRecipe()}
@@ -100,6 +107,10 @@ func TestNewAPIKeyValidate(t *testing.T) {
 	var validation *model.ValidationError
 	require.ErrorAs(t, model.NewAPIKey{Name: strings.Repeat("k", 101), Role: "owner"}.Validate(), &validation)
 	require.Equal(t, []string{"name", "role"}, sortedKeys(validation.Fields))
+	for _, name := range []string{"c\x00i", "c\xffi"} {
+		require.ErrorAs(t, model.NewAPIKey{Name: name, Role: model.RoleMember}.Validate(), &validation, "%q", name)
+		require.Equal(t, []string{"name"}, sortedKeys(validation.Fields))
+	}
 }
 
 func TestCheckRevocation(t *testing.T) {

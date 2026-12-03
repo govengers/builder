@@ -124,6 +124,9 @@ func TestRevokeKeepsTheLastAdmin(t *testing.T) {
 	_, err = keys.Revoke(ctx, uuid.New(), model.CheckRevocation)
 	require.ErrorIs(t, err, model.ErrNotFound)
 
+	_, err = keys.Create(ctx, model.NewAPIKey{Name: "c\x00i", Role: model.RoleMember}, secret.Hash("nul"))
+	require.ErrorIs(t, err, model.ErrInvalid, "SQLSTATE 22021 is invalid input, not a 500")
+
 	listed, err := keys.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, listed, 2)

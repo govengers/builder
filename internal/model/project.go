@@ -136,11 +136,11 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 }
 
 func validateSettings(broken violations, image string, originURL *string, recipes []Recipe) {
-	if image == "" || len(image) > maximumImageLength || strings.ContainsFunc(image, isSpace) {
-		broken.add("image", "an image reference without spaces, at most 255 bytes")
+	if image == "" || len(image) > maximumImageLength || !storableText(image) || strings.ContainsFunc(image, isSpace) {
+		broken.add("image", "an image reference of valid UTF-8 without spaces, at most 255 bytes")
 	}
 	if originURL != nil && !validOriginURL(*originURL) {
-		broken.add("originUrl", "an https, http, ssh or git URL with a host")
+		broken.add("originUrl", "an https, http, ssh or git URL with a host and without credentials")
 	}
 	validateRecipes(broken, recipes)
 }
@@ -149,8 +149,12 @@ func validOriginURL(text string) bool {
 	if len(text) > maximumOriginURLLength {
 		return false
 	}
+	if !storableText(text) {
+		return false
+	}
 	parsed, err := url.Parse(text)
-	return err == nil && slices.Contains(originSchemes, parsed.Scheme) && parsed.Host != ""
+	// No user info: a credential in the URL would be stored in clear and readable by every key.
+	return err == nil && slices.Contains(originSchemes, parsed.Scheme) && parsed.Host != "" && parsed.User == nil
 }
 
 func validateRecipes(broken violations, recipes []Recipe) {
@@ -165,7 +169,7 @@ func validateRecipes(broken violations, recipes []Recipe) {
 		}
 		seen[recipe.Name] = true
 		if !validCommand(recipe.Command) {
-			broken.add(field+".command", "1 to 100 arguments, the first not empty, each at most 4096 bytes")
+			broken.add(field+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes")
 		}
 		if recipe.Timeout < time.Second || recipe.Timeout > maximumRecipeTimeout || recipe.Timeout%time.Second != 0 {
 			broken.add(field+".timeoutSeconds", "1 to 86400")
@@ -180,7 +184,9 @@ func validCommand(command []string) bool {
 	if len(command) == 0 || len(command) > maximumArguments || command[0] == "" {
 		return false
 	}
-	return !slices.ContainsFunc(command, func(argument string) bool { return len(argument) > maximumArgumentLength })
+	return !slices.ContainsFunc(command, func(argument string) bool {
+		return len(argument) > maximumArgumentLength || !storableText(argument)
+	})
 }
 
 func isSpace(character rune) bool {

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // The conditions callers branch on (ERR-005); the repository maps the driver's errors to them
@@ -31,6 +32,12 @@ func (e *ValidationError) Error() string {
 
 // Is makes errors.Is(err, ErrInvalid) true.
 func (e *ValidationError) Is(target error) bool { return target == ErrInvalid }
+
+// storableText says whether PostgreSQL can store text as text: valid UTF-8 without U+0000
+// (SQLSTATE 22021 otherwise).
+func storableText(text string) bool {
+	return utf8.ValidString(text) && !strings.ContainsRune(text, 0)
+}
 
 // violations collects the broken rules of one input, by field.
 type violations map[string]string
