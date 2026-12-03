@@ -70,10 +70,11 @@ test('the log streams in with its colours as text, resumes by offset and ends wi
 })
 
 test('a run the CLI pushed prints coloured output live, resumes by offset after a drop, and ends with its verdict', async ({ page }) => {
+  test.setTimeout(60_000)
   const admin = await api()
   const project = unique('real')
   // the recipe prints three coloured lines with pauses, so the page sees them arrive while it runs
-  const script = "printf '\\033[32mfirst ok\\033[0m\\n'; sleep 2; printf '\\033[31msecond\\033[0m\\n'; sleep 2; printf 'third\\n'"
+  const script = "printf '\\033[32mfirst ok\\033[0m\\n'; sleep 4; printf '\\033[31msecond\\033[0m\\n'; sleep 4; printf 'third\\n'"
   await createProject(admin, project, ['sh', '-c', script])
   // the real stream through the page, its first socket dropped after the first bytes
   const offsets: string[] = []
@@ -90,6 +91,9 @@ test('a run the CLI pushed prints coloured output live, resumes by offset after 
   const id = builderRun(project)
   await page.goto(`/runs/${id}`)
   const log = page.getByRole('region', { name: 'Log' })
+  // when the executor starts the run is the server's (a busy runner starts it late); what the page
+  // shows once it runs is the page's: then the default 5 s
+  await awaitState(admin, id, 'running')
   // live: the first line shows while the run still runs, before the others exist
   await expect(log.getByText('first ok')).toHaveCSS('color', 'rgb(15, 123, 42)')
   await expect(log.getByText('third')).toHaveCount(0)
