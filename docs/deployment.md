@@ -1,7 +1,9 @@
 # Deployment
 
 `builder-server` is one static binary (`ghcr.io/govengers/builder`, `docker/server.Dockerfile`) in an Alpine image
-with git and the Docker client, running as uid 1000, configured only through the environment. It needs PostgreSQL 18
+with git and the Docker client, running as uid 1000, configured only through the environment. The image is published
+for linux/amd64 only, the one host of version 1 (design B50): on an arm64 host `docker compose pull` fails with "no
+matching manifest". It needs PostgreSQL 18
 and migrates the schema itself at start, under goose's lock; `cmd/migrate` does the same without serving.
 `server probe` asks the running server's `/api/ready` from inside its container and exits 0 when it is ready: the
 health check of the compose deployment.
