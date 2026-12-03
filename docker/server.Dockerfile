@@ -4,22 +4,26 @@
 # One Dockerfile per executable, named after it (DEP-006). Base images are pinned by digest with a readable
 # tag (DEP-004); Dependabot proposes the bumps.
 
-# The builder runs on the build platform and cross-compiles, so the arm64 image needs no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62 AS build
+# The builder runs on the build platform and cross-compiles, so the arm64 binary needs no emulation. The Alpine
+# variant: CI's builder is empty at every run, so the base is pulled every time, and this one is 68 MiB to the
+# Debian one's 298 MiB (a static binary does not care which C library the builder has).
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
 WORKDIR /src
-# Dependencies in their own layer, before the source (DEP-002): a code change does not download them again.
-# A layer, not a cache mount: it serves local builds, Docker's layer cache keeps it between them.
+# A deviation from DEP-002 (should): no `go mod download` layer. It fetches every module of go.mod, the tools'
+# included (sqlc, oasdiff, govulncheck: 1.1 GB), while the server links 47 modules (about 190 MB). CI's builder
+# starts without layers, so that layer never hit there and cost 38 s per run; `go build` fetches only what the
+# server needs, into a cache mount that keeps it between local builds.
 COPY go.mod go.sum ./
-RUN go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
-# Payloads and generated clients the server links (LAY-001); a service without pkg/ deletes this line.
+# Payloads and generated clients the server links (LAY-001).
 COPY pkg/ pkg/
 ARG VERSION=dev
 ARG TARGETOS
 ARG TARGETARCH
 # The compile cache mount speeds up local rebuilds; CI carries it between runs (go-service.yml).
 RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/server ./cmd/server
 
