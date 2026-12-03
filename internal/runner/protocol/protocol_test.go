@@ -36,6 +36,33 @@ func TestEveryMessageTravelsThroughAFrameUnchanged(t *testing.T) {
 	for _, message := range fromAgent {
 		require.Equal(t, message, roundTrip(t, message, protocol.DecodeFromAgent))
 	}
+	// A job without variables travels as an empty list: the strict decoder takes no null.
+	require.Equal(t, protocol.Job{Command: []string{"true"}, Environment: []string{}},
+		roundTrip(t, protocol.Job{Command: []string{"true"}}, protocol.DecodeFromAgent))
+}
+
+// A pointer satisfies Message too, but would skip the encoding of its type: *Release would send
+// `{}`, *Output base64 JSON, *Job a null environment. Encode refuses every pointer form.
+func TestAPointerToAMessageIsRefused(t *testing.T) {
+	t.Parallel()
+	moment := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	output := protocol.Output("line\n")
+	for _, message := range []protocol.Message{
+		&protocol.Hello{Version: protocol.Version, PID: 1},
+		&protocol.Started{PID: 7, At: moment},
+		&protocol.Failed{Reason: "exec: no such file"},
+		&output,
+		&protocol.Exited{Status: 0, At: moment},
+		&protocol.Echo{Nonce: 1},
+		&protocol.Job{Command: []string{"true"}},
+		&protocol.Stop{GraceSeconds: 1},
+		&protocol.Release{},
+		&protocol.Probe{Nonce: 1},
+		nil,
+	} {
+		_, err := protocol.Encode(message)
+		require.ErrorIs(t, err, protocol.ErrBroken, "%T", message)
+	}
 }
 
 func roundTrip(t *testing.T, message protocol.Message, decode func(protocol.Frame) (protocol.Message, error)) protocol.Message {

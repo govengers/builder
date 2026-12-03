@@ -79,7 +79,8 @@ type Probe struct {
 	Nonce uint64 `json:"nonce"`
 }
 
-// MaximumGraceSeconds bounds Stop's grace; the agent waits 10 s for `exited` after a stop (B88).
+// MaximumGraceSeconds bounds Stop's grace; the agent waits for `exited` until 10 s after the
+// grace and the drain's bound have passed (B88).
 const MaximumGraceSeconds = 3600
 
 // maximumSignal is the highest signal number on Linux.
@@ -162,8 +163,15 @@ func (Release) validate() error { return nil }
 func (Probe) validate() error   { return nil }
 
 // Encode turns a message into its frame; it refuses a message that would not pass the peer's
-// decoder, so a sender's fault shows where it happens.
+// decoder, so a sender's fault shows where it happens. Messages are values: a pointer to one
+// would skip the encoding of its type (raw bytes, an empty payload, no null), so it is refused.
 func Encode(message Message) (Frame, error) {
+	if message == nil {
+		return Frame{}, fmt.Errorf("encode: %w: no message", ErrBroken)
+	}
+	if reflect.ValueOf(message).Kind() == reflect.Pointer {
+		return Frame{}, fmt.Errorf("encode %T: %w: a message is sent as a value, not a pointer", message, ErrBroken)
+	}
 	if err := message.validate(); err != nil {
 		return Frame{}, fmt.Errorf("encode %s: %w: %w", message.frameType(), ErrBroken, err)
 	}
