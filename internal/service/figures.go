@@ -117,6 +117,7 @@ func (s *FiguresService) Observe(_ context.Context, runs []model.Run) {
 	}
 	s.mutex.Unlock()
 	s.announce()
+	s.signal() // a wait it counted may leave the hour before Run's deadline
 }
 
 // Resync asks Run for a rebuild from the record: at the start, and whenever the change feed

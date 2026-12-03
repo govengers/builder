@@ -124,15 +124,15 @@ func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 		_ = figures.Feed(inner).Run(ctx, func(change livewire.Change) { changes <- change }, func() {})
 	}()
 	<-inner.started
+	ran := make(chan error, 1)
+	go func() { ran <- figures.Run(ctx) }() // waiting for midnight: the observed wait must move its deadline
 	now := time.Now()
 	waited := model.Run{ID: uuid.New(), Project: "builder", State: model.RunStateRunning, CreatedAt: now.Add(-time.Hour)}
 	waited.QueuedAt = new(now.Add(-time.Hour))
-	waited.Stages.SlotGranted = new(now.Add(-time.Hour + 300*time.Millisecond)) // leaves the hour in 300 ms
+	waited.Stages.SlotGranted = new(now.Add(-time.Hour + time.Second)) // leaves the hour in a second
 	figures.Observe(t.Context(), []model.Run{waited})
 	<-changes // the observation's own
-	require.Equal(t, 300*time.Millisecond, *figures.Snapshot("").QueueWaitMedian)
-	ran := make(chan error, 1)
-	go func() { ran <- figures.Run(ctx) }()
+	require.Equal(t, time.Second, *figures.Snapshot("").QueueWaitMedian)
 	require.Equal(t, service.FiguresTable, (<-changes).Table, "the deadline of the wait's leaving announces the figures, no change of the record needed")
 	require.Nil(t, figures.Snapshot("").QueueWaitMedian, "the wait left the last hour")
 	cancel()
