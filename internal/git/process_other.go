@@ -13,3 +13,5 @@ func (*processGroup) startsGroup(*exec.Cmd) {}
 func (*processGroup) started(*exec.Cmd) {}
 
 func (*processGroup) kill() {}
+
+func (*processGroup) killWhenLeaderExits() bool { return true }

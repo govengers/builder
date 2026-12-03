@@ -46,3 +46,16 @@ func (g *processGroup) kill() {
 	}
 	_ = syscall.Kill(-g.id, syscall.SIGKILL) // ESRCH: nothing of the group is left
 }
+
+// killWhenLeaderExits waits for git to exit, without reaping it, and kills its group. It
+// answers false where that wait is not available; the caller then kills the group after Wait.
+func (g *processGroup) killWhenLeaderExits() bool {
+	g.mutex.Lock()
+	leader := g.id
+	g.mutex.Unlock()
+	if err := waitForLeaderExit(leader); err != nil {
+		return false
+	}
+	g.kill()
+	return true
+}

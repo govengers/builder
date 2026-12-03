@@ -47,19 +47,21 @@ func TestRunKillsGitAtTheOutputBound(t *testing.T) {
 	require.Less(t, time.Since(started), 3*time.Second, "killed at the bound, not run to its end")
 }
 
-func TestRunKillsAHelperThatOutlivesGitAtTheOutputBound(t *testing.T) {
+func TestRunKillsAHelperThatOutlivesGit(t *testing.T) {
 	shims := t.TempDir()
 	marker := filepath.Join(shims, "helper.pid")
-	// git exits at once; its helper keeps standard error open and floods it after a moment.
-	script := "#!/bin/sh\nsh -c 'echo $$ > \"" + marker + "\"; sleep 0.2; while :; do echo flood >&2; done' &\nexit 0\n"
+	// git exits at once; its helper keeps standard error open and would flood it after a moment.
+	script := "#!/bin/sh\nsh -c 'echo $$ > \"" + marker + "\"; sleep 0.2; while :; do echo flood >&2; done' &\nwhile [ ! -s \"" + marker + "\" ]; do :; done\nexit 0\n"
 	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	started := time.Now()
 
 	_, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"remote-https"}, MaximumOutputBytes: 1024})
-
-	require.ErrorContains(t, err, "more than 1024 bytes of output")
-	require.Less(t, time.Since(started), 3*time.Second)
+	// The helper dies with git's exit, before it can flood, or at the bound if it got there.
+	if err != nil {
+		require.ErrorContains(t, err, "more than 1024 bytes of output")
+	}
+	require.Less(t, time.Since(started), 3*time.Second, "neither the helper nor os/exec's WaitDelay held Run")
 	helper := readPID(t, marker)
 	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
 }
@@ -71,4 +73,21 @@ func readPID(t *testing.T, path string) int {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
 	require.NoError(t, err)
 	return pid
+}
+
+func TestRunKillsAQuietHelperWhenGitExits(t *testing.T) {
+	shims := t.TempDir()
+	marker := filepath.Join(shims, "helper.pid")
+	// git exits once its helper runs; the helper keeps standard error open and stays quiet.
+	script := "#!/bin/sh\nsh -c 'echo $$ > \"" + marker + "\"; exec sleep 30' &\nwhile [ ! -s \"" + marker + "\" ]; do :; done\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	started := time.Now()
+
+	_, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"push"}})
+
+	require.NoError(t, err)
+	require.Less(t, time.Since(started), 3*time.Second, "the helper died with git; Run did not wait for os/exec's WaitDelay")
+	helper := readPID(t, marker)
+	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
 }
