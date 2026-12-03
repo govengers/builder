@@ -43,7 +43,7 @@ jobs:
       full: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
       # Bun on every job's PATH (squawk in db-check) and the TypeScript job
       bun-version: "1.4.4"
-      # one job for the three checks (justfile ci-checks): runs queue for the runner pool, and each job costs a
+      # one job for the four checks (justfile ci-checks): runs queue for the runner pool, and each job costs a
       # runner, its start and a cache restore, more than these recipes take
       recipes: '["ci-checks"]'
       browser: ui-e2e # the browser journeys the change needs, one job per shard (TST-020)
