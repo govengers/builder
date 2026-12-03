@@ -11,12 +11,13 @@ import Button from '@/ui/Button/Button.vue'
 import EmptyState from '@/ui/EmptyState/EmptyState.vue'
 import Icon from '@/ui/Icon/Icon.vue'
 import Page from '@/ui/Page/Page.vue'
+import Pagination from '@/ui/Pagination/Pagination.vue'
 import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import ProjectForm from './ProjectForm.vue'
 
 const router = useRouter()
-const projects = useLiveList(live.projects, { sort: ['name'], limit: 100 })
+const projects = useLiveList(live.projects, { sort: ['name'], limit: 50 })
 const creating = ref(false)
 </script>
 
@@ -46,7 +47,8 @@ const creating = ref(false)
           </tr>
         </tbody>
       </table>
-      <p v-if="(projects.total.value ?? 0) > projects.items.value.length" class="more">The first {{ projects.items.value.length }} of {{ projects.total.value }} projects by name.</p>
+      <Pagination class="pager" :page="projects.page.value" :page-size="projects.limit.value ?? 50" :total="projects.total.value ?? 0" :page-sizes="[25, 50, 100]"
+        @update:page="(page) => (projects.page.value = page)" @update:page-size="(size) => (projects.limit.value = size)" />
     </div>
     <ProjectForm v-model="creating" @saved="(project) => router.push({ name: 'project', params: { name: project.name } })" />
   </Page>
@@ -58,5 +60,6 @@ const creating = ref(false)
 .table th { padding: var(--ui-space-3) var(--ui-space-4); color: var(--ui-muted); font-weight: var(--ui-weight-medium); text-align: left; }
 .table td { padding: var(--ui-space-3) var(--ui-space-4); border-top: var(--ui-border-width) solid var(--ui-border); overflow-wrap: anywhere; }
 .table .mono { font-size: var(--ui-text-xs); }
+.pager { padding: var(--ui-space-2) var(--ui-space-4); border-top: var(--ui-border-width) solid var(--ui-border); }
 .more { padding: var(--ui-space-3) var(--ui-space-4); color: var(--ui-muted); font-size: var(--ui-text-xs); }
 </style>

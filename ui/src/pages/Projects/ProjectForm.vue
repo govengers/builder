@@ -1,12 +1,12 @@
 <script setup lang="ts">
 // Create or edit a project in a dialog (an admin's, design "API of M1"): name (a slug, only at
-// creation: it never changes, B60), image, origin URL and the recipes. A recipe's command is an
-// argument list, one argument per line, as the sandbox runs it (B70). The server validates; a
-// refused field shows its sentence under the field.
+// creation: it never changes, B60), image, origin URL and the recipes. A recipe's command is its
+// argument list, one field per argument, kept exactly (draft.ts, B70); an edit sends only what
+// changed. The server validates; a refused field shows its sentence under the field.
 import { computed, ref, watch } from 'vue'
 import { calls } from '@/api/api'
 import { ApiError } from '@/api/runtime'
-import type { ProjectItem, Recipe, RecipeKind } from '@/api/types'
+import type { ProjectItem } from '@/api/types'
 import { useLivePair } from '@/api/vue'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
@@ -16,52 +16,41 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
+import { createRequest, draftOf, type ProjectDraft, updateRequest } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
 const emit = defineEmits<{ saved: [project: ProjectItem] }>()
 const pair = useLivePair()
 
-interface RecipeDraft { name: string; command: string; timeoutSeconds: number | null; kind: RecipeKind }
-const name = ref('')
-const image = ref('')
-const origin = ref('')
-const recipes = ref<RecipeDraft[]>([])
+const draft = ref<ProjectDraft>(draftOf(undefined))
 const fields = ref<Readonly<Record<string, string>>>({})
 const failure = ref<string>()
 const saving = ref(false)
 const editing = computed(() => props.project !== undefined)
 const kinds = [{ value: 'check', label: 'check' }, { value: 'full', label: 'full' }]
 
-function reset(): void {
-  const project = props.project
-  name.value = project?.name ?? ''
-  image.value = project?.image ?? ''
-  origin.value = project?.originUrl ?? ''
-  recipes.value = (project?.recipes ?? []).map((recipe) => ({ name: recipe.name, command: (recipe.command ?? []).join('\n'), timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind }))
-  if (recipes.value.length === 0) recipes.value.push({ name: 'check', command: 'just\ncheck', timeoutSeconds: 600, kind: 'check' })
+watch(open, (now) => {
+  if (!now) return
+  draft.value = draftOf(props.project)
   fields.value = {}
   failure.value = undefined
-}
-watch(open, (now) => { if (now) reset() }, { immediate: true })
+}, { immediate: true })
 
-const toRecipes = (): Recipe[] => recipes.value.map((recipe) => ({
-  name: recipe.name.trim(), command: recipe.command.split('\n').map((argument) => argument.trim()).filter((argument) => argument !== ''),
-  timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind,
-}))
 const fieldError = (key: string): string | undefined => fields.value[key]
 
 async function save(): Promise<void> {
   saving.value = true
   fields.value = {}
   failure.value = undefined
-  const originUrl = origin.value.trim()
   try {
-    const saved = props.project === undefined
-      ? await pair.value.connection.call(calls.createProject, {}, { name: name.value.trim(), image: image.value.trim(), recipes: toRecipes(), ...(originUrl === '' ? {} : { originUrl }) })
-      : await pair.value.connection.call(calls.updateProject, { name: props.project.name }, {
-        image: image.value.trim(), recipes: toRecipes(), ...(originUrl === '' ? { clearOriginUrl: true } : { originUrl }),
-      })
+    let saved: ProjectItem
+    if (props.project === undefined) {
+      saved = await pair.value.connection.call(calls.createProject, {}, createRequest(draft.value))
+    } else {
+      const change = updateRequest(props.project, draft.value)
+      saved = Object.keys(change).length === 0 ? props.project : await pair.value.connection.call(calls.updateProject, { name: props.project.name }, change)
+    }
     open.value = false
     emit('saved', saved)
   } catch (error) {
@@ -79,27 +68,35 @@ async function save(): Promise<void> {
     <form id="project-form" class="form" novalidate @submit.prevent="save">
       <Banner v-if="failure" variant="danger">{{ failure }}</Banner>
       <Field v-if="!editing" label="Name" hint="Lower-case letters, digits and dashes; the git URL is /git/<name>.git. It never changes." :error="fieldError('name')" required>
-        <Input v-model="name" name="name" autocomplete="off" />
+        <Input v-model="draft.name" name="name" autocomplete="off" />
       </Field>
       <Field label="Image" hint="The sandbox image the recipes run in, e.g. example.com/builder/go:1." :error="fieldError('image')" required>
-        <Input v-model="image" name="image" autocomplete="off" />
+        <Input v-model="draft.image" name="image" autocomplete="off" />
       </Field>
       <Field label="Origin URL" hint="Optional: the repository a run with a ref fetches from. Without credentials." :error="fieldError('originUrl')">
-        <Input v-model="origin" name="originUrl" type="url" autocomplete="off" />
+        <Input v-model="draft.origin" name="originUrl" type="url" autocomplete="off" />
       </Field>
       <fieldset class="recipes">
         <legend>Recipes</legend>
-        <div v-for="(recipe, index) in recipes" :key="index" class="recipe">
+        <div v-for="(recipe, index) in draft.recipes" :key="index" class="recipe">
           <Field label="Name" :error="fieldError(`recipes[${index}].name`)"><Input v-model="recipe.name" :name="`recipes.${index}.name`" /></Field>
           <Field label="Kind"><Select v-model="recipe.kind" :options="kinds" :name="`recipes.${index}.kind`" /></Field>
           <Field label="Timeout (s)" :error="fieldError(`recipes[${index}].timeoutSeconds`)"><Input v-model="recipe.timeoutSeconds" type="number" min="1" :name="`recipes.${index}.timeoutSeconds`" /></Field>
-          <Field class="recipe__command" label="Command, one argument per line" :error="fieldError(`recipes[${index}].command`)">
-            <Textarea v-model="recipe.command" :rows="2" :name="`recipes.${index}.command`" />
-          </Field>
-          <Button variant="ghost" size="sm" :label="`Remove recipe ${recipe.name}`" @click="recipes.splice(index, 1)"><template #icon><Icon name="trash" /></template></Button>
+          <Button variant="ghost" size="sm" :label="`Remove recipe ${recipe.name}`" @click="draft.recipes.splice(index, 1)"><template #icon><Icon name="trash" /></template></Button>
+          <fieldset class="recipe__command">
+            <legend>Command: one argument per field, exactly as passed</legend>
+            <div v-for="(_, position) in recipe.arguments" :key="position" class="argument">
+              <Field :label="`Argument ${position + 1}`" hide-label>
+                <Textarea v-model="recipe.arguments[position]" :rows="1" :name="`recipes.${index}.command.${position}`" />
+              </Field>
+              <Button variant="ghost" size="sm" :label="`Remove argument ${position + 1}`" @click="recipe.arguments.splice(position, 1)"><template #icon><Icon name="x" /></template></Button>
+            </div>
+            <p v-if="fieldError(`recipes[${index}].command`)" class="recipes__error">{{ fieldError(`recipes[${index}].command`) }}</p>
+            <Button size="sm" variant="ghost" @click="recipe.arguments.push('')"><template #icon><Icon name="plus" /></template>Add argument</Button>
+          </fieldset>
         </div>
         <p v-if="fieldError('recipes')" class="recipes__error">{{ fieldError('recipes') }}</p>
-        <Button size="sm" @click="recipes.push({ name: '', command: '', timeoutSeconds: 600, kind: 'check' })"><template #icon><Icon name="plus" /></template>Add recipe</Button>
+        <Button size="sm" @click="draft.recipes.push({ name: '', arguments: [''], timeoutSeconds: 600, kind: 'check' })"><template #icon><Icon name="plus" /></template>Add recipe</Button>
       </fieldset>
     </form>
     <template #actions>
@@ -114,7 +111,10 @@ async function save(): Promise<void> {
 .recipes { display: grid; gap: var(--ui-space-3); margin: 0; padding: 0; border: 0; }
 .recipes legend { margin-bottom: var(--ui-space-2); font-weight: var(--ui-weight-semibold); }
 .recipe { display: grid; grid-template-columns: minmax(0, 1fr) 7rem 7rem auto; gap: var(--ui-space-3); align-items: end; padding: var(--ui-space-3); border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-control); }
-.recipe__command { grid-column: 1 / 4; }
+.recipe__command { display: grid; gap: var(--ui-space-2); grid-column: 1 / -1; margin: 0; padding: 0; border: 0; }
+.recipe__command legend { margin-bottom: var(--ui-space-1); color: var(--ui-muted); font-size: var(--ui-text-sm); }
+.argument { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ui-space-2); align-items: start; }
+.argument :deep(textarea) { font-family: var(--ui-font-mono); }
 .recipes__error { color: var(--ui-danger); font-size: var(--ui-text-sm); }
 @media (max-width: 40rem) {
   .recipe { grid-template-columns: minmax(0, 1fr); }
