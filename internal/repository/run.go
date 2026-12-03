@@ -33,6 +33,8 @@ func RunFields() query.Fields {
 		{Name: "requestedBy", Type: query.TypeUUID, SQL: "runs.requested_by", Filter: true},
 		{Name: "createdAt", Type: query.TypeTime, SQL: "runs.created_at", Filter: true, Sort: true},
 		{Name: "finishedAt", Type: query.TypeTime, SQL: "runs.finished_at", Filter: true, Sort: true, Nullable: true},
+		// when the run ended, finished or cancelled: what the Live page's day is cut by (B43)
+		{Name: "endedAt", Type: query.TypeTime, SQL: "coalesce(runs.finished_at, runs.cancelled_at)", Filter: true, Sort: true, Nullable: true},
 	}
 }
 
