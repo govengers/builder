@@ -96,7 +96,7 @@ the process list, the configuration files and every output.
 | `--fresh` | execute the recipe even when the record could answer the run |
 
 A run whose tree, recipe and image were green in an earlier run of the project, at most seven
-days ago by default, is answered from the record (design B74): it finishes green at once, without a
+days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a
 sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind
 `full` and a run with `--fresh` always execute.
 
