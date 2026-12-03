@@ -2,12 +2,14 @@
 # there is no UI in M1.
 # Build context is the repository root: docker build -f docker/server.Dockerfile .
 # One Dockerfile per executable, named after it (DEP-006). Base images are pinned by digest with a readable
-# tag (DEP-004); Dependabot proposes the bumps.
+# tag (DEP-004); Dependabot proposes the bumps. Both come from Amazon's mirror of the Docker library, as
+# go-service.yml's BusyBox does: the same digests, without Docker Hub's pull limit, which the self-hosted runners
+# share and which held one CI build for over two minutes resolving and pulling the two bases.
 
 # The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go
 # build. The Alpine variant: CI's builder is empty at every run, so the base is pulled every time, and this one is
 # 68 MiB to the Debian one's 298 MiB (a static binary does not care which C library the builder has).
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
 WORKDIR /src
 # A deviation from DEP-002 (should): no `go mod download` layer and no COPY of the source. `go mod download`
 # fetches every module of go.mod, the tools' included (sqlc, oasdiff, govulncheck: 1.1 GB), while the server
@@ -30,7 +32,7 @@ RUN --mount=type=bind,target=/src \
 # of distroless: a DEP-003 exception in .govengers.yml. Still not root: the user is numeric, uid 1000, the
 # sandbox's own user (design B70), so the workspaces and caches the server creates are the sandbox's. The
 # Docker socket's group is added at run time (docker run --group-add <gid>), see docs/deployment.md.
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM public.ecr.aws/docker/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
 # breaks the build at its next security fix; the base digest pins the rest.
 RUN apk add --no-cache git=~2.49 docker-cli=~28.3
