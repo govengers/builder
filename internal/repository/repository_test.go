@@ -1,0 +1,333 @@
+package repository_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/auth"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/secret"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testdatabase"
+)
+
+var postgres = testdatabase.NewServer()
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(postgres.Main(m))
+}
+
+const (
+	commitHash  = "0123456789abcdef0123456789abcdef01234567"
+	imageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+// checkRecipe is the recipe a run copies.
+func checkRecipe() model.Recipe {
+	return model.Recipe{Name: "check", Command: []string{"just", "check"}, Timeout: time.Minute, Kind: model.RecipeKindCheck}
+}
+
+// queuedRun creates a project and a queued run of it, as an admin key.
+func queuedRun(t *testing.T, repositories *testapplication.Repositories) *model.Run {
+	t.Helper()
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	project, err := repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+	require.NoError(t, err)
+	run, err := repositories.Runs.Create(ctx, project.Name, func(shared model.Project) (repository.NewRunParameters, error) {
+		return repository.NewRunParameters{
+			Recipe: shared.Recipes[0], Image: shared.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID,
+		}, nil
+	})
+	require.NoError(t, err)
+	return run
+}
+
+// auditRows counts the audit rows of an operation.
+func auditRows(t *testing.T, pool *pgxpool.Pool, operation string) int {
+	t.Helper()
+	var count int
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM livewire_audit WHERE mutation = $1", operation).Scan(&count))
+	return count
+}
+
+// asAdmin is a context acting as a fresh admin key.
+func asAdmin(t *testing.T, keys *repository.KeyRepository) context.Context {
+	t.Helper()
+	created, err := keys.Create(t.Context(), model.NewAPIKey{Name: "admin", Role: model.RoleAdmin}, secret.Hash(uuid.NewString()))
+	require.NoError(t, err)
+	return auth.WithIdentity(t.Context(), actor.IdentityOf(*created))
+}
+
+func TestNewRepositoriesNeedTheirDependencies(t *testing.T) {
+	t.Parallel()
+	_, err := repository.NewKeyRepository(nil)
+	require.Error(t, err)
+	_, err = repository.NewKeyRepository(&repository.KeyRepositoryOptions{})
+	require.Error(t, err)
+	_, err = repository.NewProjectRepository(&repository.ProjectRepositoryOptions{})
+	require.Error(t, err)
+	_, err = repository.NewRunRepository(&repository.RunRepositoryOptions{})
+	require.Error(t, err)
+}
+
+func TestBootstrapAdmin(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	keys, ctx := repositories.Keys, t.Context()
+
+	stored, err := keys.EnsureBootstrapAdmin(ctx, secret.Hash("first"))
+	require.NoError(t, err)
+	require.True(t, stored)
+	stored, err = keys.EnsureBootstrapAdmin(ctx, secret.Hash("second"))
+	require.NoError(t, err)
+	require.False(t, stored, "an active admin key exists: no second bootstrap key (AUTH-008)")
+	admins, err := keys.CountActiveAdmins(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, admins)
+	require.Equal(t, 2, auditRows(t, pool, "ensureBootstrapAdmin"), "a write outside the engine audits itself (INT-001)")
+
+	found, err := keys.ActiveByHash(ctx, secret.Hash("first"))
+	require.NoError(t, err)
+	require.Equal(t, "bootstrap", found.Name)
+	_, err = keys.ActiveByHash(ctx, secret.Hash("second"))
+	require.ErrorIs(t, err, model.ErrNotFound)
+}
+
+func TestRevokeKeepsTheLastAdmin(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	keys := repositories.Keys
+	ctx := asAdmin(t, keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+
+	_, err = keys.Revoke(ctx, caller.KeyID, model.CheckRevocation)
+	require.ErrorIs(t, err, model.ErrConflict)
+	member, err := keys.Create(ctx, model.NewAPIKey{Name: "member", Role: model.RoleMember}, secret.Hash("member"))
+	require.NoError(t, err)
+	require.Equal(t, caller.KeyID, *member.CreatedBy)
+	revoked, err := keys.Revoke(ctx, member.ID, model.CheckRevocation)
+	require.NoError(t, err)
+	require.NotNil(t, revoked.RevokedAt)
+	again, err := keys.Revoke(ctx, member.ID, model.CheckRevocation)
+	require.NoError(t, err)
+	require.Equal(t, revoked.RevokedAt, again.RevokedAt, "revoking a revoked key changes nothing")
+	_, err = keys.Revoke(ctx, uuid.New(), model.CheckRevocation)
+	require.ErrorIs(t, err, model.ErrNotFound)
+
+	_, err = keys.Create(ctx, model.NewAPIKey{Name: "c\x00i", Role: model.RoleMember}, secret.Hash("nul"))
+	require.ErrorIs(t, err, model.ErrInvalid, "SQLSTATE 22021 is invalid input, not a 500")
+
+	require.Equal(t, 2, auditRows(t, pool, "createKey"), "a key created outside the engine is audited (INT-001)")
+	require.Equal(t, 1, auditRows(t, pool, "revokeKey"), "a repeated revocation writes no second row")
+
+	listed, err := keys.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+}
+
+func TestProjects(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	projects := repositories.Projects
+	project := model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}}
+
+	created, err := projects.Create(ctx, project)
+	require.NoError(t, err)
+	_, err = projects.Create(ctx, project)
+	require.ErrorIs(t, err, model.ErrConflict)
+
+	unchanged, err := projects.Update(ctx, "builder", func(current model.Project) (model.Project, error) { return current, nil })
+	require.NoError(t, err)
+	require.Equal(t, created.UpdatedAt, unchanged.UpdatedAt, "nothing changed, nothing written (INT-003)")
+	updated, err := projects.Update(ctx, "builder", func(current model.Project) (model.Project, error) {
+		current.Image, current.Recipes = "sandbox:2", nil
+		return current, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, "sandbox:2", updated.Image)
+	require.Equal(t, 1, auditRows(t, pool, "updateProject"), "the no-op update wrote nothing (INT-003)")
+	var changes string
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT parameters->'changes' FROM livewire_audit WHERE mutation = 'projectChanged'").Scan(&changes))
+	require.JSONEq(t, `[
+		{"field": "image", "before": "sandbox:1", "after": "sandbox:2"},
+		{"field": "recipes", "before": [{"name": "check", "command": ["just", "check"], "timeoutSeconds": 60, "kind": "check"}], "after": []}
+	]`, changes, "every changed field before and after (INT-002)")
+	read, err := projects.ByName(ctx, "builder")
+	require.NoError(t, err)
+	require.Empty(t, read.Recipes)
+	_, err = projects.ByName(ctx, "missing")
+	require.ErrorIs(t, err, model.ErrNotFound)
+}
+
+func TestRunMovesOutsideTheEngineAreAudited(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	run := queuedRun(t, repositories)
+	require.Equal(t, "builder", run.Project)
+	require.Equal(t, checkRecipe(), run.Recipe, "the run copied its recipe (B61)")
+	require.Equal(t, "sandbox:1", run.Image)
+	require.NotNil(t, run.QueuedAt)
+
+	system := context.Background()
+	started, err := repositories.Runs.Move(system, run.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
+	require.NoError(t, err)
+	require.NotNil(t, started.StartedAt)
+	require.Equal(t, imageDigest, started.ImageDigest)
+	require.Equal(t, 1, auditRows(t, pool, "startRun"))
+
+	_, err = repositories.Runs.Move(system, run.ID, "queueRun", func(current model.Run) (model.Run, error) {
+		return current.Queued(model.Snapshot{Commit: commitHash, Tree: commitHash})
+	})
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.Equal(t, 0, auditRows(t, pool, "queueRun"), "a refused move writes nothing")
+
+	finished, err := repositories.Runs.Move(system, run.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0), Summary: "ok"})
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Equal(t, 0, *finished.ExitCode)
+	require.NotNil(t, finished.FinishedAt)
+
+	_, err = repositories.Runs.Create(system, "missing", func(model.Project) (repository.NewRunParameters, error) {
+		t.Fatal("prepare runs only for an existing project")
+		return repository.NewRunParameters{}, nil
+	})
+	require.ErrorIs(t, err, model.ErrNotFound)
+	_, err = repositories.Runs.Move(system, uuid.New(), "startRun", func(current model.Run) (model.Run, error) { return current.Started(imageDigest) })
+	require.ErrorIs(t, err, model.ErrNotFound)
+	hash, err := repositories.Runs.PushTokenHash(system, run.ID)
+	require.NoError(t, err)
+	require.Nil(t, hash, "a run with its commit waits for no push")
+}
+
+// blockedOnce is a move that, the first time it is asked, signals that it decided on the state it
+// read and waits until released before its guarded statement runs: the race of B62, fixed in one
+// order.
+func blockedOnce(move func(current model.Run) (model.Run, error), decided chan<- struct{}, release <-chan struct{}) func(current model.Run) (model.Run, error) {
+	var once sync.Once
+	return func(current model.Run) (model.Run, error) {
+		once.Do(func() {
+			close(decided)
+			<-release
+		})
+		return move(current)
+	}
+}
+
+// race runs loser's move up to its decision, then winner's move to its commit, then lets the loser
+// write; it answers the loser's error.
+func race(t *testing.T, runs *repository.RunRepository, id uuid.UUID, winner, loser func(current model.Run) (model.Run, error)) error {
+	t.Helper()
+	decided, release, lost := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, err := runs.Move(context.Background(), id, "loser", blockedOnce(loser, decided, release))
+		lost <- err
+	}()
+	<-decided
+	_, err := runs.Move(context.Background(), id, "winner", winner)
+	require.NoError(t, err)
+	close(release)
+	return <-lost
+}
+
+func TestCancelRacesStart(t *testing.T) {
+	t.Parallel()
+	cancel := func(current model.Run) (model.Run, error) { return current.Aborted("cancelled") }
+	start := func(current model.Run) (model.Run, error) { return current.Started(imageDigest) }
+
+	t.Run("the start commits first", func(t *testing.T) {
+		t.Parallel()
+		repositories, _ := testapplication.NewRepositories(t, postgres)
+		run := queuedRun(t, repositories)
+		err := race(t, repositories.Runs, run.ID, start, cancel)
+		require.ErrorIs(t, err, model.ErrConflict, "the cancel decided on queued and loses cleanly (B62)")
+		read, err := repositories.Runs.ByID(context.Background(), run.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateRunning, read.State)
+		require.Equal(t, imageDigest, read.ImageDigest)
+		require.Nil(t, read.CancelledAt)
+	})
+	t.Run("the cancel commits first", func(t *testing.T) {
+		t.Parallel()
+		repositories, _ := testapplication.NewRepositories(t, postgres)
+		run := queuedRun(t, repositories)
+		err := race(t, repositories.Runs, run.ID, cancel, start)
+		require.ErrorIs(t, err, model.ErrConflict, "the launch finds its run cancelled (B62)")
+		read, err := repositories.Runs.ByID(context.Background(), run.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateCancelled, read.State)
+		require.Empty(t, read.Verdict, "cancelled has no verdict")
+		require.Nil(t, read.StartedAt)
+		require.Empty(t, read.ImageDigest)
+		_, err = repositories.Runs.Move(context.Background(), run.ID, "startRun", start)
+		require.ErrorIs(t, err, model.ErrConflict, "a terminal state never changes")
+	})
+	t.Run("two queues of the same snapshot", func(t *testing.T) {
+		t.Parallel()
+		repositories, _ := testapplication.NewRepositories(t, postgres)
+		ctx := asAdmin(t, repositories.Keys)
+		caller, err := actor.Caller(ctx)
+		require.NoError(t, err)
+		_, err = repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+		require.NoError(t, err)
+		waiting, err := repositories.Runs.Create(ctx, "builder", func(project model.Project) (repository.NewRunParameters, error) {
+			return repository.NewRunParameters{Recipe: project.Recipes[0], Image: project.Image, State: model.RunStateWaiting, PushTokenHash: secret.Hash("token"), RequestedBy: caller.KeyID}, nil
+		})
+		require.NoError(t, err)
+		queue := func(current model.Run) (model.Run, error) {
+			return current.Queued(model.Snapshot{Commit: commitHash, Tree: commitHash})
+		}
+		require.NoError(t, race(t, repositories.Runs, waiting.ID, queue, queue), "a retried queue that lost the race is idempotent (B66)")
+	})
+}
+
+func TestARunCopiesOneVersionOfItsProject(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	_, err = repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+	require.NoError(t, err)
+
+	// An update of the project in progress: image and recipes changed, not yet committed.
+	update, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = update.Rollback(context.Background()) }() // committed below; a failed test rolls back
+	_, err = update.Exec(t.Context(), "UPDATE projects SET image = 'sandbox:2' WHERE name = 'builder'")
+	require.NoError(t, err)
+	_, err = update.Exec(t.Context(), "UPDATE recipes SET timeout_seconds = 3600 WHERE name = 'check'")
+	require.NoError(t, err)
+
+	created := make(chan *model.Run, 1)
+	go func() {
+		run, err := repositories.Runs.Create(context.Background(), "builder", func(project model.Project) (repository.NewRunParameters, error) {
+			return repository.NewRunParameters{Recipe: project.Recipes[0], Image: project.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID}, nil
+		})
+		assert.NoError(t, err)
+		created <- run
+	}()
+	// Create waits for the update's lock and then reads the committed version; a Create that ran
+	// only after the commit reads it too, so the order of the two never fails the test. Without
+	// FOR SHARE, Create would read the old image at once.
+	require.NoError(t, update.Commit(t.Context()))
+	run := <-created
+	require.NotNil(t, run)
+	require.Equal(t, "sandbox:2", run.Image)
+	require.Equal(t, time.Hour, run.Recipe.Timeout, "image and recipe of the same version (B61)")
+}

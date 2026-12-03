@@ -33,6 +33,8 @@ by editing its row and saying so in the pull request, never by contradicting it 
 | B7 | Stages overlap: sandboxes are reserved while the push runs; a unit starts when its binary exists. |
 | B8 | Every stage of a run is timed and has a budget. Measuring uses counters read at span boundaries, not sampling, and costs under 1 % of a run. |
 
+Interim exception to B1: housekeeping schedules run through govengers/jobs, whose idle queue polls; it ends when that library wakes on enqueue (docs/dependencies.md). Nothing on a run's path may use it.
+
 ### Intake
 
 | # | Decision |

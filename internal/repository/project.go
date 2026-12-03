@@ -1,0 +1,269 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/postgresadapter"
+	"github.com/govengers/livewire/query"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// projectSQL is what the filterable reads of projects read from.
+var projectSQL = &query.ResourceSQL{From: "projects", IDColumn: "projects.id"}
+
+// ProjectFields are the fields of the projects resource: the API names and the SQL that reads
+// them.
+func ProjectFields() query.Fields {
+	return query.Fields{
+		{Name: "id", Type: query.TypeUUID, SQL: "projects.id", Filter: true, Sort: true},
+		{Name: "name", Type: query.TypeText, SQL: "projects.name", Filter: true, Sort: true, Search: true},
+		{Name: "image", Type: query.TypeText, SQL: "projects.image", Filter: true, Sort: true, Search: true},
+		{Name: "createdAt", Type: query.TypeTime, SQL: "projects.created_at", Filter: true, Sort: true},
+		{Name: "updatedAt", Type: query.TypeTime, SQL: "projects.updated_at", Filter: true, Sort: true},
+	}
+}
+
+// ProjectRepository stores projects and their recipes.
+type ProjectRepository struct {
+	transactions transactions
+}
+
+// ProjectRepositoryOptions are the dependencies of a ProjectRepository; both are required.
+type ProjectRepositoryOptions struct {
+	Pool    *pgxpool.Pool
+	Auditor Auditor
+}
+
+// NewProjectRepository fails without the pool or the auditor.
+func NewProjectRepository(options *ProjectRepositoryOptions) (*ProjectRepository, error) {
+	if options == nil {
+		return nil, errors.New("project repository: options are required")
+	}
+	created, err := newTransactions(options.Pool, options.Auditor)
+	if err != nil {
+		return nil, err
+	}
+	return &ProjectRepository{transactions: created}, nil
+}
+
+// List reads one page of projects under the query's filter, sort and page.
+func (r *ProjectRepository) List(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Project], error) {
+	page, err := postgresadapter.ListPage(ctx, r.transactions.pool, projectSQL, listQuery, hydrateProjects)
+	if err != nil {
+		return nil, fmt.Errorf("list projects: %w", err)
+	}
+	return page, nil
+}
+
+// Get reads the one project the query names, or model.ErrNotFound.
+func (r *ProjectRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*model.Project, error) {
+	page, err := r.List(ctx, listQuery)
+	if err != nil {
+		return nil, err
+	}
+	if len(page.Items) == 0 {
+		return nil, model.ErrNotFound
+	}
+	return &page.Items[0], nil
+}
+
+// ByName reads a project with its recipes, or model.ErrNotFound.
+func (r *ProjectRepository) ByName(ctx context.Context, name string) (*model.Project, error) {
+	database := r.transactions.database(ctx)
+	row, err := sqlc.New(database).GetProjectByName(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("project %q: %w", name, mapError(err))
+	}
+	return withRecipes(ctx, database, row)
+}
+
+// Create stores a project and its recipes.
+func (r *ProjectRepository) Create(ctx context.Context, project model.NewProject) (*model.Project, error) {
+	var created *model.Project
+	change := Change{Operation: "createProject", Parameters: map[string]string{"name": project.Name}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.InsertProject(ctx, sqlc.InsertProjectParams{Name: project.Name, Image: project.Image, OriginUrl: project.OriginURL, Actor: actor.KeyID(ctx)})
+		if err != nil {
+			return err
+		}
+		if err := insertRecipes(ctx, queries, row.ID, project.Recipes); err != nil {
+			return err
+		}
+		created = toProject(row, project.Recipes)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create project %q: %w", project.Name, mapError(err))
+	}
+	return created, nil
+}
+
+// Update locks a project, asks change for its new settings and writes them with an audit row of
+// every changed field before and after, all in one transaction (DAT-008, INT-002). A change that
+// changes nothing writes nothing (INT-003).
+func (r *ProjectRepository) Update(ctx context.Context, name string, change func(current model.Project) (model.Project, error)) (*model.Project, error) {
+	var updated *model.Project
+	audit := Change{Operation: "updateProject", Parameters: map[string]string{"name": name}}
+	err := r.transactions.write(ctx, audit, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.LockProjectByName(ctx, name)
+		if err != nil {
+			return err
+		}
+		current, err := withRecipes(ctx, r.transactions.database(ctx), row)
+		if err != nil {
+			return err
+		}
+		changed, err := change(*current)
+		if err != nil {
+			return err
+		}
+		changes := changed.Changes(*current)
+		if len(changes) == 0 {
+			updated = current
+			return errNoChange
+		}
+		if updated, err = saveProject(ctx, queries, changed); err != nil {
+			return err
+		}
+		return r.transactions.record(ctx, projectChangedOperation, projectChanged{Name: name, Changes: toAuditedFields(changes)})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("update project %q: %w", name, mapError(err))
+	}
+	return updated, nil
+}
+
+// projectChangedOperation names the audit row of a project's changed fields.
+const projectChangedOperation = "projectChanged"
+
+// projectChanged is the audit row of an update: the project and its changed fields, before and
+// after (INT-002). An origin URL carries no credential (model.NewProject.Validate).
+type projectChanged struct {
+	Name    string         `json:"name"`
+	Changes []auditedField `json:"changes"`
+}
+
+// auditedField is a changed field as the audit row stores it.
+type auditedField struct {
+	Field  string `json:"field"`
+	Before any    `json:"before"`
+	After  any    `json:"after"`
+}
+
+// auditedRecipe is a recipe as the audit row stores it, named as the API names it.
+type auditedRecipe struct {
+	Name           string   `json:"name"`
+	Command        []string `json:"command"`
+	TimeoutSeconds int      `json:"timeoutSeconds"`
+	Kind           string   `json:"kind"`
+}
+
+func toAuditedFields(changes []model.FieldChange) []auditedField {
+	audited := make([]auditedField, 0, len(changes))
+	for _, change := range changes {
+		audited = append(audited, auditedField{Field: change.Field, Before: auditedValue(change.Before), After: auditedValue(change.After)})
+	}
+	return audited
+}
+
+func auditedValue(value any) any {
+	recipes, isRecipes := value.([]model.Recipe)
+	if !isRecipes {
+		return value
+	}
+	audited := make([]auditedRecipe, 0, len(recipes))
+	for _, recipe := range recipes {
+		audited = append(audited, auditedRecipe{Name: recipe.Name, Command: recipe.Command, TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind)})
+	}
+	return audited
+}
+
+func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Project) (*model.Project, error) {
+	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, Actor: actor.KeyID(ctx)})
+	if err != nil {
+		return nil, err
+	}
+	if err := queries.DeleteRecipes(ctx, project.ID); err != nil {
+		return nil, err
+	}
+	if err := insertRecipes(ctx, queries, project.ID, project.Recipes); err != nil {
+		return nil, err
+	}
+	return toProject(row, project.Recipes), nil
+}
+
+func insertRecipes(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, recipes []model.Recipe) error {
+	if len(recipes) == 0 {
+		return nil
+	}
+	rows := make([]sqlc.InsertRecipesParams, 0, len(recipes))
+	for position, recipe := range recipes {
+		rows = append(rows, sqlc.InsertRecipesParams{
+			ProjectID: projectID, Name: recipe.Name, Position: int32(position),
+			Command: recipe.Command, TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+			Kind: string(recipe.Kind),
+		})
+	}
+	_, err := queries.InsertRecipes(ctx, rows)
+	return err
+}
+
+// hydrateProjects reads a page's projects with their recipes by id (postgresadapter.Hydrate).
+func hydrateProjects(ctx context.Context, database postgresadapter.DBTX, rows []postgresadapter.PageRow) (map[uuid.UUID]model.Project, error) {
+	ids := postgresadapter.PageIDs(rows)
+	queries := sqlc.New(database)
+	found, err := queries.ListProjectsByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	recipesByProject, err := recipesOf(ctx, queries, ids)
+	if err != nil {
+		return nil, err
+	}
+	projects := make(map[uuid.UUID]model.Project, len(found))
+	for _, row := range found {
+		projects[row.ID] = *toProject(row, recipesByProject[row.ID])
+	}
+	return projects, nil
+}
+
+func withRecipes(ctx context.Context, database postgresadapter.DBTX, row sqlc.Project) (*model.Project, error) {
+	recipesByProject, err := recipesOf(ctx, sqlc.New(database), []uuid.UUID{row.ID})
+	if err != nil {
+		return nil, fmt.Errorf("recipes of project %q: %w", row.Name, err)
+	}
+	return toProject(row, recipesByProject[row.ID]), nil
+}
+
+func recipesOf(ctx context.Context, queries *sqlc.Queries, projectIDs []uuid.UUID) (map[uuid.UUID][]model.Recipe, error) {
+	rows, err := queries.ListRecipesByProjectIDs(ctx, projectIDs)
+	if err != nil {
+		return nil, err
+	}
+	recipesByProject := make(map[uuid.UUID][]model.Recipe, len(projectIDs))
+	for _, row := range rows {
+		recipesByProject[row.ProjectID] = append(recipesByProject[row.ProjectID], model.Recipe{
+			Name: row.Name, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+		})
+	}
+	return recipesByProject, nil
+}
+
+func toProject(row sqlc.Project, recipes []model.Recipe) *model.Project {
+	if recipes == nil {
+		recipes = []model.Recipe{}
+	}
+	return &model.Project{
+		ID: row.ID, Name: row.Name, Image: row.Image, OriginURL: row.OriginUrl, Recipes: recipes,
+		CreatedBy: row.CreatedBy, UpdatedBy: row.UpdatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}
+}

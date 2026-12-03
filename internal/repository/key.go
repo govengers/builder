@@ -1,0 +1,149 @@
+package repository
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// bootstrapKeyName is the name of the first admin key, the one from configuration.
+const bootstrapKeyName = "bootstrap"
+
+// KeyRepository stores the API keys by their hash.
+type KeyRepository struct {
+	transactions transactions
+}
+
+// KeyRepositoryOptions are the dependencies of a KeyRepository; both are required.
+type KeyRepositoryOptions struct {
+	Pool    *pgxpool.Pool
+	Auditor Auditor
+}
+
+// NewKeyRepository fails without the pool or the auditor.
+func NewKeyRepository(options *KeyRepositoryOptions) (*KeyRepository, error) {
+	if options == nil {
+		return nil, fmt.Errorf("key repository: options are required")
+	}
+	created, err := newTransactions(options.Pool, options.Auditor)
+	if err != nil {
+		return nil, err
+	}
+	return &KeyRepository{transactions: created}, nil
+}
+
+// EnsureBootstrapAdmin stores the first admin key by its hash while no active admin key exists
+// (AUTH-008) and answers whether it stored it.
+func (r *KeyRepository) EnsureBootstrapAdmin(ctx context.Context, keyHash []byte) (bool, error) {
+	var inserted int64
+	change := Change{Operation: "ensureBootstrapAdmin"}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		var err error
+		inserted, err = queries.InsertBootstrapAPIKey(ctx, sqlc.InsertBootstrapAPIKeyParams{Name: bootstrapKeyName, KeyHash: keyHash})
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("ensure the bootstrap admin key: %w", mapError(err))
+	}
+	return inserted > 0, nil
+}
+
+// CountActiveAdmins counts the keys that still authenticate as admin.
+func (r *KeyRepository) CountActiveAdmins(ctx context.Context) (int, error) {
+	count, err := sqlc.New(r.transactions.database(ctx)).CountActiveAdminKeys(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count the active admin keys: %w", err)
+	}
+	return int(count), nil
+}
+
+// Create stores a key by its hash; outside the engine with an audit row of its own (INT-001).
+func (r *KeyRepository) Create(ctx context.Context, key model.NewAPIKey, keyHash []byte) (*model.APIKey, error) {
+	var created *model.APIKey
+	change := Change{Operation: "createKey", Parameters: map[string]string{"name": key.Name, "role": string(key.Role)}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
+		created = toAPIKey(row)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create key %q: %w", key.Name, mapError(err))
+	}
+	return created, nil
+}
+
+// ActiveByHash answers the active key of a presented key's hash, or model.ErrNotFound.
+func (r *KeyRepository) ActiveByHash(ctx context.Context, keyHash []byte) (*model.APIKey, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetActiveAPIKeyByHash(ctx, keyHash)
+	if err != nil {
+		return nil, fmt.Errorf("find a key: %w", mapError(err))
+	}
+	return toAPIKey(row), nil
+}
+
+// Revoke revokes a key after guard approved it with the key and the count of active admin
+// keys, all locked in one transaction, so two revocations cannot both pass (INT-006).
+func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(target model.APIKey, activeAdmins int) error) (*model.APIKey, error) {
+	var revoked *model.APIKey
+	change := Change{Operation: "revokeKey", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		activeAdmins, err := queries.LockActiveAdminKeys(ctx)
+		if err != nil {
+			return err
+		}
+		locked, err := queries.LockAPIKey(ctx, id)
+		if err != nil {
+			return err
+		}
+		target := toAPIKey(locked)
+		if err := guard(*target, int(activeAdmins)); err != nil {
+			return err
+		}
+		if !target.Active() {
+			revoked = target
+			return errNoChange
+		}
+		row, err := queries.RevokeAPIKey(ctx, sqlc.RevokeAPIKeyParams{ID: id, RevokedBy: callerKeyID(ctx)})
+		if err != nil {
+			return err
+		}
+		revoked = toAPIKey(row)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("revoke key %s: %w", id, mapError(err))
+	}
+	return revoked, nil
+}
+
+// List answers the newest keys, revoked ones included, at most 1000.
+func (r *KeyRepository) List(ctx context.Context) ([]model.APIKey, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListAPIKeys(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list keys: %w", err)
+	}
+	keys := make([]model.APIKey, 0, len(rows))
+	for _, row := range rows {
+		keys = append(keys, *toAPIKey(row))
+	}
+	return keys, nil
+}
+
+// callerKeyID is the key ctx acts as, or nil for what builder does on its own.
+func callerKeyID(ctx context.Context) *uuid.UUID {
+	caller, err := actor.Caller(ctx)
+	if err != nil {
+		return nil
+	}
+	return &caller.KeyID
+}
+
+func toAPIKey(row sqlc.ApiKey) *model.APIKey {
+	return &model.APIKey{ID: row.ID, Name: row.Name, Role: model.Role(row.Role), CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, RevokedAt: row.RevokedAt}
+}
