@@ -226,9 +226,10 @@ func BaseCommit(tree string) []byte {
 // pruned. Only a tree counted within B71's bounds becomes a base (B92), so the caller decides base
 // after the count. A base that leaves the newest is retired, not deleted: a push that passed the
 // hook leaning on it may still be moving its objects in, and housekeeping deletes a retired ref
-// only once no push can (B75). The refs move in one transaction; accepting twice is harmless, and
-// so is accepting a run that has no pushed ref (accepted already, or never pushed): it changes
-// nothing.
+// only once no push can (B75). The refs move in one transaction; accepting twice is harmless: a
+// run accepted already without its base (a landed push whose count waits, B92) gets it with a
+// second accept that names base. Accepting a run that has neither a pushed nor an accepted ref
+// (never pushed, or its refs gone with its retention) changes nothing.
 func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
 	// The project's lock is a channel, so waiting for it ends with ctx (CON-003).
 	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
@@ -240,11 +241,11 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	}
 	defer func() { <-held }()
 	path := r.Path(project)
-	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), baseRefs}})
+	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), acceptedRefs + run.String(), baseRefs}})
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(string(output), runRefs+run.String()+" ") {
+	if !strings.Contains(string(output), runRefs+run.String()+" ") && !strings.Contains(string(output), acceptedRefs+run.String()+" ") {
 		return nil
 	}
 	written := ""
@@ -267,7 +268,7 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		ref, object, _ := strings.Cut(strings.TrimSpace(line), " ")
 		if ref == runRefs+run.String() {
 			fmt.Fprintf(&commands, "delete %s\n", ref)
-		} else if ref != baseRefs+run.String() && ref != "" {
+		} else if strings.HasPrefix(ref, baseRefs) && ref != baseRefs+run.String() {
 			bases[ref] = object
 		}
 	}

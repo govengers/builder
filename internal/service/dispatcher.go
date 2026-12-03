@@ -175,6 +175,8 @@ func (d *Dispatcher) Run(parent context.Context) error {
 		return err
 	}
 	close(d.reconciled)
+	d.intake.OnCountWaiting(func(run uuid.UUID) { d.countLater(ctx, run) })
+	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
 	handled, executed := make(chan struct{}), make(chan struct{})
 	d.goOwned(func() {
@@ -869,9 +871,29 @@ func (d *Dispatcher) forget(run uuid.UUID) {
 	}
 }
 
-// takeRef starts the intake of a waiting run with ref (B92), a unit of work of its own on a
-// goroutine of the Dispatcher's: the commit of its request brought it here through the feed, so
-// the request itself never counts. An intake that fails (the record or git for a moment) is tried
+// countLater takes the intake of a landed push whose count found no free count (B92) once its push
+// let go of the run: as a run with ref's, until the run's deadline.
+func (d *Dispatcher) countLater(ctx context.Context, id uuid.UUID) {
+	d.intake.AfterPush(id, func() {
+		d.goOwned(func() {
+			var current *model.Run
+			_, err := retry(ctx, func() error {
+				read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+				defer cancel()
+				var err error
+				current, err = d.runs.ByID(read, id)
+				return err
+			}, finalError)
+			if err == nil && current.State == model.RunStateWaiting {
+				d.takeRef(ctx, *current)
+			}
+		})
+	})
+}
+
+// takeRef starts the intake of a waiting run with ref (B92), or of a landed push whose count found
+// no free count, a unit of work of its own on a goroutine of the Dispatcher's: the commit of a
+// request brought it here through the feed, so the request itself never counts. An intake that fails (the record or git for a moment) is tried
 // again with backoff until the run's deadline, which then takes it again or ends it (B66). An
 // intake of the run already under way decides it (ErrPushInFlight).
 func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
@@ -962,7 +984,8 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 	switch {
 	case !run.Pushed:
 		summary = model.SummaryNotTaken
-	case errors.Is(err, ErrNotAccepted):
+	case errors.Is(err, ErrNotAccepted), errors.Is(err, ErrNoCount):
+		// its push landed: never "no push received" (B92)
 		summary = model.SummaryNotAccepted
 	}
 	d.cancelExpired(wideevent.NewContext(server, we), run, summary)

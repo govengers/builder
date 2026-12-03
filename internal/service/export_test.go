@@ -56,3 +56,13 @@ func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome
 func (d *Dispatcher) Stop() {
 	d.stop()
 }
+
+// CountWaiters is how many callers wait for the count of tree under way.
+func (s *RunService) CountWaiters(project uuid.UUID, tree string) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.flights[flightKey{project: project, tree: tree}]; found {
+		return current.waiters
+	}
+	return 0
+}

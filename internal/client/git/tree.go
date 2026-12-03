@@ -271,7 +271,8 @@ func (c *counter) open(id objectID, isNew bool) (*treeStream, error) {
 }
 
 // structural turns a structural refusal of a side into the count's end: a refusal of the new
-// side, an error of the old (errOldSide).
+// side, an error of the old (errOldSide) that no longer is a refusal (model.Refused), so the
+// caller walks the new tree instead.
 func (c *counter) structural(err error, isNew bool) error {
 	if !model.Refused(err) {
 		return err
@@ -279,7 +280,7 @@ func (c *counter) structural(err error, isNew bool) error {
 	if isNew {
 		return c.refuse(err)
 	}
-	return errors.Join(errOldSide, err)
+	return fmt.Errorf("%w: %v", errOldSide, err) //nolint:errorlint // the base's refusal is no refusal of the tree: its sentinel stays out of the chain
 }
 
 // count counts a whole tree of one side: every entry below it, each subtree once. A new side's

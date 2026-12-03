@@ -52,15 +52,18 @@ func (b TreeBounds) Cut(totals TreeTotals) error {
 	}
 }
 
-// The structural bounds of a tree's objects (B92), which make every count cost memory and reads in
-// proportion to the bounds, never to the tree: a tree whose objects list more entries than
-// MaximumEntries (files and directories: a workspace holds no more directories than files allow),
-// one tree object larger than MaximumTreeObjectBytes, or an entry's name longer
-// than MaximumNameBytes (no file system takes it) is refused like a tree over the bounds.
+// The structural bounds of a tree's objects (B92), which make every count cost reads in proportion
+// to the bounds, never to the tree: a tree whose objects list more entries than MaximumEntries
+// (files and directories: a workspace holds no more directories than files allow), one tree
+// object larger than MaximumEntries entries of the largest valid entry can be
+// (MaximumTreeObjectBytes), or an entry's name longer than MaximumNameBytes (no file system takes
+// it) is refused like a tree over the bounds. Memory does not follow from them: a count streams
+// each tree object and keeps no entry it counted.
 const (
-	AverageEntryBytes      = 64
-	MinimumTreeObjectBytes = 1 << 20
-	MaximumNameBytes       = 4096
+	MaximumNameBytes = 4096
+	// largestEntryBytes is the largest valid entry of a tree object: a mode of 6 digits, a space,
+	// a name of MaximumNameBytes, its NUL and a SHA-256 id.
+	largestEntryBytes = 6 + 1 + MaximumNameBytes + 1 + 32
 )
 
 // MaximumEntries are the most entries, files and directories, that the objects of a tree within
@@ -68,11 +71,9 @@ const (
 func (b TreeBounds) MaximumEntries() int64 { return 2 * b.MaximumFiles }
 
 // MaximumTreeObjectBytes is the largest tree object, one directory's listing, a count reads:
-// AverageEntryBytes per entry the bounds allow, at least MinimumTreeObjectBytes, so a small bound
-// still takes a few long names.
-func (b TreeBounds) MaximumTreeObjectBytes() int64 {
-	return max(b.MaximumEntries()*AverageEntryBytes, MinimumTreeObjectBytes)
-}
+// MaximumEntries of the largest valid entry, so no tree within B71's bounds and the name bound is
+// refused for its listing's size alone.
+func (b TreeBounds) MaximumTreeObjectBytes() int64 { return b.MaximumEntries() * largestEntryBytes }
 
 // CutEntries is the refusal of a tree whose objects list more than MaximumEntries entries.
 func (b TreeBounds) CutEntries() error {

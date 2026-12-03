@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,10 +27,29 @@ type RunService struct {
 	pins   Pins
 	trees  Trees
 	bounds model.TreeBounds
-	// counts bounds the counts of trees at once (B92), countTimeout each, its wait for a free
-	// count included.
+	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
 	counts       chan struct{}
 	countTimeout time.Duration
+	// flights are the counts under way by project and tree: a second count of a tree waits for
+	// the first and takes its answer (B92).
+	mutex   sync.Mutex
+	flights map[flightKey]*flight
+}
+
+// flightKey names the count of one tree of one project.
+type flightKey struct {
+	project uuid.UUID
+	tree    string
+}
+
+// flight is one count under way; done closes once counted and err hold its answer. abandoned says
+// the count ended with its own caller's context, so a waiting caller counts again.
+type flight struct {
+	done      chan struct{}
+	waiters   int
+	counted   TreeCount
+	err       error
+	abandoned bool
 }
 
 // Pins hold the commit of a run with ref in its project's repository until housekeeping
@@ -77,6 +97,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 	return &RunService{
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		counts: make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
+		flights: map[flightKey]*flight{},
 	}, nil
 }
 
@@ -211,26 +232,99 @@ func (s *RunService) walk(ctx context.Context, project uuid.UUID, tree string, f
 	return totals, err
 }
 
+// ErrNoCount is a count that found no free count before its caller's context ended (B92): nothing
+// was counted, and the run's intake is to be taken again.
+var ErrNoCount = errors.New("no count was free")
+
 // counting counts tree: the totals a run stored for the same tree when there are any, which cost
-// no count; else count within the bounds of counts at once. The wait for a free count is bounded
-// by ctx alone (the caller's, which ends with the run's deadline at the latest), the count itself
-// by the count timeout from its start, so others' slow counts never cut a small tree short. A
-// count cut at a bound is a refusal without totals, a complete one is judged by the bounds, and
-// one that ran into its timeout is model.ErrNotCounted.
+// no count; the answer of a count of the same tree under way, which it waits for; else count
+// within the bounds of counts at once, looking at the stored totals again once a count is free.
+// The wait for a free count is bounded by ctx alone (the caller's), the count itself by the count
+// timeout from its start, so others' slow counts never cut a small tree short. A count cut at a
+// bound is a refusal without totals, a complete one is judged by the bounds, and one that ran into
+// its timeout is model.ErrNotCounted; no free count is ErrNoCount.
 func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
-	stored, found, err := s.runs.TreeTotals(ctx, project, tree)
-	if err != nil {
-		return TreeCount{}, err
+	for {
+		if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
+			return counted, err
+		}
+		if tree == "" {
+			return s.count(ctx, project, tree, count)
+		}
+		key := flightKey{project: project, tree: tree}
+		current, leads := s.join(key)
+		if leads {
+			counted, err := s.count(ctx, project, tree, count)
+			s.land(key, current, counted, err, ctx.Err() != nil)
+			return counted, err
+		}
+		select {
+		case <-current.done:
+		case <-ctx.Done():
+			s.leave(current)
+			return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+		}
+		s.leave(current)
+		if !current.abandoned {
+			wideevent.FromContext(ctx).String("tree.count", "shared")
+			return current.counted, current.err
+		}
 	}
-	if found {
-		recordTotals(ctx, stored, "stored")
-		return TreeCount{Totals: &stored, Refusal: s.bounds.Check(stored)}, nil
+}
+
+// join answers the count of key under way, or a new one the caller leads.
+func (s *RunService) join(key flightKey) (*flight, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.flights[key]; found {
+		current.waiters++
+		return current, false
 	}
+	current := &flight{done: make(chan struct{})}
+	s.flights[key] = current
+	return current, true
+}
+
+// leave ends a caller's wait for a count.
+func (s *RunService) leave(current *flight) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	current.waiters--
+}
+
+// land answers the callers that wait for a count.
+func (s *RunService) land(key flightKey, current *flight, counted TreeCount, err error, abandoned bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.flights, key)
+	current.counted, current.err, current.abandoned = counted, err, abandoned
+	close(current.done)
+}
+
+// stored answers the totals a run stored for tree, judged by the bounds of the moment.
+func (s *RunService) stored(ctx context.Context, project uuid.UUID, tree string) (TreeCount, bool, error) {
+	if tree == "" {
+		return TreeCount{}, false, nil
+	}
+	totals, found, err := s.runs.TreeTotals(ctx, project, tree)
+	if err != nil || !found {
+		return TreeCount{}, false, err
+	}
+	recordTotals(ctx, totals, "stored")
+	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, true, nil
+}
+
+// count counts tree in a free count: the stored totals again once one is free (a count that ended
+// meanwhile may have stored them), else count within the count timeout.
+func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
 	select {
 	case s.counts <- struct{}{}:
 		defer func() { <-s.counts }()
 	case <-ctx.Done():
-		return TreeCount{}, fmt.Errorf("wait for a count: %w", ctx.Err())
+		return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+	}
+	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
+		return counted, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
 	defer cancel()

@@ -80,6 +80,17 @@ type IntakeService struct {
 	// stopping ends the bounded recoveries of pushes at the server's shutdown (Stop).
 	stopping chan struct{}
 	stopOnce sync.Once
+	// countLater takes the intake of a landed push whose count found no free count (B92): the
+	// dispatcher's, nil while none runs.
+	countLater func(run uuid.UUID)
+}
+
+// OnCountWaiting names who takes the intake of a landed push whose count found no free count
+// within its taking (B92); nil when nobody does any more.
+func (s *IntakeService) OnCountWaiting(then func(run uuid.UUID)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.countLater = then
 }
 
 // admission is the lock of one run's pushes, a channel so a wait can end with its context, and
@@ -260,6 +271,13 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	recovering, stopRecovering := s.recovery(ctx)
 	defer stopRecovering()
 	queued, err := s.take(recovering, push)
+	return s.answer(ctx, push, queued, err, receiveError)
+}
+
+// answer is the push's answer to the take of what it landed: taken, refused by the hook, late,
+// waiting for a free count (B92), or failed.
+func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run, err, receiveError error) error {
+	we := wideevent.FromContext(ctx)
 	switch {
 	case errors.Is(err, model.ErrNotFound) && receiveError != nil:
 		s.pushes.WithLabelValues("failed").Inc()
@@ -273,12 +291,44 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		s.pushes.WithLabelValues("late").Inc()
 		we.String("git.push", "late")
 		return nil
+	case errors.Is(err, ErrNoCount):
+		// The push landed, but no count was free within its taking: the snapshot is kept, and the
+		// run's intake is taken again later, as a run with ref's is (B92).
+		if err := s.keepForCount(ctx, push); err != nil {
+			s.pushes.WithLabelValues("failed").Inc()
+			return err
+		}
+		s.pushes.WithLabelValues("waiting").Inc()
+		we.String("git.push", "waiting for a count")
+		return nil
 	case err != nil:
 		s.pushes.WithLabelValues("failed").Inc()
 		return err
 	}
 	s.pushes.WithLabelValues("accepted").Inc()
 	we.String("git.push", "accepted").String("run.commit", queued.Commit).String("run.tree", queued.Tree).String("run.state", string(queued.State))
+	return nil
+}
+
+// keepForCount moves a landed push's snapshot to refs/accepted, out of the advertisement, without
+// a base (its tree is not counted yet), and hands the run's intake to countLater. Its time is a
+// recovery of its own: the taking that found no count spent its own.
+func (s *IntakeService) keepForCount(ctx context.Context, push Push) error {
+	keeping, stop := s.recovery(ctx)
+	defer stop()
+	snapshot, err := s.remote.Snapshot(keeping, push.Project, push.Run)
+	if err != nil {
+		return err
+	}
+	if _, err := retry(keeping, func() error { return s.remote.Accept(keeping, push.Project, push.Run, snapshot, false) }, func(error) bool { return false }); err != nil {
+		return errors.Join(ErrNotAccepted, err)
+	}
+	s.mutex.Lock()
+	later := s.countLater
+	s.mutex.Unlock()
+	if later != nil {
+		later(push.Run)
+	}
 	return nil
 }
 

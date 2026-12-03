@@ -279,10 +279,10 @@ func allocatedDuring(count func()) uint64 {
 	return after.TotalAlloc - before.TotalAlloc
 }
 
-// One flat tree of a million entries is a pack of a few megabytes: the counts refuse it from its
-// header, before they read it, and a tree of more entries than the bounds allow while they read
-// it, each in memory that does not grow with the tree (review of W8c: the difference allocated
-// 877 MiB for 3 million entries).
+// One flat tree of a million entries is a pack of a few megabytes: the counts stream it and stop
+// at the bound, in memory that does not grow with the tree (review of W8c: the difference
+// allocated 877 MiB for 3 million entries). A listing larger than the bounds allow is refused from
+// its header, and a tree of more entries than the bounds allow while it is read.
 func TestAWideTreeIsRefusedInBoundedMemory(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
@@ -305,28 +305,54 @@ func TestAWideTreeIsRefusedInBoundedMemory(t *testing.T) {
 		}
 	})
 	production := model.TreeBounds{MaximumFiles: 200_000, MaximumBytes: 2 << 30}
-	small1000 := model.TreeBounds{MaximumFiles: 1000, MaximumBytes: 2 << 30}
 
-	allocated := allocatedDuring(func() {
-		_, err = repositories.Difference(t.Context(), project, small, wide, production)
-	})
-	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge)
-	require.Contains(t, err.Error(), "a directory of ", "refused from the tree object's header")
-	require.Less(t, allocated, uint64(4<<20), "the difference reads none of the tree")
-	allocated = allocatedDuring(func() {
-		_, err = repositories.Walk(t.Context(), project, wide, production)
-	})
-	require.Contains(t, err.Error(), "a directory of ")
-	require.Less(t, allocated, uint64(4<<20), "nor does the walk")
+	for name, count := range map[string]func() error{
+		"difference": func() error {
+			_, err := repositories.Difference(t.Context(), project, small, wide, production)
+			return err
+		},
+		"walk": func() error {
+			_, err := repositories.Walk(t.Context(), project, wide, production)
+			return err
+		},
+	} {
+		allocated := allocatedDuring(func() { err = count() })
+		require.EqualError(t, err, production.Cut(model.TreeTotals{Files: 200_001}).Error(), name)
+		require.Less(t, allocated, uint64(4<<20), "%s: a million entries cost no more memory than a few", name)
+	}
 
 	// 3 000 empty directories are no files but more entries than 1 000 files allow
-	allocated = allocatedDuring(func() {
-		_, err = repositories.Difference(t.Context(), project, small, emptyDirectories, small1000)
+	thousand := model.TreeBounds{MaximumFiles: 1000, MaximumBytes: 2 << 30}
+	_, err = repositories.Difference(t.Context(), project, small, emptyDirectories, thousand)
+	require.EqualError(t, err, thousand.CutEntries().Error())
+	_, err = repositories.Walk(t.Context(), project, emptyDirectories, thousand)
+	require.EqualError(t, err, thousand.CutEntries().Error())
+	// and their listing is larger than 10 files' entries of the largest valid entry can be
+	ten := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 2 << 30}
+	_, err = repositories.Walk(t.Context(), project, emptyDirectories, ten)
+	require.ErrorContains(t, err, "a directory of ", "refused from the listing's header")
+}
+
+// The structural bounds refuse no tree within B71's bounds: 100 000 files with names of 255
+// bytes (a 28 MB listing) are counted (review of W8c).
+func TestAWideTreeWithinTheBoundsIsCounted(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	repository := repositories.Path(project)
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repository, "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	wide := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		for index := range 100_000 {
+			add("100644", fmt.Sprintf("%06d", index)+strings.Repeat("n", 249), strings.TrimSpace(blob))
+		}
 	})
-	require.EqualError(t, err, small1000.CutEntries().Error())
-	require.Less(t, allocated, uint64(4<<20))
-	_, err = repositories.Walk(t.Context(), project, emptyDirectories, small1000)
-	require.EqualError(t, err, small1000.CutEntries().Error())
+	bounds := model.TreeBounds{MaximumFiles: 100_000, MaximumBytes: 100_000}
+	totals, err := repositories.Walk(t.Context(), project, wide, bounds)
+	require.NoError(t, err)
+	require.Equal(t, model.TreeTotals{Files: 100_000, Bytes: 100_000}, totals)
 }
 
 // A name no file system takes is refused, read no further than the bound of a name.

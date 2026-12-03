@@ -315,3 +315,33 @@ func TestAWaitingRunWhoseSnapshotWasAcceptedIsTaken(t *testing.T) {
 	require.Equal(t, commit, queued.Commit)
 	require.NotEmpty(t, intake.base(t, requested.ID), "its tree became a base")
 }
+
+// A base counted under wider bounds is no reason to refuse a child within the bounds of the
+// moment: the difference against it fails on the old side, and the child is walked instead
+// (review of W8c, B92).
+func TestAChildOfABaseOverTheBoundsOfTheMomentIsWalked(t *testing.T) {
+	t.Parallel()
+	bounds := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 1 << 20}
+	intake := newIntake(t, bounds)
+	intake.caller.Write("keep", "k")
+	for index := range 30 {
+		intake.caller.Write(fmt.Sprintf("big/%02d", index), "b")
+	}
+	base := intake.snapshot(t, "")
+	baseTree := intake.caller.Git("rev-parse", base+"^{tree}")
+	intake.caller.Git("push", "--quiet", intake.application.Execution.Remote.Path(intake.project), base+":refs/bases/wide")
+	// its totals, stored when the bound was wider
+	wide, err := intake.application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	_, err = intake.application.Runs.Queue(t.Context(), wide.ID, model.Snapshot{Commit: base, Tree: baseTree}, model.TreeTotals{Files: 31, Bytes: 31})
+	require.NoError(t, err)
+	intake.caller.Git("rm", "--quiet", "-r", "-f", "big")
+	child := intake.snapshot(t, base)
+
+	run, event := intake.take(t, child)
+
+	require.Equal(t, model.RunStateQueued, run.State, "within the bounds of the moment")
+	require.Equal(t, &model.TreeTotals{Files: 1, Bytes: 1}, run.TreeTotals)
+	require.Equal(t, "walk", event["count"])
+	require.Contains(t, event["difference_error"], "the base tree is not within the bounds")
+}

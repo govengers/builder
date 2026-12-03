@@ -3,6 +3,8 @@ package service_test
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,12 +80,16 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 	const requests = 25
 	trees := &heldTrees{walking: make(chan struct{}, requests), released: make(chan struct{})}
 	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{}))
-	_, commit := project(t, application)
+	projectID, _ := project(t, application)
 	client := application.Client(t, testapplication.AdminKey)
+	commits := make([]string, requests) // a tree each, so each is a count of its own
+	for index := range commits {
+		commits[index] = newCommit(t, application, projectID, strconv.Itoa(index))
+	}
 
 	requested := make(chan uuid.UUID, requests)
 	var all sync.WaitGroup
-	for range requests {
+	for _, commit := range commits {
 		all.Go(func() {
 			run, err := client.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 			if err == nil && run.Run.State == api.RunStateWaiting {
@@ -186,16 +192,25 @@ type scriptedTrees struct {
 	walks   atomic.Int32
 	held    int32
 	failing int32
+	// release, when set, ends the held walks, which then walk; else they wait for their end.
+	release chan struct{}
+	// instant answers every walk that is neither held nor failing with one file at once.
+	instant bool
 }
 
 func (s *scriptedTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
 	walk := s.walks.Add(1)
 	switch {
 	case walk <= s.held:
-		<-ctx.Done()
-		return model.TreeTotals{}, ctx.Err()
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return model.TreeTotals{}, ctx.Err()
+		}
 	case walk <= s.held+s.failing:
 		return model.TreeTotals{}, errors.New("git cat-file: a moment's trouble")
+	case s.instant:
+		return model.TreeTotals{Files: 1, Bytes: 1}, nil
 	}
 	return s.Repositories.Walk(ctx, project, revision, bounds)
 }
@@ -222,14 +237,14 @@ func requestWaiting(t *testing.T, application *testapplication.Application, comm
 // into their timeout, a run's own count still gets its whole time (review of W8c).
 func TestTheWaitForAFreeCountTakesNothingOfACountsTime(t *testing.T) {
 	t.Parallel()
-	trees := &scriptedTrees{held: service.CountsAtOnce}
+	trees := &scriptedTrees{held: service.CountsAtOnce, instant: true}
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
 		Idle: true, CountTimeout: 300 * time.Millisecond,
 	}))
-	_, commit := project(t, application)
+	projectID, _ := project(t, application)
 	runs := make([]model.Run, service.CountsAtOnce+1)
 	for index := range runs {
-		runs[index] = requestWaiting(t, application, commit)
+		runs[index] = requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
 	}
 	var intakes sync.WaitGroup
 	for _, run := range runs[:service.CountsAtOnce] {
@@ -278,4 +293,80 @@ func TestAnIntakeThatFailsForAMomentIsTriedAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, model.RunStateWaiting, taken.State)
 	require.NotNil(t, taken.TreeTotals)
+}
+
+// newCommit writes a commit of a tree of its own (main.go holding content) into the project's
+// repository and answers it.
+func newCommit(t *testing.T, application *testapplication.Application, project uuid.UUID, content string) string {
+	t.Helper()
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", content)
+	commit := caller.Snapshot()
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(project), commit+":refs/bases/"+commit)
+	return commit
+}
+
+// Concurrent counts of one tree are one count: the others wait for it and take its answer
+// (review of W8c).
+func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{held: 1, release: make(chan struct{})}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	runs := []model.Run{requestWaiting(t, application, commit), requestWaiting(t, application, commit), requestWaiting(t, application, commit)}
+	var intakes sync.WaitGroup
+	for _, run := range runs {
+		intakes.Go(func() { _, _ = application.Execution.Intake.Reconcile(t.Context(), run) })
+	}
+	require.Eventually(t, func() bool { return application.Runs.CountWaiters(projectID, tree) == len(runs)-1 }, 10*time.Second, time.Millisecond,
+		"two wait for the one count")
+	close(trees.release)
+	intakes.Wait()
+
+	require.Equal(t, int32(1), trees.walks.Load(), "one walk for the three runs")
+	for _, run := range runs {
+		queued, err := application.Runs.ByID(t.Context(), run.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateQueued, queued.State)
+		require.Equal(t, &model.TreeTotals{Files: 1, Bytes: int64(len("package main\n"))}, queued.TreeTotals)
+	}
+}
+
+// A push whose count finds no free count within its taking has landed all the same: it answers
+// taken, keeps its snapshot, and its run is counted as soon as a count is free, never "no push
+// received" (review of W8c, B66, B92).
+func TestALandedPushWaitsForAFreeCount(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: time.Second}))
+	projectID, _ := project(t, application)
+	for index := range service.CountsAtOnce {
+		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond, "every count held")
+
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, "the push landed, so it answers taken: %s", output)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "no count was free")
+	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
+	require.NoError(t, err, "its snapshot is kept")
+	application.Events.AwaitFields(t, map[string]string{"git.push": "waiting for a count", "run.id": requested.ID.String()})
+
+	close(trees.release)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String()})
+	taken, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, taken.State, "counted once a count was free")
+	require.NotNil(t, taken.TreeTotals)
+	var advertised strings.Builder
+	require.NoError(t, application.Execution.Remote.Advertise(t.Context(), projectID, &advertised))
+	require.Contains(t, advertised.String(), "refs/bases/"+requested.ID.String(), "its base is written with its count")
 }
