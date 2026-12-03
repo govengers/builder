@@ -29,10 +29,13 @@ import (
 // The fixed parts of every sandbox (B70).
 const (
 	// RunLabel names the run a container or network belongs to; reconciliation finds them by it.
-	RunLabel  = "builder.run"
-	user      = "1000:1000"
-	workspace = "/workspace"
-	home      = "/home/builder"
+	RunLabel = "builder.run"
+	// InstanceLabel names the server that made it: a server reconciles only its own (B66), so
+	// two servers, or a server and a test suite, can share one runtime.
+	InstanceLabel = "builder.instance"
+	user          = "1000:1000"
+	workspace     = "/workspace"
+	home          = "/home/builder"
 )
 
 // The bounds of the runtime's own work.
@@ -44,7 +47,8 @@ const (
 	cleanupTimeout = 30 * time.Second
 )
 
-// Options configures the Sandboxes. Runner and Program are required, the limits positive;
+// Options configures the Sandboxes. Runner, Program and Instance are required, the limits
+// positive; Instance names this server among the runtime's users (InstanceLabel);
 // Labels are added to every container and network (the tests mark theirs); AfterFunc is
 // time.AfterFunc unless a test replaces the clock.
 type Options struct {
@@ -53,6 +57,7 @@ type Options struct {
 	CPUs        int
 	MemoryBytes int64
 	Processes   int
+	Instance    string
 	Labels      map[string]string
 	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
 }
@@ -64,8 +69,8 @@ type Sandboxes struct {
 
 // New checks the options.
 func New(options *Options) (*Sandboxes, error) {
-	if options == nil || options.Runner == nil || options.Program == "" || options.CPUs < 1 || options.MemoryBytes < 1 || options.Processes < 1 {
-		return nil, errors.New("docker: Options needs the Runner, the Program and positive CPUs, MemoryBytes and Processes")
+	if options == nil || options.Runner == nil || options.Program == "" || options.Instance == "" || options.CPUs < 1 || options.MemoryBytes < 1 || options.Processes < 1 {
+		return nil, errors.New("docker: Options needs the Runner, the Program, the Instance and positive CPUs, MemoryBytes and Processes")
 	}
 	resolved := *options
 	if resolved.AfterFunc == nil {
@@ -199,6 +204,11 @@ func (s *Sandboxes) Run(ctx context.Context, sandbox model.Sandbox, log io.Write
 		return termination, nil
 	}
 	oom, complete := events.wait(eventsBound)
+	// The die ends the stream; an oom the runtime records after it shows in the state, which is
+	// read once more now.
+	if again, err := s.state(ctx, sandbox.Container); err == nil {
+		state.OOMKilled = state.OOMKilled || again.OOMKilled
+	}
 	switch {
 	case oom || state.OOMKilled:
 		return model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: state.ExitCode}, nil
@@ -434,10 +444,7 @@ func (e *eventWatch) close() {
 // Leftovers answers the runs that have a container or a network of this server's labels, for
 // the reconciliation at a start, when none of them runs (B66).
 func (s *Sandboxes) Leftovers(ctx context.Context) ([]uuid.UUID, error) {
-	filters := []string{"--filter", "label=" + RunLabel}
-	for _, key := range slices.Sorted(maps.Keys(s.options.Labels)) {
-		filters = append(filters, "--filter", "label="+key+"="+s.options.Labels[key])
-	}
+	filters := []string{"--filter", "label=" + RunLabel, "--filter", "label=" + InstanceLabel + "=" + s.options.Instance}
 	format := []string{"--format", `{{.Label "` + RunLabel + `"}}`}
 	containers, err := s.docker(ctx, nil, append(append([]string{"ps", "--all"}, filters...), format...)...)
 	if err != nil {
@@ -485,7 +492,7 @@ func (s *Sandboxes) Remove(ctx context.Context, run uuid.UUID) error {
 }
 
 func (s *Sandboxes) labels(run uuid.UUID) []string {
-	labels := []string{"--label", RunLabel + "=" + run.String()}
+	labels := []string{"--label", RunLabel + "=" + run.String(), "--label", InstanceLabel + "=" + s.options.Instance}
 	for _, key := range slices.Sorted(maps.Keys(s.options.Labels)) {
 		labels = append(labels, "--label", key+"="+s.options.Labels[key])
 	}

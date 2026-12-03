@@ -42,7 +42,7 @@ const image = "alpine:3.22"
 func newSandboxes(t *testing.T, memoryBytes int64) *docker.Sandboxes {
 	t.Helper()
 	sandboxes, err := docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: "docker", CPUs: 1, MemoryBytes: memoryBytes, Processes: 128, Labels: map[string]string{"builder.test": "1"},
+		Runner: process.Exec{}, Program: "docker", Instance: "docker-suite-" + uuid.NewString(), CPUs: 1, MemoryBytes: memoryBytes, Processes: 128, Labels: map[string]string{"builder.test": "1"},
 	})
 	require.NoError(t, err)
 	return sandboxes

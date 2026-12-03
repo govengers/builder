@@ -76,7 +76,7 @@ func run(arguments []string) (int, error) {
 	case "network create":
 		return 0, fake.networkCreate(arguments[2:])
 	case "network ls":
-		return 0, fake.list("network", label(arguments))
+		return 0, fake.list("network", arguments)
 	case "network rm":
 		return 0, fake.remove("network", arguments[2:])
 	}
@@ -92,7 +92,7 @@ func run(arguments []string) (int, error) {
 	case "events":
 		return 0, fake.events(filter(arguments, "container="))
 	case "ps":
-		return 0, fake.list("container", label(arguments))
+		return 0, fake.list("container", arguments)
 	case "rm":
 		return 0, fake.remove("container", slices.DeleteFunc(arguments[1:], func(argument string) bool { return strings.HasPrefix(argument, "--") }))
 	}
@@ -216,7 +216,7 @@ func (r *runtime) stop(name string) error {
 	return nil
 }
 
-func (r *runtime) list(kind, label string) error {
+func (r *runtime) list(kind string, arguments []string) error {
 	entries, err := os.ReadDir(filepath.Join(r.directory, kind))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -224,14 +224,38 @@ func (r *runtime) list(kind, label string) error {
 	if err != nil {
 		return err
 	}
-	key, value, _ := strings.Cut(label, "=")
+	byLabel := slices.Contains(arguments, `{{.Label "builder.run"}}`)
 	for _, entry := range entries {
 		found, err := r.load(kind, strings.TrimSuffix(entry.Name(), ".json"))
-		if err == nil && found.Labels[key] == value {
+		if err != nil || !matches(found.Labels, arguments) {
+			continue
+		}
+		if byLabel {
+			fmt.Println(found.Labels["builder.run"])
+		} else {
 			fmt.Println(found.Name)
 		}
 	}
 	return nil
+}
+
+// matches says whether labels meet every --filter label=<key>[=<value>] of arguments.
+func matches(labels map[string]string, arguments []string) bool {
+	for index, argument := range arguments {
+		if argument != "--filter" || index+1 >= len(arguments) {
+			continue
+		}
+		wanted, isLabel := strings.CutPrefix(arguments[index+1], "label=")
+		if !isLabel {
+			continue
+		}
+		key, value, withValue := strings.Cut(wanted, "=")
+		got, present := labels[key]
+		if !present || (withValue && got != value) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *runtime) remove(kind string, names []string) error {
@@ -315,13 +339,4 @@ func filter(arguments []string, prefix string) string {
 		}
 	}
 	return ""
-}
-
-// label is the value of the --filter label=... of a list command.
-func label(arguments []string) string {
-	index := slices.Index(arguments, "--filter")
-	if index < 0 || index+1 >= len(arguments) {
-		return ""
-	}
-	return strings.TrimPrefix(arguments[index+1], "label=")
 }

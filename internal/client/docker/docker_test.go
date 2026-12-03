@@ -133,7 +133,7 @@ func (c *clock) fire() {
 
 func newSandboxes(t *testing.T, runtime *fakeRuntime, timer *clock) *docker.Sandboxes {
 	t.Helper()
-	options := &docker.Options{Runner: runtime, Program: "docker", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, Labels: map[string]string{"builder.test": "1"}}
+	options := &docker.Options{Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, Labels: map[string]string{"builder.test": "1"}}
 	if timer != nil {
 		options.AfterFunc = timer.AfterFunc
 	}
@@ -179,7 +179,7 @@ func TestCreateAppliesTheSandboxRules(t *testing.T) {
 		"--env HOME=/home/builder", "--env GOCACHE=/cache/go-build", "--env GOMODCACHE=/cache/go-mod",
 		"--env BUN_INSTALL_CACHE_DIR=/cache/bun", "--env GOLANGCI_LINT_CACHE=/cache/golangci-lint", "--env CI=true",
 		"--mount type=bind,source=/var/lib/builder/cache/p/golangci-lint,target=/cache/golangci-lint", "--env BUILDER_RUN_ID=" + job.Run.String(),
-		"--label builder.run=" + job.Run.String(), "--label builder.test=1",
+		"--label builder.run=" + job.Run.String(), "--label builder.instance=test", "--label builder.test=1",
 	} {
 		require.Contains(t, arguments, flag)
 	}
@@ -388,4 +388,30 @@ func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker"})
 	require.Error(t, err)
+}
+
+func TestLeftoversAreTheRunsOfThisInstanceOnly(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	first, second := uuid.New(), uuid.New()
+	runtime.set("ps", answer{stdout: first.String() + "\n" + second.String() + "\n"})
+	runtime.set("network ls", answer{stdout: first.String() + "\nnot-a-run\n"})
+	leftovers, err := newSandboxes(t, runtime, nil).Leftovers(t.Context())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uuid.UUID{first, second}, leftovers)
+	listed := strings.Join(runtime.commandsStartingWith("ps")[0], " ")
+	require.Contains(t, listed, "--filter label=builder.instance=test", "another server's sandboxes are not this server's leftovers")
+}
+
+func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	late := answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`)}
+	late.run = func(context.Context, process.Invocation) {
+		runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"OOMKilled":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	}
+	runtime.set("container inspect", late)
+	termination, err := newSandboxes(t, runtime, nil).Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}, termination)
 }
