@@ -139,7 +139,7 @@ func TestAPIClientGivesUpAServerThatNeverAnswers(t *testing.T) {
 	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(writer, `{"limit":50,"items":[`) // the body starts and never ends
-		http.NewResponseController(writer).Flush()             //nolint:errcheck // a test server; the client's timeout is what is tested
+		require.NoError(t, http.NewResponseController(writer).Flush())
 		<-release
 	}))
 	t.Cleanup(testServer.Close)
