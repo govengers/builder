@@ -9,6 +9,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -40,14 +42,24 @@ type services struct {
 
 func newServices(t *testing.T) *services {
 	t.Helper()
-	repositories, _ := testapplication.NewRepositories(t, postgres)
+	created, _ := newServicesCounting(t, unusedTrees{})
+	return created
+}
+
+// newServicesCounting are the services with trees counting the trees of runs with ref, and their
+// pool.
+func newServicesCounting(t *testing.T, trees service.Trees) (*services, *pgxpool.Pool) {
+	t.Helper()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Trees: unusedTrees{}, TreeBounds: testBounds})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Trees: trees, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
-	return &services{keys: keys, projects: projects, runs: runs}
+	return &services{keys: keys, projects: projects, runs: runs}, pool
 }
 
 // acting is a context acting as a fresh key of the role.
@@ -190,6 +202,10 @@ var testBounds = model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
 // unusedTrees stands in for the git repositories where a test counts no tree.
 type unusedTrees struct{}
 
+func (unusedTrees) TreeOf(context.Context, uuid.UUID, string) (string, error) {
+	return "", model.ErrCommitNotFound
+}
+
 func (unusedTrees) Walk(context.Context, uuid.UUID, string) (model.TreeTotals, error) {
 	return model.TreeTotals{}, model.ErrCommitNotFound
 }
@@ -198,4 +214,86 @@ func (unusedTrees) ParentTree(context.Context, uuid.UUID, string) (string, error
 
 func (unusedTrees) Difference(context.Context, uuid.UUID, string, string) (model.TreeTotals, error) {
 	return model.TreeTotals{}, nil
+}
+
+// heldTrees hold every walk until released, answering one file.
+type heldTrees struct {
+	unusedTrees
+	walking  chan struct{}
+	released chan struct{}
+}
+
+func (heldTrees) TreeOf(context.Context, uuid.UUID, string) (string, error) {
+	return strings.Repeat("b", 40), nil
+}
+
+func (h heldTrees) Walk(ctx context.Context, _ uuid.UUID, _ string) (model.TreeTotals, error) {
+	h.walking <- struct{}{}
+	select {
+	case <-h.released:
+		return model.TreeTotals{Files: 1, Bytes: 1}, nil
+	case <-ctx.Done():
+		return model.TreeTotals{}, ctx.Err()
+	}
+}
+
+// The walk of a run with ref holds no transaction and no connection (B92): a request waits for
+// its walk with nothing of the database taken.
+func TestARunWithARefIsCountedOutsideItsTransaction(t *testing.T) {
+	t.Parallel()
+	trees := heldTrees{walking: make(chan struct{}), released: make(chan struct{})}
+	all, pool := newServicesCounting(t, trees)
+	admin := all.acting(t, model.RoleAdmin)
+	_, err := all.projects.Create(admin, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{
+		{Name: "check", Command: []string{"just", "check"}, Timeout: time.Minute, Kind: model.RecipeKindCheck},
+	}})
+	require.NoError(t, err)
+
+	requested := make(chan *model.RequestedRun, 1)
+	go func() {
+		run, err := all.runs.Request(admin, model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)})
+		assert.NoError(t, err)
+		requested <- run
+	}()
+	<-trees.walking
+	require.Zero(t, pool.Stat().AcquiredConns(), "the walk holds no connection, so no transaction and no lock")
+	close(trees.released)
+
+	run := <-requested
+	require.NotNil(t, run)
+	require.Equal(t, model.RunStateQueued, run.State)
+	require.Equal(t, &model.TreeTotals{Files: 1, Bytes: 1}, run.TreeTotals)
+	require.Equal(t, strings.Repeat("b", 40), run.Tree)
+}
+
+func TestTheWalksOfRunsWithARefAreBoundedAtOnce(t *testing.T) {
+	t.Parallel()
+	trees := heldTrees{walking: make(chan struct{}, service.WalksAtOnce+1), released: make(chan struct{})}
+	all, _ := newServicesCounting(t, trees)
+	admin := all.acting(t, model.RoleAdmin)
+	_, err := all.projects.Create(admin, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{
+		{Name: "check", Command: []string{"just", "check"}, Timeout: time.Minute, Kind: model.RecipeKindCheck},
+	}})
+	require.NoError(t, err)
+
+	requested := make(chan error, service.WalksAtOnce+1)
+	for range service.WalksAtOnce + 1 {
+		go func() {
+			_, err := all.runs.Request(admin, model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)})
+			requested <- err
+		}()
+	}
+	for range service.WalksAtOnce {
+		<-trees.walking
+	}
+	select {
+	case <-trees.walking:
+		t.Fatalf("more than %d walks at once", service.WalksAtOnce)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(trees.released)
+	for range service.WalksAtOnce + 1 {
+		require.NoError(t, <-requested)
+	}
+	require.Len(t, trees.walking, 1, "the waiting request walked once a walk was free")
 }

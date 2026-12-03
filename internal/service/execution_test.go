@@ -619,7 +619,9 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every read fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Trees: application.Execution.Remote, TreeBounds: testBounds})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: broken.Runs, ProjectRepository: broken.Projects, Trees: application.Execution.Remote, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	leftover := uuid.New()
 	application.Execution.Sandboxes.LeaveBehind(leftover, errors.New("the runtime refused"))

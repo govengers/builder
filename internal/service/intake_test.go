@@ -207,16 +207,70 @@ func TestARunWithARefIsCountedAtItsRequest(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
 	require.Equal(t, &model.TreeTotals{Files: 1, Bytes: int64(len("package main\n"))}, queued.TreeTotals)
-	require.True(t, queued.QueuedAt.After(queued.CreatedAt) || queued.QueuedAt.Equal(queued.CreatedAt))
+	withinTree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, within)
+	require.NoError(t, err)
+	require.Equal(t, withinTree, queued.Tree, "its tree is stored with its totals, for a child to reuse")
+	require.False(t, queued.QueuedAt.Before(queued.CreatedAt))
 
 	refused, err := application.Runs.ByID(t.Context(), requestRef(t, application, over))
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateFinished, refused.State, "refused in the request's transaction, never offered")
 	require.Equal(t, model.VerdictErrored, refused.Verdict)
 	require.Contains(t, refused.Summary, model.ErrWorkspaceTooLarge.Error())
+	require.NotEmpty(t, refused.Tree)
+	require.False(t, refused.QueuedAt.Before(refused.CreatedAt), "requested, then queued")
+	require.False(t, refused.FinishedAt.Before(*refused.QueuedAt), "queued, then finished")
 
 	lacking, err := application.Runs.ByID(t.Context(), requestRef(t, application, strings.Repeat("c", 40)))
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, lacking.State, "a commit the repository lacks is the execution's errored (B69)")
 	require.Nil(t, lacking.TreeTotals)
+
+	// A tree's id is no commit (B69): uncounted, as a commit the repository lacks.
+	tree, err := application.Runs.ByID(t.Context(), requestRef(t, application, withinTree))
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, tree.State)
+	require.Nil(t, tree.TreeTotals)
+	require.Empty(t, tree.Tree)
+}
+
+func TestTheIntakeTimesOfARefusedPushKeepTheirOrder(t *testing.T) {
+	t.Parallel()
+	intake := newIntake(t, model.TreeBounds{MaximumFiles: 1, MaximumBytes: 1000})
+	intake.caller.Write("1", "1")
+	intake.caller.Write("2", "2")
+
+	run, _ := intake.take(t, intake.snapshot(t, ""))
+
+	require.Equal(t, model.RunStateFinished, run.State)
+	require.False(t, run.QueuedAt.Before(run.CreatedAt), "requested, then queued")
+	require.False(t, run.FinishedAt.Before(*run.QueuedAt), "queued, then finished")
+}
+
+// A server that stopped after it moved a snapshot to refs/accepted, before it decided the run,
+// leaves a waiting run: the next reconciliation takes it from there (B66, B92).
+func TestAWaitingRunWhoseSnapshotWasAcceptedIsTaken(t *testing.T) {
+	t.Parallel()
+	intake := newIntake(t, wideBounds)
+	intake.caller.Write("main.go", "package main\n")
+	commit := intake.snapshot(t, "")
+	requested, err := intake.application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	intake.caller.Git("push", "--quiet", intake.application.Execution.Remote.Path(intake.project), commit+":"+requested.RefName)
+	snapshot, err := intake.application.Execution.Remote.Snapshot(t.Context(), intake.project, requested.ID)
+	require.NoError(t, err)
+	require.NoError(t, intake.application.Execution.Remote.Accept(t.Context(), intake.project, requested.ID, snapshot, false))
+	waiting, err := intake.application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State)
+
+	taken, err := intake.application.Execution.Intake.Reconcile(t.Context(), *waiting)
+
+	require.NoError(t, err)
+	require.True(t, taken)
+	queued, err := intake.application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+	require.Equal(t, commit, queued.Commit)
+	require.NotEmpty(t, intake.base(t, requested.ID), "its tree became a base")
 }

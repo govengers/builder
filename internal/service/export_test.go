@@ -27,3 +27,6 @@ func (d *Dispatcher) TakeSlot(run uuid.UUID) {
 func (d *Dispatcher) TurnAway(ctx context.Context, run uuid.UUID) {
 	d.turnAway(ctx, run)
 }
+
+// WalksAtOnce is the bound of the walks of runs with ref at once (B92).
+const WalksAtOnce = walksAtOnce

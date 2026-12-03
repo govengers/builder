@@ -1,11 +1,12 @@
 -- name: InsertRun :one
--- A run with a ref is queued at its request, after its tree was counted (design B92): its
--- queued_at is the clock's at the insert, so the count's time lies between created_at, the
--- transaction's start, and queued_at.
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at,
-                  tree_files, tree_bytes, tree_submodules)
-VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by,
-        CASE WHEN @state::text = 'queued' THEN clock_timestamp() END,
+-- created_at is when the request arrived, before a run with ref's tree was counted (design B92),
+-- at most the database's clock, so a skewed server clock never puts it after queued_at; every
+-- transition time is the clock's at its statement (clock_timestamp), not its transaction's
+-- start, so the times keep their order: requested, queued, finished.
+INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
+                  created_at, queued_at, tree_files, tree_bytes, tree_submodules)
+VALUES (@project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @tree_hash, @push_token_hash, @requested_by,
+        LEAST(@requested_at::timestamptz, clock_timestamp()), CASE WHEN @state::text = 'queued' THEN clock_timestamp() END,
         sqlc.narg(tree_files), sqlc.narg(tree_bytes), sqlc.narg(tree_submodules))
 RETURNING id;
 
@@ -22,15 +23,16 @@ WHERE runs.id = @id;
 -- name: MoveRun :execrows
 -- One guarded statement per transition (design B62): it writes only while the run is still in
 -- the state its move was decided on, so of a cancel and a start that race exactly one wins and a
--- terminal state never changes. The time of the state it enters is the database's.
+-- terminal state never changes. The time of the state it enters is the database's clock at the
+-- statement, so two moves in one transaction keep their order (a refusal at intake, B92).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
     tree_files = sqlc.narg(tree_files), tree_bytes = sqlc.narg(tree_bytes), tree_submodules = sqlc.narg(tree_submodules),
-    queued_at = CASE WHEN @state::text = 'queued' THEN now() ELSE queued_at END,
-    started_at = CASE WHEN @state::text = 'running' THEN now() ELSE started_at END,
-    finished_at = CASE WHEN @state::text = 'finished' THEN now() ELSE finished_at END,
-    cancelled_at = CASE WHEN @state::text = 'cancelled' THEN now() ELSE cancelled_at END
+    queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
+    started_at = CASE WHEN @state::text = 'running' THEN clock_timestamp() ELSE started_at END,
+    finished_at = CASE WHEN @state::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
+    cancelled_at = CASE WHEN @state::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
 WHERE id = @id AND state = @expected_state;
 
 -- name: GetRunPushTokenHash :one

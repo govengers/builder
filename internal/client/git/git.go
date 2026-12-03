@@ -251,10 +251,12 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	return err
 }
 
-// Discard drops a push that is not taken (its run no longer waits): the ref of refs/runs, if
-// any; an accepted one stays.
+// Discard drops a push that is not taken (its run no longer waits): its ref of refs/runs and of
+// refs/accepted, where the intake moves a snapshot before it decides the run (B92), whichever
+// exist.
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
-	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", runRefs + run.String()}})
+	commands := fmt.Sprintf("start\ndelete %s%s\ndelete %s%s\nprepare\ncommit\n", runRefs, run, acceptedRefs, run)
+	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands)})
 	return err
 }
 

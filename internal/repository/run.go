@@ -90,8 +90,12 @@ type NewRunParameters struct {
 	Commit        *string
 	PushTokenHash []byte
 	RequestedBy   uuid.UUID
-	// TreeTotals are the totals of the commit's tree, counted at the request (B92); nil when not
-	// counted.
+	// RequestedAt is when the request arrived, the run's created_at (its intake starts there): at
+	// most the database's clock at the insert.
+	RequestedAt time.Time
+	// Tree and TreeTotals are the commit's tree and its totals, counted at the request (B92); nil
+	// when not counted.
+	Tree       *string
 	TreeTotals *model.TreeTotals
 	// Refusal, when set, finishes the queued run with this outcome in the same transaction, so a
 	// run whose tree is over B71's bounds is never offered (B92).
@@ -124,6 +128,7 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy,
+			TreeHash: parameters.Tree, RequestedAt: parameters.RequestedAt,
 		}
 		if totals := parameters.TreeTotals; totals != nil {
 			insert.TreeFiles, insert.TreeBytes, insert.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules

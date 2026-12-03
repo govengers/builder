@@ -96,11 +96,11 @@ func (q *Queries) GetTreeTotals(ctx context.Context, arg GetTreeTotalsParams) (G
 }
 
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at,
-                  tree_files, tree_bytes, tree_submodules)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-        CASE WHEN $7::text = 'queued' THEN clock_timestamp() END,
-        $11, $12, $13)
+INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash, push_token_hash, requested_by,
+                  created_at, queued_at, tree_files, tree_bytes, tree_submodules)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+        LEAST($12::timestamptz, clock_timestamp()), CASE WHEN $7::text = 'queued' THEN clock_timestamp() END,
+        $13, $14, $15)
 RETURNING id
 `
 
@@ -113,16 +113,19 @@ type InsertRunParams struct {
 	Image          string
 	State          string
 	CommitHash     *string
+	TreeHash       *string
 	PushTokenHash  []byte
 	RequestedBy    uuid.UUID
+	RequestedAt    time.Time
 	TreeFiles      *int64
 	TreeBytes      *int64
 	TreeSubmodules *int64
 }
 
-// A run with a ref is queued at its request, after its tree was counted (design B92): its
-// queued_at is the clock's at the insert, so the count's time lies between created_at, the
-// transaction's start, and queued_at.
+// created_at is when the request arrived, before a run with ref's tree was counted (design B92),
+// at most the database's clock, so a skewed server clock never puts it after queued_at; every
+// transition time is the clock's at its statement (clock_timestamp), not its transaction's
+// start, so the times keep their order: requested, queued, finished.
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, insertRun,
 		arg.ProjectID,
@@ -133,8 +136,10 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 		arg.Image,
 		arg.State,
 		arg.CommitHash,
+		arg.TreeHash,
 		arg.PushTokenHash,
 		arg.RequestedBy,
+		arg.RequestedAt,
 		arg.TreeFiles,
 		arg.TreeBytes,
 		arg.TreeSubmodules,
@@ -281,10 +286,10 @@ UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
     exit_code = $5, summary = $6, cancelled_by = $7, image_digest = $8,
     tree_files = $9, tree_bytes = $10, tree_submodules = $11,
-    queued_at = CASE WHEN $1::text = 'queued' THEN now() ELSE queued_at END,
-    started_at = CASE WHEN $1::text = 'running' THEN now() ELSE started_at END,
-    finished_at = CASE WHEN $1::text = 'finished' THEN now() ELSE finished_at END,
-    cancelled_at = CASE WHEN $1::text = 'cancelled' THEN now() ELSE cancelled_at END
+    queued_at = CASE WHEN $1::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
+    started_at = CASE WHEN $1::text = 'running' THEN clock_timestamp() ELSE started_at END,
+    finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
+    cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
 WHERE id = $12 AND state = $13
 `
 
@@ -306,7 +311,8 @@ type MoveRunParams struct {
 
 // One guarded statement per transition (design B62): it writes only while the run is still in
 // the state its move was decided on, so of a cancel and a start that race exactly one wins and a
-// terminal state never changes. The time of the state it enters is the database's.
+// terminal state never changes. The time of the state it enters is the database's clock at the
+// statement, so two moves in one transaction keep their order (a refusal at intake, B92).
 func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, moveRun,
 		arg.State,

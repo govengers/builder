@@ -106,7 +106,9 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	if bounds == (model.TreeBounds{}) {
 		bounds = model.TreeBounds{MaximumFiles: 10000, MaximumBytes: MaximumPackBytes}
 	}
-	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Trees: remote, TreeBounds: bounds})
+	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
+		RunRepository: repositories.Runs, ProjectRepository: repositories.Projects, Trees: remote, TreeBounds: bounds,
+	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})

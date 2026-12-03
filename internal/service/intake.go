@@ -379,12 +379,12 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 }
 
 // take reads the run's snapshot from the repository, never from the caller (B12), counts its
-// tree (B92), queues the run with the totals, then moves the snapshot out of the advertisement
-// and makes P(T) of its tree a base; model.ErrNotFound when no push created the run's ref. A tree
-// over B71's bounds or with a submodule is queued and finished errored in one transaction, never
-// offered, and never becomes a base: its snapshot only moves to refs/accepted. The base is written
-// after the count and the queuing, so a server that stops between them leaves a run without a
-// base, never a base without a count. A push of a client (Began set) that began
+// tree (B92), moves the snapshot out of the advertisement into refs/accepted, queues the run with
+// the totals, then makes P(T) of its tree a base; model.ErrNotFound when no push created the
+// run's ref. A tree over B71's bounds or with a submodule is queued and finished errored in one
+// transaction, never offered, and never becomes a base. The base is written after the count and
+// the queuing, so a server that stops between them leaves a run without a base, never a base
+// without a count. A push of a client (Began set) that began
 // after its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its
 // ref is dropped and model.ErrConflict answered. A run that no longer waits (cancelled
 // while its push ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
@@ -407,6 +407,12 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if err != nil {
 		return nil, err
 	}
+	// The snapshot leaves refs/runs before the run leaves waiting: a server that stops between
+	// them leaves a waiting run, which the next reconciliation takes from refs/accepted, never a
+	// decided run whose snapshot no reconciliation looks at.
+	if err := s.remote.Accept(ctx, push.Project, push.Run, snapshot, false); err != nil {
+		return nil, err
+	}
 	if refusal := s.runs.CheckTree(totals); refusal != nil {
 		refused, err := s.runs.QueueRefused(ctx, push.Run, snapshot, totals, refusal)
 		if errors.Is(err, model.ErrConflict) {
@@ -416,7 +422,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 			return nil, err
 		}
 		wideevent.FromContext(ctx).String("tree.refused", refusal.Error())
-		return refused, s.remote.Accept(ctx, push.Project, push.Run, snapshot, false)
+		return refused, nil
 	}
 	queued, err := s.runs.Queue(ctx, push.Run, snapshot, totals)
 	if errors.Is(err, model.ErrConflict) {

@@ -27,6 +27,23 @@ const absentMode = "000000"
 // emptyTree is git's empty tree, the source of no attributes.
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
+// TreeOf answers the tree of commit, peeled as Checkout peels it (B69): model.ErrCommitNotFound
+// when the repository lacks the object or it is no commit, a tree or a tag of one, so a run with
+// ref is counted only for what its execution can check out.
+func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return "", err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", commit + "^{commit}^{tree}"}})
+	if process.ExitCode(err) > 0 {
+		return "", fmt.Errorf("the tree of %s: %w", commit, model.ErrCommitNotFound)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the tree of %s: %w", commit, err)
+	}
+	return string(bytes.TrimSpace(output)), nil
+}
+
 // Walk counts every entry of revision's tree with one `git ls-tree -r -l` (B71, B92), a commit or
 // a tree; model.ErrCommitNotFound when the repository lacks it.
 func (r *Repositories) Walk(ctx context.Context, project uuid.UUID, revision string) (model.TreeTotals, error) {

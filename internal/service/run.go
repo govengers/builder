@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
@@ -20,13 +21,26 @@ import (
 // says; the executor reports the moves of a run through Queue, Start and Finish. It counts a
 // run's tree once and judges it by B71's bounds (B92).
 type RunService struct {
-	runs   *repository.RunRepository
-	trees  Trees
-	bounds model.TreeBounds
+	runs     *repository.RunRepository
+	projects *repository.ProjectRepository
+	trees    Trees
+	bounds   model.TreeBounds
+	// walks bounds the walks of runs with ref at once (B92): each reads a whole tree.
+	walks chan struct{}
 }
+
+// The bounds of a run with ref's walk at its request (B92): at most walksAtOnce of them, each
+// within walkTimeout; a request waits for a free walk within the same deadline.
+const (
+	walksAtOnce = 4
+	walkTimeout = 60 * time.Second
+)
 
 // Trees counts the trees of the projects' repositories (internal/client/git, B92).
 type Trees interface {
+	// TreeOf answers the tree of a commit, model.ErrCommitNotFound when the repository lacks the
+	// commit or the object is no commit.
+	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	Walk(ctx context.Context, project uuid.UUID, revision string) (model.TreeTotals, error)
 	ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	Difference(ctx context.Context, project uuid.UUID, base, tree string) (model.TreeTotals, error)
@@ -35,17 +49,22 @@ type Trees interface {
 // RunServiceOptions are the dependencies of a RunService, all required: the bounds of a
 // workspace are B71's (WORKSPACE_MAXIMUM_FILES, WORKSPACE_MAXIMUM_MEBIBYTES).
 type RunServiceOptions struct {
-	RunRepository *repository.RunRepository
-	Trees         Trees
-	TreeBounds    model.TreeBounds
+	RunRepository     *repository.RunRepository
+	ProjectRepository *repository.ProjectRepository
+	Trees             Trees
+	TreeBounds        model.TreeBounds
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
 func NewRunService(options *RunServiceOptions) (*RunService, error) {
-	if options == nil || options.RunRepository == nil || options.Trees == nil || options.TreeBounds.MaximumFiles < 1 || options.TreeBounds.MaximumBytes < 1 {
-		return nil, errors.New("run service: RunRepository, Trees and positive TreeBounds are required")
+	if options == nil || options.RunRepository == nil || options.ProjectRepository == nil || options.Trees == nil ||
+		options.TreeBounds.MaximumFiles < 1 || options.TreeBounds.MaximumBytes < 1 {
+		return nil, errors.New("run service: RunRepository, ProjectRepository, Trees and positive TreeBounds are required")
 	}
-	return &RunService{runs: options.RunRepository, trees: options.Trees, bounds: options.TreeBounds}, nil
+	return &RunService{
+		runs: options.RunRepository, projects: options.ProjectRepository, trees: options.Trees, bounds: options.TreeBounds,
+		walks: make(chan struct{}, walksAtOnce),
+	}, nil
 }
 
 // Fields are the fields a run read filters, sorts and searches by.
@@ -66,6 +85,7 @@ func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*mode
 // origin (B69), which needs no push and gets no token. The run copies the recipe and the image of
 // one version of the project (B61).
 func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.RequestedRun, error) {
+	requestedAt := time.Now()
 	caller, err := actor.Caller(ctx)
 	if err != nil {
 		return nil, err
@@ -73,6 +93,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	wideevent.FromContext(ctx).String("project.name", run.Project).String("run.recipe", run.Recipe)
 	if err := run.Validate(); err != nil {
 		return nil, err
+	}
+	var counted refCount
+	if run.Ref != nil {
+		// Counted before the transaction (B92): a walk holds no connection and no lock.
+		if counted, err = s.countRef(ctx, run.Project, *run.Ref); err != nil {
+			return nil, err
+		}
 	}
 	var token secret.Secret
 	if run.InitialState() == model.RunStateWaiting {
@@ -85,16 +112,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
-		parameters := repository.NewRunParameters{
+		return repository.NewRunParameters{
 			Recipe: recipe, Image: project.Image, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash, RequestedBy: caller.KeyID,
-		}
-		if run.Ref != nil {
-			return parameters, s.countRef(ctx, project.ID, *run.Ref, &parameters)
-		}
-		return parameters, nil
+			RequestedAt: requestedAt, Tree: counted.tree, TreeTotals: counted.totals, Refusal: counted.refusal,
+		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
-		return nil, &model.ValidationError{Fields: map[string]string{"project": "an existing project"}}
+		return nil, errUnknownProject()
 	}
 	if err != nil {
 		return nil, err
@@ -103,24 +127,57 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
 }
 
-// countRef counts the tree of a run with ref at its request, by one walk (B92), inside the
-// request's transaction so the count lies between the run's request and its queuing (stage
-// intake). A tree over the bounds is refused in the same transaction, never offered. A commit the
-// repository lacks is left uncounted: the execution makes that run errored (B69).
-func (s *RunService) countRef(ctx context.Context, project uuid.UUID, commit string, parameters *repository.NewRunParameters) error {
-	totals, err := s.trees.Walk(ctx, project, commit)
-	if errors.Is(err, model.ErrCommitNotFound) {
-		return nil
+// errUnknownProject is the request's validation error for a project that does not exist.
+func errUnknownProject() error {
+	return &model.ValidationError{Fields: map[string]string{"project": "an existing project"}}
+}
+
+// refCount is what a run with ref's request counted: its tree and totals, and the outcome of a tree
+// over the bounds; all nil for a commit the repository lacks.
+type refCount struct {
+	tree    *string
+	totals  *model.TreeTotals
+	refusal *model.Outcome
+}
+
+// countRef counts the tree of a run with ref at its request, by one walk (B92), before its
+// transaction: at most walksAtOnce at once, each within walkTimeout. A tree over the bounds is
+// refused in the run's insert, never offered. A commit the repository lacks (or an object that is
+// no commit) is left uncounted: the execution makes that run errored (B69). An unknown project is
+// the request's validation error, as Create answers it.
+func (s *RunService) countRef(ctx context.Context, projectName, commit string) (refCount, error) {
+	project, err := s.projects.ByName(ctx, projectName)
+	if errors.Is(err, model.ErrNotFound) {
+		return refCount{}, errUnknownProject()
 	}
 	if err != nil {
-		return err
+		return refCount{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, walkTimeout)
+	defer cancel()
+	select {
+	case s.walks <- struct{}{}:
+		defer func() { <-s.walks }()
+	case <-ctx.Done():
+		return refCount{}, fmt.Errorf("wait for a walk of %s: %w", commit, ctx.Err())
+	}
+	tree, err := s.trees.TreeOf(ctx, project.ID, commit)
+	if errors.Is(err, model.ErrCommitNotFound) {
+		return refCount{}, nil
+	}
+	if err != nil {
+		return refCount{}, err
+	}
+	totals, err := s.trees.Walk(ctx, project.ID, tree)
+	if err != nil {
+		return refCount{}, err
 	}
 	recordTotals(ctx, totals, "walk")
-	parameters.TreeTotals = &totals
+	counted := refCount{tree: &tree, totals: &totals}
 	if refusal := s.bounds.Check(totals); refusal != nil {
-		parameters.Refusal = new(failureOutcome(refusal))
+		counted.refusal = new(failureOutcome(refusal))
 	}
-	return nil
+	return counted, nil
 }
 
 // CountPushed counts a pushed snapshot's tree (B92): from the totals of its parent base's tree
