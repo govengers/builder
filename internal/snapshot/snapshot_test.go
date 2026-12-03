@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -212,6 +213,98 @@ func TestTakeRefusesADirectoryOutsideARepository(t *testing.T) {
 	require.ErrorContains(t, err, "is not inside the working tree of a git repository")
 }
 
+func TestTakeSeesARacilyCleanChange(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("a", "aaaa\n")
+	repository.commitAll("first")
+	// The racy-git case: the file changed within the time stamp of the index that staged it, its
+	// size stayed. Only the index's own time stamp tells git to look at the content.
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	file := filepath.Join(repository.root, "a")
+	require.NoError(t, os.Chtimes(file, past, past))
+	repository.git("add", "a")
+	repository.write("a", "bbbb\n")
+	require.NoError(t, os.Chtimes(file, past, past))
+	require.NoError(t, os.Chtimes(filepath.Join(repository.root, ".git", "index"), past, past))
+
+	taken, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+
+	require.Equal(t, "bbbb\n", repository.show(taken.Commit, "a"))
+}
+
+func TestTakeSeesFilesTheCallerHidFromGit(t *testing.T) {
+	testCases := []struct {
+		name string
+		flag string
+	}{
+		{name: "assume-unchanged", flag: "--assume-unchanged"},
+		{name: "skip-worktree", flag: "--skip-worktree"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repository := newRepository(t)
+			repository.write("hidden.txt", "committed\n")
+			repository.commitAll("first")
+			repository.git("update-index", testCase.flag, "hidden.txt")
+			repository.write("hidden.txt", "changed in the working tree\n")
+			indexBefore := readFile(t, filepath.Join(repository.root, ".git", "index"))
+
+			taken, err := snapshot.Take(t.Context(), repository.root)
+			require.NoError(t, err)
+
+			require.Equal(t, "changed in the working tree\n", repository.show(taken.Commit, "hidden.txt"))
+			require.Equal(t, indexBefore, readFile(t, filepath.Join(repository.root, ".git", "index")), "the caller's flags stay set")
+		})
+	}
+}
+
+func TestTakeKeepsWhatASparseCheckoutLeftOut(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("kept/file.txt", "kept\n")
+	repository.write("left-out/file.txt", "left out\n")
+	repository.commitAll("first")
+	repository.git("sparse-checkout", "set", "--no-cone", "/kept/")
+	require.NoFileExists(t, filepath.Join(repository.root, "left-out", "file.txt"))
+
+	taken, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+
+	require.Equal(t, "left out\n", repository.show(taken.Commit, "left-out/file.txt"), "absent by sparseness is not deleted")
+}
+
+func TestTakeWritesNothingIntoTheCallersGitDirectory(t *testing.T) {
+	repository := newRepository(t)
+	repository.git("config", "core.splitIndex", "true")
+	repository.git("config", "splitIndex.maxPercentChange", "0") // every index write writes a new shared index
+	repository.write("file.txt", "committed\n")
+	repository.commitAll("first")
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	hook := filepath.Join(repository.root, ".git", "hooks", "post-index-change")
+	require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o700)) //nolint:gosec // G306: a hook must be executable
+	repository.write("file.txt", "changed\n")
+	entriesBefore := gitDirectoryEntries(t, repository.root)
+
+	_, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+
+	require.NoFileExists(t, marker, "no hook of the caller ran")
+	require.Equal(t, entriesBefore, gitDirectoryEntries(t, repository.root), "no shared index or other file was added")
+}
+
+func TestTakeWorksInADirectoryWithALineBreak(t *testing.T) {
+	isolateGit(t)
+	repository := newRepositoryAt(t, filepath.Join(t.TempDir(), "line\nbreak"))
+	repository.write("file.txt", "x\n")
+	repository.commitAll("first")
+	repository.write("new.txt", "new\n")
+
+	taken, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"file.txt", "new.txt"}, repository.treeFiles(taken.Tree))
+}
+
 type gitRepository struct {
 	t    *testing.T
 	root string
@@ -284,4 +377,16 @@ func readFile(t *testing.T, path string) []byte {
 	content, err := os.ReadFile(path) //nolint:gosec // G304: a path the test built below its temporary directory
 	require.NoError(t, err)
 	return content
+}
+
+// gitDirectoryEntries lists the top level of the repository's .git directory.
+func gitDirectoryEntries(t *testing.T, root string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(root, ".git"))
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }
