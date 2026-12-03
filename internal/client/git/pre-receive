@@ -1,0 +1,41 @@
+#!/bin/sh
+# The pre-receive hook of builder's git remote (design B65). The server writes it into the hook
+# directory it owns and points receive-pack at it with core.hooksPath; it names the one ref the
+# authenticated run may create in BUILDER_PUSH_REF. The whole push is refused unless it holds
+# exactly one command, and that command creates the run's ref: no update, no delete, no other ref.
+set -u
+expected="${BUILDER_PUSH_REF:-}"
+if [ -z "$expected" ]; then
+    echo "builder: this remote takes the push of a run only" >&2
+    exit 1
+fi
+commands=0
+while read -r old new ref; do
+    commands=$((commands + 1))
+    if [ "$ref" != "$expected" ]; then
+        echo "builder: this push may create $expected only, not $ref" >&2
+        exit 1
+    fi
+    case "$old" in
+    *[!0]* | "")
+        echo "builder: $ref exists already; a run takes one push" >&2
+        exit 1
+        ;;
+    esac
+    case "$new" in
+    *[!0]*) ;;
+    *)
+        echo "builder: $ref cannot be deleted" >&2
+        exit 1
+        ;;
+    esac
+done
+if [ "$commands" -ne 1 ]; then
+    echo "builder: a push holds exactly one ref, $expected" >&2
+    exit 1
+fi
+if git rev-parse --quiet --verify "refs/accepted/${expected#refs/runs/}" > /dev/null; then
+    echo "builder: $expected was pushed already; a run takes one push" >&2
+    exit 1
+fi
+exit 0

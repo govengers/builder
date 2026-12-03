@@ -1,0 +1,294 @@
+package docker_test
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/client/docker"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+// answer is what the fake runtime answers one command with.
+type answer struct {
+	stdout string
+	exit   int // > 0: an *process.ExitError with stderr
+	stderr string
+	run    func(ctx context.Context, invocation process.Invocation) // side effect, e.g. writing output
+}
+
+// fakeRuntime answers the commands of the runtime's CLI by their leading arguments and records
+// every command it got.
+type fakeRuntime struct {
+	mutex    sync.Mutex
+	answers  map[string]answer
+	commands [][]string
+}
+
+func newFakeRuntime() *fakeRuntime {
+	return &fakeRuntime{answers: map[string]answer{
+		"image inspect":  {stdout: "sha256:feed\n"},
+		"network create": {stdout: "network\n"},
+		"create":         {stdout: "container-id\n"},
+		"start":          {},
+		"inspect":        {stdout: `{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`},
+		"stop":           {},
+		"ps":             {stdout: "container-id\n"},
+		"rm":             {},
+		"network ls":     {stdout: "network-id\n"},
+		"network rm":     {},
+		"pull":           {},
+	}}
+}
+
+func (f *fakeRuntime) set(command string, reply answer) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.answers[command] = reply
+}
+
+func (f *fakeRuntime) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	f.mutex.Lock()
+	f.commands = append(f.commands, invocation.Arguments)
+	reply, found := f.answers[strings.Join(invocation.Arguments[:min(2, len(invocation.Arguments))], " ")]
+	if !found {
+		reply = f.answers[invocation.Arguments[0]]
+	}
+	f.mutex.Unlock()
+	if reply.run != nil {
+		reply.run(ctx, invocation)
+	}
+	if reply.exit > 0 {
+		return process.Result{Stderr: []byte(reply.stderr)}, &process.ExitError{Program: "docker", Code: reply.exit, Stderr: reply.stderr, Argument: invocation.Arguments[0]}
+	}
+	return process.Result{Stdout: []byte(reply.stdout)}, nil
+}
+
+func (f *fakeRuntime) commandsStartingWith(prefix ...string) [][]string {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	var found [][]string
+	for _, command := range f.commands {
+		if len(command) >= len(prefix) && slices.Equal(command[:len(prefix)], prefix) {
+			found = append(found, command)
+		}
+	}
+	return found
+}
+
+// clock fires the timeout only when the test says so.
+type clock struct {
+	mutex sync.Mutex
+	work  func()
+}
+
+func (c *clock) AfterFunc(_ time.Duration, work func()) func() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.work = work
+	return func() bool { return true }
+}
+
+func (c *clock) fire() {
+	c.mutex.Lock()
+	work := c.work
+	c.mutex.Unlock()
+	work()
+}
+
+func newSandboxes(t *testing.T, runtime *fakeRuntime, timer *clock) *docker.Sandboxes {
+	t.Helper()
+	options := &docker.Options{Runner: runtime, Program: "docker", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, Labels: map[string]string{"builder.test": "1"}}
+	if timer != nil {
+		options.AfterFunc = timer.AfterFunc
+	}
+	sandboxes, err := docker.New(options)
+	require.NoError(t, err)
+	return sandboxes
+}
+
+func newJob() model.Job {
+	return model.Job{
+		Run: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"just", "check"}, Timeout: time.Minute,
+		Workspace: "/var/lib/builder/runs/x/workspace", Caches: []model.Cache{{Name: "go-build", Path: "/var/lib/builder/cache/p/go-build"}},
+	}
+}
+
+func TestCreateAppliesTheSandboxRules(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	job := newJob()
+	sandbox, err := newSandboxes(t, runtime, nil).Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, "container-id", sandbox.Container)
+	require.Equal(t, "sha256:feed", sandbox.ImageDigest)
+
+	created := runtime.commandsStartingWith("create")
+	require.Len(t, created, 1)
+	arguments := strings.Join(created[0], " ")
+	for _, flag := range []string{
+		"--cap-drop ALL", "--security-opt no-new-privileges", "--pids-limit 512", "--cpus 2", "--memory 1073741824",
+		"--memory-swap 1073741824", "--user 1000:1000", "--workdir /workspace", "--network builder-run-" + job.Run.String(),
+		"--mount type=bind,source=/var/lib/builder/runs/x/workspace,target=/workspace",
+		"--mount type=bind,source=/var/lib/builder/cache/p/go-build,target=/cache/go-build",
+		"--env HOME=/home/builder", "--env GOCACHE=/cache/go-build", "--env GOMODCACHE=/cache/go-mod",
+		"--env BUN_INSTALL_CACHE_DIR=/cache/bun", "--env CI=true", "--env BUILDER_RUN_ID=" + job.Run.String(),
+		"--label builder.run=" + job.Run.String(), "--label builder.test=1",
+	} {
+		require.Contains(t, arguments, flag)
+	}
+	require.True(t, strings.HasSuffix(arguments, "--entrypoint just sha256:feed check"), "the image's entry point is replaced by the recipe's command: %s", arguments)
+	require.NotContains(t, arguments, "docker.sock")
+	require.NotContains(t, arguments, "--privileged")
+	require.Len(t, runtime.commandsStartingWith("network", "create"), 1)
+}
+
+func TestCreatePullsAMissingImageAndFailsWhenThereIsNone(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	inspections := 0
+	runtime.set("image inspect", answer{run: func(context.Context, process.Invocation) { inspections++ }, exit: 1, stderr: "Error: No such image"})
+	runtime.set("pull", answer{run: func(context.Context, process.Invocation) {
+		runtime.set("image inspect", answer{stdout: "sha256:pulled\n"})
+	}})
+	var log bytes.Buffer
+	sandbox, err := newSandboxes(t, runtime, nil).Create(t.Context(), newJob(), &log)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:pulled", sandbox.ImageDigest)
+	require.Contains(t, log.String(), "pulling the image example.com/sandbox:1")
+
+	missing := newFakeRuntime()
+	missing.set("image inspect", answer{exit: 1, stderr: "Error: No such image"})
+	missing.set("pull", answer{exit: 1, stderr: "pull access denied"})
+	_, err = newSandboxes(t, missing, nil).Create(t.Context(), newJob(), io.Discard)
+	require.ErrorIs(t, err, model.ErrImageMissing)
+	require.Empty(t, missing.commandsStartingWith("create"))
+
+	gone := newFakeRuntime()
+	gone.set("create", answer{exit: 125, stderr: "Error response from daemon: No such image: sha256:feed"})
+	_, err = newSandboxes(t, gone, nil).Create(t.Context(), newJob(), io.Discard)
+	require.ErrorIs(t, err, model.ErrImageMissing, "an image removed between inspect and create is missing")
+
+	refused := newFakeRuntime()
+	refused.set("create", answer{exit: 125, stderr: "invalid mount config"})
+	_, err = newSandboxes(t, refused, nil).Create(t.Context(), newJob(), io.Discard)
+	require.ErrorIs(t, err, model.ErrSandboxNotStarted)
+}
+
+func TestRunClassifiesByTheContainersState(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		state    string
+		inspect  answer
+		start    answer
+		timedOut bool
+		expected model.Termination
+	}{
+		{name: "exit status 0", state: `{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationExited}},
+		{name: "exit status 3", state: `{"Status":"exited","ExitCode":3,"StartedAt":"2026-12-03T01:00:00Z"}`, start: answer{exit: 3}, expected: model.Termination{Kind: model.TerminationExited, ExitCode: 3}},
+		{name: "killed for memory", state: `{"Status":"exited","ExitCode":137,"OOMKilled":true,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}},
+		{
+			name: "a command that is not in the image", state: `{"Status":"created","ExitCode":127,"Error":"exec: \"just\": executable file not found in $PATH","StartedAt":"0001-01-01T00:00:00Z"}`,
+			start:    answer{exit: 1, stderr: "failed to create task"},
+			expected: model.Termination{Kind: model.TerminationNotStarted, ExitCode: 127, Detail: "exec: \"just\": executable file not found in $PATH"},
+		},
+		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
+		{name: "removed underneath", inspect: answer{exit: 1, stderr: "Error: No such container: container-id"}, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
+		{name: "timed out", state: `{"Status":"exited","ExitCode":143,"StartedAt":"2026-12-03T01:00:00Z"}`, timedOut: true, expected: model.Termination{Kind: model.TerminationTimedOut, ExitCode: 143}},
+		{name: "still running", state: `{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			runtime := newFakeRuntime()
+			timer := &clock{}
+			inspect := testCase.inspect
+			if inspect.exit == 0 {
+				inspect = answer{stdout: testCase.state}
+			}
+			runtime.set("inspect", inspect)
+			start := testCase.start
+			start.run = func(_ context.Context, invocation process.Invocation) {
+				_, _ = io.WriteString(invocation.Stdout, "output\n")
+				if testCase.timedOut {
+					timer.fire()
+				}
+			}
+			runtime.set("start", start)
+			sandboxes := newSandboxes(t, runtime, timer)
+			var log bytes.Buffer
+			termination, err := sandboxes.Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, &log)
+			require.NoError(t, err)
+			require.Equal(t, testCase.expected, termination)
+			require.Equal(t, "output\n", log.String())
+			if testCase.timedOut {
+				require.Len(t, runtime.commandsStartingWith("stop"), 1, "the server stops a command at its timeout")
+			}
+		})
+	}
+}
+
+func TestRunEndsCancelledWhenItsContextEnds(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	runtime.set("start", answer{run: func(context.Context, process.Invocation) {
+		cancel()
+		<-stopped
+	}})
+	runtime.set("stop", answer{run: func(context.Context, process.Invocation) { close(stopped) }})
+	termination, err := newSandboxes(t, runtime, nil).Run(ctx, model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, model.TerminationCancelled, termination.Kind)
+}
+
+func TestRunFailsWhenTheRuntimeCannotBeAsked(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("inspect", answer{exit: 1, stderr: "Cannot connect to the Docker daemon"})
+	_, err := newSandboxes(t, runtime, nil).Run(t.Context(), model.Sandbox{Job: newJob(), Container: "container-id"}, io.Discard)
+	require.ErrorContains(t, err, "Cannot connect")
+}
+
+func TestRemoveRemovesTheRunsContainersAndNetworks(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	sandboxes := newSandboxes(t, runtime, nil)
+	run := uuid.New()
+	require.NoError(t, sandboxes.Remove(t.Context(), run))
+	require.Equal(t, [][]string{{"ps", "--all", "--quiet", "--filter", "label=builder.run=" + run.String()}}, runtime.commandsStartingWith("ps"))
+	require.Equal(t, [][]string{{"rm", "--force", "--volumes", "container-id"}}, runtime.commandsStartingWith("rm"))
+	require.Equal(t, [][]string{{"network", "rm", "network-id"}}, runtime.commandsStartingWith("network", "rm"))
+
+	empty := newFakeRuntime()
+	empty.set("ps", answer{})
+	empty.set("network ls", answer{})
+	require.NoError(t, newSandboxes(t, empty, nil).Remove(t.Context(), run))
+	require.Empty(t, empty.commandsStartingWith("rm"))
+
+	broken := newFakeRuntime()
+	broken.set("ps", answer{exit: 1, stderr: "daemon down"})
+	require.Error(t, newSandboxes(t, broken, nil).Remove(t.Context(), run))
+}
+
+func TestNewNeedsItsOptions(t *testing.T) {
+	t.Parallel()
+	_, err := docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker"})
+	require.Error(t, err)
+}

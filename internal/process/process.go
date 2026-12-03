@@ -1,0 +1,122 @@
+// Package process runs the programs builder drives, git and the container runtime's CLI,
+// behind one small seam: the clients take a Runner, main gives them Exec, and their tests give
+// them a fake that answers what the program would.
+package process
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// Invocation is one run of a program.
+type Invocation struct {
+	Program     string
+	Arguments   []string
+	Directory   string    // empty: the server's working directory
+	Environment []string  // nil: the server's environment
+	Stdin       io.Reader // nil: no input
+	Stdout      io.Writer // nil: captured into Result.Stdout
+	Stderr      io.Writer // nil: captured into Result.Stderr
+}
+
+// Result is what a program printed where the invocation did not name a writer.
+type Result struct {
+	Stdout []byte
+	Stderr []byte
+}
+
+// ExitError is a program that ran and exited with a status other than 0.
+type ExitError struct {
+	Program  string
+	Code     int
+	Stderr   string
+	Argument string // the first argument, the subcommand, for the message
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("%s %s: exit status %d: %s", e.Program, e.Argument, e.Code, strings.TrimSpace(e.Stderr))
+}
+
+// Runner runs a program to its end. It answers an *ExitError for a non-zero exit status, ctx's
+// error when ctx ended the program, and any other error when the program did not run.
+type Runner interface {
+	Run(ctx context.Context, invocation Invocation) (Result, error)
+}
+
+// The bounds of a captured output: a program that prints more is cut, never buffered without
+// a limit.
+const (
+	maximumCaptured = 4 << 20
+	// waitDelay is how long a killed program's pipes may stay open before Run gives up on them.
+	waitDelay = 5 * time.Second
+)
+
+// Exec runs programs as child processes; a cancelled ctx kills the program.
+type Exec struct{}
+
+// Run implements Runner.
+func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
+	command := exec.CommandContext(ctx, invocation.Program, invocation.Arguments...) //nolint:gosec // G204: the programs and arguments are builder's own
+	command.Dir = invocation.Directory
+	command.Env = invocation.Environment
+	command.Stdin = invocation.Stdin
+	command.WaitDelay = waitDelay
+	stdout := &limitedBuffer{limit: maximumCaptured}
+	stderr := &limitedBuffer{limit: maximumCaptured}
+	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)
+	err := command.Run()
+	result := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	var exitError *exec.ExitError
+	if errors.As(err, &exitError) {
+		return result, &ExitError{Program: invocation.Program, Argument: first(invocation.Arguments), Code: exitError.ExitCode(), Stderr: string(result.Stderr)}
+	}
+	if err != nil {
+		return result, fmt.Errorf("run %s %s: %w", invocation.Program, first(invocation.Arguments), err)
+	}
+	return result, nil
+}
+
+// ExitCode is the exit status of a program that exited, or -1 for any other error.
+func ExitCode(err error) int {
+	var exitError *ExitError
+	if errors.As(err, &exitError) {
+		return exitError.Code
+	}
+	return -1
+}
+
+func writerOr(writer io.Writer, fallback *limitedBuffer) io.Writer {
+	if writer != nil {
+		return writer
+	}
+	return fallback
+}
+
+func first(arguments []string) string {
+	if len(arguments) == 0 {
+		return ""
+	}
+	return arguments[0]
+}
+
+// limitedBuffer keeps the first limit bytes written to it and drops the rest.
+type limitedBuffer struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(data []byte) (int, error) {
+	if room := b.limit - b.Len(); room > 0 {
+		b.Buffer.Write(data[:min(room, len(data))])
+	}
+	return len(data), nil
+}

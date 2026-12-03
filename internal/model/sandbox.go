@@ -1,0 +1,100 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// ErrCommitNotFound is a commit a run names that the project's repository does not have (B69);
+// the run is errored.
+var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
+
+// The failures of a sandbox before its command ran; both make a run `errored` (B63).
+var (
+	ErrImageMissing      = errors.New("the image is missing")
+	ErrSandboxNotStarted = errors.New("the sandbox did not start")
+)
+
+// Job is what a sandbox runs (B70): the run's command from its execution, in the image, with
+// the workspace and the caches mounted.
+type Job struct {
+	Run       uuid.UUID
+	Image     string
+	Command   []string
+	Timeout   time.Duration
+	Workspace string  // the directory mounted at /workspace
+	Caches    []Cache // each mounted at /cache/<name>
+}
+
+// Cache is one cache directory of a project, mounted at /cache/<Name> (B21).
+type Cache struct {
+	Name string
+	Path string
+}
+
+// Sandbox is a created sandbox of a job, ready to start.
+type Sandbox struct {
+	Job         Job
+	Container   string
+	ImageDigest string
+}
+
+// TerminationKind is how a sandbox's command ended, as the runtime reports it (B63).
+type TerminationKind string
+
+// The ways a sandbox's command ends.
+const (
+	TerminationExited      TerminationKind = "exited"
+	TerminationTimedOut    TerminationKind = "timed_out"
+	TerminationOutOfMemory TerminationKind = "out_of_memory"
+	TerminationNotStarted  TerminationKind = "not_started"
+	TerminationLost        TerminationKind = "lost"
+	TerminationCancelled   TerminationKind = "cancelled"
+)
+
+// Termination is how a sandbox's command ended: the kind, the exit status where the command
+// exited, and what the runtime said.
+type Termination struct {
+	Kind     TerminationKind
+	ExitCode int
+	Detail   string
+}
+
+// timedOutExitCode is the exit status of a timed-out command that was stopped and still
+// reported 0.
+const timedOutExitCode = 124
+
+// Outcome is the verdict of the termination (B63): exit status 0 is green, any other and a
+// timeout are red, a kill for memory, a command that never started and a lost container are
+// errored. A cancelled command has no outcome: its run is cancelled.
+func (t Termination) Outcome(timeout time.Duration) (Outcome, bool) {
+	switch t.Kind {
+	case TerminationExited:
+		if t.ExitCode == 0 {
+			return Outcome{Verdict: VerdictGreen, ExitCode: new(0)}, true
+		}
+		return Outcome{Verdict: VerdictRed, ExitCode: new(t.ExitCode), Summary: fmt.Sprintf("exit status %d", t.ExitCode)}, true
+	case TerminationTimedOut:
+		code := t.ExitCode
+		if code == 0 {
+			code = timedOutExitCode
+		}
+		return Outcome{Verdict: VerdictRed, ExitCode: &code, Summary: fmt.Sprintf("timed out after %d s", int(timeout/time.Second))}, true
+	case TerminationOutOfMemory:
+		return Errored("the sandbox was killed for memory"), true
+	case TerminationNotStarted:
+		return Errored("the sandbox did not start: " + t.Detail), true
+	case TerminationLost:
+		return Errored("the sandbox was lost: " + t.Detail), true
+	default:
+		return Outcome{}, false
+	}
+}
+
+// Errored is the outcome of a run the infrastructure failed (B14), with its one-line summary.
+func Errored(summary string) Outcome {
+	return Outcome{Verdict: VerdictErrored, Summary: SummaryLine(summary)}
+}
