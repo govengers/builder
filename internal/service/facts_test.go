@@ -132,9 +132,9 @@ func TestTheCatchUpWritesEveryMissingFactWithinTheRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, fixture.factCount(t))
 
-	fixture.facts.CatchUp(t.Context())
+	require.NoError(t, fixture.facts.CatchUp(t.Context()))
 	require.Equal(t, 2, fixture.factCount(t), "every finished run of the 30 days' retention, 20 days back too; none older")
-	fixture.facts.CatchUp(t.Context())
+	require.NoError(t, fixture.facts.CatchUp(t.Context()))
 	require.Equal(t, 2, fixture.factCount(t), "a second catch-up finds nothing")
 
 	fixture.finished(t)
@@ -157,7 +157,7 @@ func TestTheFactPartitionsAreKept(t *testing.T) {
 	t.Parallel()
 	fixture := newFactFixture(t)
 	fixture.finished(t)
-	fixture.facts.CatchUp(t.Context())
+	require.NoError(t, fixture.facts.CatchUp(t.Context()))
 	var inDefault int
 	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&inDefault))
 	require.Equal(t, 1, inDefault, "without a maintenance the default partition catches the fact")
@@ -244,4 +244,76 @@ func TestObservingNeverWaitsForTheDatabase(t *testing.T) {
 	fixture.write(t)
 	fixture.events.AwaitFields(t, map[string]string{"name": "facts.catch_up", "outcome": "success"})
 	require.Equal(t, 1, fixture.factCount(t), "what the full queue could not take, the catch-up wrote")
+}
+
+func TestACatchUpSkipsAFactThatFailsAndWritesTheOthers(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	first, refused, last := fixture.finished(t), fixture.finished(t), fixture.finished(t)
+	_, err := fixture.pool.Exec(t.Context(), `CREATE FUNCTION test_refuse_fact() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+	require.NoError(t, err)
+	_, err = fixture.pool.Exec(t.Context(), fmt.Sprintf(
+		"CREATE TRIGGER refuse BEFORE INSERT ON run_facts FOR EACH ROW WHEN (NEW.run_id = '%s') EXECUTE FUNCTION test_refuse_fact()", refused.ID))
+	require.NoError(t, err)
+
+	err = fixture.facts.CatchUp(t.Context())
+	require.ErrorContains(t, err, "refused", "the failure goes to the caller, the job runner")
+	require.Equal(t, 2, fixture.factCount(t), "the facts before and after the refused one are written")
+	require.Error(t, fixture.facts.Housekeep(t.Context()), "a housekeeping that left a fact out fails")
+	fixture.events.AwaitFields(t, map[string]string{"name": "facts.catch_up", "facts.skipped": "1", "outcome": "failure"})
+	for _, written := range []*model.Run{first, last} {
+		var count int
+		require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts WHERE run_id = $1", written.ID).Scan(&count))
+		require.Equal(t, 1, count)
+	}
+
+	_, err = fixture.pool.Exec(t.Context(), "DROP TRIGGER refuse ON run_facts")
+	require.NoError(t, err)
+	require.NoError(t, fixture.facts.CatchUp(t.Context()), "the skipped run stayed missing and is written by the next catch-up")
+	require.Equal(t, 3, fixture.factCount(t))
+}
+
+func TestAMaintenanceKeepsTheDaysItFinished(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	today := time.Now().UTC()
+	earlier, later := today.AddDate(0, 0, -3).Format(time.DateOnly), today.AddDate(0, 0, -2).Format(time.DateOnly)
+	for _, day := range []string{earlier, later} {
+		_, err := fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+			VALUES (uuidv7(), $1::date, $1::date + time '12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1)`, day)
+		require.NoError(t, err, "no partition of the day: the row lands in the default one")
+	}
+	_, err := fixture.pool.Exec(t.Context(), `CREATE FUNCTION test_refuse_move() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+	require.NoError(t, err)
+	_, err = fixture.pool.Exec(t.Context(), fmt.Sprintf(
+		"CREATE TRIGGER refuse BEFORE DELETE ON run_facts_default FOR EACH ROW WHEN (OLD.finished_on = '%s') EXECUTE FUNCTION test_refuse_move()", later))
+	require.NoError(t, err)
+
+	_, err = fixture.facts.Maintain(t.Context())
+	require.ErrorContains(t, err, "refused")
+	require.True(t, fixture.isPartition(t, earlier), "the day moved before the failure stays moved: each day commits alone")
+	require.False(t, fixture.isPartition(t, later))
+	require.Equal(t, 1, fixture.inDefault(t))
+
+	_, err = fixture.pool.Exec(t.Context(), "DROP TRIGGER refuse ON run_facts_default")
+	require.NoError(t, err)
+	fixture.maintain(t)
+	require.True(t, fixture.isPartition(t, later), "the next maintenance resumes where the last one stopped")
+	require.Zero(t, fixture.inDefault(t))
+	require.Equal(t, 2, fixture.factCount(t))
+}
+
+func (f *factFixture) isPartition(t *testing.T, day string) bool {
+	t.Helper()
+	var attached bool
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		"SELECT EXISTS (SELECT FROM pg_inherits WHERE inhparent = 'run_facts'::regclass AND inhrelid = to_regclass('run_facts_' || replace($1, '-', '')))", day).Scan(&attached))
+	return attached
+}
+
+func (f *factFixture) inDefault(t *testing.T) int {
+	t.Helper()
+	var count int
+	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&count))
+	return count
 }

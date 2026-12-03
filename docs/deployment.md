@@ -66,10 +66,13 @@ caller key, verdict, whether it was answered from the record, image digest and s
 milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
 finished; the server creates today's partition and the next seven days' at its start and daily, and drops the days
 past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
-The facts are written by a writer of their own, never on the dispatcher's way; a fact it could not write (a failed
-batch, a stopped server, a lost change) is written by the catch-up, which looks for every finished run within the
-retention without one, at the start, after every reconnect to the database's change feed and daily. Query the
-table from a read-only role; nothing in builder reads it back.
+Each day it attaches and each partition it drops is a transaction of its own: a maintenance that stops keeps what
+it finished, and the next one resumes there. The facts are written by a writer of their own, never on the
+dispatcher's way; a fact it could not write (a failed batch, a stopped server, a lost change) is written by the
+catch-up, which looks for every finished run within the retention without one, at the start, after every
+reconnect to the database's change feed and daily. A run whose fact still fails is skipped and logged
+(`facts.skipped` on the `facts.catch_up` event); the catch-up goes on with the others, fails, and runs again after
+a backoff of ten seconds up to ten minutes. Query the table from a read-only role; nothing in builder reads it back.
 
 ## What the server's container needs
 

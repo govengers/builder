@@ -1,8 +1,10 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -28,6 +30,9 @@ const (
 	factAttempts        = 5
 	factAttemptTimeout  = 10 * time.Second
 	factFirstRetryDelay = time.Second
+	// A catch-up that failed is due again after a backoff, doubling up to the cap.
+	catchUpFirstRetry = 10 * time.Second
+	catchUpRetryCap   = 10 * time.Minute
 )
 
 // FactService writes one fact record per finished run (design B41): after the verdict is out,
@@ -90,17 +95,30 @@ func (s *FactService) Resync(context.Context) {
 	s.requestCatchUp()
 }
 
-// Run writes the queued facts and the catch-ups, a catch-up first, until ctx ends.
+// Run writes the queued facts and the catch-ups, a catch-up first, until ctx ends. A catch-up
+// that failed stays due: it runs again after a backoff (a deadline, not a poll), or sooner when
+// asked.
 func (s *FactService) Run(ctx context.Context) error {
 	s.requestCatchUp()
+	retry := time.NewTimer(time.Hour)
+	retry.Stop()
+	backoff := catchUpFirstRetry
 	for {
 		select {
 		case <-ctx.Done():
+			retry.Stop()
 			return nil
 		case runs := <-s.queue:
 			s.write(ctx, runs)
+		case <-retry.C:
+			s.requestCatchUp()
 		case <-s.catchUp:
-			s.CatchUp(ctx)
+			if err := s.CatchUp(ctx); err != nil && ctx.Err() == nil {
+				retry.Reset(backoff)
+				backoff = min(2*backoff, catchUpRetryCap)
+				continue
+			}
+			backoff = catchUpFirstRetry
 		}
 	}
 }
@@ -149,40 +167,76 @@ func (s *FactService) record(ctx context.Context, runs []model.Run) (recorded, a
 }
 
 // CatchUp writes the facts of every run that finished within the retention without one, a page
-// at a time, oldest first, a unit of work of its own.
-func (s *FactService) CatchUp(ctx context.Context) {
+// at a time, oldest first, a unit of work of its own. Each page's read is bounded. A batch that
+// fails is written run by run: a run whose fact fails is skipped, so it cannot strand the pages
+// after it, and stays missing for the next catch-up; the answer is then the failure.
+func (s *FactService) CatchUp(ctx context.Context) error {
 	we := wideevent.Begin(s.emitter, "facts.catch_up")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
 	since := s.now().AddDate(0, 0, -s.retentionDays)
-	total, after := 0, model.Run{}
+	total, skipped, after := 0, 0, model.Run{}
+	var failure error
 	for {
-		missing, err := s.facts.Missing(ctx, since, after)
+		missing, err := s.missingPage(ctx, since, after)
 		if err != nil {
-			we.Failure(err)
-			return
+			we.Int("facts.recorded", total).Failure(err)
+			return err
 		}
 		if len(missing) == 0 {
 			break
 		}
-		recorded, _, err := s.record(ctx, missing)
-		if err != nil {
-			we.Failure(err)
-			return
-		}
-		total, after = total+recorded, missing[len(missing)-1]
+		recorded, failed, err := s.recordPage(ctx, missing)
+		total, skipped, after = total+recorded, skipped+failed, missing[len(missing)-1]
+		failure = cmp.Or(failure, err)
 	}
-	we.Int("facts.recorded", total).Success()
+	we.Int("facts.recorded", total).Int("facts.skipped", skipped)
+	if failure != nil {
+		we.Failure(fmt.Errorf("%d runs without a fact, kept for the next catch-up: %w", skipped, failure))
+		return failure
+	}
+	we.Success()
+	return nil
+}
+
+// missingPage reads one page of the runs without a fact, bounded.
+func (s *FactService) missingPage(ctx context.Context, since time.Time, after model.Run) ([]model.Run, error) {
+	bounded, cancel := context.WithTimeout(ctx, factAttemptTimeout)
+	defer cancel()
+	return s.facts.Missing(bounded, since, after)
+}
+
+// recordPage writes a page's facts in one bounded attempt, run by run when it fails (a catch-up
+// that failed is due again, so it needs no retries of its own); it answers how many it wrote,
+// how many it skipped and the first failure.
+func (s *FactService) recordPage(ctx context.Context, runs []model.Run) (recorded, skipped int, err error) {
+	if written, err := s.recordOnce(ctx, runs); err == nil {
+		return written, 0, nil
+	}
+	var failure error
+	for _, run := range runs {
+		written, err := s.recordOnce(ctx, []model.Run{run})
+		if err != nil {
+			skipped++
+			failure = cmp.Or(failure, err)
+			continue
+		}
+		recorded += written
+	}
+	return recorded, skipped, failure
+}
+
+func (s *FactService) recordOnce(ctx context.Context, runs []model.Run) (int, error) {
+	bounded, cancel := context.WithTimeout(ctx, factAttemptTimeout)
+	defer cancel()
+	return s.facts.Record(bounded, runs)
 }
 
 // Housekeep keeps the fact partitions (Maintain) and writes the facts still missing (CatchUp):
 // the daily housekeeping job's work (the interim exception to B1 in the design).
 func (s *FactService) Housekeep(ctx context.Context) error {
-	if _, err := s.Maintain(ctx); err != nil {
-		return err
-	}
-	s.CatchUp(ctx)
-	return nil
+	_, maintainError := s.Maintain(ctx)
+	return errors.Join(maintainError, s.CatchUp(ctx))
 }
 
 // Maintain creates the fact partitions of the next days and drops those past the retention, a

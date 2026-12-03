@@ -10,7 +10,67 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const attachRunFactDay = `-- name: AttachRunFactDay :exec
+SELECT builder_run_facts_attach_day($1::date)
+`
+
+func (q *Queries) AttachRunFactDay(ctx context.Context, day pgtype.Date) error {
+	_, err := q.db.Exec(ctx, attachRunFactDay, day)
+	return err
+}
+
+const deleteExpiredDefaultRunFacts = `-- name: DeleteExpiredDefaultRunFacts :execrows
+DELETE FROM run_facts_default WHERE finished_on < (now() AT TIME ZONE 'UTC')::date - $1::integer
+`
+
+func (q *Queries) DeleteExpiredDefaultRunFacts(ctx context.Context, retentionDays int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredDefaultRunFacts, retentionDays)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const dropRunFactPartition = `-- name: DropRunFactPartition :exec
+SELECT builder_run_facts_drop($1::text)
+`
+
+func (q *Queries) DropRunFactPartition(ctx context.Context, partition string) error {
+	_, err := q.db.Exec(ctx, dropRunFactPartition, partition)
+	return err
+}
+
+const expiredRunFactPartitions = `-- name: ExpiredRunFactPartitions :many
+SELECT name::text FROM builder_run_facts_expired($1::integer, $2::integer) AS name LIMIT 100
+`
+
+type ExpiredRunFactPartitionsParams struct {
+	RetentionDays int32
+	MaximumDrops  int32
+}
+
+func (q *Queries) ExpiredRunFactPartitions(ctx context.Context, arg ExpiredRunFactPartitionsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, expiredRunFactPartitions, arg.RetentionDays, arg.MaximumDrops)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		items = append(items, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const listRunsWithoutFacts = `-- name: ListRunsWithoutFacts :many
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, projects.name AS project
@@ -108,19 +168,31 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 	return items, nil
 }
 
-const maintainRunFacts = `-- name: MaintainRunFacts :one
-SELECT builder_run_facts_maintain($1::integer, $2::integer, $3::integer)
+const runFactDaysDue = `-- name: RunFactDaysDue :many
+SELECT day::date FROM builder_run_facts_days_due($1::integer, $2::integer) AS day LIMIT 4000
 `
 
-type MaintainRunFactsParams struct {
+type RunFactDaysDueParams struct {
 	DaysAhead     int32
 	RetentionDays int32
-	MaximumDrops  int32
 }
 
-func (q *Queries) MaintainRunFacts(ctx context.Context, arg MaintainRunFactsParams) (bool, error) {
-	row := q.db.QueryRow(ctx, maintainRunFacts, arg.DaysAhead, arg.RetentionDays, arg.MaximumDrops)
-	var builder_run_facts_maintain bool
-	err := row.Scan(&builder_run_facts_maintain)
-	return builder_run_facts_maintain, err
+func (q *Queries) RunFactDaysDue(ctx context.Context, arg RunFactDaysDueParams) ([]pgtype.Date, error) {
+	rows, err := q.db.Query(ctx, runFactDaysDue, arg.DaysAhead, arg.RetentionDays)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.Date{}
+	for rows.Next() {
+		var day pgtype.Date
+		if err := rows.Scan(&day); err != nil {
+			return nil, err
+		}
+		items = append(items, day)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

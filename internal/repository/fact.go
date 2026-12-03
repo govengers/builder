@@ -80,28 +80,80 @@ func (r *FactRepository) Missing(ctx context.Context, since time.Time, after mod
 	return runs, nil
 }
 
-// maintenanceStatementTimeout bounds one maintenance, its lock waits bounded inside it (5 s).
-const maintenanceStatementTimeout = "60s"
+// The bounds of one maintenance step: its statement and its waits for a lock, so a step never
+// queues every fact write behind a long reader of run_facts.
+const (
+	maintenanceStatementTimeout = "60s"
+	maintenanceLockTimeout      = "5s"
+)
 
-// Maintain creates the partitions of today and the days ahead and drops at most maximumDrops days
-// past the retention (builder_run_facts_maintain), in a transaction whose statement is bounded. It
-// answers false when another maintenance held the lock and this one did nothing.
+// Maintain creates the partitions of today and the days ahead, moving the rows the default
+// partition caught into their days, drops at most maximumDrops days past the retention and
+// deletes the default partition's expired rows: one transaction per step, each committed, so a
+// maintenance cut off by ctx resumes where it stopped. One maintenance runs at a time (a session's
+// advisory lock): it answers false at once when another holds it.
 func (r *FactRepository) Maintain(ctx context.Context, daysAhead, retentionDays, maximumDrops int) (bool, error) {
-	var maintained bool
-	err := pgx.BeginFunc(ctx, r.pool, func(transaction pgx.Tx) error {
-		if _, err := transaction.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", maintenanceStatementTimeout); err != nil {
-			return err
-		}
-		var err error
-		maintained, err = sqlc.New(transaction).MaintainRunFacts(ctx, sqlc.MaintainRunFactsParams{
-			DaysAhead: int32(daysAhead), RetentionDays: int32(retentionDays), MaximumDrops: int32(maximumDrops), //nolint:gosec // G115: a few thousand days at most
-		})
-		return err
-	})
+	connection, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return false, fmt.Errorf("maintain the run facts: %w", err)
 	}
-	return maintained, nil
+	defer connection.Release()
+	var locked bool
+	if err := connection.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext('builder_run_facts_maintain'))").Scan(&locked); err != nil {
+		return false, fmt.Errorf("maintain the run facts: %w", err)
+	}
+	if !locked {
+		return false, nil
+	}
+	defer func() {
+		// The session ends the lock as well, should the unlock fail: the connection goes back to the pool closed then.
+		if _, err := connection.Exec(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock(hashtext('builder_run_facts_maintain'))"); err != nil {
+			_ = connection.Conn().Close(context.WithoutCancel(ctx)) // the lock ends with the session
+		}
+	}()
+	if err := r.maintainSteps(ctx, connection.Conn(), daysAhead, retentionDays, maximumDrops); err != nil {
+		return false, fmt.Errorf("maintain the run facts: %w", err)
+	}
+	return true, nil
+}
+
+func (r *FactRepository) maintainSteps(ctx context.Context, connection *pgx.Conn, daysAhead, retentionDays, maximumDrops int) error {
+	retention := int32(retentionDays)                                                                                                       //nolint:gosec // G115: main bounds the retention to 3650 days
+	days, err := sqlc.New(connection).RunFactDaysDue(ctx, sqlc.RunFactDaysDueParams{DaysAhead: int32(daysAhead), RetentionDays: retention}) //nolint:gosec // G115: a week
+	if err != nil {
+		return err
+	}
+	for _, day := range days {
+		if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.AttachRunFactDay(ctx, day) }); err != nil {
+			return fmt.Errorf("the day %s: %w", day.Time.Format(time.DateOnly), err)
+		}
+	}
+	expired, err := sqlc.New(connection).ExpiredRunFactPartitions(ctx, sqlc.ExpiredRunFactPartitionsParams{
+		RetentionDays: retention, MaximumDrops: int32(maximumDrops), //nolint:gosec // G115: a week
+	})
+	if err != nil {
+		return err
+	}
+	for _, partition := range expired {
+		if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.DropRunFactPartition(ctx, partition) }); err != nil {
+			return fmt.Errorf("drop %s: %w", partition, err)
+		}
+	}
+	return step(ctx, connection, func(queries *sqlc.Queries) error {
+		_, err := queries.DeleteExpiredDefaultRunFacts(ctx, retention)
+		return err
+	})
+}
+
+// step runs one maintenance step in a transaction of its own with bounded waits.
+func step(ctx context.Context, connection *pgx.Conn, work func(queries *sqlc.Queries) error) error {
+	return pgx.BeginFunc(ctx, connection, func(transaction pgx.Tx) error {
+		if _, err := transaction.Exec(ctx, "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true)",
+			maintenanceStatementTimeout, maintenanceLockTimeout); err != nil {
+			return err
+		}
+		return work(sqlc.New(transaction))
+	})
 }
 
 // toFact is the fact of a finished run: its dimensions and the measures of its stages.

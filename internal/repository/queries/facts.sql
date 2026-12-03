@@ -33,5 +33,17 @@ WHERE runs.state = 'finished' AND runs.finished_at >= @since::timestamptz
 ORDER BY runs.finished_at, runs.id
 LIMIT @maximum;
 
--- name: MaintainRunFacts :one
-SELECT builder_run_facts_maintain(@days_ahead::integer, @retention_days::integer, @maximum_drops::integer);
+-- name: RunFactDaysDue :many
+SELECT day::date FROM builder_run_facts_days_due(@days_ahead::integer, @retention_days::integer) AS day LIMIT 4000;
+
+-- name: AttachRunFactDay :exec
+SELECT builder_run_facts_attach_day(@day::date);
+
+-- name: ExpiredRunFactPartitions :many
+SELECT name::text FROM builder_run_facts_expired(@retention_days::integer, @maximum_drops::integer) AS name LIMIT 100;
+
+-- name: DropRunFactPartition :exec
+SELECT builder_run_facts_drop(@partition::text);
+
+-- name: DeleteExpiredDefaultRunFacts :execrows
+DELETE FROM run_facts_default WHERE finished_on < (now() AT TIME ZONE 'UTC')::date - @retention_days::integer;
