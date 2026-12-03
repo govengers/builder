@@ -126,7 +126,19 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	defer cancel(nil)
 	s.track(id, cancel)
 	defer s.untrack(id)
-	run, err := s.runs.ByID(ctx, id)
+	// The run holds its slot while its read is tried again with backoff: a run whose read failed
+	// once would stay queued with nobody to offer it again.
+	var run *model.Run
+	attempts, err := retry(ctx, func() error {
+		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		run, err = s.runs.ByID(read, id)
+		return err
+	}, finalError)
+	if attempts > 1 {
+		we.Int("run.read_attempts", attempts)
+	}
 	if err != nil {
 		we.Failure(err)
 		return

@@ -513,9 +513,21 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	open, err := d.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued)
+	// The read is tried again with backoff: a resync it lost would leave every open run where it
+	// is until the feed reconnects.
+	var open []model.Run
+	attempts, err := retry(ctx, func() error {
+		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		open, err = d.runs.InStates(read, model.RunStateWaiting, model.RunStateQueued)
+		return err
+	}, finalError)
+	if attempts > 1 {
+		we.Int("resync.read_attempts", attempts)
+	}
 	if err != nil {
-		we.Failure(err)
+		we.Failure(err) // the server stops, or the read failed for good
 		return
 	}
 	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
@@ -527,6 +539,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		run, err := d.runs.ByID(ctx, id)
 		if err != nil {
 			we.Err("resync.error", err)
+			d.readAgain(ctx, id)
 			continue
 		}
 		d.dispatch(ctx, *run)
@@ -539,8 +552,10 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 func (d *Dispatcher) handleAll(ctx context.Context, ids []uuid.UUID) {
 	runs := make([]model.Run, 0, len(ids))
 	for _, id := range ids {
-		if run, found := d.read(ctx, id); found {
+		if run, read := d.read(ctx, id); read {
 			runs = append(runs, run)
+		} else {
+			d.readAgain(ctx, id)
 		}
 	}
 	slices.SortFunc(runs, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
@@ -561,6 +576,18 @@ func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, bool) {
 	}
 	we.String("run.state", string(run.State)).Success()
 	return *run, true
+}
+
+// readAgain reads a run whose read failed again and acts on it, on a goroutine of its own (a unit
+// of work of its own): one failed read must not leave the run where it is until the next resync.
+func (d *Dispatcher) readAgain(ctx context.Context, id uuid.UUID) {
+	d.goOwned(func() {
+		we := wideevent.Begin(d.emitter, "run.read_again")
+		defer we.Emit()
+		we.UUID("run.id", id)
+		d.redispatch(wideevent.NewContext(ctx, we), id)
+		we.Success() // a read that still failed ended with the server or found no run; redispatch records it
+	})
 }
 
 // queuedAt is when a run was queued, or requested before that.
@@ -649,7 +676,14 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 		we.String("run.expire", "its push had arrived; queued").Success()
 		return
 	}
-	_, err = d.runs.AbortWaiting(ctx, run.ID, model.SummaryNoPush)
+	// Tried again with backoff while the server lives: a failed write would leave the run waiting
+	// with no deadline any more.
+	_, err = retry(server, func() error {
+		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
+		defer cancel()
+		_, err := d.runs.AbortWaiting(attempt, run.ID, model.SummaryNoPush)
+		return err
+	}, finalError)
 	switch {
 	case errors.Is(err, model.ErrConflict):
 		we.String("run.expire", "the run moved on").Success()
