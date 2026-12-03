@@ -269,12 +269,15 @@ func TestRunClassifiesByTheContainersState(t *testing.T) {
 			timedOut: true, events: "create container-id\noom container-id\ndie container-id\n", expected: model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137},
 		},
 		{
+			// B63: the exited state decides; a stream that ends before the die changes nothing
 			name: "events that end before the die", state: `{"Status":"exited","ExitCode":1,"StartedAt":"2026-12-03T01:00:00Z"}`,
-			events: "create container-id\n", expected: model.Termination{Kind: model.TerminationLost, Detail: "lost the runtime's events"},
+			events: "create container-id\n", expected: model.Termination{Kind: model.TerminationExited, ExitCode: 1},
 		},
 		{name: "a container that never ran", state: `{"Status":"created","ExitCode":0,"StartedAt":"0001-01-01T00:00:00Z"}`, expected: model.Termination{Kind: model.TerminationNotStarted, Detail: "the container never ran"}},
 		{name: "removed underneath", inspect: missingContainer, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}},
 		{name: "timed out", state: `{"Status":"exited","ExitCode":143,"StartedAt":"2026-12-03T01:00:00Z"}`, timedOut: true, expected: model.Termination{Kind: model.TerminationTimedOut, ExitCode: 143}},
+		{name: "removing", state: `{"Status":"removing","Running":false,"ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container is removing, not exited"}},
+		{name: "dead", state: `{"Status":"dead","Running":false,"ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the container is dead, not exited"}},
 		{name: "still running", state: `{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`, expected: model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped reporting the running container"}},
 	}
 	for _, testCase := range cases {
@@ -426,10 +429,12 @@ func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T
 	require.Error(t, sandboxes.RemoveLeftover(t.Context(), byRun[second]))
 }
 
-func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
+// The attachment can end a moment before the runtime records the exit: the state that is still
+// running is read again after the container's next event, and that state decides (B63).
+func TestAnExitRecordedAfterTheAttachmentIsWaitedForByItsEvent(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
-	late := answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"StartedAt":"2026-12-03T01:00:00Z"}`)}
+	late := answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)}
 	late.run = func(context.Context, process.Invocation) {
 		runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":137,"OOMKilled":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
 	}
@@ -438,6 +443,24 @@ func TestAKillForMemoryRecordedAfterTheDieStillCounts(t *testing.T) {
 	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}, termination)
+}
+
+// The verdict never waits for the die (B63): with the exit in the state and a stream that has not
+// shown the die, Run returns at once.
+func TestTheVerdictDoesNotWaitForTheDie(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		<-ctx.Done() // the die comes late, or never
+	}})
+	sandboxes := newSandboxes(t, runtime, nil)
+	began := time.Now()
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
+	require.Less(t, time.Since(began), 5*time.Second, "far below the 30 s bound of an event wait")
 }
 
 // created creates the sandbox of a fresh job, which opens its event stream, as Run needs.
@@ -531,4 +554,245 @@ func TestAFailedCreateAnswersTheStepsItMeasured(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrSandboxNotStarted)
 	require.False(t, measured.NetworkCreated.IsZero())
 	require.False(t, measured.ContainerCreated.IsZero(), "the create's return is a boundary, failed or not")
+}
+
+func TestAnEngineReportsEveryMemoryKillFromTheMeasuredVersionOn(t *testing.T) {
+	t.Parallel()
+	for version, reports := range map[string]bool{
+		"29.6.1": true, "29.6.2": true, "29.10.0": true, "30.0.0": true,
+		"29.6.1+dfsg1": true, "29.6.1-0ubuntu3~24.04.2": true, "29.6.1-1": true, "29.6.2-rc1": true, "30.0.0-beta.1": true,
+		"29.6.1-rc1": false, "29.6.1-beta.2": false, "29.6.0": false, "28.0.4": false, "29.5.9": false,
+		"": false, "29.6": false, "abc.def.ghi": false, "29.6.x": false, "29.6.1garbage": false, "29.6.1\n": false, "v29.6.1": false, "29.6.1-": false,
+	} {
+		require.Equal(t, reports, docker.ReportsEveryMemoryKill(version), version)
+	}
+}
+
+func TestTheEngineVersionIsTheServers(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("version", answer{stdout: "29.6.1\n"})
+	version, err := newSandboxes(t, runtime, nil).EngineVersion(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "29.6.1", version)
+	require.Equal(t, []string{"version", "--format", "{{.Server.Version}}"}, runtime.commandsStartingWith("version")[0])
+}
+
+// An attachment that fails before the recipe's deadline leaves the deadline armed while the
+// executor waits for the exit: a container still running at the deadline is stopped and timed
+// out, whatever it exits with afterwards (B63).
+func TestTheDeadlineHoldsWhileTheExitIsAwaited(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	stopped := make(chan struct{})
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("stop", answer{run: func(context.Context, process.Invocation) {
+		runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+		close(stopped)
+	}})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		select {
+		case <-stopped:
+			_, _ = io.WriteString(invocation.Stdout, "die container-id\n")
+		case <-ctx.Done():
+		}
+	}})
+	sandboxes := newSandboxes(t, runtime, &clock{}) // the attachment's own timer never fires
+	job := newJob()
+	job.Timeout = 200 * time.Millisecond
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination, "not green: it exited 0 only after its deadline")
+	require.Len(t, runtime.commandsStartingWith("stop"), 1, "the container was stopped at the deadline")
+}
+
+// awaitedRun runs a sandbox whose attachment fails at once while the runtime first reports the
+// container running and then each of later, one per inspect (the last one repeated); its event
+// stream shows the create and then stays open without a die until ctx ends, unless closeAfter.
+func awaitedRun(ctx context.Context, t *testing.T, timeout, closeAfter time.Duration, later ...string) (model.Termination, *fakeRuntime) {
+	t.Helper()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	states := append([]string{`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`}, later...)
+	var next func(context.Context, process.Invocation)
+	next = func(context.Context, process.Invocation) {
+		if len(states) > 1 {
+			states = states[1:]
+		}
+		runtime.set("container inspect", answer{stdout: stateOf(states[0]), run: next})
+	}
+	runtime.set("container inspect", answer{stdout: stateOf(states[0]), run: next})
+	runtime.set("events", answer{run: func(streamContext context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		if closeAfter > 0 {
+			time.Sleep(closeAfter) // the runtime closes the stream without a die
+			return
+		}
+		<-streamContext.Done()
+	}})
+	sandboxes := newSandboxes(t, runtime, &clock{}) // the attachment's own timer never fires
+	job := newJob()
+	job.Timeout = timeout
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+	termination, err := sandboxes.Run(ctx, sandbox, io.Discard)
+	require.NoError(t, err)
+	return termination, runtime
+}
+
+// A stream that closes before the deadline without a die, and an exit the runtime stamped after
+// the deadline: timed out by the runtime's own time, not green (B63).
+func TestAnExitAfterTheDeadlineIsTimedOutByItsOwnTime(t *testing.T) {
+	t.Parallel()
+	termination, runtime := awaitedRun(t.Context(), t, 300*time.Millisecond, 50*time.Millisecond,
+		`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`,
+		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2999-01-01T00:00:00Z"}`)
+	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination)
+	require.Empty(t, runtime.commandsStartingWith("stop"), "it had exited when the deadline came: nothing to stop")
+}
+
+// A container that exits before its deadline whose die never comes: at the deadline the state
+// shows the exit, stamped before it, and the exit decides: green, nothing stopped (B63).
+func TestAnExitBeforeTheDeadlineWithoutItsDieIsTheVerdict(t *testing.T) {
+	t.Parallel()
+	termination, runtime := awaitedRun(t.Context(), t, 200*time.Millisecond, 0,
+		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2000-01-01T00:00:00Z"}`)
+	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
+	require.Empty(t, runtime.commandsStartingWith("stop"))
+}
+
+// The run's cancel or the server's stop ends the wait for the exit at once and removes the
+// container, as every other cancel does.
+func TestACancelEndsTheWaitForTheExit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	began := time.Now()
+	termination, runtime := awaitedRun(ctx, t, time.Minute, 0)
+	require.Equal(t, model.Termination{Kind: model.TerminationCancelled}, termination)
+	require.Less(t, time.Since(began), 5*time.Second, "not the 30 s bound")
+	require.NotEmpty(t, runtime.commandsStartingWith("rm"), "the container is removed")
+}
+
+// The verdict's one bound covers every runtime call in it (B63): an inspect that never returns
+// after the stream closed ends the run errored at the bound, and the run's cleanup goes on.
+func TestARuntimeThatStopsAnsweringEndsTheRunAtTheBound(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	hanging := answer{exit: 1, stderr: "signal: killed", run: func(ctx context.Context, _ process.Invocation) { <-ctx.Done() }}
+	runtime.set("container inspect", answer{
+		stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`),
+		run:    func(context.Context, process.Invocation) { runtime.set("container inspect", hanging) },
+	})
+	runtime.set("events", answer{run: func(_ context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		time.Sleep(50 * time.Millisecond) // the runtime closes the stream without a die
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 300 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	sandbox := created(t, sandboxes)
+	began := time.Now()
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationLost, Detail: "the runtime stopped answering"}, termination)
+	require.Less(t, time.Since(began), 10*time.Second, "the bound and the final read's 5 s, not the hanging inspect, ended it")
+	require.NoError(t, sandboxes.Remove(t.Context(), sandbox.Job.Run), "the cleanup that follows still runs")
+}
+
+// An exit without its die inside the bound and before the deadline: the state read at the bound's
+// end shows it, and the exit decides, green, not errored (B63).
+func TestTheStateIsReadOnceMoreAtTheBound(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{
+		stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`),
+		run: func(context.Context, process.Invocation) {
+			runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2000-01-01T00:00:00Z"}`)})
+		},
+	})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		<-ctx.Done() // the die never comes
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), created(t, sandboxes), io.Discard) // the job's deadline is a minute away
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
+	require.Empty(t, runtime.commandsStartingWith("stop"))
+}
+
+// A deadline in the bound's last instants: the stop it orders is cut by the bound, the container
+// still shows running, and the run is timed out (red), not errored (B63).
+func TestADeadlineWhoseStopTheBoundCutsIsTimedOut(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("stop", answer{exit: 1, stderr: "signal: killed", run: func(ctx context.Context, _ process.Invocation) { <-ctx.Done() }})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\n")
+		<-ctx.Done()
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 300 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	job := newJob()
+	job.Timeout = 250 * time.Millisecond
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination)
+	require.Len(t, runtime.commandsStartingWith("stop"), 1)
+}
+
+// A kill for memory the stream showed, then the deadline's stop cut by the bound and the
+// container still reported running: out_of_memory (errored), which comes before timed out (B63).
+func TestAKillForMemoryComesBeforeTheDeadlinesStop(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("container inspect", answer{stdout: stateOf(`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`)})
+	runtime.set("stop", answer{exit: 1, stderr: "signal: killed", run: func(ctx context.Context, _ process.Invocation) { <-ctx.Done() }})
+	runtime.set("events", answer{run: func(ctx context.Context, invocation process.Invocation) {
+		_, _ = io.WriteString(invocation.Stdout, "create container-id\noom container-id\n") // a child killed for memory
+		<-ctx.Done()
+	}})
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512,
+		AfterFunc: (&clock{}).AfterFunc, ExitBound: 300 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	job := newJob()
+	job.Timeout = 250 * time.Millisecond
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+
+	termination, err := sandboxes.Run(t.Context(), sandbox, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory}, termination)
 }

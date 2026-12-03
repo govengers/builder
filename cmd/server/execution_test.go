@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,7 +11,11 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/client/docker"
+	"github.com/govengers/builder/internal/process"
 )
 
 func TestTheInstallationIdIsWrittenOnceAndReadByEverySpellingOfItsDirectory(t *testing.T) {
@@ -47,4 +53,68 @@ func TestOneServerAtATimeUsesADataDirectory(t *testing.T) {
 	again, err := lockDataDirectory(directory)
 	require.NoError(t, err, "the lock goes with the server that held it")
 	require.NoError(t, again.Close())
+}
+
+// engineRunner answers `docker version` with its version, or fails.
+type engineRunner struct {
+	version string
+	fail    bool
+}
+
+func (e engineRunner) Run(_ context.Context, _ process.Invocation) (process.Result, error) {
+	if e.fail {
+		return process.Result{}, &process.ExitError{Program: "docker", Code: 1, Stderr: "Cannot connect to the Docker daemon", Argument: "version"}
+	}
+	return process.Result{Stdout: []byte(e.version + "\n")}, nil
+}
+
+func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		runner   engineRunner
+		reported bool
+	}{
+		"supported":           {runner: engineRunner{version: "29.6.1"}, reported: true},
+		"old":                 {runner: engineRunner{version: "28.0.4"}},
+		"malformed":           {runner: engineRunner{version: "29.6.1garbage"}},
+		"failed read":         {runner: engineRunner{fail: true}},
+		"a newer pre-release": {runner: engineRunner{version: "29.7.0-rc1"}, reported: true},
+	}
+	for name, testCase := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sandboxes, err := docker.New(&docker.Options{Runner: testCase.runner, Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 20, Processes: 1})
+			require.NoError(t, err)
+			var events bytes.Buffer
+			registry := prometheus.NewRegistry()
+
+			require.NoError(t, reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), registry), "never fatal")
+
+			var event map[string]any
+			require.NoError(t, json.Unmarshal(events.Bytes(), &event))
+			require.Equal(t, "startup.runtime", event["name"])
+			engine := event["engine"].(map[string]any)
+			require.Equal(t, testCase.reported, engine["reports_every_memory_kill"])
+			require.Equal(t, docker.MinimumReliableEngine, engine["minimum_reliable"])
+			require.Equal(t, !testCase.reported, event["degraded"] == true)
+			if testCase.runner.fail {
+				require.NotEmpty(t, engine["error"])
+			}
+			expected := 0.0
+			if testCase.reported {
+				expected = 1
+			}
+			require.InDelta(t, expected, gaugeValue(t, registry), 0)
+		})
+	}
+}
+
+// gaugeValue is the value of the registry's one gauge, builder_runtime_memory_kills_reported.
+func gaugeValue(t *testing.T, registry *prometheus.Registry) float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "builder_runtime_memory_kills_reported", families[0].GetName())
+	return families[0].GetMetric()[0].GetGauge().GetValue()
 }
