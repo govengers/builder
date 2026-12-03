@@ -7,8 +7,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/govengers/jobs"
+	jobsauth "github.com/govengers/jobs/authadapter"
+	"github.com/govengers/jobs/jobstest"
+	jobspostgres "github.com/govengers/jobs/postgresadapter"
+	"github.com/govengers/livewire/postgresadapter"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -59,4 +65,44 @@ func endedLongAgo(t *testing.T, application *testapplication.Application, run uu
 	t.Helper()
 	_, err := application.Pool.Exec(t.Context(), "UPDATE run_files SET ended_at = now() - interval '40 days' WHERE run_id = $1", run)
 	require.NoError(t, err)
+}
+
+func TestAPassAnAdminRequestedActsAsThatAdmin(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	awaitVerdict(t, application, requested.ID, "green")
+	endedLongAgo(t, application, requested.ID)
+	_, err = application.Client(t, testapplication.AdminKey).RunHousekeeping(t.Context(), nil)
+	require.NoError(t, err)
+
+	store, err := jobspostgres.New(&jobspostgres.Options{Pool: application.Pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
+	require.NoError(t, err)
+	filters, err := postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: application.Pool})
+	require.NoError(t, err)
+	idempotency, err := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: application.Pool})
+	require.NoError(t, err)
+	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
+		Store: store, Queues: map[string]jobs.QueueOptions{model.QueueHousekeeping: {Concurrency: 1}},
+		Propagators: []jobs.Propagator{jobsauth.Identity()},
+	})
+	require.NoError(t, err)
+	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
+		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit,
+		HousekeepingService: application.Execution.Housekeeping,
+	})
+	require.NoError(t, err)
+	require.NoError(t, jobController.Register(worker))
+	require.Equal(t, 1, jobstest.Drain(t, worker))
+
+	admin, err := application.Keys.Authenticate(t.Context(), testapplication.AdminKey)
+	require.NoError(t, err)
+	var actor string
+	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT actor FROM livewire_audit WHERE mutation = 'pruneRunFiles'").Scan(&actor))
+	require.Contains(t, actor, admin.ID.String(), "the audit names the admin who asked for the pass (JOB-011, INT-002)")
 }

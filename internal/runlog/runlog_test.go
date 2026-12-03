@@ -190,3 +190,30 @@ func TestTheDefaultLogIsLiveForFifteenMebibytesAndKeepsTheLast(t *testing.T) {
 	require.Contains(t, string(stored[runlog.HeadBytes:runlog.HeadBytes+100]), "bytes of the log were cut here")
 	require.True(t, strings.HasSuffix(string(stored), "bbbFAIL: the reason\n"), "the last mebibyte, with the failure, stays")
 }
+
+func TestAPruneEndsTheFollowersOfALogAndTurnsNewOnesAway(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 0, 0)
+	run := uuid.New()
+	writer, err := logs.Create(run)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("line\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	follower, err := logs.Follow(run)
+	require.NoError(t, err)
+	waiting := make(chan error, 1)
+	go func() {
+		_, _, err := follower.Wait(t.Context(), 5) // all read; it waits for more or the end
+		waiting <- err
+	}()
+
+	logs.Prune(run)
+
+	require.ErrorIs(t, <-waiting, runlog.ErrPruned, "a follower already open ends (B75)")
+	require.True(t, follower.Pruned())
+	_, err = logs.Follow(run)
+	require.ErrorIs(t, err, runlog.ErrPruned, "no new follower while one is ending")
+	require.NoError(t, follower.Close())
+	logs.Prune(uuid.New()) // a log without followers: nothing to end
+}

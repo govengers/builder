@@ -409,3 +409,107 @@ func gitOutput(t *testing.T, repository string, arguments ...string) string {
 	require.NoError(t, err)
 	return strings.TrimSpace(string(output))
 }
+
+func TestLinksNeverLeadAPassOutOfItsDirectories(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	ended, _ := pushedRun(t, application, "package a\n")
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	outside := t.TempDir()
+	precious := filepath.Join(outside, "workspace", "precious")
+	require.NoError(t, os.MkdirAll(filepath.Dir(precious), 0o750))
+	require.NoError(t, os.WriteFile(precious, []byte("keep"), 0o600))
+	// The ended run's directory is a link to a directory outside that holds a "workspace".
+	require.NoError(t, os.RemoveAll(filepath.Join(runs, ended.String())))
+	require.NoError(t, os.Symlink(outside, filepath.Join(runs, ended.String())))
+
+	fields := pass(t, application)
+
+	require.FileExists(t, precious, "a link in place of a run's directory is removed itself, never followed")
+	_, err := os.Lstat(filepath.Join(runs, ended.String()))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, "completed", fields["housekeeping"].(map[string]any)["result"])
+}
+
+func TestALinkInPlaceOfTheRunsDirectoryIsNeverFollowed(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	runs := filepath.Join(application.Execution.DataDirectory, "runs")
+	outside := t.TempDir()
+	orphan := filepath.Join(outside, uuid.NewString(), "log")
+	require.NoError(t, os.MkdirAll(filepath.Dir(orphan), 0o750))
+	require.NoError(t, os.WriteFile(orphan, []byte("not ours"), 0o600))
+	require.NoError(t, os.RemoveAll(runs))
+	require.NoError(t, os.Symlink(outside, runs))
+
+	name := "test.housekeeping." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	err := application.Execution.Housekeeping.Pass(wideevent.NewContext(t.Context(), we))
+	we.Emit()
+
+	require.Error(t, err, "the pass reports what it could not do")
+	require.FileExists(t, orphan, "nothing behind the link is touched")
+	fields := application.Events.Await(t, "name", name)
+	require.Equal(t, "failed", fields["housekeeping"].(map[string]any)["result"])
+	require.Zero(t, gathered(t, application, "builder_housekeeping_last_success_timestamp_seconds", "", ""), "a failed pass is no success")
+}
+
+func TestADirectorySwappedForALinkWhileItIsRemovedIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	outside := t.TempDir()
+	precious := filepath.Join(outside, "precious")
+	require.NoError(t, os.WriteFile(precious, []byte("keep"), 0o600))
+	var data string
+	orphan := uuid.NewString()
+	swapped := atomic.Bool{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{BeforeOpen: func(name string) {
+		if name != orphan || swapped.Swap(true) {
+			return
+		}
+		// Between the inspection of the directory and its opening, a link takes its place.
+		directory := filepath.Join(data, "runs", orphan)
+		if err := os.Rename(directory, directory+".moved"); err != nil {
+			panic(err)
+		}
+		if err := os.Symlink(outside, directory); err != nil {
+			panic(err)
+		}
+	}})
+	data = application.Execution.DataDirectory
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "runs", orphan), 0o750))
+
+	name := "test.housekeeping." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	err := application.Execution.Housekeeping.Pass(wideevent.NewContext(t.Context(), we))
+	we.Emit()
+
+	require.True(t, swapped.Load())
+	require.FileExists(t, precious, "the link that took the directory's place leads nowhere")
+	require.Error(t, err, "the swap is reported")
+	fields := application.Events.Await(t, "name", name)
+	require.Equal(t, "partial", fields["housekeeping"].(map[string]any)["result"], "the rest of the pass did its work")
+}
+
+func TestARunWithRefHoldsItsCommitUntilItsFilesArePruned(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	pushed, commit := pushedRun(t, application, "package pinned\n")
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.True(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin is written at the request (B75)")
+
+	endedAgo(t, application, pushed, 31*24*time.Hour)
+	pass(t, application)
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+pushed.String()))
+	clock.advance(25 * time.Hour)
+	pass(t, application)
+	require.True(t, objectExists(t, application, projectID, commit), "the pin of the run with ref holds the commit after its first run's refs went")
+
+	endedAgo(t, application, run.ID, 31*24*time.Hour)
+	pass(t, application)
+	require.False(t, refExists(t, application, projectID, "refs/pins/"+run.ID.String()), "the pin goes with its run's retention")
+}

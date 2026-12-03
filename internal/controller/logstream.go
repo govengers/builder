@@ -178,32 +178,48 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 			c.close(connection, websocket.ClosePolicyViolation, offsetBeyondTheLog)
 			return offset, nil
 		}
-		for offset < size {
-			// Housekeeping marks a run before it removes its log (B75): from the mark on, not a
-			// byte more, whatever the reader holds open.
-			if reader.Pruned() {
-				c.close(connection, websocket.ClosePolicyViolation, logPruned)
-				return offset, nil
-			}
-			read, err := reader.ReadAt(frame[:min(int64(frameBytes), size-offset)], offset)
-			if err != nil && reader.Pruned() {
-				c.close(connection, websocket.ClosePolicyViolation, logPruned)
-				return offset, nil
-			}
-			if err != nil {
-				c.close(connection, websocket.CloseInternalServerErr, "the log could not be read")
-				return offset, err
-			}
-			if err := c.write(connection, websocket.BinaryMessage, frame[:read]); err != nil {
-				reader.Dropped()
-				return offset, err
-			}
-			offset += int64(read)
+		offset, err = c.sendBytes(connection, reader, frame, offset, size)
+		if errors.Is(err, errStreamEnded) {
+			return offset, nil
+		}
+		if err != nil {
+			return offset, err
 		}
 		if complete {
 			return offset, c.end(ctx, connection, reader, offset)
 		}
 	}
+}
+
+// errStreamEnded is a stream sendBytes closed with its final frame.
+var errStreamEnded = errors.New("the stream was closed")
+
+// sendBytes writes the log's bytes from offset up to size in frames and answers the offset
+// reached; errStreamEnded once it closed the stream for a pruned log.
+func (c *LogController) sendBytes(connection *websocket.Conn, reader *service.LogReader, frame []byte, offset, size int64) (int64, error) {
+	for offset < size {
+		// Housekeeping marks a run before it removes its log (B75): from the mark on, not a byte
+		// more, whatever the reader holds open.
+		if reader.Pruned() {
+			c.close(connection, websocket.ClosePolicyViolation, logPruned)
+			return offset, errStreamEnded
+		}
+		read, err := reader.ReadAt(frame[:min(int64(frameBytes), size-offset)], offset)
+		if err != nil && reader.Pruned() {
+			c.close(connection, websocket.ClosePolicyViolation, logPruned)
+			return offset, errStreamEnded
+		}
+		if err != nil {
+			c.close(connection, websocket.CloseInternalServerErr, "the log could not be read")
+			return offset, err
+		}
+		if err := c.write(connection, websocket.BinaryMessage, frame[:read]); err != nil {
+			reader.Dropped()
+			return offset, err
+		}
+		offset += int64(read)
+	}
+	return offset, nil
 }
 
 // end sends the end frame from the record and closes normally.

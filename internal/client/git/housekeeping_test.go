@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,7 +141,7 @@ func TestAPushThatLeansOnABaseRetiredAndCollectedMeanwhileLandsWhole(t *testing.
 	err = <-pushed
 	require.NotContains(t, err.Error(), "exit status", "the push lands")
 	require.NoError(t, repositories.Accept(t.Context(), project, leaning, model.Snapshot{Commit: leaningCommit, Tree: leaningTree}))
-	fsck := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "fsck", "--connectivity-only", "--no-dangling") //nolint:gosec // G204: the test's own git
+	fsck := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "fsck", "--connectivity-only", "--no-dangling")
 	fsck.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	report, err := fsck.CombinedOutput()
 	require.NoError(t, err, "every object the pushed commit reaches is there: %s", report)
@@ -151,8 +152,10 @@ func TestAPushThatLeansOnABaseRetiredAndCollectedMeanwhileLandsWhole(t *testing.
 func ageObjects(t *testing.T, repository string, age time.Duration) {
 	t.Helper()
 	old := time.Now().Add(-age)
-	objects := filepath.Join(repository, "objects")
-	require.NoError(t, filepath.WalkDir(objects, func(path string, entry os.DirEntry, err error) error {
+	objects, err := os.OpenRoot(filepath.Join(repository, "objects"))
+	require.NoError(t, err)
+	defer func() { _ = objects.Close() }()
+	require.NoError(t, fs.WalkDir(objects.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -160,7 +163,7 @@ func ageObjects(t *testing.T, repository string, age time.Duration) {
 			return filepath.SkipDir
 		}
 		if entry.Type().IsRegular() {
-			return os.Chtimes(path, old, old)
+			return objects.Chtimes(path, old, old)
 		}
 		return nil
 	}))
@@ -210,7 +213,7 @@ func TestARetiredBaseIsKeptUntilItExpires(t *testing.T) {
 
 func gitOutput(t *testing.T, repository string, arguments ...string) string {
 	t.Helper()
-	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...) //nolint:gosec // G204: the test's own git
+	command := exec.CommandContext(t.Context(), "git", append([]string{"-C", repository}, arguments...)...)
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	output, err := command.Output()
 	require.NoError(t, err)

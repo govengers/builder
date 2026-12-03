@@ -235,8 +235,9 @@ type ExecutionOptions struct {
 	BeforeOpen func(name string)
 }
 
-// newRemote is the git remote of a test application in a data directory of its own.
-func newRemote(t *testing.T, options ExecutionOptions) (string, *git.Repositories) {
+// newRemote is the execution of a test application with its data directory and its git remote,
+// which the run service pins with before the rest exists.
+func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	t.Helper()
 	data := t.TempDir()
 	remote, err := git.New(&git.Options{
@@ -245,12 +246,11 @@ func newRemote(t *testing.T, options ExecutionOptions) (string, *git.Repositorie
 	})
 	require.NoError(t, err)
 	require.NoError(t, remote.Prepare())
-	return data, remote
+	return &Execution{DataDirectory: data, Remote: remote, Sandboxes: &Sandboxes{}}
 }
 
-func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, data string, remote *git.Repositories) *Execution {
+func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	execution := &Execution{DataDirectory: data, Remote: remote, Sandboxes: &Sandboxes{}}
 	metrics := telemetry.NewRegistry()
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})

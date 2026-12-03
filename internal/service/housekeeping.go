@@ -241,9 +241,9 @@ func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, repo
 	if err != nil {
 		return err
 	}
-	inUse := s.runsInUse(ctx, report)
+	sweep := &runSweep{runs: runs, inUse: s.runsInUse(ctx, report), report: report}
 	for batch := range slices.Chunk(ids, recordBatch) {
-		records, err := s.record.RunFiles(ctx, batch)
+		sweep.records, err = s.record.RunFiles(ctx, batch)
 		if err != nil {
 			return err
 		}
@@ -251,26 +251,35 @@ func (s *HousekeepingService) sweepRuns(ctx context.Context, data *os.Root, repo
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			s.sweepRun(ctx, runs, id, records, inUse, report)
+			s.sweepRun(ctx, sweep, id)
 		}
 	}
 	return nil
 }
 
+// runSweep is one sweep of runs/: its handle, the record's runs of the batch at hand, the runs in
+// use (nil: every run may be) and the pass's report.
+type runSweep struct {
+	runs    *os.Root
+	records map[uuid.UUID]model.RunFiles
+	inUse   map[uuid.UUID]bool
+	report  *passReport
+}
+
 // sweepRun decides and removes the directory of one run.
-func (s *HousekeepingService) sweepRun(ctx context.Context, runs *os.Root, id uuid.UUID, records map[uuid.UUID]model.RunFiles, inUse map[uuid.UUID]bool, report *passReport) {
-	name := id.String()
-	directory, _, err := s.remover.openDirectory(runs, name)
+func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id uuid.UUID) {
+	name, report := id.String(), sweep.report
+	directory, _, err := s.remover.openDirectory(sweep.runs, name)
 	switch {
 	case errors.Is(err, errNotADirectory):
-		report.remove(ctx, s.remover, runs, name, model.RemovedOrphan)
+		report.remove(ctx, s.remover, sweep.runs, name, model.RemovedOrphan)
 		return
 	case err != nil:
 		report.failures = append(report.failures, err)
 		return
 	}
-	found := model.RunDirectory{InUse: inUse == nil || inUse[id]}
-	if record, known := records[id]; known {
+	found := model.RunDirectory{InUse: sweep.inUse == nil || sweep.inUse[id]}
+	if record, known := sweep.records[id]; known {
 		found.Record = &record
 	}
 	if information, err := directory.Lstat(workspaceDirectory); err == nil && information.IsDir() {
@@ -280,7 +289,7 @@ func (s *HousekeepingService) sweepRun(ctx context.Context, runs *os.Root, id uu
 	switch action {
 	case model.RemoveDirectory:
 		s.logs.Prune(id)
-		report.remove(ctx, s.remover, runs, name, kind)
+		report.remove(ctx, s.remover, sweep.runs, name, kind)
 	case model.RemoveWorkspaceOnly:
 		report.remove(ctx, s.remover, directory, workspaceDirectory, kind)
 	case model.KeepDirectory:
