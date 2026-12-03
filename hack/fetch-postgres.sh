@@ -8,8 +8,15 @@
 #   hack/fetch-postgres.sh check  after the launcher ran: its cache holds exactly the pinned archive, or the
 #                                 launcher uses another version than the lock (update hack/postgres.lock)
 #
-# Bound: the whole script runs under one deadline of 600 s (10 s more to end). curl retries only what it
-# classes as transient (timeouts, 408, 429, 5xx), each try within 120 s.
+# Bound: the whole script runs under one deadline of 600 s (10 s more to end). The download tries again
+# after a transport error, a 408, 429 or 5xx: first after 5 s, doubling up to 120 s, and after a 429 or
+# 503 at least as long as the server's Retry-After asks (in seconds, up to 120 s); it gives up when the next
+# wait would end later than 480 s after the script's start, so a failure is reported inside the deadline.
+# Each try is bounded to 120 s, its connection to 10 s.
+#
+# FETCH_POSTGRES_FROM names a directory that may hold the pinned archive already (a CI cache handed into an
+# image build): it is copied into the launcher's cache and verified like any other; without it, or without
+# the archive in it, the jar is downloaded.
 #
 # Limits: when the lock and the launcher disagree, the launcher downloads and runs its own version, unverified,
 # before `check` fails the job: such a run is always red and publishes nothing; a fetch-only mode of the
@@ -25,7 +32,8 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 lock="$here/postgres.lock"
 cache="$HOME/.embedded-postgres-go"
-maven="https://repo1.maven.org/maven2/io/zonky/test/postgres"
+# FETCH_POSTGRES_MAVEN replaces Maven Central's repository with a mirror of it (or a test's server)
+maven="${FETCH_POSTGRES_MAVEN:-https://repo1.maven.org/maven2}/io/zonky/test/postgres"
 
 main() {
     platform="$(platform)"
@@ -63,6 +71,7 @@ fetch() {
     local expected_jar expected_archive
     expected_jar="$(locked "$platform.jar")"
     expected_archive="$(locked "$platform.txz")"
+    seed_from "${FETCH_POSTGRES_FROM:-}"
     if [ -f "$archive" ]; then
         if [ "$(sha256 "$archive")" = "$expected_archive" ]; then
             echo "PostgreSQL $version ($platform) is cached and verified"
@@ -79,8 +88,7 @@ fetch() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     local artifact="embedded-postgres-binaries-$platform"
-    curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 --retry 5 \
-        --output "$work/archive.jar" "$maven/$artifact/$version/$artifact-$version.jar"
+    download "$maven/$artifact/$version/$artifact-$version.jar" "$work/archive.jar"
     if [ "$(sha256 "$work/archive.jar")" != "$expected_jar" ]; then
         reject "the downloaded jar does not match hack/postgres.lock"
     fi
@@ -116,12 +124,67 @@ check() {
     echo "PostgreSQL $version ($platform) is the one the launcher uses"
 }
 
-# cleanup removes the download directory and an archive staged beside the cache's but not yet renamed
-cleanup() {
-    rm -rf "$work"
-    if [ -n "$staged" ]; then
-        rm -f "$staged"
+# seed_from copies the pinned archive from a directory that holds it into the launcher's cache, when the
+# cache lacks it; fetch then verifies it as any cached archive.
+seed_from() {
+    local directory="$1"
+    if [ -n "$directory" ] && [ ! -f "$archive" ] && [ -f "$directory/$(basename "$archive")" ]; then
+        mkdir -p "$cache"
+        cp "$directory/$(basename "$archive")" "$archive"
+        echo "PostgreSQL $version ($platform) taken from $directory"
     fi
+}
+
+# Retries of the download (header comment).
+download_budget_seconds=480
+first_wait_seconds=5
+longest_wait_seconds=120
+
+# download fetches url into output, again after a transient failure, within the download budget.
+download() {
+    local url="$1" output="$2" code wait="$first_wait_seconds" asked
+    while :; do
+        code="$(curl --silent --show-error --location --connect-timeout 10 --max-time 120 \
+            --dump-header "$work/headers" --output "$output" --write-out '%{http_code}' "$url")" || code=000
+        case "$code" in
+            200) return 0 ;;
+            408 | 429 | 5?? | 000) ;;
+            *)
+                echo "fetch-postgres: $url answered $code" >&2
+                exit 1
+                ;;
+        esac
+        if [ "$code" = 429 ] || [ "$code" = 503 ]; then
+            asked="$(retry_after "$work/headers")"
+            if [ -n "$asked" ] && [ "$asked" -gt "$wait" ]; then
+                wait="$((asked < longest_wait_seconds ? asked : longest_wait_seconds))"
+            fi
+        fi
+        if [ $((SECONDS + wait)) -gt "$download_budget_seconds" ]; then
+            echo "fetch-postgres: $url answered $code; no try left within $download_budget_seconds s" >&2
+            exit 1
+        fi
+        echo "fetch-postgres: $url answered $code, trying again in $wait s" >&2
+        sleep "$wait"
+        wait="$((wait * 2 < longest_wait_seconds ? wait * 2 : longest_wait_seconds))"
+    done
+}
+
+# retry_after answers the seconds of the last response's Retry-After header, or nothing (a date, or none).
+retry_after() {
+    sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$1" | tail -n 1
+}
+
+# cleanup removes the download directory and an archive staged beside the cache's but not yet renamed,
+# ignoring the signals that would cut it short and a removal that fails, and ends with the script's status.
+cleanup() {
+    local status=$?
+    trap '' INT TERM
+    rm -rf "$work" || true
+    if [ -n "$staged" ]; then
+        rm -f "$staged" || true
+    fi
+    exit "$status"
 }
 
 # reject fails at once, a mismatch is not transient, and leaves nothing of this version behind

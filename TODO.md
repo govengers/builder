@@ -10,7 +10,6 @@ it came from.
 - Dispatcher test: `internal/service/execution_test.go:630` starts its worker with `go work()`, which can run after the stop already refuses new workers, so the regression test for the startup hang can pass without exercising it; call `work()` synchronously (review of W2, round 7).
 - CI template: a job whose cache key is new (a new recipe job, a changed Dockerfile) starts cold ("Cache not found for input keys: go-recipe-...-Linux-..."), because its restore keys fall back only to caches of the same job; on `main` at `984c3ab` every job restored its cache (PR #13).
 - Settings check (`cmd/server/configuration_test.go`): a changed fixed value in compose (`LISTEN_ADDRESS`) or a composed expression (`${RUNS_AT_ONCE:-4}0`) passes, and a documented default written without backticks parses as empty; validate fixed settings and reject unexpected forms (review of pull request #10).
-- `hack/fetch-postgres.sh`: a signal that arrives during the EXIT cleanup, or an `rm` that fails under `set -e`, skips the staged file's removal and replaces the exit status; save the status, ignore INT and TERM during cleanup, guard both removals, exit with the saved status (review of pull request #16).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 
