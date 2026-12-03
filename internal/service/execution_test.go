@@ -580,3 +580,34 @@ func TestAPushIsRegisteredAgainstTheDeadlineFromItsAuthentication(t *testing.T) 
 	require.NoError(t, err, "a refused authentication leaves no registration behind")
 	require.False(t, taken)
 }
+
+// A queued run turned away while its leftover was held is not stranded when the leftover's
+// removal ended between the turn-away's decision and its freeing of the slot: the removal's
+// offer met a taken slot, so the turn-away offers it again (B66, B71).
+func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	application.Execution.Sandboxes.LeaveBehind(run, errors.New("the runtime refused"))
+	timer := newClock()
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		Emitter: application.Events, Slots: 2, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(ctx) }()
+	<-timer.armed // the leftover holds a slot and waits for its next removal
+
+	dispatcher.TakeSlot(run) // a start came; the loop decided to turn it away
+	application.Execution.Sandboxes.LeaveBehind(run, nil)
+	timer.fireAll() // the removal succeeds and offers the run, whose slot is still taken
+	application.Events.AwaitFields(t, map[string]string{"name": "startup.leftover", "run.id": run.String(), "outcome": "success"})
+	dispatcher.TurnAway(ctx, run) // the turn-away frees the slot
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "run.verdict": "green"})
+	stop()
+	require.NoError(t, <-stopped)
+}

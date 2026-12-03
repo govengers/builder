@@ -391,9 +391,7 @@ func (d *Dispatcher) holdLeftover(ctx context.Context, leftover model.Leftover, 
 			d.mutex.Unlock()
 			d.scheduler.Done(holder)
 			// A queued run of that id waited for its leftover to go; now it may run.
-			if current, err := d.runs.ByID(wideevent.NewContext(ctx, we), run); err == nil {
-				d.dispatch(ctx, *current)
-			}
+			d.redispatch(wideevent.NewContext(ctx, we), run)
 			we.Success()
 		})
 	})
@@ -665,6 +663,34 @@ func (d *Dispatcher) startExecution(run uuid.UUID) {
 	}
 }
 
+// turnAway frees the slot of a run turned away for its held leftover, then reads the held state
+// again: a removal that ended meanwhile offered the run while its slot was still taken, which the
+// Scheduler ignored, so the offer is made again here.
+func (d *Dispatcher) turnAway(ctx context.Context, run uuid.UUID) {
+	d.scheduler.Done(run)
+	if !d.leftBehind(run) {
+		d.redispatch(ctx, run)
+	}
+}
+
+// redispatch reads a run again and acts on its state, retrying the read with backoff while the
+// server lives: a run whose offer it carries must not be stranded by one failed read.
+func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
+	var current *model.Run
+	_, err := retry(ctx, func() error {
+		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		current, err = d.runs.ByID(read, id)
+		return err
+	}, finalError)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("run.redispatch_error", err)
+		return
+	}
+	d.dispatch(ctx, *current)
+}
+
 // leftBehind says whether a leftover sandbox of the run is still being removed.
 func (d *Dispatcher) leftBehind(run uuid.UUID) bool {
 	d.mutex.Lock()
@@ -691,8 +717,10 @@ func (d *Dispatcher) executeStarts(ctx context.Context) {
 		case run := <-d.starts:
 			if d.leftBehind(run) {
 				// Its old sandbox is still being removed; the removal offers it again. The slot is
-				// freed on a goroutine of its own: freeing it may hand a start back to this loop.
-				d.goOwned(func() { d.scheduler.Done(run) })
+				// freed on a goroutine of its own (freeing it may hand a start back to this loop),
+				// and then the held state is read again: a removal that ended meanwhile offered the
+				// run while its slot was still taken, so the offer is made again here.
+				d.goOwned(func() { d.turnAway(ctx, run) })
 				continue
 			}
 			d.goOwned(func() {
