@@ -10,7 +10,10 @@ builder run check                      # snapshot, push, follow; exit code = ver
 builder run check --json               # the same as JSON events, one per line
 ```
 
-The CLI runs the `git` on `PATH`, which must be git 2.35 or newer (for `git add --sparse`).
+The CLI runs the `git` on `PATH`, which must be git 2.35 or newer (for `git add --sparse`). The
+server's repositories use SHA-1 in this version: a SHA-256 repository is refused before anything
+is pushed ("this server's repositories use sha1; a sha256 repository cannot push to it yet",
+exit 4); the CLI's own SHA-256 support waits for the server's.
 
 ## Exit codes
 
@@ -175,12 +178,14 @@ What the CLI sends, for the server's side (design "API of M1", B64, B72):
   push token as the password, one ref `refs/runs/<run id>` created. Before the push the CLI reads
   the receive-pack advertisement once more, through git's own transport, for
   `refs/bases/<run id>` (B68), and parents its commit on the newest base it holds locally; run
-  ids are UUIDv7, so the greatest is the newest. Only a base with a canonical UUIDv7 name, a full
+  ids are UUIDv7, so the greatest is the newest. If the server refuses the push because that base
+  was pruned in the meantime, the CLI reads the references again and pushes once more. Only a base with a canonical UUIDv7 name, a full
 object id and one commit, held locally as P(T) of B67 (no parent, the fixed identity, time and
 message), is used; anything else is ignored, so no commit of the repository's history is
 uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
-  bytes, a text frame `{"type":"end",...}` ends it. A connection silent for 75 s (no data, no
+  bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log) is
+  final: the CLI reports its reason and exits 4. A connection silent for 75 s (no data, no
   ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.
 
 ## `builder api`: every route of the API
