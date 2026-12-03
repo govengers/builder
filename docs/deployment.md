@@ -18,6 +18,7 @@ under goose's lock; `cmd/migrate` does the same without serving.
 | `ALLOWED_ORIGINS` | empty | Comma-separated origins a browser's WebSocket may come from; empty allows only the server's own host. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
+| `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |
 
 ## Endpoints
 

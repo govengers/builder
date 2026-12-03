@@ -1,0 +1,148 @@
+package authentication_test
+
+import (
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/govengers/auth"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
+)
+
+// browser is a server with the session routes and one API route behind the middleware, and a
+// client that keeps cookies as a browser does.
+type browser struct {
+	server *httptest.Server
+	client *http.Client
+	keys   *service.KeyService
+	auth   *authentication.Authentication
+}
+
+func newBrowser(t *testing.T, refresh time.Duration) *browser {
+	t.Helper()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	require.NoError(t, keys.EnsureBootstrapAdmin(t.Context(), testapplication.AdminKey))
+	authenticator, err := authentication.New(&authentication.Options{KeyService: keys, InsecureCookie: true, RefreshInterval: refresh})
+	require.NoError(t, err)
+	serveMux := http.NewServeMux()
+	auth.RegisterRoutes(serveMux, authenticator.Routes())
+	serveMux.Handle("GET /api/v1/runs", authenticator.Middleware(auth.IdentityHandler()))
+	server := httptest.NewServer(serveMux)
+	t.Cleanup(server.Close)
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	client := server.Client()
+	client.Jar = jar
+	return &browser{server: server, client: client, keys: keys, auth: authenticator}
+}
+
+func (b *browser) do(t *testing.T, method, path, body string, headers map[string]string) *http.Response {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), method, b.server.URL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	response, err := b.client.Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	return response
+}
+
+func (b *browser) login(t *testing.T, key string) *http.Response {
+	t.Helper()
+	return b.do(t, http.MethodPost, authentication.LoginPath, `{"key":"`+key+`"}`, map[string]string{"Content-Type": "application/json"})
+}
+
+func (b *browser) status(t *testing.T, path string) int {
+	t.Helper()
+	return b.do(t, http.MethodGet, path, "", nil).StatusCode
+}
+
+func TestASignInWithAKeyGivesAnHttpOnlyStrictSession(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	require.Equal(t, http.StatusUnauthorized, browser.status(t, "/api/v1/runs"))
+	response := browser.login(t, testapplication.AdminKey)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	cookie := response.Header.Get("Set-Cookie")
+	require.Contains(t, cookie, "HttpOnly")
+	require.Contains(t, cookie, "SameSite=Strict")
+	require.NotContains(t, cookie, testapplication.AdminKey)
+	require.Equal(t, http.StatusOK, browser.status(t, "/api/v1/runs"))
+	require.Equal(t, http.StatusOK, browser.status(t, authentication.IdentityPath))
+
+	// the socket's upgrade carries the cookie, never the key
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/socket", nil)
+	for _, stored := range browser.client.Jar.Cookies(request.URL.ResolveReference(mustURL(t, browser.server.URL))) {
+		request.AddCookie(stored)
+	}
+	identity, err := browser.auth.Identify(t.Context(), request)
+	require.NoError(t, err)
+	require.Contains(t, identity.Roles, string(model.RoleAdmin))
+
+	require.Equal(t, http.StatusNoContent, browser.do(t, http.MethodPost, authentication.LogoutPath, "", nil).StatusCode)
+	require.Equal(t, http.StatusUnauthorized, browser.status(t, "/api/v1/runs"))
+	_, err = browser.auth.Identify(t.Context(), request)
+	require.ErrorIs(t, err, auth.ErrUnauthenticated)
+}
+
+func TestASignInIsRefused(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	json := map[string]string{"Content-Type": "application/json"}
+	testCases := []struct {
+		name    string
+		body    string
+		headers map[string]string
+		want    int
+	}{
+		{name: "with an unknown key", body: `{"key":"bld_unknown"}`, headers: json, want: http.StatusUnauthorized},
+		{name: "without a key", body: `{}`, headers: json, want: http.StatusBadRequest},
+		{name: "from a form", body: "key=" + testapplication.AdminKey, headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, want: http.StatusBadRequest},
+		{name: "from another site", body: `{"key":"` + testapplication.AdminKey + `"}`, headers: map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, want: http.StatusBadRequest},
+		{name: "from another origin", body: `{"key":"` + testapplication.AdminKey + `"}`, headers: map[string]string{"Content-Type": "application/json", "Origin": "https://example.com"}, want: http.StatusBadRequest},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			response := browser.do(t, http.MethodPost, authentication.LoginPath, testCase.body, testCase.headers)
+			require.Equal(t, testCase.want, response.StatusCode)
+			require.Empty(t, response.Header.Get("Set-Cookie"))
+		})
+	}
+	require.Equal(t, http.StatusUnauthorized, browser.status(t, "/api/v1/runs"))
+}
+
+func TestARevokedKeyEndsItsSessionAtTheNextRefresh(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, time.Millisecond)
+	issued, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "browser", Role: model.RoleMember})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, browser.login(t, issued.Secret).StatusCode)
+	require.Equal(t, http.StatusOK, browser.status(t, "/api/v1/runs"))
+	admin, err := browser.keys.Authenticate(t.Context(), testapplication.AdminKey)
+	require.NoError(t, err)
+	_, err = browser.keys.Revoke(auth.WithIdentity(t.Context(), actor.IdentityOf(*admin)), issued.ID)
+	require.NoError(t, err)
+	time.Sleep(5 * time.Millisecond) // past the refresh interval: a deadline, not a poll
+	require.Equal(t, http.StatusUnauthorized, browser.status(t, "/api/v1/runs"))
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	require.NoError(t, err)
+	return parsed
+}
