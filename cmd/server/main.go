@@ -25,6 +25,7 @@ import (
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/jobs"
+	jobsauth "github.com/govengers/jobs/authadapter"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	jobsprometheus "github.com/govengers/jobs/prometheusadapter"
 	"github.com/govengers/jobs/wideeventadapter"
@@ -42,6 +43,7 @@ import (
 	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -78,6 +80,7 @@ type configuration struct {
 	readinessDelaySeconds int
 	execution             executionConfiguration
 	figures               figuresConfiguration
+	housekeeping          housekeepingConfiguration
 }
 
 // figuresConfiguration is what the live figures and the fact records read (docs/deployment.md).
@@ -169,7 +172,8 @@ func run() error {
 	defer pool.Close()
 	application, err := newApplication(&applicationOptions{
 		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
-		Figures: values.figures,
+		Figures:      values.figures,
+		Housekeeping: values.housekeeping,
 	})
 	if err != nil {
 		return err
@@ -178,6 +182,9 @@ func run() error {
 		return err
 	}
 	maintainFacts(ctx, emitter, application.facts)
+	if err := requestHousekeeping(ctx, emitter, application.housekeeping); err != nil {
+		return err
+	}
 	return serve(ctx, application, values)
 }
 
@@ -207,6 +214,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
+		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
+		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
 	}, options)
 	if err != nil {
 		return nil, err
@@ -223,6 +232,9 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	}
 	if values.figures.timeZone, err = time.LoadLocation(values.figures.timeZoneName); err != nil {
 		return nil, fmt.Errorf("TIME_ZONE %q: %w", values.figures.timeZoneName, err)
+	}
+	if err := values.housekeeping.validate(); err != nil {
+		return nil, err
 	}
 	return values, values.execution.validate()
 }
@@ -282,6 +294,21 @@ func maintainFacts(ctx context.Context, emitter wideevent.Emitter, facts *servic
 	we.Bool("facts.maintained", maintained).Success()
 }
 
+// requestHousekeeping enqueues the pass after the start (B75), a startup task with its own wide
+// event (LOG-001). The pass waits for the dispatcher's reconciliation and never holds up
+// dispatching: it runs on the housekeeping worker.
+func requestHousekeeping(ctx context.Context, emitter wideevent.Emitter, housekeeping *service.HousekeepingService) error {
+	we := wideevent.Begin(emitter, "startup.housekeeping")
+	defer we.Emit()
+	job, err := housekeeping.RequestPass(wideevent.NewContext(ctx, we))
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	we.UUID("job.id", job).Success()
+	return nil
+}
+
 // applicationOptions is what the application is built from.
 type applicationOptions struct {
 	Pool           *pgxpool.Pool
@@ -291,23 +318,25 @@ type applicationOptions struct {
 	Version        string
 	Execution      executionConfiguration
 	Figures        figuresConfiguration
+	Housekeeping   housekeepingConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
 type application struct {
-	registry   *livewire.Registry
-	engine     *livewire.Engine
-	worker     *jobs.Worker
-	router     http.Handler
-	emitter    wideevent.Emitter
-	health     *health.Health
-	metrics    *prometheus.Registry
-	keys       *service.KeyService
-	runs       *service.RunService
-	dispatcher *service.Dispatcher
-	logStreams *controller.LogController
-	figures    *service.FiguresService
-	facts      *service.FactService
+	registry     *livewire.Registry
+	engine       *livewire.Engine
+	worker       *jobs.Worker
+	router       http.Handler
+	emitter      wideevent.Emitter
+	health       *health.Health
+	metrics      *prometheus.Registry
+	keys         *service.KeyService
+	runs         *service.RunService
+	dispatcher   *service.Dispatcher
+	logStreams   *controller.LogController
+	housekeeping *service.HousekeepingService
+	figures      *service.FiguresService
+	facts        *service.FactService
 }
 
 // stores are livewire's Postgres adapters.
@@ -322,13 +351,14 @@ type stores struct {
 // services are the business layer (ARC-001) and the repositories the execution's services add
 // to it.
 type services struct {
-	projects       *service.ProjectService
-	runs           *service.RunService
-	keys           *service.KeyService
-	facts          *service.FactService
-	figures        *service.FiguresService
-	runRecords     *repository.RunRepository
-	projectRecords *repository.ProjectRepository
+	projects            *service.ProjectService
+	runs                *service.RunService
+	keys                *service.KeyService
+	runRecords          *repository.RunRepository
+	projectRecords      *repository.ProjectRepository
+	housekeepingRecords *repository.HousekeepingRepository
+	facts               *service.FactService
+	figures             *service.FiguresService
 	// slots is the dispatcher's, which the figures read; newExecution sets it (dispatcherSlots).
 	slots *dispatcherSlots
 }
@@ -358,7 +388,16 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	businessServices, err := newServices(options, livewireStores.audit)
+	// A pass an admin requested acts as that admin, so its audit rows name them (JOB-011).
+	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
+	if err != nil {
+		return nil, err
+	}
+	reached, err := newClients(options.Execution, options.Emitter)
+	if err != nil {
+		return nil, err
+	}
+	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
 	if err != nil {
 		return nil, err
 	}
@@ -366,15 +405,15 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	executing, err := newExecution(options, businessServices, feedErrors)
+	executing, err := newExecution(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
-	engine, err := newEngine(options, livewireStores, identities, businessServices)
+	engine, err := newEngine(options, livewireStores, identities, businessServices, executing.housekeeping)
 	if err != nil {
 		return nil, err
 	}
-	worker, err := newWorker(options, livewireStores, businessServices.facts)
+	worker, err := newWorker(options, livewireStores, jobStore, executing.housekeeping, businessServices.facts)
 	if err != nil {
 		return nil, err
 	}
@@ -393,6 +432,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: probes,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 		figures: businessServices.figures, facts: businessServices.facts,
+		housekeeping: executing.housekeeping,
 	}, nil
 }
 
@@ -413,20 +453,21 @@ func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) 
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(options *applicationOptions, auditor repository.Auditor) (*services, error) {
+func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, pins service.Pins) (*services, error) {
 	pool := options.Pool
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
 	runRepository, runFailure := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: auditor})
+	housekeepingRepository, housekeepingFailure := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: auditor, JobStore: jobStore})
 	factRepository, factFailure := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
-	if err := errors.Join(keyFailure, projectFailure, runFailure, factFailure); err != nil {
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure); err != nil {
 		return nil, err
 	}
-	created := services{runRecords: runRepository, projectRecords: projectRepository, slots: &dispatcherSlots{}}
+	created := services{runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, slots: &dispatcherSlots{}}
 	var failures [5]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, ServerVersion: options.Version})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, Pins: pins, ServerVersion: options.Version})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
 	})
@@ -438,13 +479,15 @@ func newServices(options *applicationOptions, auditor repository.Auditor) (*serv
 
 // newEngine builds the registry with its Observer and StartUnit (Prometheus and wide events)
 // and the engine on livewire's Postgres stores.
-func newEngine(options *applicationOptions, livewireStores *stores, identities *authentication.Authentication, businessServices *services) (*livewire.Engine, error) {
+func newEngine(
+	options *applicationOptions, livewireStores *stores, identities *authentication.Authentication, businessServices *services, housekeeping *service.HousekeepingService,
+) (*livewire.Engine, error) {
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: options.Metrics, Namespace: server.Namespace})
 	if err != nil {
 		return nil, err
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys,
+		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		FiguresService: businessServices.figures,
 		Observer:       server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter),
 	})
@@ -460,18 +503,16 @@ func newEngine(options *applicationOptions, livewireStores *stores, identities *
 	})
 }
 
-// newWorker builds the job worker of the maintenance schedules, with one wide event per attempt
-// and the queue metrics (JOB-010).
-func newWorker(options *applicationOptions, livewireStores *stores, facts *service.FactService) (*jobs.Worker, error) {
-	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: options.Pool})
-	if err != nil {
-		return nil, err
-	}
+// newWorker builds the job worker of the maintenance schedules and the housekeeping passes, with
+// one wide event per attempt and the queue metrics (JOB-010).
+func newWorker(
+	options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store, housekeeping *service.HousekeepingService, facts *service.FactService,
+) (*jobs.Worker, error) {
 	wideEvents, err := wideeventadapter.NewMiddleware(&wideeventadapter.Options{Emitter: options.Emitter})
 	if err != nil {
 		return nil, err
 	}
-	queues := []string{controller.QueueMaintenance}
+	queues := []string{controller.QueueMaintenance, model.QueueHousekeeping}
 	jobMetrics, err := jobsprometheus.New(&jobsprometheus.Options{Registerer: options.Metrics, Namespace: server.Namespace, DepthSource: jobStore, Queues: queues})
 	if err != nil {
 		return nil, err
@@ -479,16 +520,22 @@ func newWorker(options *applicationOptions, livewireStores *stores, facts *servi
 	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
 		Store:        jobStore,
 		DrainTimeout: workerDrainTimeout,
-		Queues:       map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll}},
-		Middleware:   []jobs.Middleware{wideEvents},
-		Observer:     jobMetrics,
-		Schedules:    controller.Schedules(),
+		Queues: map[string]jobs.QueueOptions{
+			controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll},
+			// one pass at a time per process (B75)
+			model.QueueHousekeeping: {Concurrency: 1, PollInterval: maintenancePoll},
+		},
+		Middleware:  []jobs.Middleware{wideEvents},
+		Observer:    jobMetrics,
+		Propagators: []jobs.Propagator{jobsauth.Identity()},
+		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next(), FactsAt: options.Housekeeping.next()}),
 	})
 	if err != nil {
 		return nil, err
 	}
 	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
-		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit, FactService: facts,
+		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit, HousekeepingService: housekeeping,
+		FactService: facts,
 	})
 	if err != nil {
 		return nil, err

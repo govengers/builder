@@ -588,8 +588,19 @@ func removeOutcome(directory string) {
 // removeTree removes a workspace the sandbox wrote, read-only directories included (Go's module
 // cache makes its files and directories read-only): it gives the owner write permission on every
 // directory first, inside the tree only (os.Root: a symlink the sandbox left cannot lead out),
-// then removes the tree. A missing tree is no error.
+// then removes the tree. A missing tree is no error; a link in place of the tree is removed
+// itself, never followed (B75: what a sandbox wrote may point anywhere).
 func removeTree(path string) error {
+	information, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if !information.IsDir() {
+		return os.Remove(path)
+	}
 	root, err := os.OpenRoot(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

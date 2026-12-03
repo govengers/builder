@@ -218,7 +218,7 @@ object id and one commit, held locally as P(T) of B67 (no parent, the fixed iden
 message), is used; anything else is ignored, so no commit of the repository's history is
 uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
-  bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log) is
+  bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log, or a log housekeeping pruned, B75) is
   final: the CLI reports its reason and exits 4. A connection silent for 75 s (no data, no
   ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.
 

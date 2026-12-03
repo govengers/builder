@@ -22,23 +22,32 @@ import (
 // says; the executor reports the moves of a run through Queue, Start and Finish.
 type RunService struct {
 	runs    *repository.RunRepository
+	pins    Pins
 	version string
 }
 
-// RunServiceOptions are the dependencies of a RunService. RunRepository is required;
+// Pins hold the commit of a run with ref in its project's repository until housekeeping
+// releases it with the run's files (B69, B75): the git remote.
+type Pins interface {
+	// Pin answers model.ErrCommitNotFound when the repository lacks the commit.
+	Pin(ctx context.Context, project, run uuid.UUID, commit string) error
+}
+
+// RunServiceOptions are the dependencies of a RunService. RunRepository and Pins are required;
 // ServerVersion is what the runs this server executes or ends record as its version (B41),
 // "dev" by default.
 type RunServiceOptions struct {
 	RunRepository *repository.RunRepository
+	Pins          Pins
 	ServerVersion string
 }
 
-// NewRunService fails without the RunRepository.
+// NewRunService fails without the RunRepository or the Pins.
 func NewRunService(options *RunServiceOptions) (*RunService, error) {
-	if options == nil || options.RunRepository == nil {
-		return nil, errors.New("run service: RunRepository is required")
+	if options == nil || options.RunRepository == nil || options.Pins == nil {
+		return nil, errors.New("run service: RunRepository and Pins are required")
 	}
-	return &RunService{runs: options.RunRepository, version: cmp.Or(options.ServerVersion, "dev")}, nil
+	return &RunService{runs: options.RunRepository, pins: options.Pins, version: cmp.Or(options.ServerVersion, "dev")}, nil
 }
 
 // Fields are the fields a run read filters, sorts and searches by.
@@ -73,13 +82,20 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			return nil, err
 		}
 	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, fmt.Errorf("make a run id: %w", err)
+	}
 	created, err := s.runs.Create(ctx, run.Project, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(run.Recipe)
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
+		if err := s.pin(ctx, project.ID, id, run.Ref); err != nil {
+			return repository.NewRunParameters{}, err
+		}
 		return repository.NewRunParameters{
-			Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
+			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID,
 		}, nil
 	})
@@ -91,6 +107,20 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	}
 	wideevent.FromContext(ctx).UUID("run.id", created.ID).String("run.state", string(created.State))
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
+}
+
+// pin holds the commit of a run with ref before its row exists (B75); a commit the repository
+// lacks is no failure of the request: the run is errored when it checks it out (B69).
+func (s *RunService) pin(ctx context.Context, project, run uuid.UUID, ref *string) error {
+	if ref == nil {
+		return nil
+	}
+	err := s.pins.Pin(ctx, project, run, *ref)
+	if errors.Is(err, model.ErrCommitNotFound) {
+		wideevent.FromContext(ctx).Bool("run.commit_missing", true)
+		return nil
+	}
+	return err
 }
 
 // ByID answers one run, or model.ErrNotFound.

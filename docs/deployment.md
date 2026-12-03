@@ -31,8 +31,10 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
-| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: a daily housekeeping job drops the day partitions of `run_facts` that are older. |
+| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that are older. |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
+| `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
+| `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
 
 ## Endpoints
 
@@ -67,7 +69,7 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 Every finished run gets one row in `run_facts` (design B41) after its verdict is out: its project, recipe, kind,
 caller key, verdict, whether it was answered from the record, image digest and server version, and the
 milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
-finished; the server creates today's partition and the next seven days' at its start and daily, and drops the days
+finished; the server creates today's partition and the next seven days' at its start and daily at `HOUSEKEEPING_AT`, and drops the days
 past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
 It works in steps of at most 10 000 rows, each a transaction of its own: the default partition's expired rows go
 first, then each day's rows move from the default partition into the day's table, which is attached under a short
@@ -92,9 +94,10 @@ a backoff of ten seconds up to ten minutes. Query the table from a read-only rol
   hooks/pre-receive            the hook the server writes at every start (design B65)
   installation-id              this installation's id, written at the first start; containers carry it
   lock                         held by the one server that uses the directory; a second one fails its start
-  runs/<run id>/log            the log, kept
+  runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
 A restored or copied data directory carries the original's `installation-id`: before a copy is started beside
@@ -113,10 +116,27 @@ advertises `object-format=sha1`, and the push never reaches it.
 The bounds of M1 are the pack's size, the tree's size and its file count (design B71); there is no quota on the
 file system, so put the data directory on a volume of its own, where a full disk stops builder and nothing else.
 
-Known limit of M1: nothing prunes the data directory. Every run keeps its log and leaves a ref under
-`refs/accepted/` and its objects in the project's repository, and nothing runs `git gc` (receive-pack's own
-gc is off): the data directory grows with the runs. Watch its size; the housekeeping package of M2
-(`docs/plan.md`) prunes accepted refs, old logs and workspaces and runs `git gc` on a schedule.
+Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
+start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
+and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, and the caches of
+projects that no longer exist. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
+run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
+within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push
+lands as a pack; once a repository holds more than 32, a consolidation (`git repack --geometric=2`) merges them. The
+metrics `builder_housekeeping_*` and `builder_data_directory_bytes` say what it removed and what is left.
+
+An entry housekeeping moved into `trash/` that turned out not to be the one it decided on is kept there as
+`<id>.replaced` and counted in `builder_housekeeping_quarantined_entries`: something replaced a directory of the
+server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
+
+Housekeeping prunes no git object yet: a pruned run's commit, trees and blobs stay in its project's repository until
+the object collection of W17b. A repository grows by what its runs change, as a snapshot on a base is sent as the
+difference to it; watch `builder_data_directory_bytes{kind="git"}`.
+
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the git objects of the
+projects' repositories (until W17b), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
+cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes

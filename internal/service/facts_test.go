@@ -38,7 +38,7 @@ func newFactFixture(t *testing.T) *factFixture {
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, ServerVersion: "1.2.3"})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: pinsNothing{}, ServerVersion: "1.2.3"})
 	require.NoError(t, err)
 	events := &testapplication.Events{}
 	facts, err := service.NewFactService(&service.FactServiceOptions{

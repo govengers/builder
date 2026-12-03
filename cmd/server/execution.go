@@ -170,11 +170,12 @@ type clients struct {
 	logs      *runlog.Logs
 }
 
-// execution is the git remote, the executor and the log stream, wired.
+// execution is the git remote, the executor, the log stream and housekeeping, wired.
 type execution struct {
-	git        *controller.GitController
-	logs       *controller.LogController
-	dispatcher *service.Dispatcher
+	git          *controller.GitController
+	logs         *controller.LogController
+	dispatcher   *service.Dispatcher
+	housekeeping *service.HousekeepingService
 }
 
 // newExecutors wires the services that execute a run and that answer one from the record, both
@@ -201,17 +202,13 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	return executions, answers, err
 }
 
-// newExecution wires the clients, the services that take a push, execute a run and dispatch
+// newExecution wires the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution
-	reached, err := newClients(values, options.Emitter)
-	if err != nil {
-		return nil, err
-	}
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
 	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords,
+		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords, Consolidations: businessServices.housekeepingRecords,
 		Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
 		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 	})
@@ -255,5 +252,13 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
-	return &execution{git: gitController, logs: logController, dispatcher: dispatcher}, nil
+	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
+		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Logs: logs, Reconciled: dispatcher.AwaitReconciled,
+		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(),
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &execution{git: gitController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
 }

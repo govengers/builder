@@ -17,6 +17,11 @@ var (
 	ErrConflict         = errors.New("conflict")
 	ErrInvalid          = errors.New("invalid")
 	ErrPermissionDenied = errors.New("permission denied")
+	// ErrFilesPruned is a read of a run's log after housekeeping took it (B75).
+	ErrFilesPruned = errors.New("the run's files were pruned")
+	// ErrFilesPruning is a read of a run's log while housekeeping's mark of it commits (B75):
+	// whether the log stays is not established yet.
+	ErrFilesPruning = errors.New("the run's files are being pruned")
 )
 
 // ValidationError names every field of an input that breaks a rule, with what the rule asks;

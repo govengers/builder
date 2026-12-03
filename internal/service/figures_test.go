@@ -146,7 +146,7 @@ func TestFiguresAreRebuiltFromTheRecord(t *testing.T) {
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: pinsNothing{}})
 	require.NoError(t, err)
 	admin := (&services{keys: keys}).acting(t, model.RoleAdmin)
 	_, err = projects.Create(admin, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{

@@ -2,3 +2,10 @@
 sandbox/
 *.test
 .env
+
+# Binaries a `go build ./cmd/<name>` in the root writes; the justfile builds into sandbox/
+/server
+/builder
+/migrate
+/generate
+/fakedocker

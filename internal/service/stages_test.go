@@ -226,7 +226,7 @@ func TestTheStagesOfACancelOutlastAnOutageAndARestart(t *testing.T) {
 	require.NoError(t, err)
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	brokenRuns, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	brokenRuns, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
 	require.NoError(t, err)
 	stopping, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: brokenRuns, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,

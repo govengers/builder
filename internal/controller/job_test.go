@@ -2,6 +2,7 @@ package controller_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/govengers/jobs"
 	"github.com/govengers/jobs/jobstest"
@@ -10,46 +11,65 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/controller"
-	"github.com/govengers/builder/internal/repository"
-	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testdatabase"
 )
+
+// schedules are the schedules with the daily pass and the facts' maintenance at 03:30 UTC, the
+// default of HOUSEKEEPING_AT.
+func schedules() []jobs.Schedule {
+	return controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: jobs.DailyAt(3, 30, time.UTC), FactsAt: jobs.DailyAt(3, 30, time.UTC)})
+}
 
 func TestMaintenanceJobsRun(t *testing.T) {
 	t.Parallel()
-	pool := testdatabase.Pool(t, postgres)
+	application := testapplication.New(t, postgres)
+	pool := application.Pool
 	filters, err := postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
 	require.NoError(t, err)
 	idempotency, err := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	require.NoError(t, err)
-	audit, err := postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: pool})
-	require.NoError(t, err)
-	_, err = controller.NewJobController(&controller.JobControllerOptions{FilterStore: filters})
-	require.Error(t, err)
-	factRecords, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
-	require.NoError(t, err)
-	facts, err := service.NewFactService(&service.FactServiceOptions{FactRepository: factRecords, Emitter: &testapplication.Events{}, RetentionDays: 30})
-	require.NoError(t, err)
+	_, err = controller.NewJobController(&controller.JobControllerOptions{
+		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, HousekeepingService: application.Execution.Housekeeping,
+	})
+	require.Error(t, err, "the FactService is required")
 	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
-		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: audit, FactService: facts,
+		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, HousekeepingService: application.Execution.Housekeeping,
+		FactService: application.Facts,
 	})
 	require.NoError(t, err)
 
 	store, err := jobspostgres.New(&jobspostgres.Options{Pool: pool})
 	require.NoError(t, err)
 	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
-		Store: store, Queues: map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: 1}}, Schedules: controller.Schedules(),
+		Store: store, Schedules: schedules(),
+		Queues: map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: 1}, model.QueueHousekeeping: {Concurrency: 1}},
 	})
 	require.NoError(t, err)
 	require.NoError(t, jobController.Register(worker))
 
-	schedules := controller.Schedules()
-	prepared := make([]*jobs.PreparedJob, 0, len(schedules))
-	for _, schedule := range schedules {
+	scheduled := schedules()
+	prepared := make([]*jobs.PreparedJob, 0, len(scheduled))
+	for _, schedule := range scheduled {
 		prepared = append(prepared, schedule.Job)
 	}
 	_, err = store.Enqueue(t.Context(), pool, prepared...)
 	require.NoError(t, err)
-	require.Equal(t, len(schedules), jobstest.Drain(t, worker), "every maintenance job ran and succeeded")
+	require.Equal(t, len(scheduled), jobstest.Drain(t, worker), "every maintenance job and the housekeeping pass ran and succeeded")
+}
+
+func TestTheHousekeepingPassAndTheFactsMaintenanceRunDailyAtTheirTime(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{model.HousekeepingPassKind.Name(), "facts.maintain"} {
+		var daily jobs.Schedule
+		for _, schedule := range schedules() {
+			if schedule.Name == name {
+				daily = schedule
+			}
+		}
+		require.NotNil(t, daily.Next, "%s has a schedule (B41, B75)", name)
+		now := time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC)
+		require.Equal(t, time.Date(2026, 12, 4, 3, 30, 0, 0, time.UTC), daily.Next(now))
+		require.Equal(t, time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC), daily.Next(now.Add(-time.Minute)))
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -23,6 +24,15 @@ type Invocation struct {
 	Stdin       io.Reader // nil: no input
 	Stdout      io.Writer // nil: captured into Result.Stdout
 	Stderr      io.Writer // nil: captured into Result.Stderr
+	// OwnGroup starts the program in a process group of its own, killed whole when ctx ends: a
+	// program whose children do the work (git gc's repack and pack-objects) leaves none of them
+	// running behind it. Run returns once the program is reaped and every process that holds its
+	// output has gone (B75).
+	OwnGroup bool
+	// ExtraFiles are handed to the program as descriptors 3 and up, and to every process it
+	// starts that keeps them: a lock the program's whole group holds (B75). Every other
+	// descriptor of the server is closed on exec.
+	ExtraFiles []*os.File
 }
 
 // Result is what a program printed where the invocation did not name a writer.
@@ -67,10 +77,16 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
+	command.ExtraFiles = invocation.ExtraFiles
+	var group *Group
+	if invocation.OwnGroup {
+		group = &Group{}
+		group.Starts(command)
+	}
 	stdout := &limitedBuffer{limit: maximumCaptured}
 	stderr := &limitedBuffer{limit: maximumCaptured}
 	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)
-	err := command.Run()
+	err := run(command, group)
 	result := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
@@ -119,4 +135,29 @@ func (b *limitedBuffer) Write(data []byte) (int, error) {
 		b.Buffer.Write(data[:min(room, len(data))])
 	}
 	return len(data), nil
+}
+
+// run runs command, in its group when it has one.
+func run(command *exec.Cmd, group *Group) error {
+	if group == nil {
+		return command.Run()
+	}
+	return RunInGroup(command, group)
+}
+
+// RunInGroup runs command and kills what is left of its group when the leader has exited: a
+// child that outlived it is an orphan nobody else stops. The group gets that kill while the leader
+// is an unreaped zombie, so its id cannot have been reused; after the reap no kill goes out. So
+// the group is killed and drained on every way out, a cancel, an exit, a failed watch.
+func RunInGroup(command *exec.Cmd, group *Group) error {
+	if err := command.Start(); err != nil {
+		return err
+	}
+	group.Started(command)
+	watchError := group.AwaitExit()
+	err := command.Wait()
+	if watchError != nil {
+		return fmt.Errorf("watch the exit of %s: %w", command.Path, watchError)
+	}
+	return err
 }

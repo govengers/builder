@@ -117,6 +117,13 @@ export function cancelRun(client: runtime.Client, parameters: CancelRunParameter
   return client.call(calls.cancelRun, parameters, undefined, options)
 }
 
+export type RunHousekeepingParameters = runtime.NoParameters
+
+/** POST /api/v1/housekeeping, answering 202. */
+export function runHousekeeping(client: runtime.Client, options?: runtime.CallOptions): Promise<types.HousekeepingItem> {
+  return client.call(calls.runHousekeeping, {}, undefined, options)
+}
+
 export type CreateKeyParameters = runtime.NoParameters
 
 /** POST /api/v1/keys, answering 201. */
@@ -139,6 +146,7 @@ export const calls = {
   updateProject: runtime.mutation<UpdateProjectParameters, types.UpdateProjectRequest, types.ProjectItem>({ name: 'updateProject', method: 'PATCH', path: '/projects/{name}', pathParameters: ['name'], body: true, content: true }),
   requestRun: runtime.mutation<RequestRunParameters, types.RequestRunRequest, types.RequestedRunItem>({ name: 'requestRun', method: 'POST', path: '/runs', pathParameters: [], body: true, content: true }),
   cancelRun: runtime.mutation<CancelRunParameters, undefined, types.RunItem>({ name: 'cancelRun', method: 'POST', path: '/runs/{id}/cancel', pathParameters: ['id'], body: false, content: true }),
+  runHousekeeping: runtime.mutation<RunHousekeepingParameters, undefined, types.HousekeepingItem>({ name: 'runHousekeeping', method: 'POST', path: '/housekeeping', pathParameters: [], body: false, content: true }),
   createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true }),
   revokeKey: runtime.mutation<RevokeKeyParameters, undefined, types.KeyItem>({ name: 'revokeKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: true }),
 } as const

@@ -625,7 +625,7 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every read fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
 	require.NoError(t, err)
 	leftover := uuid.New()
 	application.Execution.Sandboxes.LeaveBehind(leftover, errors.New("the runtime refused"))
@@ -651,4 +651,5 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run waits on a retry instead of returning")
 	}
+	require.ErrorIs(t, dispatcher.AwaitReconciled(t.Context()), service.ErrNotReconciled, "housekeeping does not wait for a reconciliation that never comes (B75)")
 }
