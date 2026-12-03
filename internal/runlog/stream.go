@@ -14,8 +14,8 @@ import (
 // ErrClosed is a write to a log whose writer was closed.
 var ErrClosed = errors.New("runlog: the log is closed")
 
-// Writer appends to one run's log: the first mebibyte at once, the rest through the window of
-// the last fifteen when the writer closes (package comment). It is safe for concurrent use.
+// Writer appends to one run's log: the first fifteen mebibytes at once, the rest through the
+// window of the last mebibyte when the writer closes (package comment). It is safe for concurrent use.
 type Writer struct {
 	logs    *Logs
 	run     uuid.UUID

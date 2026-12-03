@@ -3,11 +3,11 @@
 // of followers that read from an offset, wait for the file to grow and learn when it ended.
 // Nothing polls: a write or an end wakes the followers of that run (B1).
 //
-// A log keeps at most 16 MiB: the first mebibyte and the last fifteen, with a line that says
-// how much was cut between them (B71). The file only ever grows, so offsets stay valid: the
-// first mebibyte is written at once, everything after it waits in a window of the last fifteen
-// mebibytes and is written when the run ends. A log under a mebibyte is live byte by byte; the
-// rest of a longer log arrives at the end of its run.
+// A log keeps at most 16 MiB (B71): it is live for its first fifteen mebibytes, every byte
+// written at once, because a failure must reach the caller at once. Output after that waits in a
+// window of the last mebibyte, where a failing test prints its reason, and is written when the
+// run ends, after a line that says how much was cut. The file only ever grows, so offsets stay
+// valid.
 package runlog
 
 import (
@@ -23,8 +23,8 @@ import (
 
 // The cut of a long log (B71).
 const (
-	HeadBytes = 1 << 20
-	TailBytes = 15 << 20
+	HeadBytes = 15 << 20
+	TailBytes = 1 << 20
 )
 
 // Options configures the Logs; DataDirectory is required and absolute. Head and Tail override

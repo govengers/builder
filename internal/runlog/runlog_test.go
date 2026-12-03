@@ -161,3 +161,32 @@ func TestNewNeedsAnAbsoluteDirectory(t *testing.T) {
 	_, err := runlog.New(&runlog.Options{DataDirectory: "relative"})
 	require.Error(t, err)
 }
+
+// A log is live for its first fifteen mebibytes and keeps the last one (B71).
+func TestTheDefaultLogIsLiveForFifteenMebibytesAndKeepsTheLast(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 0, 0)
+	run := uuid.New()
+	writer, err := logs.Create(run)
+	require.NoError(t, err)
+	follower, err := logs.Follow(run)
+	require.NoError(t, err)
+	defer follower.Close()
+
+	_, err = writer.Write(bytes.Repeat([]byte("a"), runlog.HeadBytes))
+	require.NoError(t, err)
+	size, _, err := follower.Wait(t.Context(), 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(runlog.HeadBytes), size, "fifteen mebibytes are live")
+	_, err = writer.Write(bytes.Repeat([]byte("b"), 3<<20))
+	require.NoError(t, err)
+	_, err = io.WriteString(writer, "FAIL: the reason\n")
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	stored, err := os.ReadFile(logs.Path(run))
+	require.NoError(t, err)
+	require.Less(t, len(stored), runlog.HeadBytes+runlog.TailBytes+200)
+	require.Contains(t, string(stored[runlog.HeadBytes:runlog.HeadBytes+100]), "bytes of the log were cut here")
+	require.True(t, strings.HasSuffix(string(stored), "bbbFAIL: the reason\n"), "the last mebibyte, with the failure, stays")
+}
