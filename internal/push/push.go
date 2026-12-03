@@ -307,19 +307,24 @@ func pushEnvironment(scratch string, target Target) []string {
 }
 
 // isolatedEnvironment is the process environment without any git variable except the TLS ones
-// (a private certificate authority), with neither system nor global configuration and with
-// prompts off: a failed authentication fails instead of asking anyone.
+// (a private certificate authority) and without the locale, with neither system nor global
+// configuration and with prompts off: a failed authentication fails instead of asking anyone.
+// git speaks English (LC_ALL=C), because transient and failedInDiscovery read its messages.
 func isolatedEnvironment() []string {
 	environment := git.Without(os.Environ(), func(name string) bool {
-		if name == "SSH_ASKPASS" {
+		switch {
+		case name == "SSH_ASKPASS", name == "LANG", name == "LANGUAGE", strings.HasPrefix(name, "LC_"):
 			return true
+		default:
+			return strings.HasPrefix(name, "GIT_") && !strings.HasPrefix(name, "GIT_SSL_")
 		}
-		return strings.HasPrefix(name, "GIT_") && !strings.HasPrefix(name, "GIT_SSL_")
 	})
 	return append(environment,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
+		"LC_ALL=C",
+		"LANGUAGE=",
 	)
 }
 

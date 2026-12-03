@@ -375,6 +375,27 @@ func TestPushSkipsLargeObjectsAnAdvertisementNames(t *testing.T) {
 	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"), "the large object was skipped by its size, the P(T) base used")
 }
 
+// TestPushReadsGitsMessagesWhateverTheCallersLocale needs a git with German translations to
+// fail without LC_ALL=C; with an untranslated git it passes either way.
+func TestPushReadsGitsMessagesWhateverTheCallersLocale(t *testing.T) {
+	isolateGit(t)
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	t.Setenv("LANG", "de_DE.UTF-8")
+	t.Setenv("LANGUAGE", "de")
+	remote := newGitRemote(t)
+	remote.failures = 2 // 503 for the read of the bases and the first push
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target())), "a transient failure is still retried")
+
+	remote.acceptAsBase(taken)
+	remote.failures = 100 // every discovery answers 503: git's German "konnte nicht auf ... zugreifen"
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
+	require.ErrorIs(t, err, push.ErrNotSent, "a failed discovery is still known to have sent no pack")
+}
+
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 	testCases := []struct {
 		name   string
