@@ -1,0 +1,555 @@
+package cli_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/cli"
+	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/push"
+	"github.com/govengers/builder/internal/snapshot"
+)
+
+const (
+	runID     = "0195f2a4-7c1e-7b8a-9d3f-2a1b3c4d5e6f"
+	pushToken = "push-token"
+	commit    = "1111111111111111111111111111111111111111"
+	tree      = "2222222222222222222222222222222222222222"
+)
+
+func TestRunSnapshotsPushesAndFollowsToGreen(t *testing.T) {
+	harness := newHarness(t)
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Equal(t, []cli.RunRequest{{Project: "project", Recipe: "check"}}, harness.api.requests)
+	require.Equal(t, []push.Target{{ServerURL: "https://builder.example.com", Project: "project", RunID: runID, PushToken: pushToken}}, harness.pushes)
+	require.Equal(t, commit, harness.pushedCommit)
+	require.Equal(t, "compiling\nok\n", harness.stdout.String(), "standard output is the log alone")
+	summary := lastLine(harness.stderr.String())
+	require.Contains(t, summary, "green  exit 0  run "+runID)
+	for _, stage := range []string{"snapshot ", "push ", "queue 2s", "run 1m0s", "total "} {
+		require.Contains(t, summary, stage)
+	}
+	require.Equal(t, []string{"Bearer"}, harness.connections, "the API and the follower get the same connection")
+}
+
+func TestRunExitsWithTheVerdict(t *testing.T) {
+	testCases := []struct {
+		name string
+		end  follow.End
+		want cli.ExitCode
+	}{
+		{name: "green", end: follow.End{State: "finished", Verdict: "green", ExitCode: new(0)}, want: cli.ExitGreen},
+		{name: "red", end: follow.End{State: "finished", Verdict: "red", ExitCode: new(1)}, want: cli.ExitRed},
+		{name: "errored", end: follow.End{State: "finished", Verdict: "errored"}, want: cli.ExitErrored},
+		{name: "cancelled", end: follow.End{State: "cancelled"}, want: cli.ExitCancelled},
+		{name: "a verdict this CLI does not know", end: follow.End{State: "finished", Verdict: "purple"}, want: cli.ExitFailure},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newHarness(t)
+			harness.follower.end = testCase.end
+
+			require.Equal(t, testCase.want, harness.run("run", "check"))
+		})
+	}
+}
+
+func TestRunWritesJSONEvents(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.log = "first line\nsecond line\nno line break"
+
+	exit := harness.run("run", "check", "--json")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	events := decodeEvents(t, harness.stdout.String())
+	kinds := make([]string, 0, len(events))
+	for _, event := range events {
+		kinds = append(kinds, event["event"].(string))
+	}
+	require.Equal(t, []string{"snapshot", "requested", "pushed", "log", "log", "log", "end"}, kinds)
+	require.Equal(t, commit, events[0]["commit"])
+	require.Equal(t, "refs/runs/"+runID, events[2]["ref"])
+	require.Equal(t, "no line break", events[5]["text"])
+	end := events[6]
+	require.Equal(t, "green", end["verdict"])
+	require.InDelta(t, 0, end["exit"], 0)
+	require.InDelta(t, 2000, end["durationsMs"].(map[string]any)["queue"], 0)
+	require.Empty(t, harness.stderr.String())
+}
+
+func TestRunWithARefPushesNothing(t *testing.T) {
+	harness := newHarness(t)
+
+	exit := harness.run("run", "check", "--ref", commit)
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Equal(t, []cli.RunRequest{{Project: "project", Recipe: "check", Ref: commit}}, harness.api.requests)
+	require.Zero(t, harness.snapshots)
+	require.Empty(t, harness.pushes)
+}
+
+func TestRunResolvesARefInTheRepository(t *testing.T) {
+	harness := newHarness(t)
+	head := commitInRepository(t, harness.options.WorkingDirectory)
+
+	exit := harness.run("run", "check", "--ref", "HEAD")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Equal(t, head, harness.api.requests[0].Ref)
+}
+
+func TestRunRefusesAnUnknownRef(t *testing.T) {
+	harness := newHarness(t)
+
+	exit := harness.run("run", "check", "--ref", "not-a-commit")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Contains(t, harness.stderr.String(), "--ref not-a-commit is neither a commit")
+	require.Empty(t, harness.api.requests)
+}
+
+func TestRunCancelsTheRunWhenTheSnapshotOrPushFails(t *testing.T) {
+	testCases := []struct {
+		name    string
+		prepare func(harness *harness)
+		want    string
+	}{
+		{name: "snapshot", prepare: func(harness *harness) { harness.snapshotError = snapshot.ErrSubmodule }, want: "submodule"},
+		{name: "push", prepare: func(harness *harness) { harness.pushError = errors.New("push refused") }, want: "push refused"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newHarness(t)
+			testCase.prepare(harness)
+
+			exit := harness.run("run", "check")
+
+			require.Equal(t, cli.ExitFailure, exit)
+			require.Equal(t, []string{runID}, harness.api.cancels)
+			require.Contains(t, harness.stderr.String(), testCase.want)
+			require.Contains(t, harness.stderr.String(), "run "+runID+" was cancelled")
+			require.False(t, harness.follower.called)
+		})
+	}
+}
+
+func TestRunCancelsTheRunWhenInterruptedBeforeThePushEnds(t *testing.T) {
+	harness := newHarness(t)
+	harness.interruptPush = true
+
+	exit := harness.run("run", "check", "--json")
+
+	require.Equal(t, cli.ExitCancelled, exit)
+	require.Equal(t, []string{runID}, harness.api.cancels, "a run without its push can never start")
+	events := decodeEvents(t, harness.stdout.String())
+	require.Equal(t, "cancelled", events[len(events)-1]["event"])
+}
+
+func TestRunWithoutFollowStopsAfterThePush(t *testing.T) {
+	harness := newHarness(t)
+
+	exit := harness.run("run", "check", "--no-follow")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Len(t, harness.pushes, 1)
+	require.False(t, harness.follower.called)
+	require.Contains(t, harness.stderr.String(), "builder log "+runID)
+}
+
+func TestRunDetachesOnInterrupt(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.interrupt = true
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Empty(t, harness.api.cancels, "the run goes on")
+	require.Contains(t, harness.stderr.String(), "Follow it again with: builder log "+runID)
+}
+
+func TestRunCancelsOnInterruptWhenAsked(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.interrupt = true
+
+	exit := harness.run("run", "check", "--cancel-on-interrupt", "--json")
+
+	require.Equal(t, cli.ExitCancelled, exit)
+	require.Equal(t, []string{runID}, harness.api.cancels)
+	events := decodeEvents(t, harness.stdout.String())
+	require.Equal(t, "cancelled", events[len(events)-1]["event"])
+}
+
+func TestRunReportsAFollowThatGaveUp(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.err = errors.New("gave up after 6 attempts")
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Contains(t, harness.stderr.String(), "gave up after 6 attempts; follow it again with: builder log "+runID)
+}
+
+func TestRunNeedsItsSettings(t *testing.T) {
+	testCases := []struct {
+		name      string
+		arguments []string
+		unset     string
+		want      string
+	}{
+		{name: "no recipe", arguments: []string{"run"}, want: "run takes exactly one argument, the recipe"},
+		{name: "no server", arguments: []string{"run", "check"}, unset: "BUILDER_URL", want: "no server URL"},
+		{name: "no key", arguments: []string{"run", "check"}, unset: "BUILDER_API_KEY", want: "no API key"},
+		{name: "no project", arguments: []string{"run", "check"}, unset: "BUILDER_PROJECT", want: "no project"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newHarness(t)
+			delete(harness.options.Environment, testCase.unset)
+
+			exit := harness.run(testCase.arguments...)
+
+			require.Equal(t, cli.ExitFailure, exit)
+			require.Contains(t, harness.stderr.String(), testCase.want)
+			require.Empty(t, harness.api.requests)
+		})
+	}
+}
+
+func TestSettingsComeFromFlagsEnvironmentAndFiles(t *testing.T) {
+	harness := newHarness(t)
+	delete(harness.options.Environment, "BUILDER_PROJECT")
+	delete(harness.options.Environment, "BUILDER_URL")
+	delete(harness.options.Environment, "BUILDER_API_KEY")
+	configuration := filepath.Join(harness.options.HomeDirectory, "configuration")
+	harness.options.Environment["XDG_CONFIG_HOME"] = configuration
+	writeFile(t, filepath.Join(configuration, "builder", "config.toml"), "url = \"https://user.example.com\"\napi_key = \"user-key\"\nproject = \"user-project\"\n")
+	writeFile(t, filepath.Join(harness.options.WorkingDirectory, ".builder.toml"), "project = \"repository-project\"\n")
+	nested := filepath.Join(harness.options.WorkingDirectory, "nested")
+	require.NoError(t, os.MkdirAll(nested, 0o750))
+	harness.options.WorkingDirectory = nested
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
+	require.Equal(t, "repository-project", harness.api.requests[0].Project, "the repository file beats the user's file")
+	require.Equal(t, cli.Connection{ServerURL: "https://user.example.com", APIKey: "user-key"}, harness.connection)
+
+	harness.options.Environment["BUILDER_PROJECT"] = "environment-project"
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
+	require.Equal(t, "environment-project", harness.api.requests[1].Project, "the environment beats the files")
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--project", "flag-project", "--url", "https://flag.example.com"))
+	require.Equal(t, "flag-project", harness.api.requests[2].Project, "a flag beats everything")
+	require.Equal(t, "https://flag.example.com", harness.connection.ServerURL)
+}
+
+func TestSettingsRefuseAKeyInTheRepositoryFile(t *testing.T) {
+	harness := newHarness(t)
+	writeFile(t, filepath.Join(harness.options.WorkingDirectory, ".builder.toml"), "project = \"p\"\napi_key = \"committed\"\n")
+
+	exit := harness.run("runs")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Contains(t, harness.stderr.String(), "the API key never lives in the repository")
+}
+
+func TestSettingsRefuseAnUnknownKey(t *testing.T) {
+	harness := newHarness(t)
+	writeFile(t, filepath.Join(harness.options.WorkingDirectory, ".builder.toml"), "projekt = \"p\"\n")
+
+	require.Equal(t, cli.ExitFailure, harness.run("runs"))
+	require.Contains(t, harness.stderr.String(), "projekt")
+}
+
+func TestLogFollowsFromTheOffsetAndExitsWithTheVerdict(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.end = follow.End{State: "finished", Verdict: "red", ExitCode: new(2)}
+
+	exit := harness.run("log", runID, "--offset", "42")
+
+	require.Equal(t, cli.ExitRed, exit)
+	require.Equal(t, int64(42), harness.follower.offset)
+	require.Equal(t, "compiling\nok\n", harness.stdout.String())
+	require.Contains(t, harness.stderr.String(), "red  exit 2  run "+runID)
+	require.Contains(t, harness.stderr.String(), "total 1m2s", "the run's own total, request to finish")
+}
+
+func TestLogDetachesOnInterrupt(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.interrupt = true
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", runID, "--json"))
+	events := decodeEvents(t, harness.stdout.String())
+	require.Equal(t, map[string]any{"event": "detached", "run": runID, "reattach": "builder log " + runID}, events[len(events)-1])
+}
+
+func TestLogRefusesANegativeOffset(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", runID, "--offset", "-1"))
+	require.False(t, harness.follower.called)
+}
+
+func TestRunsListsTheProjectsRuns(t *testing.T) {
+	harness := newHarness(t)
+
+	exit := harness.run("runs", "--state", "finished", "--json")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Equal(t, []cli.RunFilter{{Project: "project", State: cli.RunStateFinished}}, harness.api.filters)
+	events := decodeEvents(t, harness.stdout.String())
+	require.Len(t, events, 1)
+	require.Equal(t, "run", events[0]["event"])
+	require.Equal(t, runID, events[0]["id"])
+	require.Equal(t, "green", events[0]["verdict"])
+}
+
+func TestRunsPrintsOneLinePerRun(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs"))
+	require.Equal(t, runID+"  finished   green    project  check  2026-12-01T10:00:00Z\n", harness.stdout.String())
+}
+
+func TestRunsRefusesAnUnknownState(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("runs", "--state", "done"))
+	require.Empty(t, harness.api.filters)
+}
+
+func TestCancelCancelsTheRun(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitGreen, harness.run("cancel", runID))
+	require.Equal(t, []string{runID}, harness.api.cancels)
+	require.Contains(t, harness.stderr.String(), "run "+runID+" cancelled")
+}
+
+func TestCancelReportsARefusal(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.cancelError = &cli.APIError{Status: 409, Code: "conflict", Message: "the run is finished"}
+
+	require.Equal(t, cli.ExitFailure, harness.run("cancel", runID, "--json"))
+	events := decodeEvents(t, harness.stdout.String())
+	require.Equal(t, "error", events[0]["event"])
+	require.Contains(t, events[0]["message"], "the run is finished")
+}
+
+func TestVersionPrintsTheVersion(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitGreen, harness.run("version"))
+	require.Equal(t, "builder 1.2.3\n", harness.stdout.String())
+}
+
+func TestUnknownVerbFails(t *testing.T) {
+	harness := newHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("explode"))
+}
+
+func TestNewRefusesMissingCollaborators(t *testing.T) {
+	_, err := cli.New(&cli.Options{})
+	require.ErrorContains(t, err, "are required")
+}
+
+// harness runs the CLI against fakes of the API, the snapshot, the push and the log stream.
+type harness struct {
+	t              *testing.T
+	options        cli.Options
+	api            *fakeAPI
+	follower       *fakeFollower
+	stdout         *bytes.Buffer
+	stderr         *bytes.Buffer
+	connection     cli.Connection
+	connections    []string
+	snapshots      int
+	snapshotError  error
+	pushes         []push.Target
+	pushedCommit   string
+	pushError      error
+	interruptPush  bool
+	interrupt      context.CancelFunc
+	connectionLock sync.Mutex
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	finished := created.Add(62 * time.Second)
+	built := &harness{
+		t: t,
+		api: &fakeAPI{run: cli.Run{
+			ID: runID, Project: "project", Recipe: "check", State: cli.RunStateFinished, Verdict: cli.VerdictGreen,
+			ExitCode: new(0), CreatedAt: created, QueuedAt: new(created), StartedAt: new(created.Add(2 * time.Second)), FinishedAt: new(finished),
+		}},
+		follower: &fakeFollower{log: "compiling\nok\n", end: follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 13}},
+	}
+	built.options = cli.Options{
+		Version: "1.2.3",
+		Environment: map[string]string{
+			"BUILDER_URL": "https://builder.example.com", "BUILDER_API_KEY": "key", "BUILDER_PROJECT": "project",
+		},
+		HomeDirectory:    t.TempDir(),
+		WorkingDirectory: t.TempDir(),
+		NewAPI: func(connection cli.Connection) (cli.API, error) {
+			built.connectionLock.Lock()
+			defer built.connectionLock.Unlock()
+			built.connection = connection
+			return built.api, nil
+		},
+		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
+			if connection != built.connection {
+				return nil, errors.New("the follower got another connection than the API")
+			}
+			built.connections = append(built.connections, "Bearer")
+			return built.follower, nil
+		},
+		TakeSnapshot: func(context.Context, string) (snapshot.Snapshot, error) {
+			built.snapshots++
+			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
+		},
+		PushSnapshot: func(ctx context.Context, _, pushed string, target push.Target) error {
+			built.pushes = append(built.pushes, target)
+			built.pushedCommit = pushed
+			if built.interruptPush {
+				built.interrupt() // Ctrl-C while the push runs
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return built.pushError
+		},
+	}
+	return built
+}
+
+func (h *harness) run(arguments ...string) cli.ExitCode {
+	h.t.Helper()
+	h.stdout, h.stderr = &bytes.Buffer{}, &bytes.Buffer{}
+	h.options.Stdout, h.options.Stderr = h.stdout, h.stderr
+	h.follower.reset()
+	application, err := cli.New(&h.options)
+	require.NoError(h.t, err)
+	ctx, cancel := context.WithCancel(h.t.Context())
+	defer cancel()
+	h.follower.interruptWith = cancel
+	h.interrupt = cancel
+	return application.Run(ctx, append([]string{"builder"}, arguments...))
+}
+
+type fakeAPI struct {
+	mutex       sync.Mutex
+	run         cli.Run
+	requests    []cli.RunRequest
+	cancels     []string
+	filters     []cli.RunFilter
+	cancelError error
+}
+
+func (f *fakeAPI) RequestRun(_ context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.requests = append(f.requests, request)
+	requested := cli.Run{ID: runID, Project: request.Project, Recipe: request.Recipe, State: cli.RunStateWaiting}
+	return cli.RequestedRun{Run: requested, RefName: "refs/runs/" + runID, PushToken: pushToken}, nil
+}
+
+func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
+	return f.run, nil
+}
+
+func (f *fakeAPI) CancelRun(_ context.Context, id string) (cli.Run, error) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.cancels = append(f.cancels, id)
+	if f.cancelError != nil {
+		return cli.Run{}, f.cancelError
+	}
+	return cli.Run{ID: id, State: cli.RunStateCancelled}, nil
+}
+
+func (f *fakeAPI) Runs(_ context.Context, filter cli.RunFilter) ([]cli.Run, error) {
+	f.filters = append(f.filters, filter)
+	return []cli.Run{f.run}, nil
+}
+
+type fakeFollower struct {
+	log           string
+	end           follow.End
+	err           error
+	interrupt     bool
+	interruptWith context.CancelFunc
+	called        bool
+	offset        int64
+}
+
+func (f *fakeFollower) reset() {
+	f.called, f.offset = false, 0
+}
+
+func (f *fakeFollower) Follow(ctx context.Context, _ string, offset int64, output io.Writer) (follow.End, error) {
+	f.called, f.offset = true, offset
+	if _, err := io.WriteString(output, f.log); err != nil {
+		return follow.End{}, err
+	}
+	if f.interrupt {
+		f.interruptWith() // Ctrl-C while the log streams
+		<-ctx.Done()
+		return follow.End{}, ctx.Err()
+	}
+	return f.end, f.err
+}
+
+func decodeEvents(t *testing.T, output string) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(scanner.Bytes(), &event), "every line is one JSON object: %q", scanner.Text())
+		events = append(events, event)
+	}
+	return events
+}
+
+func lastLine(text string) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	return lines[len(lines)-1]
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+}
+
+// commitInRepository makes directory a repository with one commit and answers its id.
+func commitInRepository(t *testing.T, directory string) string {
+	t.Helper()
+	configuration := filepath.Join(t.TempDir(), "gitconfig")
+	writeFile(t, configuration, "[user]\n\tname = Test\n\temail = test@example.com\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", configuration)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, arguments := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "first"}} {
+		output, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", directory}, arguments...)...).CombinedOutput()
+		require.NoError(t, err, "%s", output)
+	}
+	output, err := exec.CommandContext(t.Context(), "git", "-C", directory, "rev-parse", "HEAD").Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(output))
+}

@@ -1,0 +1,276 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/govengers/builder/internal/snapshot"
+)
+
+// reporter writes what a verb has to say: for a person (the log on standard output, progress
+// and summary on standard error) or as JSON events, one object per line on standard output.
+type reporter interface {
+	snapshotTaken(taken snapshot.Snapshot, duration time.Duration)
+	requested(requested RequestedRun)
+	pushed(requested RequestedRun, duration time.Duration)
+	// log is the writer the log of run goes to; closeLog flushes what it holds.
+	log(runID string) io.WriteCloser
+	ended(outcome runOutcome)
+	detached(runID string)
+	cancelled(run Run)
+	listed(run Run)
+	version(version string)
+	failed(err error)
+}
+
+// runOutcome is how a followed run ended, with the durations the CLI measured or read.
+type runOutcome struct {
+	Run       Run
+	Exit      ExitCode
+	Durations durations
+}
+
+// durations are the stages of a run (B8). A stage that did not happen or is unknown is nil.
+type durations struct {
+	Snapshot *time.Duration
+	Push     *time.Duration
+	Queue    *time.Duration
+	Run      *time.Duration
+	Total    time.Duration
+}
+
+func reattachCommand(runID string) string {
+	return "builder log " + runID
+}
+
+// humanReporter writes for a person.
+type humanReporter struct {
+	stdout io.Writer
+	stderr io.Writer
+}
+
+func (h *humanReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
+	h.line("snapshot %s (tree %s) in %s", short(taken.Commit), short(taken.Tree), roundDuration(duration))
+}
+
+func (h *humanReporter) requested(requested RequestedRun) {
+	h.line("run %s requested: %s %s", requested.Run.ID, requested.Run.Project, requested.Run.Recipe)
+}
+
+func (h *humanReporter) pushed(requested RequestedRun, duration time.Duration) {
+	h.line("pushed %s in %s", requested.RefName, roundDuration(duration))
+}
+
+func (h *humanReporter) log(string) io.WriteCloser {
+	return nopCloser{Writer: h.stdout}
+}
+
+func (h *humanReporter) ended(outcome runOutcome) {
+	h.line("%s", humanSummary(outcome))
+}
+
+func (h *humanReporter) detached(runID string) {
+	h.line("stopped following run %s; it goes on. Follow it again with: %s", runID, reattachCommand(runID))
+}
+
+func (h *humanReporter) cancelled(run Run) {
+	h.line("run %s %s", run.ID, run.State)
+}
+
+func (h *humanReporter) listed(run Run) {
+	verdict := string(run.Verdict)
+	if verdict == "" {
+		verdict = "-"
+	}
+	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-7s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write to standard output has nowhere to go
+}
+
+func (h *humanReporter) version(version string) {
+	_, _ = fmt.Fprintf(h.stdout, "builder %s\n", version) // a failed write to standard output has nowhere to go
+}
+
+func (h *humanReporter) failed(err error) {
+	h.line("builder: %v", err)
+}
+
+func (h *humanReporter) line(format string, arguments ...any) {
+	_, _ = fmt.Fprintf(h.stderr, format+"\n", arguments...) // a failed write to standard error has nowhere to go
+}
+
+// humanSummary is the one line after a followed run: verdict, exit code, durations, summary.
+func humanSummary(outcome runOutcome) string {
+	run := outcome.Run
+	parts := []string{string(run.State)}
+	if run.Verdict != "" {
+		parts[0] = string(run.Verdict)
+	}
+	if run.ExitCode != nil {
+		parts = append(parts, fmt.Sprintf("exit %d", *run.ExitCode))
+	}
+	parts = append(parts, "run "+run.ID)
+	stages := []struct {
+		name     string
+		duration *time.Duration
+	}{
+		{"snapshot", outcome.Durations.Snapshot},
+		{"push", outcome.Durations.Push},
+		{"queue", outcome.Durations.Queue},
+		{"run", outcome.Durations.Run},
+		{"total", &outcome.Durations.Total},
+	}
+	for _, stage := range stages {
+		if stage.duration != nil {
+			parts = append(parts, stage.name+" "+roundDuration(*stage.duration).String())
+		}
+	}
+	line := strings.Join(parts, "  ")
+	if run.Summary != "" {
+		line += "  " + run.Summary
+	}
+	return line
+}
+
+func roundDuration(duration time.Duration) time.Duration {
+	if duration < time.Second {
+		return duration.Round(time.Millisecond)
+	}
+	return duration.Round(10 * time.Millisecond)
+}
+
+func short(objectID string) string {
+	const shortLength = 12
+	if len(objectID) > shortLength {
+		return objectID[:shortLength]
+	}
+	return objectID
+}
+
+type nopCloser struct{ io.Writer }
+
+func (nopCloser) Close() error { return nil }
+
+// jsonReporter writes one JSON object per line, each with its kind in "event" (docs/cli.md).
+type jsonReporter struct {
+	encoder *json.Encoder
+}
+
+func newJSONReporter(stdout io.Writer) *jsonReporter {
+	encoder := json.NewEncoder(stdout)
+	encoder.SetEscapeHTML(false)
+	return &jsonReporter{encoder: encoder}
+}
+
+func (j *jsonReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
+	j.emit(map[string]any{"event": "snapshot", "commit": taken.Commit, "tree": taken.Tree, "durationMs": duration.Milliseconds()})
+}
+
+func (j *jsonReporter) requested(requested RequestedRun) {
+	j.emit(map[string]any{"event": "requested", "run": requested.Run.ID, "project": requested.Run.Project, "recipe": requested.Run.Recipe, "state": requested.Run.State})
+}
+
+func (j *jsonReporter) pushed(requested RequestedRun, duration time.Duration) {
+	j.emit(map[string]any{"event": "pushed", "run": requested.Run.ID, "ref": requested.RefName, "durationMs": duration.Milliseconds()})
+}
+
+func (j *jsonReporter) log(runID string) io.WriteCloser {
+	return &logLines{emit: func(text string) { j.emit(map[string]any{"event": "log", "run": runID, "text": text}) }}
+}
+
+func (j *jsonReporter) ended(outcome runOutcome) {
+	run := outcome.Run
+	event := map[string]any{
+		"event": "end", "run": run.ID, "state": run.State, "verdict": nullable(string(run.Verdict)),
+		"exitCode": run.ExitCode, "summary": run.Summary, "exit": outcome.Exit,
+		"durationsMs": durationsInMilliseconds(outcome.Durations),
+	}
+	j.emit(event)
+}
+
+func (j *jsonReporter) detached(runID string) {
+	j.emit(map[string]any{"event": "detached", "run": runID, "reattach": reattachCommand(runID)})
+}
+
+func (j *jsonReporter) cancelled(run Run) {
+	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State})
+}
+
+func (j *jsonReporter) listed(run Run) {
+	j.emit(struct {
+		Event string `json:"event"`
+		Run
+	}{Event: "run", Run: run})
+}
+
+func (j *jsonReporter) version(version string) {
+	j.emit(map[string]any{"event": "version", "version": version})
+}
+
+func (j *jsonReporter) failed(err error) {
+	j.emit(map[string]any{"event": "error", "message": err.Error(), "exit": ExitFailure})
+}
+
+func (j *jsonReporter) emit(event any) {
+	_ = j.encoder.Encode(event) // a failed write to standard output has nowhere to go
+}
+
+func nullable(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+func durationsInMilliseconds(measured durations) map[string]any {
+	milliseconds := func(duration *time.Duration) any {
+		if duration == nil {
+			return nil
+		}
+		return duration.Milliseconds()
+	}
+	return map[string]any{
+		"snapshot": milliseconds(measured.Snapshot),
+		"push":     milliseconds(measured.Push),
+		"queue":    milliseconds(measured.Queue),
+		"run":      milliseconds(measured.Run),
+		"total":    measured.Total.Milliseconds(),
+	}
+}
+
+// maximumLogLine bounds a log event: a longer line is split, so one huge line cannot hold the
+// whole log back.
+const maximumLogLine = 64 << 10
+
+// logLines cuts a byte stream into lines, without their line break, and emits each; Close emits
+// a last line that has no line break.
+type logLines struct {
+	emit    func(text string)
+	pending []byte
+}
+
+func (l *logLines) Write(data []byte) (int, error) {
+	l.pending = append(l.pending, data...)
+	for {
+		end := bytes.IndexByte(l.pending, '\n')
+		if end < 0 && len(l.pending) < maximumLogLine {
+			return len(data), nil
+		}
+		next := end + 1
+		if end < 0 || end > maximumLogLine {
+			end, next = maximumLogLine, maximumLogLine
+		}
+		l.emit(string(bytes.TrimSuffix(l.pending[:end], []byte("\r"))))
+		l.pending = l.pending[next:]
+	}
+}
+
+func (l *logLines) Close() error {
+	if len(l.pending) > 0 {
+		l.emit(string(l.pending))
+		l.pending = nil
+	}
+	return nil
+}

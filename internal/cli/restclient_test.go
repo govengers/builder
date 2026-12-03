@@ -1,0 +1,147 @@
+package cli_test
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/cli"
+)
+
+const runJSON = `{"id":"` + runID + `","project":"project","recipe":"check","state":"finished","verdict":"red",
+"commit":"` + commit + `","tree":"` + tree + `","exitCode":1,"summary":"exit status 1","requestedBy":"0195f2a4-0000-7000-8000-000000000001",
+"cancelledBy":null,"createdAt":"2026-12-01T10:00:00Z","queuedAt":"2026-12-01T10:00:01Z","startedAt":"2026-12-01T10:00:02Z",
+"finishedAt":"2026-12-01T10:01:00Z","cancelledAt":null}`
+
+func TestRESTClientRequestsARun(t *testing.T) {
+	var received map[string]any
+	client := newRESTClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		require.Equal(t, "POST /api/v1/runs", request.Method+" "+request.URL.Path)
+		require.Equal(t, "Bearer key", request.Header.Get("Authorization"))
+		_, err := uuid.Parse(request.Header.Get("Idempotency-Key"))
+		require.NoError(t, err, "a mutation carries an Idempotency-Key")
+		require.NoError(t, json.NewDecoder(request.Body).Decode(&received))
+		writer.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":{"id":"`+runID+`","project":"project","recipe":"check","state":"waiting","verdict":null,"commit":null,"tree":null,"exitCode":null,"summary":"","createdAt":"2026-12-01T10:00:00Z"},"refName":"refs/runs/`+runID+`","pushToken":"secret"}`)
+	})
+
+	requested, err := client.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check"})
+
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"project": "project", "recipe": "check"}, received, "no ref without --ref")
+	require.Equal(t, "secret", requested.PushToken)
+	require.Equal(t, "refs/runs/"+runID, requested.RefName)
+	require.Equal(t, cli.RunStateWaiting, requested.Run.State)
+	require.Empty(t, requested.Run.Verdict)
+}
+
+func TestRESTClientSendsTheRef(t *testing.T) {
+	var received map[string]any
+	client := newRESTClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		require.NoError(t, json.NewDecoder(request.Body).Decode(&received))
+		writer.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":`+runJSON+`,"refName":"refs/runs/`+runID+`","pushToken":null}`)
+	})
+
+	requested, err := client.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", Ref: commit})
+
+	require.NoError(t, err)
+	require.Equal(t, commit, received["ref"])
+	require.Empty(t, requested.PushToken)
+}
+
+func TestRESTClientReadsARun(t *testing.T) {
+	client := newRESTClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		require.Equal(t, "GET /api/v1/runs/"+runID, request.Method+" "+request.URL.Path)
+		require.Empty(t, request.Header.Get("Idempotency-Key"))
+		_, _ = io.WriteString(writer, runJSON)
+	})
+
+	run, err := client.Run(t.Context(), runID)
+
+	require.NoError(t, err)
+	require.Equal(t, cli.VerdictRed, run.Verdict)
+	require.Equal(t, commit, run.Commit)
+	require.Equal(t, 1, *run.ExitCode)
+	require.NotNil(t, run.FinishedAt)
+	require.Nil(t, run.CancelledAt)
+}
+
+func TestRESTClientCancelsARun(t *testing.T) {
+	client := newRESTClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		require.Equal(t, "POST /api/v1/runs/"+runID+"/cancel", request.Method+" "+request.URL.Path)
+		require.NotEmpty(t, request.Header.Get("Idempotency-Key"))
+		_, _ = io.WriteString(writer, runJSON)
+	})
+
+	_, err := client.CancelRun(t.Context(), runID)
+
+	require.NoError(t, err)
+}
+
+func TestRESTClientListsRunsWithAFilterDocument(t *testing.T) {
+	testCases := []struct {
+		name       string
+		filter     cli.RunFilter
+		wantFilter string
+	}{
+		{name: "no filter", filter: cli.RunFilter{}, wantFilter: ""},
+		{name: "project", filter: cli.RunFilter{Project: "project"}, wantFilter: `{"where":{"field":"project","op":"eq","value":"project"}}`},
+		{name: "project and state", filter: cli.RunFilter{Project: "project", State: cli.RunStateRunning}, wantFilter: `{"where":{"and":[{"field":"project","op":"eq","value":"project"},{"field":"state","op":"eq","value":"running"}]}}`},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			client := newRESTClient(t, func(writer http.ResponseWriter, request *http.Request) {
+				require.Equal(t, "GET /api/v1/runs", request.Method+" "+request.URL.Path)
+				filter := request.URL.Query().Get("filter")
+				if testCase.wantFilter == "" {
+					require.Empty(t, filter)
+				} else {
+					require.JSONEq(t, testCase.wantFilter, filter)
+				}
+				require.Equal(t, "50", request.URL.Query().Get("limit"))
+				_, _ = io.WriteString(writer, `{"limit":50,"offset":0,"total":1,"items":[`+runJSON+`]}`)
+			})
+
+			runs, err := client.Runs(t.Context(), testCase.filter)
+
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			require.Equal(t, runID, runs[0].ID)
+		})
+	}
+}
+
+func TestRESTClientAnswersARefusal(t *testing.T) {
+	client := newRESTClient(t, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(writer, `{"code":"not_found","message":"no such run"}`)
+	})
+
+	_, err := client.Run(t.Context(), runID)
+
+	var refusal *cli.APIError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, cli.APIError{Status: http.StatusNotFound, Code: "not_found", Message: "no such run"}, *refusal)
+}
+
+func TestNewRESTClientRefusesBadOptions(t *testing.T) {
+	_, err := cli.NewRESTClient(&cli.RESTClientOptions{ServerURL: "https://example.com"})
+	require.ErrorContains(t, err, "APIKey is required")
+	_, err = cli.NewRESTClient(&cli.RESTClientOptions{ServerURL: "example.com", APIKey: "key"})
+	require.ErrorContains(t, err, "not an http or https URL")
+}
+
+func newRESTClient(t *testing.T, handler http.HandlerFunc) *cli.RESTClient {
+	t.Helper()
+	testServer := httptest.NewServer(handler)
+	t.Cleanup(testServer.Close)
+	client, err := cli.NewRESTClient(&cli.RESTClientOptions{ServerURL: testServer.URL, APIKey: "key"})
+	require.NoError(t, err)
+	return client
+}
