@@ -2,6 +2,6 @@
 # version the postgrestest of go.mod runs and the sha256 of the jar Maven Central publishes for it and of the
 # archive inside. `hack/fetch-postgres.sh check` fails when the launcher used another version. Linux on amd64
 # only: CI's runners and the sandbox image.
-version=18.3.0
-linux-amd64.jar=1974c3a59c3ae010e9818e81637e425aad94eaac26e4ef533b42e081fe7ca345
-linux-amd64.txz=e09b13df10e9df257275d498b19b8c214a3e86d7a5d8cd263b0860e308e8b0b6
+version=18.2.0
+linux-amd64.jar=d721bbbd8f3a04dc3cf6d6c39c56bc6936f440cdeda98f7e723f371519e7b774
+linux-amd64.txz=b917b384ac772392f1ae7dad99f96643fff0800537a187f7e17a2546789329fb
