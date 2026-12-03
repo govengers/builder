@@ -41,7 +41,7 @@ func (s *ExecutionService) OnSync(hook func(directory string)) {
 
 // Finish records the outcome of a run as an execution that decided it does.
 func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, outcome model.Outcome) string {
-	return s.finish(ctx, server, run, nil, outcome)
+	return s.finish(ctx, server, run, nil, ending{outcome: outcome, started: true})
 }
 
 // FinishRecovered writes a verdict a stopped server left to the record, as the startup does.

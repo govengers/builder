@@ -183,19 +183,19 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		// An earlier attempt decided this run (its setup failed) and the record never got it:
 		// that verdict stands; a run never goes back to queued once decided (B62, B66).
 		we.Bool("run.recovered_verdict", true)
-		return s.finish(ctx, server, run, nil, outcome)
+		return s.finish(ctx, server, run, nil, ending{outcome: outcome})
 	}
 	log, err := s.logs.Create(run.ID)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.error", err)
-		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
+		return s.finish(ctx, server, run, nil, ending{outcome: model.Errored("the log could not be written")})
 	}
 	// Closed on every way out, a panic too: an open writer would refuse the run's next attempt
 	// (runlog.ErrWriting). Closing twice is harmless.
 	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
-	termination, err := s.sandbox(ctx, run, workspace, log)
+	termination, started, err := s.sandbox(ctx, run, workspace, log)
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
@@ -210,7 +210,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		return verdictStopped
 	case err != nil:
 		we.Err("run.error", err)
-		return s.finish(ctx, server, run, log, failureOutcome(err))
+		return s.finish(ctx, server, run, log, ending{outcome: failureOutcome(err), started: started})
 	}
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
 	if !decided {
@@ -219,7 +219,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		return verdictCancelled
 	}
 	we.String("sandbox.termination", string(termination.Kind))
-	return s.finish(ctx, server, run, log, outcome)
+	return s.finish(ctx, server, run, log, ending{outcome: outcome, started: true})
 }
 
 // removeSandbox removes the run's container and network, retrying until it succeeds or the
@@ -238,47 +238,49 @@ func (s *ExecutionService) removeSandbox(server context.Context, run uuid.UUID) 
 }
 
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
-// and runs the sandbox. A sandbox an earlier server left for the run is removed first.
-func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (model.Termination, error) {
+// and runs the sandbox. A sandbox an earlier server left for the run is removed first. started
+// says whether the record holds the run as running.
+func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer) (termination model.Termination, started bool, err error) {
 	// A server that stopped during an earlier attempt may have left a partial checkout.
 	if err := removeTree(workspace); err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	commit, err := s.workspaceCommit(ctx, run)
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	tree, err := s.remote.Checkout(ctx, run.ProjectID, commit, workspace)
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
 	caches, err := s.ensureCaches(run.ProjectID)
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	job.Caches = caches
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
 	if err != nil {
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
 	if _, err := s.runs.Start(context.WithoutCancel(ctx), run.ID, model.Start{
 		ImageDigest: sandbox.ImageDigest, Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: s.policy,
 	}); err != nil {
 		if errors.Is(err, model.ErrConflict) {
-			return model.Termination{Kind: model.TerminationCancelled}, nil
+			return model.Termination{Kind: model.TerminationCancelled}, false, nil
 		}
-		return model.Termination{}, err
+		return model.Termination{}, false, err
 	}
 	if ctx.Err() != nil {
 		// The run was cancelled meanwhile, or the server stops: the launch ends here (B62).
-		return model.Termination{Kind: model.TerminationCancelled}, nil //nolint:nilerr // a cancel is no failure of the launch
+		return model.Termination{Kind: model.TerminationCancelled}, true, nil //nolint:nilerr // a cancel is no failure of the launch
 	}
-	return s.sandboxes.Run(ctx, sandbox, log)
+	termination, err = s.sandboxes.Run(ctx, sandbox, log)
+	return termination, true, err
 }
 
 // workspaceCommit is the commit a run's workspace is checked out at: P(T) of a pushed snapshot,
@@ -328,9 +330,16 @@ func failureOutcome(err error) model.Outcome {
 	}
 }
 
+// ending is how an execution ended: its outcome, and whether the record held the run as running.
+type ending struct {
+	outcome model.Outcome
+	started bool
+}
+
 // finish closes the log, so its every byte is written before the verdict is, and records the
 // outcome (B72). A run cancelled meanwhile keeps its cancel.
-func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, log *runlog.Writer, outcome model.Outcome) string {
+func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, log *runlog.Writer, end ending) string {
+	outcome := end.outcome
 	we := wideevent.FromContext(ctx)
 	if log != nil {
 		if outcome.Verdict == model.VerdictErrored {
@@ -340,15 +349,20 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	}
 	we.String("run.summary", outcome.Summary)
 	// The verdict is kept beside the log before the record gets it: a server that stops before
-	// the write succeeds finishes the run from it at its next start (B66). It is synced only once
-	// a write to the record failed (keepOutcome), so the verdict path of every run waits for no
-	// disk flush.
+	// the write succeeds finishes the run from it at its next start (B66). The outcome of a run
+	// that has not started (its setup failed while queued) is synced at once: lost, the run would
+	// execute again and might end green. A started run's is synced only once a write to the record
+	// failed (keepOutcome): lost, the run ends errored, and its verdict waits for no disk flush.
 	directory := s.logs.Directory(run.ID)
 	saveError := saveOutcome(directory, outcome)
 	if saveError != nil {
 		we.Err("run.outcome_error", saveError).Bool("degraded", true)
 	}
 	synced := saveError != nil // nothing saved, nothing to sync
+	if !synced && !end.started {
+		s.syncKept(ctx, directory)
+		synced = true
+	}
 	attempts, err := retry(server, func() error {
 		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
 		// the server could not write over to its next start.
@@ -429,10 +443,15 @@ func (s *ExecutionService) keepOutcome(ctx context.Context, directory string, er
 	if err == nil || errors.Is(err, model.ErrConflict) {
 		return false
 	}
+	s.syncKept(ctx, directory)
+	return true
+}
+
+// syncKept syncs a saved outcome; a failure is recorded, the verdict still goes to the record.
+func (s *ExecutionService) syncKept(ctx context.Context, directory string) {
 	if err := s.syncOutcome(directory); err != nil {
 		wideevent.FromContext(ctx).Err("run.outcome_error", err).Bool("degraded", true)
 	}
-	return true
 }
 
 // syncOutcome makes a saved outcome durable: the file, then the directory that holds its rename.

@@ -680,7 +680,7 @@ func TestAVerdictTheRecordRefusesIsSyncedBeforeTheNextAttempt(t *testing.T) {
 	require.NoError(t, err)
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
 	require.NoError(t, err)
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: runs, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
@@ -714,7 +714,7 @@ func TestARecoveredVerdictTheRecordRefusesIsSynced(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
 	require.NoError(t, err)
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
@@ -779,4 +779,41 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 		require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"))
 		require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json.new"))
 	}
+}
+
+// The outcome of a run whose setup failed while it was queued is synced before the record is
+// written: lost in a crash of the machine, the run would execute again and might end green
+// (B66). Whatever the spy saw happened before any write of the end.
+func TestTheOutcomeOfASetupThatFailedIsSyncedBeforeTheRecordIsWritten(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	application.Execution.Sandboxes.FailCreate(model.ErrImageMissing)
+	directory := application.Execution.Logs.Directory(run)
+	type sync struct {
+		directory string
+		kept      model.Outcome
+		state     model.RunState
+	}
+	var synced []sync
+	application.Execution.Executions.OnSync(func(directory string) {
+		encoded, err := os.ReadFile(filepath.Join(directory, "outcome.json")) //nolint:gosec // G304: the run directory of the test
+		require.NoError(t, err)
+		var kept model.Outcome
+		require.NoError(t, json.Unmarshal(encoded, &kept))
+		current, err := application.Runs.ByID(t.Context(), run)
+		require.NoError(t, err)
+		synced = append(synced, sync{directory: directory, kept: kept, state: current.State})
+	})
+
+	application.Execution.Executions.Execute(t.Context(), run)
+	require.Len(t, synced, 1, "synced once, when it was written")
+	require.Equal(t, directory, synced[0].directory)
+	require.Equal(t, model.VerdictErrored, synced[0].kept.Verdict)
+	require.Equal(t, model.RunStateQueued, synced[0].state, "synced before the record got the end")
+	finished, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, finished.Verdict)
+	require.NoFileExists(t, filepath.Join(directory, "outcome.json"), "the record holds it, the file goes")
 }
