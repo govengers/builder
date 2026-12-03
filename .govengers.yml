@@ -9,8 +9,16 @@ exceptions:
       (docs/dependencies.md).
   - rule: CFG-001
     reason: >-
-      READINESS_DELAY_SECONDS is an Int of seconds: the released govengers/config (v2.0.0) has no Duration value
+      READINESS_DELAY_SECONDS and WAITING_DEADLINE_SECONDS are Ints of seconds, SANDBOX_MEMORY_MEBIBYTES and
+      PACK_MAXIMUM_MEBIBYTES Ints of mebibytes: the released govengers/config (v2.0.0) has no Duration or size value
       yet (docs/dependencies.md).
+  - rule: DEP-003
+    reason: >-
+      The server runs git (receive-pack, the pre-receive hook in sh, the checkout of a run) and the container
+      runtime's CLI for the sandboxes (design B65, B69, B70), so its runtime image is a digest-pinned Alpine with git
+      and the Docker client instead of distroless. It runs as the numeric non-root uid 1000, the sandbox's user, with
+      the Docker socket's group added at run time. Goes when the agent (W8) talks to the runtime's API instead of its
+      CLI and git work moves out of process.
   - rule: LOG-004
     reason: >-
       internal/database counts a unit of work's queries for its wide event and exports the pool's gauges with a
