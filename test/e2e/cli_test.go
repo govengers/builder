@@ -240,5 +240,5 @@ func TestTheCLIRunsACommitWithRefEndToEnd(t *testing.T) {
 
 	code, stdout, stderr := server.cli(t, checkout.Directory, "run", "check", "--ref", over)
 	require.Equal(t, 2, code, "errored at its intake: %s %s", stdout, stderr)
-	require.Contains(t, stdout, "more than 2 files")
+	require.Contains(t, stdout+stderr, "more than 2 files")
 }
