@@ -20,7 +20,7 @@ Every verb exits with one of these (design B63):
 | 1 | red: the recipe failed or ran into its timeout; a statement about the tree |
 | 2 | errored: the infrastructure failed (image, sandbox, memory, a lost host, a server restart); never a statement about the tree, run it again |
 | 3 | cancelled: the run was cancelled, by `builder cancel`, `--cancel-on-interrupt`, an interrupt before the push ended, or the server ("no push received") |
-| 4 | the CLI could not do its work: usage, configuration, network, authentication, a failed snapshot or push, or an interrupt that left the run going |
+| 4 | the CLI could not do its work: usage (also no verb), configuration, network, authentication, a failed snapshot or push, output it could not write (a full disk, a closed pipe), or an interrupt that left the run going |
 
 The verdict is read only from the server's end frame, never guessed from a closed connection.
 
@@ -85,7 +85,9 @@ the process list, the configuration files and every output.
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 
-If the snapshot or the push fails, the CLI cancels the run it requested and exits 4. Ctrl-C while
+A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
+up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
+snapshot or the push fails, the CLI cancels the run it requested and exits 4. Ctrl-C while
 following stops following, prints `builder log <run id>` to re-attach, and exits 4; the run goes
 on. Ctrl-C before the push ended cancels the run (exit 3): it could never start.
 
@@ -127,7 +129,7 @@ is written to standard output. A command line the CLI cannot parse is an `error`
 | `snapshot` | `commit`, `tree`, `durationMs` | the snapshot exists |
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `durationMs` | the snapshot reached the server |
-| `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts |
+| `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown} | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
