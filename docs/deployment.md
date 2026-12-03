@@ -95,9 +95,8 @@ The four caches are directories the server creates per project for uid 1000 (B70
 
 ### Measured
 
-On 03.12.2026, on a virtual machine with 32 x86-64 cores and 121 GiB of memory, the sandbox limited to 8 CPUs
-and 16 GiB, caches on the machine's local disk; the recipe list `check-sandbox` runs (lint, generate-check,
-db-check, test, test-e2e, vulncheck):
+On 03.12.2026, on a virtual machine, the sandbox limited to 8 CPUs and 16 GiB, caches on the machine's local
+disk; the recipe list `check-sandbox` runs (lint, generate-check, db-check, test, test-e2e, vulncheck):
 
 | Caches | Workspace | Wall time |
 |--------|-----------|-----------|
@@ -107,7 +106,7 @@ db-check, test, test-e2e, vulncheck):
 | warm, golangci-lint's included | fresh | 23 s |
 
 The sandbox workflow (`.github/workflows/sandbox.yml`) runs the same command on every change of the image, on
-a GitHub-hosted Linux runner with 4 CPUs and all four caches (golangci-lint's included), and writes its times
+a GitHub-hosted Linux runner with all of its CPUs and the four caches (golangci-lint's included), and writes its times
 to the job summary. On 03.12.2026: 221 to 281 s with empty caches, 17 to 20 s with warm caches and a fresh
 workspace. The golangci-lint cache is what the 31 to 43 s above lacked: with it a fresh workspace takes 23 s
 on the virtual machine too.
