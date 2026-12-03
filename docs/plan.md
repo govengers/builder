@@ -8,7 +8,7 @@ merged. `Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
 
 | Package | Scope | Status |
 |---------|-------|--------|
-| W1 | Service skeleton from the standards' service template: configuration, wide events, metrics, PostgreSQL with migrations, API keys, the livewire registry with `projects` and `runs` (design "API of M1"), generated Go client and OpenAPI document, image, CI. | in review |
+| W1 | Service skeleton from the standards' service template: configuration, wide events, metrics, PostgreSQL with migrations, API keys, the livewire registry with `projects` and `runs` (design "API of M1"), generated Go client and OpenAPI document, image, CI. | merged |
 | W2 | Git remote (B10), intake of a pushed snapshot, the run's state machine, execution in a sandbox container with the caches mounted, the log stream, the verdict (B14). | open |
 | W3 | The `builder` CLI: configuration, `run` with the snapshot (B11), `runs`, `log`, `cancel`, exit codes (B14). | open |
 | W4 | Deployment example with compose (`deploy/compose`), the sandbox image for Go and Bun projects (`docker/sandbox.Dockerfile`), `docs/deployment.md`. | in review |

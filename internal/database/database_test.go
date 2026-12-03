@@ -86,8 +86,8 @@ func TestTheSchemaChecksRecipes(t *testing.T) {
 	var keyID, projectID string
 	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO api_keys (name, role, key_hash) VALUES ('admin', 'admin', decode(repeat('ab', 32), 'hex')) RETURNING id").Scan(&keyID))
 	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO projects (name, image, created_by, updated_by) VALUES ('builder', 'sandbox:1', $1, $1) RETURNING id", keyID).Scan(&projectID))
-	insert := func(name string, position int, command []*string) error {
-		_, err := pool.Exec(ctx, "INSERT INTO recipes (project_id, name, position, command, timeout_seconds, kind) VALUES ($1, $2, $3, $4, 60, 'check')",
+	insert := func(name string, position int, command any) error {
+		_, err := pool.Exec(ctx, "INSERT INTO recipes (project_id, name, position, command, timeout_seconds, kind) VALUES ($1, $2, $3, $4::text[], 60, 'check')",
 			projectID, name, position, command)
 		return err
 	}
@@ -96,12 +96,13 @@ func TestTheSchemaChecksRecipes(t *testing.T) {
 	testCases := []struct {
 		name     string
 		position int
-		command  []*string
+		command  any
 	}{
 		{name: "a NULL executable", command: []*string{nil, new("check")}},
 		{name: "a NULL argument", command: []*string{new("just"), nil}},
 		{name: "an argument over 4096 bytes", command: []*string{new("just"), &long}},
 		{name: "a 51st recipe", position: 50, command: []*string{new("just")}},
+		{name: "an empty executable at a shifted index", command: `[2:2]={""}`},
 	}
 	for index, testCase := range testCases {
 		err := insert(fmt.Sprintf("recipe-%d", index), testCase.position, testCase.command)
