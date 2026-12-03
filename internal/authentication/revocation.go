@@ -49,6 +49,7 @@ func (a *Authentication) AttachSockets(sockets Sockets) {
 func (a *Authentication) KeyRevoked(id uuid.UUID) {
 	a.mark(id)
 	a.revalidate(id)
+	a.endStreams(func(stream *heldStream) bool { return stream.key == id })
 }
 
 // mark marks the key revoked once, with one deadline that retires the mark (B1: a deadline, not a

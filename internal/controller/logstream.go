@@ -42,6 +42,7 @@ const (
 // reader, never more.
 type LogController struct {
 	logs           *service.LogService
+	holder         StreamHolder
 	allowedOrigins []string
 	writeTimeout   time.Duration
 	upgrader       websocket.Upgrader
@@ -59,7 +60,19 @@ type LogControllerOptions struct {
 	LogService     *service.LogService
 	AllowedOrigins []string
 	WriteTimeout   time.Duration
+	// Holder ends a stream whose identity is gone (a revoked key, a signed-out session) with
+	// 4401; without it a stream lives until its run ends.
+	Holder StreamHolder
 }
+
+// StreamHolder tracks an open stream's identity: gone closes when the identity the request
+// authenticated with is gone; release ends the tracking.
+type StreamHolder interface {
+	Hold(request *http.Request) (gone <-chan struct{}, release func())
+}
+
+// closeIdentityGone is the close code of a stream whose identity is gone, as the live socket's.
+const closeIdentityGone = 4401
 
 const defaultWriteTimeout = 10 * time.Second
 
@@ -68,7 +81,7 @@ func NewLogController(options *LogControllerOptions) (*LogController, error) {
 	if options == nil || options.LogService == nil {
 		return nil, errors.New("controller: LogControllerOptions needs the LogService")
 	}
-	controller := &LogController{logs: options.LogService, allowedOrigins: options.AllowedOrigins, writeTimeout: options.WriteTimeout, closing: make(chan struct{})}
+	controller := &LogController{logs: options.LogService, holder: options.Holder, allowedOrigins: options.AllowedOrigins, writeTimeout: options.WriteTimeout, closing: make(chan struct{})}
 	if controller.writeTimeout <= 0 {
 		controller.writeTimeout = defaultWriteTimeout
 	}
@@ -121,6 +134,8 @@ func (c *LogController) stream(ginContext *gin.Context) {
 	defer cancel()
 	stopOnClose := c.cancelOnClose(cancel)
 	defer stopOnClose()
+	stopOnGone := c.closeWhenGone(ginContext.Request, connection, cancel)
+	defer stopOnGone()
 	go c.readControlFrames(connection, cancel)
 	stopPinging := c.ping(streaming, connection, cancel)
 	defer stopPinging()
@@ -264,6 +279,29 @@ func (c *LogController) cancelOnClose(cancel context.CancelFunc) func() {
 		}
 	}()
 	return func() { close(done) }
+}
+
+// closeWhenGone closes the stream with 4401 the moment its identity is gone (B1: pushed by the
+// revocation or the sign-out, never polled); the returned function stops watching.
+func (c *LogController) closeWhenGone(request *http.Request, connection *websocket.Conn, cancel context.CancelFunc) func() {
+	if c.holder == nil {
+		return func() {}
+	}
+	gone, release := c.holder.Hold(request)
+	done := make(chan struct{})
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
+		select {
+		case <-gone:
+			c.close(connection, closeIdentityGone, "identity gone")
+			cancel()
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		release()
+	}
 }
 
 // Close ends every log stream with 1001 (going away) and waits for them within ctx, at the

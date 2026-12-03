@@ -263,7 +263,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})
 	require.NoError(t, err)
-	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout})
+	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
 	require.NoError(t, err)
 	return execution
 }

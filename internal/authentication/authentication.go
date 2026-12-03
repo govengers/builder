@@ -58,6 +58,7 @@ type Authentication struct {
 	observer auth.Observer
 
 	revocations revocations
+	streams     heldStreams
 }
 
 // Options configures Authentication. KeyService is required; Observer receives every
@@ -227,6 +228,7 @@ func (a *Authentication) endIssued(writer http.ResponseWriter, request *http.Req
 // of the key's other sessions and scripts stay.
 func (a *Authentication) logout(writer http.ResponseWriter, request *http.Request) {
 	ending, _ := a.guard.Identify(request.Context(), request) // nobody: nothing to re-validate
+	session := sessionCookie(request)
 	err := a.sessions.End(request.Context(), writer, request)
 	a.report(request.Context(), auth.ActionLogout, ending, err)
 	if err != nil {
@@ -235,6 +237,9 @@ func (a *Authentication) logout(writer http.ResponseWriter, request *http.Reques
 	}
 	if ending != nil {
 		a.revalidate(ending.UserID)
+	}
+	if session != "" {
+		a.endStreams(func(stream *heldStream) bool { return stream.session == session })
 	}
 	writer.WriteHeader(http.StatusNoContent)
 }

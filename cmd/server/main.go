@@ -320,7 +320,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 		return nil, err
 	}
 	identities.AttachSockets(engine) // a revocation and a sign-out close their sockets at once
-	executing, err := newExecution(options, businessServices, feedErrors)
+	executing, err := newExecution(options, businessServices, feedErrors, identities) // a revoked key or a signed-out session ends its log streams
 	if err != nil {
 		return nil, err
 	}

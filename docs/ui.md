@@ -70,7 +70,7 @@ contain only `revokeKey` calls: a mixed batch answers 400 and nothing of it stay
 is two requests, create, then revoke).
 
 A revocation is pushed (B1): once `revokeKey` committed, the key and every session it signed in
-are refused at once and their open sockets close with 4401. A sign-out closes the sockets of its
+are refused at once and their open sockets close with 4401, the live socket and the log streams alike. A sign-out closes the sockets and log streams of its
 session at once; the key's other sessions stay. As a backstop a session also re-checks its key
 every minute. It lives 12 hours at most. `POST /auth/logout` ends it, `GET /auth/me` names it.
 

@@ -172,7 +172,7 @@ type execution struct {
 
 // newExecution wires the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, feedErrors func(err error), streams controller.StreamHolder) (*execution, error) {
 	values := options.Execution
 	reached, err := newClients(values, options.Emitter)
 	if err != nil {
@@ -221,7 +221,7 @@ func newExecution(options *applicationOptions, businessServices *services, feedE
 	if err != nil {
 		return nil, err
 	}
-	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins})
+	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins, Holder: streams})
 	if err != nil {
 		return nil, err
 	}
