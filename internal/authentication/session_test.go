@@ -155,3 +155,15 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	require.NoError(t, err)
 	return parsed
 }
+
+func TestARevocationMarkRetiresAtItsDeadline(t *testing.T) {
+	t.Parallel()
+	browser := newBrowser(t, 0)
+	browser.auth.SetMarkLifetime(20 * time.Millisecond)
+	issued, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "short", Role: model.RoleMember})
+	require.NoError(t, err)
+	browser.auth.KeyRevoked(issued.ID)
+	require.Equal(t, 1, browser.auth.Marks())
+	require.Equal(t, http.StatusUnauthorized, browser.login(t, issued.Secret).StatusCode, "a session is never issued for a marked key")
+	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, time.Second, 5*time.Millisecond)
+}

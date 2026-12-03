@@ -191,13 +191,21 @@ func (a *Authentication) loginIdentity(request *http.Request) (*auth.Identity, e
 	return a.resolve(request.Context(), strings.TrimSpace(body.Key))
 }
 
-// startSession issues a fresh session for identity: the request's former one ends (fixation).
+// startSession issues a fresh session for identity: the request's former one ends (fixation). A
+// key revoked while the session was being issued (its mark set after the key was read) ends it
+// at once; one revoked later finds the session through its mark, which outlives it.
 func (a *Authentication) startSession(writer http.ResponseWriter, request *http.Request, identity *auth.Identity) error {
 	started, err := a.sessions.Start(request.Context(), writer, request)
 	if err != nil {
 		return err
 	}
-	return started.SaveIdentity(request.Context(), identity)
+	if err := started.SaveIdentity(request.Context(), identity); err != nil {
+		return err
+	}
+	if a.isRevoked(identity) {
+		return errors.Join(auth.ErrUnauthenticated, a.sessions.End(request.Context(), writer, request))
+	}
+	return nil
 }
 
 // logout ends the request's session and expires its cookie (without one it only expires it),
