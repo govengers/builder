@@ -46,6 +46,10 @@ func TestMain(m *testing.M) {
 		os.Exit(runnertest.TraceMeAndStop())
 	case "traceme-allowed":
 		os.Exit(runnertest.TraceMeIsAllowed())
+	case "sleep":
+		os.Exit(runnertest.Sleep())
+	case "write":
+		os.Exit(runnertest.WriteForever())
 	}
 	if socket := os.Getenv(variableSocket); socket != "" {
 		os.Exit(runAsRunner(socket))
@@ -293,27 +297,30 @@ func TestOrphansAndZombiesAreReapedAndADescendantHoldingThePipeIsKilled(t *testi
 
 func TestAWriterThatOutlivesTheBoundCutsTheOutput(t *testing.T) {
 	t.Parallel()
-	spared := sparedSleep(t)
-	agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, spared: filepath.Base(spared)})
-	// The command ends only once the sleeper has become sparedsleep: before its execve it is a
-	// shell the killer would rightly kill.
-	_, output, exited := agent.Run(runnertest.Shell(`("` + spared + `" 3 & echo $! > sleeper); ` +
-		`until [ "$(cat /proc/$(cat sleeper)/comm 2>/dev/null)" = sparedsleep ]; do sleep 0.01; done; echo before`))
+	agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, spared: sparedName})
+	_, output, exited := agent.Run(runnertest.Shell(sparedJob(t, "sleep") + `; echo before`))
 	require.True(t, exited.Cut)
 	require.Equal(t, 0, exited.Status)
 	require.Contains(t, output, "before\n")
 	require.Contains(t, output, "builder runner: the output was cut 300ms after the command's end")
 }
 
-// sparedSleep is sleep under a name the test's killer spares, as if it slept uninterruptibly.
-func sparedSleep(t *testing.T) string {
+// sparedName is the command name the test's killer spares, as if its process slept
+// uninterruptibly.
+const sparedName = "spared"
+
+// sparedJob is a shell command that starts this test binary as the job named, under sparedName
+// and in the background, and returns once it runs under that name: before its execve it is a
+// shell the killer would rightly kill. The binary is linked, not a multi-call one like busybox's
+// sleep, which knows no applet under another name.
+func sparedJob(t *testing.T, name string) string {
 	t.Helper()
-	sleep, err := exec.LookPath("sleep")
+	executable, err := os.Executable()
 	require.NoError(t, err)
-	directory := t.TempDir()
-	spared := filepath.Join(directory, "sparedsleep")
-	require.NoError(t, os.Symlink(sleep, spared))
-	return spared
+	spared := filepath.Join(t.TempDir(), sparedName)
+	require.NoError(t, os.Symlink(executable, spared))
+	return `(` + variableJob + `=` + name + ` "` + spared + `" & echo $! > spared.pid); ` +
+		`until [ "$(cat /proc/$(cat spared.pid)/comm 2>/dev/null)" = ` + sparedName + ` ]; do sleep 0.01; done`
 }
 
 func TestStopTerminatesTheCommandAndKillsItAfterTheGrace(t *testing.T) {
@@ -456,6 +463,7 @@ func TestTheCommandInheritsOnlyItsStandardDescriptors(t *testing.T) {
 
 // A command that makes itself the runner's tracee and stops is not ended: the runner detaches it
 // and it stays stopped until it is continued, or until `stop`, which continues it after SIGTERM.
+// Continued, the job exits only on SIGUSR1, so `stop`'s SIGTERM always ends it.
 func TestACommandThatTracesItselfAndStopsIsNotAnEnd(t *testing.T) {
 	t.Parallel()
 	probe := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary
@@ -469,6 +477,7 @@ func TestACommandThatTracesItselfAndStopsIsNotAnEnd(t *testing.T) {
 	requireStopped(t, started.PID)
 	continued.Probe(1) // the loop goes on while the command is stopped
 	require.NoError(t, syscall.Kill(started.PID, syscall.SIGCONT))
+	require.NoError(t, syscall.Kill(started.PID, syscall.SIGUSR1)) // the job's sign to exit 3
 	output, exited := continued.Collect()
 	require.Equal(t, "continued\n", output)
 	require.Equal(t, 3, exited.Status)
@@ -496,14 +505,16 @@ func requireStopped(t *testing.T, pid int) {
 }
 
 // An agent that stops reading is a lost connection: the runner ends the job and exits 1 within
-// its bounds, whatever is still to be written.
+// its bounds, whatever is still to be written. The writer after the command's end is spared and
+// never ends: one the kill ends may leave less than the socket's buffer holds, and the drain
+// would then rightly reach the pipe's end and send `exited`.
 func TestAStalledAgentIsALostConnection(t *testing.T) {
 	t.Parallel()
 	for _, script := range []string{
-		`exec head -c 100000000 /dev/zero`,        // the command still runs
-		`(head -c 100000000 /dev/zero &); exit 0`, // the command has ended, a descendant writes
+		`exec head -c 100000000 /dev/zero`, // the command still runs
+		sparedJob(t, "write") + `; exit 0`, // the command has ended, a descendant writes
 	} {
-		agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, write: 300 * time.Millisecond})
+		agent := startRunner(t, runnerSettings{drain: 300 * time.Millisecond, write: 300 * time.Millisecond, spared: sparedName})
 		agent.Send(runnertest.Shell(script))
 		begun := time.Now()
 		require.Equal(t, 1, agent.waitForExit(), script)
@@ -528,4 +539,20 @@ func TestAFrameThatBreaksTheProtocolAfterExitedIsStillAFault(t *testing.T) {
 	closed.Run(runnertest.Shell(`true`))
 	closed.Close()
 	require.Equal(t, 0, closed.waitForExit(), "a close after exited is the end of the runner's work")
+}
+
+// After `exited`, an agent that stops reading ends the runner's work like a close (B87: exit 0):
+// the job is over, only an echo is lost.
+func TestAStalledAgentAfterExitedEndsTheRunnersWork(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{write: 300 * time.Millisecond})
+	agent.Run(runnertest.Shell(`true`))
+	probe, err := protocol.Encode(protocol.Probe{Nonce: 1})
+	require.NoError(t, err)
+	var wire bytes.Buffer
+	require.NoError(t, protocol.WriteFrame(&wire, probe))
+	// far more echoes than the socket holds; the writes end with the runner
+	flood := bytes.Repeat(wire.Bytes(), 1<<16)
+	go func() { _ = agent.TryToSendBytes(flood) }()
+	require.Equal(t, 0, agent.waitForExit())
 }

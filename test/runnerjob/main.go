@@ -7,7 +7,8 @@
 //
 //	runnerjob signals   every signal 1 to 64 to PID 1 by kill, and queued with every negative si_code
 //	                    to the process and to each of its threads; after each, an orphan must be reaped
-//	runnerjob traceme   make itself the runner's tracee and stop (runnertest.TraceMeAndStop)
+//	runnerjob traceme   make itself the runner's tracee and stop; continued, exit 3 on SIGUSR1
+//	                    (runnertest.TraceMeAndStop)
 //	runnerjob intrude   trace PID 1, read its memory, environment and descriptors, take one of
 //	                    its descriptors, reach the agent's socket
 package main
