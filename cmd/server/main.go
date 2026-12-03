@@ -210,7 +210,11 @@ type services struct {
 // newApplication wires stores, repositories, services, the registry and the engine, the job
 // worker and the router, in this order (LAY-002).
 func newApplication(options *applicationOptions) (*application, error) {
-	livewireStores, err := newStores(options.Pool)
+	feedErrors, err := server.NewChangeFeedErrors(options.Emitter, options.Metrics)
+	if err != nil {
+		return nil, err
+	}
+	livewireStores, err := newStores(options.Pool, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +250,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}, nil
 }
 
-func newStores(pool *pgxpool.Pool) (*stores, error) {
+func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) {
 	var created stores
 	var failures [5]error
 	created.transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
@@ -258,6 +262,7 @@ func newStores(pool *pgxpool.Pool) (*stores, error) {
 		Connect: func(ctx context.Context) (*pgx.Conn, error) {
 			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
 		},
+		OnError: feedErrors, // LOG-002: a retried connection or a dropped notification is recorded and counted
 	})
 	return &created, errors.Join(failures[:]...)
 }
