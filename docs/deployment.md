@@ -123,8 +123,11 @@ executes a queued one again (design B66). Give the container a grace period of a
 `docker/sandbox.Dockerfile` builds the image a run of a Go or Bun project executes in (design B73):
 
 ```sh
-docker build -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
+docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
 ```
+
+The image is built for linux/amd64 only, the one host of version 1 (design B50); `--platform linux/amd64`
+builds it on any other host too, under emulation.
 
 It holds user `builder` (uid 1000, home `/home/builder`), git, Go (the toolchain of `go.mod`, with gcc for
 `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
