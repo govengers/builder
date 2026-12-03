@@ -4,6 +4,12 @@ package git
 
 import "os/exec"
 
-// killGroupOnCancel keeps exec's default on systems without process groups: the git process
-// alone is killed, and WaitDelay bounds the wait for its helpers.
-func killGroupOnCancel(*exec.Cmd) {}
+// processGroup is a no-op on systems without process groups: git alone is killed when ctx ends,
+// and WaitDelay bounds the wait for its helpers.
+type processGroup struct{}
+
+func (*processGroup) startsGroup(*exec.Cmd) {}
+
+func (*processGroup) started(*exec.Cmd) {}
+
+func (*processGroup) kill() {}

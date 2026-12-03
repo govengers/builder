@@ -4,14 +4,45 @@ package git
 
 import (
 	"os/exec"
+	"sync"
 	"syscall"
 )
 
-// killGroupOnCancel starts git in a process group of its own and kills the whole group when the
-// command's context ends, so no helper outlives the cancel holding git's output open (B63).
-func killGroupOnCancel(command *exec.Cmd) {
+// processGroup is git's process group: git and every helper it starts (remote helpers,
+// credential helpers). It is killed as a whole, also after git itself has exited and a helper
+// lives on holding git's output open, which os/exec no longer watches then (B63).
+type processGroup struct {
+	mutex   sync.Mutex
+	id      int
+	pending bool
+}
+
+// startsGroup makes command start a process group of its own, killed when ctx ends.
+func (g *processGroup) startsGroup(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error {
-		return syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		g.kill()
+		return nil
 	}
+}
+
+// started records the group of the started command; a kill asked for before it is done now.
+func (g *processGroup) started(command *exec.Cmd) {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	g.id = command.Process.Pid
+	if g.pending {
+		_ = syscall.Kill(-g.id, syscall.SIGKILL) // the group may be gone already
+	}
+}
+
+// kill kills every process of the group that is still alive.
+func (g *processGroup) kill() {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	if g.id == 0 {
+		g.pending = true
+		return
+	}
+	_ = syscall.Kill(-g.id, syscall.SIGKILL) // ESRCH: nothing of the group is left
 }

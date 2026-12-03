@@ -93,15 +93,17 @@ the process list, the configuration files and every output.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
-snapshot fails, the CLI cancels the run it requested and exits 4. If the push fails before any
-pack can have reached the server (authentication or reference discovery failed), it cancels the
-run too. Otherwise it reads the run once: when the run left `waiting` with the snapshot's tree,
-the push had arrived and only its answer was lost, and the CLI follows the run. In every other
-case (still `waiting`, the read failed, another state) the CLI leaves the run alone, since the
-server may have the snapshot, and exits 4 with `builder log <run id>` to follow it; a run that
-never got its push is cancelled by the server after ten minutes (B66). Ctrl-C while
+snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
+the server's references (the pre-flight); if that fails (the server cannot be reached or refuses
+the push token), git push is not started, and the CLI cancels the run and exits 4. Once git push
+has started, a pack may have reached the server whatever git reports, so the CLI never cancels
+then: it reads the run once, follows it when it left `waiting` with the snapshot's tree (only the
+push's answer was lost), and otherwise (still `waiting`, the read failed, another state) leaves
+it alone and exits 4 with `builder log <run id>` to follow it; a run that never got its push is
+cancelled by the server after ten minutes (B66). Ctrl-C while
 following stops following, prints `builder log <run id>` to re-attach, and exits 4; the run goes
-on. Ctrl-C before the push ended cancels the run (exit 3): it could never start.
+on. Ctrl-C before the push ended asks the server to cancel the run (exit 3); if the server had
+already taken the push, that cancels a run that is queued or running.
 
 Text output: progress lines and the summary go to standard error, the log to standard output, so
 `builder run check > log.txt` keeps the log alone. The summary line:

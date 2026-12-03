@@ -1,0 +1,74 @@
+//go:build unix
+
+package git_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/git"
+)
+
+func TestRunKillsGitAndItsHelpersWhenTheContextEnds(t *testing.T) {
+	shims := t.TempDir()
+	// A git whose helper ignores SIGTERM and keeps standard error open, as a hung remote helper does.
+	script := "#!/bin/sh\n(trap '' TERM INT; exec sleep 30) &\nexec sleep 30\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+
+	_, err := git.Run(ctx, git.Invocation{Directory: t.TempDir(), Arguments: []string{"push"}})
+
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 3*time.Second, "the helper died with git, Run did not wait for its output")
+}
+
+func TestRunKillsGitAtTheOutputBound(t *testing.T) {
+	shims := t.TempDir()
+	// A git whose helper floods standard error and would run for half a minute.
+	script := "#!/bin/sh\nwhile :; do echo flood >&2; done &\nexec sleep 30\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	started := time.Now()
+
+	_, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"remote-https"}, MaximumOutputBytes: 1024})
+
+	require.ErrorContains(t, err, "more than 1024 bytes of output")
+	require.Less(t, time.Since(started), 3*time.Second, "killed at the bound, not run to its end")
+}
+
+func TestRunKillsAHelperThatOutlivesGitAtTheOutputBound(t *testing.T) {
+	shims := t.TempDir()
+	marker := filepath.Join(shims, "helper.pid")
+	// git exits at once; its helper keeps standard error open and floods it after a moment.
+	script := "#!/bin/sh\nsh -c 'echo $$ > \"" + marker + "\"; sleep 0.2; while :; do echo flood >&2; done' &\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+	started := time.Now()
+
+	_, err := git.Run(t.Context(), git.Invocation{Directory: t.TempDir(), Arguments: []string{"remote-https"}, MaximumOutputBytes: 1024})
+
+	require.ErrorContains(t, err, "more than 1024 bytes of output")
+	require.Less(t, time.Since(started), 3*time.Second)
+	helper := readPID(t, marker)
+	require.Eventually(t, func() bool { return syscall.Kill(helper, 0) != nil }, 2*time.Second, 10*time.Millisecond, "the helper is dead")
+}
+
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	content, err := os.ReadFile(path) //nolint:gosec // G304: a file below the test's temporary directory
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	require.NoError(t, err)
+	return pid
+}

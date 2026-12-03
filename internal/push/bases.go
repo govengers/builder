@@ -19,8 +19,11 @@ import (
 // at P(T), the parentless snapshot commit of an accepted tree T (B67).
 const baseRefPrefix = "refs/bases/"
 
-// baseSelectionTimeout bounds the whole choice of a base: the advertisement and the checks of
-// the named objects. A base only makes the pack smaller, so a slow choice is skipped.
+// advertisementTimeout bounds one read of the advertisement, the push's pre-flight.
+const advertisementTimeout = 30 * time.Second
+
+// baseSelectionTimeout bounds the local checks of the named objects. A base only makes the pack
+// smaller, so a slow check is skipped.
 const baseSelectionTimeout = 10 * time.Second
 
 // maximumSnapshotCommitBytes bounds the commits read to check them as P(T); a P is about 250
@@ -37,20 +40,18 @@ type base struct {
 	commit string
 }
 
-// newestLocalBase answers the newest base the server advertises that the caller's repository
+// newestLocalBase answers the newest of the advertised bases that the caller's repository
 // holds as a P(T) of B67, or "" when there is none. git leaves objects out of a pack only along
 // the ancestry of commits the server has, so the pushed commit takes this base as its parent
 // (B68). Anything else an advertisement names, an ordinary commit of the caller's history
 // above all, is ignored: as a parent it would upload that history. Run ids are UUIDv7, so the
-// greatest is the newest. Any failure answers "": the push then sends the whole tree and
-// reports a real problem itself.
-func newestLocalBase(ctx context.Context, remote, scratch string, target Target) string {
-	ctx, cancel := context.WithTimeout(ctx, baseSelectionTimeout)
-	defer cancel()
-	bases, err := advertisedBases(ctx, remote, scratch, target)
-	if err != nil || len(bases) == 0 {
+// greatest is the newest. A failed check answers "": the push then sends the whole tree.
+func newestLocalBase(ctx context.Context, scratch string, bases []base) string {
+	if len(bases) == 0 {
 		return ""
 	}
+	ctx, cancel := context.WithTimeout(ctx, baseSelectionTimeout)
+	defer cancel()
 	slices.SortFunc(bases, func(left, right base) int { return strings.Compare(right.runID, left.runID) })
 	snapshots, err := snapshotCommits(ctx, scratch, bases)
 	if err != nil {
@@ -72,6 +73,8 @@ func advertisedBases(ctx context.Context, remote, scratch string, target Target)
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, advertisementTimeout)
+	defer cancel()
 	output, err := git.Run(ctx, git.Invocation{
 		Directory:          scratch,
 		Arguments:          []string{"remote-" + address.Scheme, remote, remote},

@@ -101,7 +101,11 @@ func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snap
 	if err := borrowObjects(ctx, scratch, source); err != nil {
 		return "", notSent(err)
 	}
-	commit, err := commitToPush(ctx, scratch, taken, newestLocalBase(ctx, remote, scratch, target))
+	bases, err := p.readBases(ctx, remote, scratch, target)
+	if err != nil {
+		return "", notSent(fmt.Errorf("push to run %s: read the server's references: %w", target.RunID, redact(err, target)))
+	}
+	commit, err := commitToPush(ctx, scratch, taken, newestLocalBase(ctx, scratch, bases))
 	if err != nil {
 		return "", notSent(err)
 	}
@@ -110,19 +114,32 @@ func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snap
 		Arguments:   []string{"push", "--quiet", "--no-verify", remote, commit + ":refs/runs/" + target.RunID},
 		Environment: pushEnvironment(scratch, target),
 	}
-	packMayHaveGone, err := p.pushWithRetries(ctx, invocation)
+	// From here on a pack may reach the server, whatever git reports: no failure is ErrNotSent.
+	err = p.retrying(ctx, func() error {
+		_, err := git.Run(ctx, invocation)
+		return err
+	})
 	if err != nil {
-		err = fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
-		if !packMayHaveGone {
-			err = notSent(err)
-		}
-		return commit, err
+		return commit, fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
 	}
 	return commit, nil
 }
 
-// ErrNotSent marks a push that failed before any pack could reach the server: the server has
-// not got the snapshot, so its run will never start (B66).
+// readBases is the push's pre-flight: the server's advertisement, read as the push would be
+// sent. When it fails, the server is unreachable or refuses the run's credentials, and git push
+// is not started at all, so the failure is known to have sent no pack.
+func (p *Pusher) readBases(ctx context.Context, remote, scratch string, target Target) ([]base, error) {
+	var bases []base
+	err := p.retrying(ctx, func() error {
+		var err error
+		bases, err = advertisedBases(ctx, remote, scratch, target)
+		return err
+	})
+	return bases, err
+}
+
+// ErrNotSent marks a push that failed before git push was started: no pack can have reached the
+// server, so the run will never start (B66).
 var ErrNotSent = errors.New("no pack was sent")
 
 func notSent(err error) error {
@@ -151,37 +168,21 @@ func commitToPush(ctx context.Context, scratch string, taken snapshot.Snapshot, 
 	return strings.TrimSpace(string(output)), nil
 }
 
-// pushWithRetries pushes, again after a transient failure, and says whether a pack may have
-// reached the server in any attempt: every failure but one of discovery may have come after it.
-func (p *Pusher) pushWithRetries(ctx context.Context, invocation git.Invocation) (bool, error) {
+// retrying runs attempt, again after a transient failure, up to MaximumAttempts times.
+func (p *Pusher) retrying(ctx context.Context, attempt func() error) error {
 	var err error
-	packMayHaveGone := false
-	for attempt := range p.options.MaximumAttempts {
-		if attempt > 0 {
-			if waitError := wait(ctx, p.options.InitialBackoff<<(attempt-1)); waitError != nil {
-				return packMayHaveGone, err
+	for number := range p.options.MaximumAttempts {
+		if number > 0 {
+			if waitError := wait(ctx, p.options.InitialBackoff<<(number-1)); waitError != nil {
+				return err
 			}
 		}
-		_, err = git.Run(ctx, invocation)
-		if err != nil && !failedInDiscovery(err) {
-			packMayHaveGone = true
-		}
+		err = attempt()
 		if err == nil || !transient(err) || ctx.Err() != nil {
-			return packMayHaveGone, err
+			return err
 		}
 	}
-	return packMayHaveGone, err
-}
-
-// discoveryFailure matches what git writes when the push failed at the reference discovery,
-// before it sent a pack: curl's "unable to access" (a failure of the POST reads "RPC failed"),
-// a refused authentication (with prompts off git asks for a user name it cannot read), a
-// repository not found.
-var discoveryFailure = regexp.MustCompile(`unable to access '|Authentication failed for '|could not read (Username|Password) for '|repository '[^']*' not found`)
-
-func failedInDiscovery(err error) bool {
-	var exitError *git.ExitError
-	return errors.As(err, &exitError) && discoveryFailure.MatchString(exitError.Stderr)
+	return err
 }
 
 func wait(ctx context.Context, backoff time.Duration) error {
@@ -198,7 +199,9 @@ func wait(ctx context.Context, backoff time.Duration) error {
 
 // transientFailure matches what git and curl write for a failure that a new attempt may not
 // meet. git reports the HTTP status and the transport error only as text, so the text is all
-// there is to tell them by (RES-002).
+// there is to tell them by (RES-002). A wrong guess is harmless: it costs one attempt more or
+// less, a repeated push of a run whose ref exists is refused by the server (B65), and whether a
+// run is cancelled never depends on it.
 var transientFailure = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)|Failed to connect|Connection reset|Recv failure|Send failure|Empty reply from server`)
 
 func transient(err error) bool {
@@ -309,7 +312,7 @@ func pushEnvironment(scratch string, target Target) []string {
 // isolatedEnvironment is the process environment without any git variable except the TLS ones
 // (a private certificate authority) and without the locale, with neither system nor global
 // configuration and with prompts off: a failed authentication fails instead of asking anyone.
-// git speaks English (LC_ALL=C), because transient and failedInDiscovery read its messages.
+// git speaks English (LC_ALL=C), because transient reads its messages.
 func isolatedEnvironment() []string {
 	environment := git.Without(os.Environ(), func(name string) bool {
 		switch {

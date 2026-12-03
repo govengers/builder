@@ -161,8 +161,8 @@ func TestPushGivesUpAfterTheMaximumAttempts(t *testing.T) {
 	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
 	require.ErrorContains(t, err, "503")
-	require.ErrorIs(t, err, push.ErrNotSent, "every attempt failed at the discovery")
-	require.Equal(t, 4, remote.unavailable, "the read of the bases, then three pushes")
+	require.ErrorIs(t, err, push.ErrNotSent, "the pre-flight never got through: git push was not started")
+	require.Equal(t, 3, remote.unavailable, "three reads of the references, no push")
 }
 
 func TestPushDoesNotRetryARefusal(t *testing.T) {
@@ -176,7 +176,7 @@ func TestPushDoesNotRetryARefusal(t *testing.T) {
 
 	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target))
 	require.ErrorIs(t, err, push.ErrNotSent, "a refused authentication sends no pack")
-	require.Equal(t, 2, remote.unauthorized, "the read of the bases, then one push")
+	require.Equal(t, 1, remote.unauthorized, "the pre-flight was refused; git push was not started")
 }
 
 func TestPushWorksWithSHA256(t *testing.T) {
@@ -320,7 +320,7 @@ func TestPushIgnoresABaseThatIsNoSnapshot(t *testing.T) {
 func TestPushSaysAPackMayHaveGoneWhenTheUploadFailed(t *testing.T) {
 	isolateGit(t)
 	remote := newGitRemote(t)
-	remote.failPacks = true
+	remote.packFailures, remote.packStatus = 100, http.StatusBadGateway
 	caller := newCallerRepository(t)
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
@@ -329,6 +329,20 @@ func TestPushSaysAPackMayHaveGoneWhenTheUploadFailed(t *testing.T) {
 
 	require.ErrorContains(t, err, "502")
 	require.NotErrorIs(t, err, push.ErrNotSent, "the pack went out: the server may have it")
+}
+
+func TestPushNeverCallsARefusalAfterTheUploadUnsent(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.packFailures, remote.packStatus = 100, http.StatusUnauthorized // git then asks for a user name, as at the discovery
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	_, err = newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.ErrorContains(t, err, "could not read Username")
+	require.NotErrorIs(t, err, push.ErrNotSent, "git push was started: the server may have the pack")
 }
 
 func TestPushCommitsOntoABaseWhateverTheCallersConfiguration(t *testing.T) {
@@ -375,25 +389,25 @@ func TestPushSkipsLargeObjectsAnAdvertisementNames(t *testing.T) {
 	require.Equal(t, first.Commit, remote.git("rev-parse", pushed+"^"), "the large object was skipped by its size, the P(T) base used")
 }
 
-// TestPushReadsGitsMessagesWhateverTheCallersLocale needs a git with German translations to
-// fail without LC_ALL=C; with an untranslated git it passes either way.
+// TestPushReadsGitsMessagesWhateverTheCallersLocale: under German git writes "RPC fehlgeschlagen";
+// the push still knows a failed upload as transient. (curl's own part of the message, "returned
+// error: 502", stays English in every locale, so this holds with or without LC_ALL=C; the
+// variable guards git's text.)
 func TestPushReadsGitsMessagesWhateverTheCallersLocale(t *testing.T) {
 	isolateGit(t)
 	t.Setenv("LC_ALL", "de_DE.UTF-8")
 	t.Setenv("LANG", "de_DE.UTF-8")
 	t.Setenv("LANGUAGE", "de")
 	remote := newGitRemote(t)
-	remote.failures = 2 // 503 for the read of the bases and the first push
+	remote.packFailures, remote.packStatus = 1, http.StatusBadGateway // git's "RPC failed; HTTP 502", translated without LC_ALL=C
 	caller := newCallerRepository(t)
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target())), "a transient failure is still retried")
-
-	remote.acceptAsBase(taken)
-	remote.failures = 100 // every discovery answers 503: git's German "konnte nicht auf ... zugreifen"
 	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
-	require.ErrorIs(t, err, push.ErrNotSent, "a failed discovery is still known to have sent no pack")
+
+	require.NoError(t, err, "a failed upload is still known as transient and retried")
+	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
 
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
@@ -429,8 +443,10 @@ type gitRemote struct {
 	unauthorized int
 	packBytes    int64
 	bases        int
-	// failPacks answers 502 to every pack after reading it.
-	failPacks bool
+	// packFailures packs are read and answered packStatus instead of being taken.
+	packFailures int
+	packStatus   int
+	packs        int
 }
 
 // count increments counter and answers its new value.
@@ -506,9 +522,9 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if r.failPacks && request.Method == http.MethodPost {
+	if request.Method == http.MethodPost && r.count(&r.packs) <= r.packFailures {
 		_, _ = io.Copy(io.Discard, request.Body) // the pack arrives, the answer is an error
-		writer.WriteHeader(http.StatusBadGateway)
+		writer.WriteHeader(r.packStatus)
 		return
 	}
 	r.mutex.Lock()

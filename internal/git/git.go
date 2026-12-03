@@ -48,23 +48,24 @@ func (e *ExitError) Error() string {
 // *ExitError; a git that could not be started answers the start error. When ctx ends, git and
 // every process it started (remote helpers, credential helpers) are killed as one group.
 func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
 	command := exec.CommandContext(ctx, "git", invocation.Arguments...) //nolint:gosec // G204: the executable is fixed; the arguments are built by this program
 	command.Dir = invocation.Directory
 	command.Env = invocation.Environment
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
-	killGroupOnCancel(command)
+	group := &processGroup{}
+	group.startsGroup(command)
 	stderrLimit := defaultStderrLimit
 	if invocation.MaximumOutputBytes > 0 {
 		stderrLimit = invocation.MaximumOutputBytes
 	}
-	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes, exceed: stop}
-	stderr := &cappedBuffer{limit: stderrLimit, exceed: stop}
+	// The bounds kill the group themselves, not through ctx: once git has exited, os/exec stops
+	// watching ctx while a helper may still be writing.
+	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes, exceed: group.kill}
+	stderr := &cappedBuffer{limit: stderrLimit, exceed: group.kill}
 	command.Stdout = stdout
 	command.Stderr = stderr
-	err := command.Run()
+	err := runInGroup(command, group)
 	if stdout.exceeded || stderr.exceeded {
 		return nil, fmt.Errorf("git %s: more than %d bytes of output", strings.Join(invocation.Arguments, " "), max(stdout.limit, stderr.limit))
 	}
@@ -82,12 +83,25 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	return stdout.buffer.Bytes(), nil
 }
 
+// runInGroup runs command and kills what is left of its group afterwards: a helper that
+// outlived git (its output closed by WaitDelay, or quiet) is an orphan nobody else stops.
+func runInGroup(command *exec.Cmd, group *processGroup) error {
+	if err := command.Start(); err != nil {
+		return err
+	}
+	group.started(command)
+	err := command.Wait()
+	group.kill()
+	return err
+}
+
 // defaultStderrLimit bounds git's standard error when the invocation names no bound: a server's
 // messages reach it ("remote: ..."), so it is never unbounded.
 const defaultStderrLimit = 1 << 20
 
 // cappedBuffer keeps git's output up to limit bytes (no limit when zero). Crossing the limit
-// calls exceed, which kills git and its helpers at once, and drops the rest.
+// calls exceed, which kills git and its helpers at once, and drops the rest. Its two buffers
+// are written by two goroutines of os/exec, each its own; exceed is safe for concurrent use.
 type cappedBuffer struct {
 	buffer   bytes.Buffer
 	limit    int
