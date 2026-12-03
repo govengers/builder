@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 
 	"github.com/govengers/livewire"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -16,22 +16,20 @@ import (
 var ErrNotLeading = errors.New("the server does not lead its installation now: it waits for its database")
 
 // ConfigurePool makes configuration's sessions this process's (B81): named by the
-// application_name of the installation and the process; opened only while admitted (a pause
-// discards the pool on the client's side: no new session, and no session taken from the pool, so
-// no new statement starts on it); and watched: a statement whose current session broke under it
-// pauses the server like the loss of the lock session. Every connection made from a copy of the
-// configuration's ConnConfig, the change feeds' among them, carries the name and the admission.
+// application_name of the installation and the process; opened only while admitted, refused
+// before the dial, so a pause creates no backend the drain would find (a pause discards the pool on
+// the client's side: no new session, and no session taken from the pool, so no new statement starts
+// on it); and watched: a statement whose current session broke under it pauses the server like
+// the loss of the lock session. Every connection made from a copy of the configuration's
+// ConnConfig, the change feeds' among them, carries the name and the admission.
 func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
 	configuration.ConnConfig.RuntimeParams["application_name"] = l.name
-	afterConnect := configuration.ConnConfig.AfterConnect
-	configuration.ConnConfig.AfterConnect = func(ctx context.Context, connection *pgconn.PgConn) error {
+	dial := configuration.ConnConfig.DialFunc
+	configuration.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
 		if !l.isAdmitted() {
-			return ErrNotLeading
+			return nil, ErrNotLeading
 		}
-		if afterConnect != nil {
-			return afterConnect(ctx, connection)
-		}
-		return nil
+		return dial(ctx, network, address)
 	}
 	configuration.AfterConnect = l.register
 	configuration.BeforeClose = l.forget

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,26 +55,33 @@ type ExecutionService struct {
 	sandboxes Sandboxes
 	logs      *runlog.Logs
 	caches    string
+	policy    string
 	leader    Leadership
-	emitter   wideevent.Emitter
-	metrics   executionMetrics
-	mutex     sync.Mutex
-	cancels   map[uuid.UUID]context.CancelCauseFunc
+	// attemptTimeout bounds one write of a start or a verdict.
+	attemptTimeout time.Duration
+	emitter        wideevent.Emitter
+	metrics        executionMetrics
+	mutex          sync.Mutex
+	cancels        map[uuid.UUID]context.CancelCauseFunc
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required but
-// Leadership, nil for a server that always leads. DataDirectory holds the caches at
-// cache/<project id>/<name>.
+// Leadership, nil for a server that always leads.
+// DataDirectory holds the caches at cache/<project id>/<name>; ExecutionPolicy is the fingerprint
+// of what the runs execute under (model.ExecutionPolicy), recorded on each (B74).
 type ExecutionServiceOptions struct {
-	RunService    *RunService
-	Remote        Remote
-	Sandboxes     Sandboxes
-	Logs          *runlog.Logs
-	DataDirectory string
-	Leadership    Leadership
-	Emitter       wideevent.Emitter
-	Registerer    prometheus.Registerer
-	Namespace     string
+	RunService      *RunService
+	Remote          Remote
+	Sandboxes       Sandboxes
+	Logs            *runlog.Logs
+	DataDirectory   string
+	ExecutionPolicy string
+	Leadership      Leadership
+	// RecordAttemptTimeout bounds one write of a start or a verdict; zero is 10 s.
+	RecordAttemptTimeout time.Duration
+	Emitter              wideevent.Emitter
+	Registerer           prometheus.Registerer
+	Namespace            string
 }
 
 // executionMetrics are the runs' RED metrics (B41 in M1).
@@ -85,8 +93,8 @@ type executionMetrics struct {
 // NewExecutionService fails without a dependency or when its metrics are registered already.
 func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, error) {
 	if options == nil || options.RunService == nil || options.Remote == nil || options.Sandboxes == nil || options.Logs == nil ||
-		!filepath.IsAbs(options.DataDirectory) || options.Emitter == nil || options.Registerer == nil {
-		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, Emitter and Registerer are required")
+		!filepath.IsAbs(options.DataDirectory) || options.ExecutionPolicy == "" || options.Emitter == nil || options.Registerer == nil {
+		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, ExecutionPolicy, Emitter and Registerer are required")
 	}
 	metrics := executionMetrics{
 		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -106,7 +114,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	}
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
-		caches: filepath.Join(options.DataDirectory, "cache"), leader: options.Leadership, emitter: options.Emitter, metrics: metrics,
+		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, leader: options.Leadership, attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{},
 	}, nil
 }
@@ -195,6 +203,9 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run) 
 		wideevent.FromContext(ctx).Err("run.error", err)
 		return s.finish(ctx, server, run, nil, model.Errored("the log could not be written"))
 	}
+	// Closed on every way out, a panic too: an open writer would refuse the run's next attempt
+	// (runlog.ErrWriting). Closing twice is harmless.
+	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
 	termination, err := s.sandbox(ctx, server, run, workspace, log)
@@ -246,7 +257,12 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	if err := removeTree(workspace); err != nil {
 		return model.Termination{}, err
 	}
-	if _, err := s.remote.Checkout(ctx, run.ProjectID, run.Commit, workspace); err != nil {
+	commit, err := s.workspaceCommit(ctx, run)
+	if err != nil {
+		return model.Termination{}, err
+	}
+	tree, err := s.remote.Checkout(ctx, run.ProjectID, commit, workspace)
+	if err != nil {
 		return model.Termination{}, err
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
@@ -264,7 +280,9 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	}
 	wideevent.FromContext(ctx).String("sandbox.image_digest", sandbox.ImageDigest)
 	// A cancel of the run does not stop the write (B62 decides between them); the server's stop does.
-	if err := s.start(wideevent.NewContext(server, wideevent.FromContext(ctx)), run.ID, sandbox.ImageDigest); err != nil {
+	if err := s.start(wideevent.NewContext(server, wideevent.FromContext(ctx)), run.ID, model.Start{
+		ImageDigest: sandbox.ImageDigest, Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: s.policy,
+	}); err != nil {
 		if errors.Is(err, model.ErrConflict) {
 			return model.Termination{Kind: model.TerminationCancelled}, nil
 		}
@@ -277,30 +295,34 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	return s.sandboxes.Run(ctx, sandbox, log)
 }
 
-// start moves the run to running (the assignment of M1, B62). A move that failed for the record's
-// sake (the database went, the server paused) may have committed or not: once the server leads
-// again, after its drain ended every session of before the pause (B81), the record says which,
-// so the move is read back and tried again if it never committed. The run keeps its slot
-// meanwhile and its sandbox, created but not started, waits: it is neither lost nor run twice.
-func (s *ExecutionService) start(ctx context.Context, id uuid.UUID, imageDigest string) error {
+// start moves the run to running (the assignment of M1, B62). Each attempt is bounded, so an
+// attempt can fail without its client learning whether its commit landed: the database went (the
+// server pauses, and the drain of its resume ends the session, B81), or it answered too late, and
+// that commit may land after the next attempt began. So a later attempt that finds the run no
+// longer queued (model.ErrConflict) reads it back: running as this start says (image digest, tree,
+// workspace commit, execution policy) is this execution's own earlier attempt, since only the
+// execution holding the run's slot in the one leading process moves a queued run of it to running.
+// Anything else (a cancel won) stays the conflict. The run keeps its slot meanwhile, and its
+// sandbox, created but not started, waits: it is neither lost nor run twice.
+func (s *ExecutionService) start(ctx context.Context, id uuid.UUID, start model.Start) error {
 	failed := false
 	attempts, err := retry(ctx, func() error {
 		if err := s.await(ctx); err != nil {
 			return err
 		}
-		attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		attempt, cancel := context.WithTimeout(ctx, s.attemptTimeout)
 		defer cancel()
-		if failed {
-			current, err := s.runs.ByID(attempt, id)
-			if err != nil {
-				return err
+		_, err := s.runs.Start(attempt, id, start)
+		if failed && errors.Is(err, model.ErrConflict) {
+			current, readError := s.runs.ByID(attempt, id)
+			if readError != nil {
+				return readError
 			}
-			if current.State == model.RunStateRunning {
-				return nil // the failed attempt committed
+			if startedAs(*current, start) {
+				return nil
 			}
 		}
-		_, err := s.runs.Start(attempt, id, imageDigest)
-		failed = err != nil
+		failed = failed || err != nil
 		return err
 	}, finalError)
 	if attempts > 1 {
@@ -309,12 +331,37 @@ func (s *ExecutionService) start(ctx context.Context, id uuid.UUID, imageDigest 
 	return err
 }
 
-// await waits until the server leads; without a Leadership it always does.
+// startedAs says whether run is running as start moved it.
+func startedAs(run model.Run, start model.Start) bool {
+	return run.State == model.RunStateRunning && run.ImageDigest == start.ImageDigest && run.Tree == start.Tree &&
+		run.WorkspaceCommit == start.WorkspaceCommit && run.ExecutionPolicy == start.ExecutionPolicy
+}
+
+// await waits until the server leads.
 func (s *ExecutionService) await(ctx context.Context) error {
-	if s.leader == nil {
+	return awaitLeader(ctx, s.leader)
+}
+
+// awaitLeader waits until the server leads; without a Leadership it always does.
+func awaitLeader(ctx context.Context, leader Leadership) error {
+	if leader == nil {
 		return nil
 	}
-	return s.leader.Await(ctx)
+	return leader.Await(ctx)
+}
+
+// workspaceCommit is the commit a run's workspace is checked out at: P(T) of a pushed snapshot,
+// whatever parent it was pushed on, so equal trees give an equal workspace (B67, B74); the commit
+// of a run with a ref.
+func (s *ExecutionService) workspaceCommit(ctx context.Context, run *model.Run) (string, error) {
+	return workspaceCommitOf(ctx, s.remote, *run)
+}
+
+func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (string, error) {
+	if run.Pushed {
+		return remote.SnapshotCommit(ctx, run.ProjectID, run.Tree)
+	}
+	return run.Commit, nil
 }
 
 // ensureCaches creates the project's cache directories, owned by the server's user, which is
@@ -366,6 +413,7 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	if err := saveOutcome(s.logs.Directory(run.ID), outcome); err != nil {
 		we.Err("run.outcome_error", err).Bool("degraded", true)
 	}
+	failed := false
 	attempts, err := retry(server, func() error {
 		// Each attempt is bounded and ends with the server; the outcome file carries a verdict
 		// the server could not write over to its next start.
@@ -373,9 +421,20 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 		if err := s.await(server); err != nil {
 			return err
 		}
-		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), recordAttemptTimeout)
+		attempt, cancel := context.WithTimeout(wideevent.NewContext(server, we), s.attemptTimeout)
 		defer cancel()
 		_, err := s.runs.Finish(attempt, run.ID, outcome)
+		if failed && errors.Is(err, model.ErrConflict) {
+			// an earlier attempt whose answer was lost may have committed: as start reads back
+			current, readError := s.runs.ByID(attempt, run.ID)
+			if readError != nil {
+				return readError
+			}
+			if finishedAs(*current, outcome) {
+				return nil
+			}
+		}
+		failed = failed || err != nil
 		return err
 	}, finalError)
 	if attempts > 1 {
@@ -394,6 +453,11 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 		return verdictCancelled
 	}
 	return string(outcome.Verdict)
+}
+
+// finishedAs says whether run ended as outcome says.
+func finishedAs(run model.Run, outcome model.Outcome) bool {
+	return run.State == model.RunStateFinished && run.Verdict == outcome.Verdict && run.Summary == outcome.Summary
 }
 
 func closeLog(ctx context.Context, log *runlog.Writer) {

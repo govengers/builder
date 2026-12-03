@@ -33,20 +33,35 @@ type Dispatcher struct {
 	runs       *RunService
 	intake     *IntakeService
 	executions *ExecutionService
+	answers    answerer
 	sandboxes  Sandboxes
 	logs       *runlog.Logs
 	feed       livewire.ChangeFeed
 	emitter    wideevent.Emitter
 	deadline   time.Duration
-	now        func() time.Time
-	afterFunc  func(delay time.Duration, work func()) (stop func() bool)
-	scheduler  *Scheduler
+	// lookupDeadline bounds one lookup of an answer from the record (B74).
+	lookupDeadline time.Duration
+	now            func() time.Time
+	afterFunc      func(delay time.Duration, work func()) (stop func() bool)
+	scheduler      *Scheduler
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]func() bool
 	pending   map[uuid.UUID]bool
-	resync    bool
-	wake      chan struct{}
+	// lookups are the queued runs whose answer from the record (B74) is looked up, lookupOrder the
+	// same in queued order, lookingUp how many lookups run; offered are the runs that the record
+	// did not answer and that went to the Scheduler.
+	lookups     map[uuid.UUID]*lookup
+	lookupOrder []*lookup
+	lookingUp   int
+	offered     map[uuid.UUID]bool
+	// toOffer are the runs released for their offer, in order; offering says one caller drains it.
+	toOffer  []model.Run
+	offering bool
+	// deadlineHandled, for tests, is called after a lookup's deadline was handled.
+	deadlineHandled func(run uuid.UUID)
+	resync          bool
+	wake            chan struct{}
 	// starts carries the runs the Scheduler gave a slot to Run, which executes them on its
 	// context; closed ends a send after Run stopped.
 	starts  chan uuid.UUID
@@ -71,6 +86,7 @@ type DispatcherOptions struct {
 	RunService       *RunService
 	IntakeService    *IntakeService
 	ExecutionService *ExecutionService
+	AnswerService    *AnswerService
 	Sandboxes        Sandboxes
 	Logs             *runlog.Logs
 	ChangeFeed       livewire.ChangeFeed
@@ -81,23 +97,30 @@ type DispatcherOptions struct {
 	Namespace        string
 	Now              func() time.Time
 	AfterFunc        func(delay time.Duration, work func()) (stop func() bool)
+	// LookupDeadline bounds one lookup of an answer from the record; zero is 5 s (B74).
+	LookupDeadline time.Duration
 }
 
 // NewDispatcher checks the options and builds its Scheduler.
 func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
-	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.Sandboxes == nil ||
+	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil || options.Sandboxes == nil ||
 		options.Logs == nil || options.ChangeFeed == nil || options.Emitter == nil || options.WaitingDeadline <= 0 || options.Registerer == nil {
 		return nil, errors.New("dispatcher: the services, Sandboxes, Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
 	}
 	dispatcher := &Dispatcher{
-		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, sandboxes: options.Sandboxes,
-		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
+		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
+		sandboxes: options.Sandboxes,
+		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc,
-		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, resumes: make(chan chan error),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
+	}
+	dispatcher.lookupDeadline = options.LookupDeadline
+	if dispatcher.lookupDeadline <= 0 {
+		dispatcher.lookupDeadline = defaultLookupDeadline
 	}
 	if dispatcher.afterFunc == nil {
 		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
@@ -498,16 +521,16 @@ func (d *Dispatcher) Resume(ctx context.Context) error {
 func (d *Dispatcher) resume(ctx context.Context) error {
 	we := wideevent.Begin(d.emitter, "leadership.reconcile")
 	defer we.Emit()
-	ctx = wideevent.NewContext(ctx, we)
 	d.mutex.Lock()
 	d.paused = false
 	d.mutex.Unlock()
-	if err := d.reconcileAfterPause(ctx); err != nil {
+	if err := d.reconcileAfterPause(wideevent.NewContext(ctx, we)); err != nil {
 		d.Pause()
 		we.Failure(err)
 		return err
 	}
 	d.scheduler.Pause(false)
+	d.startLookups(ctx)
 	d.onResync()
 	we.Success()
 	return nil
@@ -673,13 +696,233 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 			// Its old sandbox is still being removed: a new one would share its labels and name.
 			return
 		}
-		d.scheduler.Offer(run.ID, queuedAt(run))
+		d.offer(ctx, run)
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
+		d.forget(run.ID)
 		d.scheduler.Withdraw(run.ID)
 		d.executions.Cancel(run.ID)
 		d.logs.End(run.ID)
 	case model.RunStateRunning:
+	}
+}
+
+// answerer answers a queued run from the record (AnswerService); claim decides once whether the
+// answer may move the run.
+type answerer interface {
+	Answer(ctx context.Context, run model.Run, claim func() bool) bool
+}
+
+// The lookups of answers from the record (B74): at most lookupsAtOnce at a time, each bounded by
+// the Dispatcher's lookup deadline (defaultLookupDeadline), after which the run is offered as if
+// the record had no answer; a run queued while maximumLookupBacklog lookups wait gets none.
+const (
+	lookupsAtOnce         = 8
+	maximumLookupBacklog  = 1000
+	defaultLookupDeadline = 5 * time.Second
+)
+
+// lookup is a queued run whose answer from the record is looked up.
+type lookup struct {
+	run      model.Run
+	started  bool
+	decision lookupDecision
+	done     bool // the lookup concluded: answered, not, or given up at its deadline
+	answered bool
+	ended    bool // the run ended meanwhile: it is not offered
+}
+
+// lookupDecision is the one decision of a lookup, taken once: the answer moves the run, or the
+// deadline gave it to the executor. Whichever is first wins; the other does nothing.
+type lookupDecision int
+
+const (
+	undecided lookupDecision = iota
+	answering
+	givenUp
+)
+
+// offer hands a queued run to the Scheduler, after the record had its one chance to answer it
+// (B74). The lookups run on goroutines of their own, at most lookupsAtOnce, so a slow runtime or
+// database never holds the dispatcher, and a full backlog skips the lookup. At its deadline a
+// lookup that has not begun its answer is given up and the run offered; one that began it is
+// waited for, and the run is offered only if the answer changed nothing: each run is decided once
+// (claim). The runs are offered in the order they were queued (B71), by one drainer at a time
+// (drainOffers), each once the lookups of every older run concluded: a younger run whose lookup
+// ended first never takes the slot of an older one. A run offered again by a resync while it is
+// looked up is not offered; one whose lookup found no answer is offered as before.
+func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
+	d.mutex.Lock()
+	if d.offered[run.ID] {
+		d.toOffer = append(d.toOffer, run)
+		d.mutex.Unlock()
+		d.drainOffers()
+		return
+	}
+	if _, looking := d.lookups[run.ID]; looking {
+		d.mutex.Unlock()
+		return
+	}
+	added := &lookup{run: run}
+	waiting := 0
+	for _, pending := range d.lookupOrder {
+		if !pending.started {
+			waiting++
+		}
+	}
+	if waiting >= maximumLookupBacklog {
+		added.started, added.done = true, true // no lookup: the run executes, in its turn
+	}
+	d.lookups[run.ID] = added
+	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
+	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
+	d.releaseLookups()
+	d.mutex.Unlock()
+	d.drainOffers()
+	d.startLookups(ctx)
+}
+
+func compareLookups(left, right *lookup) int {
+	if order := queuedAt(left.run).Compare(queuedAt(right.run)); order != 0 {
+		return order
+	}
+	return slices.Compare(left.run.ID[:], right.run.ID[:])
+}
+
+// startLookups starts the oldest lookups not started yet, as far as lookupsAtOnce allows, and
+// none while the server is paused (B81): a lookup reads the record and its answer writes it, so
+// they wait for the resume, which starts them. A lookup under way at a pause fails or runs into
+// its deadline and its run executes once the server leads again; an answer whose write was in
+// flight committed or never will before the resume reconciles, and the executor skips a run
+// that is no longer queued.
+func (d *Dispatcher) startLookups(ctx context.Context) {
+	d.mutex.Lock()
+	var starting []*lookup
+	for _, waiting := range d.lookupOrder {
+		if d.lookingUp >= lookupsAtOnce || d.paused {
+			break
+		}
+		if !waiting.started {
+			waiting.started = true
+			d.lookingUp++
+			starting = append(starting, waiting)
+		}
+	}
+	d.mutex.Unlock()
+	for _, started := range starting {
+		d.goOwned(func() { d.lookUp(ctx, started) })
+	}
+}
+
+// lookUp asks the record for the run's answer. Whatever way it ends (an answer, none, a failure,
+// a panic) the lookup concludes and the next ones start. Its deadline gives the run up unless the
+// answer was claimed first.
+func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
+	answered := false
+	deadline := time.AfterFunc(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
+	defer func() {
+		deadline.Stop()
+		d.mutex.Lock()
+		d.lookingUp--
+		d.mutex.Unlock()
+		d.conclude(current, answered)
+		d.startLookups(ctx)
+	}()
+	bounded, cancel := context.WithTimeout(ctx, d.lookupDeadline)
+	defer cancel()
+	answered = d.answers.Answer(bounded, current.run, func() bool { return d.decide(current, answering) })
+}
+
+// decide takes the lookup's one decision; false when the other was taken first.
+func (d *Dispatcher) decide(current *lookup, decision lookupDecision) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if current.decision != undecided {
+		return false
+	}
+	current.decision = decision
+	return true
+}
+
+// giveUp is a lookup's deadline: a run whose answer was not claimed yet goes to the executor.
+func (d *Dispatcher) giveUp(current *lookup) {
+	if d.decide(current, givenUp) {
+		d.conclude(current, false)
+	}
+	if d.deadlineHandled != nil {
+		d.deadlineHandled(current.run.ID)
+	}
+}
+
+// conclude ends a lookup once, answered or not, and offers the runs it held back.
+func (d *Dispatcher) conclude(current *lookup, answered bool) {
+	d.mutex.Lock()
+	if current.done {
+		d.mutex.Unlock()
+		return
+	}
+	current.done, current.answered = true, answered
+	d.releaseLookups()
+	d.mutex.Unlock()
+	d.drainOffers()
+}
+
+// releaseLookups takes the concluded lookups at the head of the order and queues the runs among
+// them for their offer; the caller holds the mutex.
+func (d *Dispatcher) releaseLookups() {
+	for len(d.lookupOrder) > 0 && d.lookupOrder[0].done {
+		head := d.lookupOrder[0]
+		d.lookupOrder = d.lookupOrder[1:]
+		delete(d.lookups, head.run.ID)
+		if !head.answered && !head.ended {
+			d.offered[head.run.ID] = true
+			d.toOffer = append(d.toOffer, head.run)
+		}
+	}
+}
+
+// drainOffers offers the queued runs to the Scheduler in the order they were queued for it. One
+// caller drains at a time; the others leave their runs to it, so no younger run is offered
+// before an older one that was released first.
+func (d *Dispatcher) drainOffers() {
+	d.mutex.Lock()
+	if d.offering {
+		d.mutex.Unlock()
+		return
+	}
+	d.offering = true
+	d.mutex.Unlock()
+	drained := false
+	defer func() {
+		if !drained { // a panic in Offer: the next caller drains, or every later run waits for ever
+			d.mutex.Lock()
+			d.offering = false
+			d.mutex.Unlock()
+		}
+	}()
+	for {
+		d.mutex.Lock()
+		if len(d.toOffer) == 0 {
+			// Ends in the same hold of the lock that saw nothing left: a run queued after it
+			// finds no drainer and drains itself.
+			d.offering, drained = false, true
+			d.mutex.Unlock()
+			return
+		}
+		next := d.toOffer[0]
+		d.toOffer = d.toOffer[1:]
+		d.mutex.Unlock()
+		d.scheduler.Offer(next.ID, queuedAt(next))
+	}
+}
+
+// forget drops what offer noted about an ended run; a lookup still under way is not offered.
+func (d *Dispatcher) forget(run uuid.UUID) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	delete(d.offered, run)
+	if pending, found := d.lookups[run]; found {
+		pending.ended = true
 	}
 }
 

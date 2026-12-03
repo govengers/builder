@@ -44,7 +44,7 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	created := &front{emitter: emitter, metricsRegistry: metrics}
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
 		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
-		"database":   created.check(func(running *application) health.Check { return running.pool.Ping }),
+		"database":   created.check(func(running *application) health.Check { return running.ping }),
 		"sandboxes":  created.check(func(running *application) health.Check { return running.dispatcher.Ready }),
 	}, OnCheckFailure: recordUnready(emitter)})
 	if err != nil {
@@ -173,6 +173,15 @@ func writeJSON(writer http.ResponseWriter, status int, body any) {
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(body) // the client went; nothing is left to tell it
+}
+
+// ping is readiness's check of the database: a server that does not lead opens no session for
+// it (B81), and the check "leadership" says why it is not ready.
+func (a *application) ping(ctx context.Context) error {
+	if err := a.leader.Available(); err != nil {
+		return err
+	}
+	return a.pool.Ping(ctx)
 }
 
 // pause is the application's side of a pause (B81): the pool's idle sessions go at once and the

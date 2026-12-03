@@ -26,6 +26,8 @@ type Remote interface {
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
+	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
 }
 
 // Push is a push the git remote authenticated: the project's repository and the run whose ref
@@ -64,6 +66,7 @@ type IntakeService struct {
 	// stopping ends the bounded recoveries of pushes at the server's shutdown (Stop).
 	stopping chan struct{}
 	stopOnce sync.Once
+	leader   Leadership
 }
 
 // admission is the lock of one run's pushes, a channel so a wait can end with its context, and
@@ -86,6 +89,7 @@ type IntakeServiceOptions struct {
 	Namespace         string
 	WaitingDeadline   time.Duration    // positive: how long a run waits for its push (B66)
 	Now               func() time.Time // nil: time.Now
+	Leadership        Leadership       // nil: the server always leads
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
@@ -102,7 +106,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes,
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, pushes: pushes, leader: options.Leadership,
 	}, nil
 }
 
@@ -387,6 +391,11 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
+		return nil, err
+	}
+	// A paused server writes nothing (B81): the push's run is decided once it leads again, within
+	// the push's recovery window; past it the ref stays and the resume's reconciliation takes it.
+	if err := awaitLeader(ctx, s.leader); err != nil {
 		return nil, err
 	}
 	if !push.Began.IsZero() && (push.Began.After(push.Deadline) || s.clock().After(push.Began.Add(PushDuration))) {

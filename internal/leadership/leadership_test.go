@@ -326,6 +326,9 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	awaitState(t, leader.candidate, leadership.StatePaused)
 	_, err := pool.Exec(t.Context(), "SELECT 1")
 	require.ErrorIs(t, err, leadership.ErrNotLeading, "no new statement starts while paused")
+	var sessions int
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", leader.ApplicationName()).Scan(&sessions))
+	require.Zero(t, sessions, "refused before the dial: no backend a drain would find")
 	require.ErrorIs(t, leader.Available(), leadership.ErrNotLeading)
 	require.ErrorIs(t, leader.Ready(t.Context()), leadership.ErrNotLeading)
 

@@ -20,6 +20,7 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -184,12 +185,14 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	go func() { stopped <- application.Engine.Run(ctx) }()
 	led := make(chan error, 1)
 	if application.Leader != nil {
-		go func() {
-			led <- application.Leader.Run(ctx, leadership.Hooks{Pause: func() {
+		hooks := leadership.Hooks{Pause: application.Pool.Reset}
+		if dispatching { // an idle dispatcher has no goroutine to resume on
+			hooks = leadership.Hooks{Pause: func() {
 				application.Pool.Reset()
 				application.Execution.Dispatcher.Pause()
-			}, Resume: application.Execution.Dispatcher.Resume})
-		}()
+			}, Resume: application.Execution.Dispatcher.Resume}
+		}
+		go func() { led <- application.Leader.Run(ctx, hooks) }()
 	} else {
 		led <- nil
 	}
@@ -228,13 +231,15 @@ func (a *Application) leadership() service.Leadership {
 // LeadingOptions configure NewLeading: URL is the database, Events receives the leader's wide
 // events and the application's, Wait the leader's wait before an attempt to resume (nil: its
 // backoff), BeforeStatement, when set, hears of every statement of the pool's sessions before it
-// is sent.
+// is sent, and WrapDial wraps the pool's dialer.
 type LeadingOptions struct {
 	URL             string
 	Events          *Events
 	Wait            func(ctx context.Context, attempt int) error
 	BeforeStatement func(connection *pgx.Conn, statement string)
-	Execution       ExecutionOptions
+	// WrapDial, when set, wraps the pool's dialer: a test's controlled connections.
+	WrapDial  func(dial pgconn.DialFunc) pgconn.DialFunc
+	Execution ExecutionOptions
 }
 
 // NewLeading is NewWithExecution on a database led as the server leads it (B81): a leader of a
@@ -251,6 +256,9 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	require.NoError(t, err)
 	if options.BeforeStatement != nil {
 		configuration.ConnConfig.Tracer = observingTracer{QueryTracer: configuration.ConnConfig.Tracer, before: options.BeforeStatement}
+	}
+	if options.WrapDial != nil {
+		configuration.ConnConfig.DialFunc = options.WrapDial(configuration.ConnConfig.DialFunc)
 	}
 	leader.ConfigurePool(configuration)
 	pool, err := database.Open(t.Context(), configuration)

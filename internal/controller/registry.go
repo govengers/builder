@@ -182,7 +182,7 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 }
 
 func (c *controllers) requestRun(ctx context.Context, _ *livewire.NoParameters, body *api.RequestRunRequest) (*api.RequestedRunItem, error) {
-	requested, err := c.runs.Request(ctx, model.NewRun{Project: body.Project, Recipe: body.Recipe, Ref: body.Ref})
+	requested, err := c.runs.Request(ctx, model.NewRun{Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh})
 	if err != nil {
 		return nil, responseError(err)
 	}

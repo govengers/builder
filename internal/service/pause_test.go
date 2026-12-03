@@ -2,8 +2,9 @@ package service_test
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
-	"os"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,12 +13,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
+	"github.com/govengers/builder/pkg/api"
 )
 
 // The tests of this file take the database away from a leading server under a running run and
@@ -194,14 +197,6 @@ func terminateLockSession(t *testing.T, connection *pgx.Conn, leader *leadership
 	require.True(t, ended)
 }
 
-// readLog is the run's log file as the server keeps it.
-func readLog(t *testing.T, application *testapplication.Application, run uuid.UUID) string {
-	t.Helper()
-	content, err := os.ReadFile(application.Execution.Logs.Path(run))
-	require.NoError(t, err)
-	return string(content)
-}
-
 func TestAnAssignmentWhoseCommitWasLostIsReadBackNotRunTwice(t *testing.T) {
 	t.Parallel()
 	var mutex sync.Mutex
@@ -238,4 +233,149 @@ func TestAnAssignmentWhoseCommitWasLostIsReadBackNotRunTwice(t *testing.T) {
 	require.Equal(t, int32(1), command.executed.Load(), "executed once")
 	require.Len(t, application.Execution.Sandboxes.Jobs(), 1)
 	application.Events.Await(t, "name", "leadership.lost") // the lost answer paused the server (B81: any write)
+}
+
+func TestAStartWhoseCommitLandsAfterItsRetryReadItBackIsItsOwn(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := connect(t, url)
+	// The commit of the move to running waits in the database for the test's advisory lock: a
+	// deferred trigger takes it at the commit, after the client sent it. The client's attempt runs
+	// into its bound, which is no pause (B81), and its cancel request is lost, as on a network that
+	// dropped it: the session stays and its commit lands later.
+	_, err := test.Exec(t.Context(), `
+		CREATE FUNCTION hold_the_start() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$;
+		CREATE CONSTRAINT TRIGGER hold_the_start AFTER UPDATE ON runs DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW WHEN (NEW.state = 'running') EXECUTE FUNCTION hold_the_start();
+		SELECT pg_advisory_lock(4242);`)
+	require.NoError(t, err)
+
+	var mutex sync.Mutex
+	moves := 0
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, WrapDial: dropCancelRequests,
+		BeforeStatement: func(_ *pgx.Conn, statement string) {
+			if !strings.HasPrefix(statement, "-- name: MoveRun") {
+				return
+			}
+			mutex.Lock()
+			defer mutex.Unlock()
+			moves++
+			if moves == 2 {
+				// The retry read the run as queued and sends its guarded move: now the first
+				// attempt's commit lands, and the retry's statement finds the run running.
+				_, err := test.Exec(context.WithoutCancel(t.Context()), "SELECT pg_advisory_unlock(4242)")
+				require.NoError(t, err)
+			}
+		},
+		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 300 * time.Millisecond},
+	})
+	command := newHeldCommand()
+	application.Execution.Sandboxes.SetScript(command.script)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+
+	require.Equal(t, run, <-command.started, "the retry finds its own earlier start and goes on (B62)")
+	close(command.release)
+	finished := awaitExecution(t, application, run)
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "not left running without an executor")
+	require.Equal(t, int32(1), command.executed.Load())
+	execute := application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
+	require.Equal(t, 2, execute["run"].(map[string]any)["start_attempts"])
+	require.Empty(t, application.Events.Matching("name", "leadership.lost"), "a late answer is no pause")
+}
+
+// dropCancelRequests loses every cancel request on its way to the database.
+func dropCancelRequests(dial pgconn.DialFunc) pgconn.DialFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		connection, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &cancelDropping{Conn: connection}, nil
+	}
+}
+
+// cancelDropping is a connection that swallows a cancel request (code 80877102) and then reads
+// the end the database would have answered.
+type cancelDropping struct {
+	net.Conn
+	dropped bool
+}
+
+func (c *cancelDropping) Write(message []byte) (int, error) {
+	if len(message) >= 8 && binary.BigEndian.Uint32(message[4:8]) == 80877102 {
+		c.dropped = true
+		return len(message), nil
+	}
+	return c.Conn.Write(message)
+}
+
+func (c *cancelDropping) Read(buffer []byte) (int, error) {
+	if c.dropped {
+		return 0, io.EOF
+	}
+	return c.Conn.Read(buffer)
+}
+
+func TestAPushTakenDuringAPauseWaitsForTheLeaderAndKeepsItsRef(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	// The push landed: its ref is there, the run still waits to be queued by the intake.
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":refs/runs/"+run.ID.String())
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	bounded, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err = application.Execution.Intake.Reconcile(bounded, *run)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the intake waits for the leader instead of failing its write (B81)")
+	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, run.ID)
+	require.NoError(t, err, "the push's ref stays for the next attempt")
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *run)
+	require.NoError(t, err)
+	require.True(t, taken)
+	queued, err := application.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+}
+
+func TestAPausedDispatcherLooksNothingUpUntilItResumes(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	answers := newAnswerProject(t, application)
+	commit := answers.commit("package main\n")
+	require.Equal(t, model.VerdictGreen, answers.executed("check", commit).Verdict)
+
+	dispatcher := application.Execution.Dispatcher
+	dispatcher.Pause()
+	run := answers.request("check", commit, false)
+	queued, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	dispatcher.OfferQueued(t.Context(), *queued) // as its change does, whenever the feed brings it
+	waiting, started := dispatcher.LookupOf(run)
+	require.True(t, waiting, "the lookup waits in its order")
+	require.False(t, started, "no lookup reads or writes the record while paused (B81)")
+
+	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+	answered := awaitAnswer(t, application, run)
+	require.Equal(t, model.RunStateFinished, answered.State)
+	require.NotNil(t, answered.AnsweredFrom, "the resume starts the lookup that waited")
+	require.Zero(t, jobsOf(application, run))
 }

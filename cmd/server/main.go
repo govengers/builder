@@ -92,6 +92,7 @@ type executionConfiguration struct {
 	workspaceMaximumMebibytes int
 	workspaceMaximumFiles     int
 	waitingDeadlineSeconds    int
+	answerMaximumAgeHours     int
 }
 
 // readinessDelay is READINESS_DELAY_SECONDS as a duration; loadConfiguration bounded it first.
@@ -182,6 +183,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
+		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
 	}, options)
 	if err != nil {
 		return nil, err
