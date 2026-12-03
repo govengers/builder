@@ -61,6 +61,24 @@ func (s *ExecutionService) KeepVerdict(run uuid.UUID, outcome model.Outcome, sta
 	return saveOutcome(s.logs.Directory(run), keptOutcome{Outcome: outcome, Stages: &stages})
 }
 
+// KeepStages leaves the stages-only outcome file an execution of a cancelled run writes before the
+// record has its stages.
+func (s *ExecutionService) KeepStages(run uuid.UUID, stages model.Stages) error {
+	return saveOutcome(s.logs.Directory(run), keptOutcome{Stages: &stages, Cancelled: true})
+}
+
+// KeepPendingStages leaves a cancelled run's stages-only outcome file pending, as a write the record
+// refused for longer than the execution's budget does.
+func (s *ExecutionService) KeepPendingStages(run uuid.UUID, stages model.Stages) error {
+	if err := s.KeepStages(run, stages); err != nil {
+		return err
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.pendingStages[run] = struct{}{}
+	return nil
+}
+
 // SettleCancelled writes the pending stages as the change feed's return does.
 func (s *ExecutionService) SettleCancelled(ctx context.Context) { s.settleCancelled(ctx) }
 

@@ -479,7 +479,6 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 		s.recordCancelledStages(server, run.ID, *stages)
 	} else {
 		removeOutcome(s.logs.Directory(run.ID))
-		s.settleCancelled(server) // the record answers again: stages it refused earlier go now
 	}
 	// The run ended in the record (finished, or cancelled meanwhile): its log's followers end
 	// here too, not only through the change feed, which may miss a change while it reconnects

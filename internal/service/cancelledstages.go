@@ -94,9 +94,12 @@ func (s *ExecutionService) settleCancelled(ctx context.Context) {
 
 // settleKeptStages writes the stages an outcome file kept for a cancelled run in one bounded
 // attempt and removes the file once the record has them (a run that is not cancelled takes
-// none: the guarded update changes nothing). A refused write stays pending for settleCancelled.
+// none: the guarded update changes nothing). A refused write stays pending for settleCancelled,
+// its file synced: a stopped server may have left it unsynced, and from now on it carries the
+// stages over a crash of the machine (B66, at startup as during the execution).
 func (s *ExecutionService) settleKeptStages(ctx context.Context, run uuid.UUID, kept keptOutcome) error {
 	if err := s.writeCancelledStages(ctx, run, kept.stages()); err != nil && !finalError(err) {
+		s.keepOutcome(ctx, s.logs.Directory(run), err)
 		s.mutex.Lock()
 		s.pendingStages[run] = struct{}{}
 		s.mutex.Unlock()
@@ -105,6 +108,13 @@ func (s *ExecutionService) settleKeptStages(ctx context.Context, run uuid.UUID, 
 	removeOutcome(s.logs.Directory(run))
 	s.forgetPending(run)
 	return nil
+}
+
+// stagesPending says whether stages of a cancelled run wait for the record (settleCancelled).
+func (s *ExecutionService) stagesPending() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return len(s.pendingStages) > 0
 }
 
 func (s *ExecutionService) forgetPending(run uuid.UUID) {

@@ -74,6 +74,9 @@ type Dispatcher struct {
 	// a runtime that could not list them, which holds every slot.
 	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
 	unknownLeftovers bool
+	// settling says a settling of kept stages runs (settleStages); settleAgain that one more was
+	// asked for meanwhile. Both guarded by mutex.
+	settling, settleAgain bool
 	// reconciled is closed once the reconciliation at the start is done, ended once Run
 	// returned; housekeeping waits for the one or the other (B75).
 	reconciled chan struct{}
@@ -623,6 +626,41 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 	}
 }
 
+// settleStages writes the stages of cancelled runs that wait in their outcome files for the
+// record (ExecutionService.settleCancelled) on a goroutine of its own, one settling at a time: it
+// costs one bounded attempt per pending run, which no execution, change or resync waits for. A
+// request while one runs makes it run once more. Cheap while none are pending.
+func (d *Dispatcher) settleStages(ctx context.Context) {
+	if !d.executions.stagesPending() {
+		return
+	}
+	d.mutex.Lock()
+	if d.settling {
+		d.settleAgain = true
+		d.mutex.Unlock()
+		return
+	}
+	d.settling = true
+	d.mutex.Unlock()
+	d.goOwned(func() {
+		defer func() {
+			d.mutex.Lock()
+			d.settling = false
+			d.mutex.Unlock()
+		}()
+		for {
+			d.executions.settleCancelled(ctx)
+			d.mutex.Lock()
+			again := d.settleAgain
+			d.settleAgain = false
+			d.mutex.Unlock()
+			if !again {
+				return
+			}
+		}
+	})
+}
+
 // resynchronise reads every waiting and queued run again, and every run this server executes
 // or whose log someone follows, so an end missed while the feed reconnected still stops an
 // execution and ends the log's followers (a unit of work of its own).
@@ -631,8 +669,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		observer.Resync(ctx) // each a unit of work of its own, whatever the reads below find
 	}
 	// The feed is back, so is the record: stages it refused while down go now (B8).
-	settling := ctx
-	d.goOwned(func() { d.executions.settleCancelled(settling) })
+	d.settleStages(ctx)
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
@@ -715,6 +752,8 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.scheduler.Withdraw(run.ID)
 		d.executions.Cancel(run.ID)
 		d.logs.End(run.ID)
+		// The record took a run's end: stages it refused earlier go now (B8).
+		d.settleStages(ctx)
 	case model.RunStateRunning:
 	}
 }
