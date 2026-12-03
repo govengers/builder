@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/govengers/livewire/client"
 	"github.com/govengers/postgrestest"
@@ -45,14 +46,45 @@ type builder struct {
 
 // serverEvents are the wide events a server wrote, as JSON lines.
 type serverEvents struct {
-	mutex sync.Mutex
-	lines [][]byte
+	mutex   sync.Mutex
+	lines   [][]byte
+	changed chan struct{} // closed and replaced by every add; nil until someone waits
 }
 
 func (e *serverEvents) add(line []byte) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 	e.lines = append(e.lines, append([]byte(nil), line...))
+	if e.changed != nil {
+		close(e.changed)
+		e.changed = nil
+	}
+}
+
+// await waits until the server wrote an event that matches, woken by every new event, never
+// polling; it fails the test after the deadline.
+func (e *serverEvents) await(t *testing.T, deadline time.Duration, matches func(event map[string]any) bool) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+	for {
+		for _, event := range e.all() {
+			if matches(event) {
+				return event
+			}
+		}
+		e.mutex.Lock()
+		if e.changed == nil {
+			e.changed = make(chan struct{})
+		}
+		changed := e.changed
+		e.mutex.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatal("no matching event from the server")
+		}
+	}
 }
 
 // all answers every event so far, decoded.
