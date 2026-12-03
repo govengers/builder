@@ -4,8 +4,8 @@
 // limits of subscriptions and of requests in flight per socket:
 //
 // - a page subscribes with its final offset at once, never at offset zero first;
-// - pages are added one at a time: the next only once the one before has answered, so at most
-//   one page's subscribe is in flight;
+// - pages are added one at a time: the next only once the one before has answered and no
+//   cancelled page still waits for its answer, so at most one page's subscribe is in flight;
 // - a page is cancelled only once it has answered: the client can only send the unsubscribe for a
 //   subscription the server has named, so until then the page keeps its slot and counts in the
 //   budget; the server handles an unsubscribe before any later request on the socket.
@@ -111,9 +111,10 @@ export function useOpenRuns(connection: MaybeRefOrGetter<LiveConnection>, pageSi
       pages.value = pages.value.slice(0, wanted)
       return
     }
+    // one subscribe in flight at most: the last page answered and no cancelled page still waits
+    // for its answer (it holds its slot until then)
     const last = pages.value[pages.value.length - 1]!
-    const slots = pages.value.length + leaving.value.length
-    if (pages.value.length < wanted && last.answered && slots < maximumPages) {
+    if (pages.value.length < wanted && last.answered && leaving.value.length === 0) {
       pages.value = [...pages.value, subscribe(pages.value.length * pageSize)]
     }
   }

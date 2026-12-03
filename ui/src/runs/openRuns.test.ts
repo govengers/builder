@@ -39,7 +39,12 @@ class Server {
       this.most.subscriptions = Math.max(this.most.subscriptions, this.subscriptions.size)
       socket.reply({ id: frame.id, ok: true, status: 200, subscription: id })
       this.snapshot(id)
-    }, 2)
+    }, this.delay())
+  }
+
+  /** How long a subscribe takes: varied, as on a busy host, so answers overtake moves. */
+  private delay(): number {
+    return 1 + ((this.subscribes * 7) % 9)
   }
 
   snapshot(id: string): void {
@@ -103,7 +108,7 @@ test('the open runs keep within ten subscriptions and one subscribe in flight wh
     expect(open.total.value).toBe(total)
   }
   // the total moving faster than the pages answer: cancellations of unanswered pages count
-  for (const total of [1050, 40, 1100, 250, 2000]) {
+  for (const total of [1050, 40, 1100, 250, 2000, 30, 1500, 90, 2000]) {
     server.move(total)
     await new Promise((done) => setTimeout(done, 1))
   }
