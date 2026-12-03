@@ -48,7 +48,7 @@ func runDispatcher(t *testing.T, application *testapplication.Application, runs 
 	t.Helper()
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
-		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: feed, Emitter: application.Events,
+		AnswerService: application.Execution.Answers, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: feed, Emitter: application.Events,
 		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: afterFunc,
 	})
 	require.NoError(t, err)
@@ -100,7 +100,8 @@ func TestAnExecutionWhoseReadFailedHoldsItsSlotAndReadsAgain(t *testing.T) {
 	refusing := application.NewRefusingRuns(t)
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: refusing.Service, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes,
-		Logs: application.Execution.Logs, DataDirectory: application.Execution.DataDirectory, Emitter: application.Events,
+		Logs: application.Execution.Logs, DataDirectory: application.Execution.DataDirectory, ExecutionPolicy: application.Execution.Policy,
+		Emitter:    application.Events,
 		Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
