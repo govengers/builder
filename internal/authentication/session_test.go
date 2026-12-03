@@ -256,7 +256,7 @@ func TestAStreamIsHeldUnderExactlyTheSessionCookie(t *testing.T) {
 	real := sessionOf(t, browser, testapplication.AdminKey)
 	require.Equal(t, browser.auth.CookieName(), real.Name)
 	// a sibling site's cookie whose name ends like the session's comes first
-	decoy := &http.Cookie{Name: "x_" + real.Name, Value: "decoy"}
+	decoy := &http.Cookie{Name: "x_" + real.Name, Value: "decoy", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}
 	gone, release := browser.auth.Hold(heldRequest(t, browser, decoy, real))
 	defer release()
 	require.False(t, ended(gone))
