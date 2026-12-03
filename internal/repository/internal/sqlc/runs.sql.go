@@ -12,8 +12,72 @@ import (
 	"github.com/google/uuid"
 )
 
+const answerRun = `-- name: AnswerRun :execrows
+UPDATE runs SET
+    state = 'finished', verdict = 'green', exit_code = 0, summary = $1,
+    tree_hash = $2, image_digest = $3, workspace_commit = $4,
+    execution_policy = $5, answered_from = $6, saved_seconds = $7,
+    finished_at = clock_timestamp()
+WHERE runs.id = $8 AND runs.state = 'queued'
+  AND $6::uuid = (
+    SELECT judged.id FROM runs AS judged
+    WHERE judged.project_id = $9 AND judged.tree_hash = $2 AND judged.image_digest = $3
+      AND judged.workspace_commit = $4 AND judged.execution_policy = $5
+      AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
+      AND judged.command = $10::text[] AND judged.kind = $11 AND judged.timeout_seconds = $12
+      AND judged.judged_order IS NOT NULL
+    ORDER BY judged.judged_order DESC
+    LIMIT 1)
+  AND EXISTS (
+    SELECT 1 FROM runs AS green WHERE green.id = $6 AND green.verdict = 'green'
+      AND green.finished_at >= clock_timestamp() - make_interval(secs => $13::double precision))
+`
+
+type AnswerRunParams struct {
+	Summary           string
+	TreeHash          *string
+	ImageDigest       *string
+	WorkspaceCommit   *string
+	ExecutionPolicy   *string
+	AnsweredFrom      *uuid.UUID
+	SavedSeconds      *int32
+	ID                uuid.UUID
+	ProjectID         uuid.UUID
+	Command           []string
+	Kind              string
+	TimeoutSeconds    int32
+	MaximumAgeSeconds float64
+}
+
+// The answer from the record (design B74), one guarded statement (B62) after LockAnswerKey and
+// LockQueuedRun: the run is still queued, and its source is still the newest judged run of the key
+// by judged_order, green, and within the age by the database's clock now (clock_timestamp(), not
+// the transaction's start: the locks may have been waited for). A red that finished since, or a source grown too old, writes
+// nothing, and the run executes.
+func (q *Queries) AnswerRun(ctx context.Context, arg AnswerRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, answerRun,
+		arg.Summary,
+		arg.TreeHash,
+		arg.ImageDigest,
+		arg.WorkspaceCommit,
+		arg.ExecutionPolicy,
+		arg.AnsweredFrom,
+		arg.SavedSeconds,
+		arg.ID,
+		arg.ProjectID,
+		arg.Command,
+		arg.Kind,
+		arg.TimeoutSeconds,
+		arg.MaximumAgeSeconds,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.id = $1
 `
@@ -49,6 +113,12 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.StartedAt,
 		&i.Run.FinishedAt,
 		&i.Run.CancelledAt,
+		&i.Run.Fresh,
+		&i.Run.AnsweredFrom,
+		&i.Run.SavedSeconds,
+		&i.Run.WorkspaceCommit,
+		&i.Run.ExecutionPolicy,
+		&i.Run.JudgedOrder,
 		&i.Project,
 	)
 	return i, err
@@ -66,8 +136,8 @@ func (q *Queries) GetRunPushTokenHash(ctx context.Context, id uuid.UUID) ([]byte
 }
 
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, queued_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
         CASE WHEN $7::text = 'queued' THEN now() END)
 RETURNING id
 `
@@ -83,6 +153,7 @@ type InsertRunParams struct {
 	CommitHash     *string
 	PushTokenHash  []byte
 	RequestedBy    uuid.UUID
+	Fresh          bool
 }
 
 func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID, error) {
@@ -97,6 +168,7 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 		arg.CommitHash,
 		arg.PushTokenHash,
 		arg.RequestedBy,
+		arg.Fresh,
 	)
 	var id uuid.UUID
 	err := row.Scan(&id)
@@ -104,7 +176,7 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (uuid.UUID
 }
 
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.id = ANY($1::uuid[])
 `
@@ -146,6 +218,12 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.StartedAt,
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
+			&i.Run.Fresh,
+			&i.Run.AnsweredFrom,
+			&i.Run.SavedSeconds,
+			&i.Run.WorkspaceCommit,
+			&i.Run.ExecutionPolicy,
+			&i.Run.JudgedOrder,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -159,7 +237,7 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 }
 
 const listRunsInStates = `-- name: ListRunsInStates :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
@@ -217,6 +295,12 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.Run.StartedAt,
 			&i.Run.FinishedAt,
 			&i.Run.CancelledAt,
+			&i.Run.Fresh,
+			&i.Run.AnsweredFrom,
+			&i.Run.SavedSeconds,
+			&i.Run.WorkspaceCommit,
+			&i.Run.ExecutionPolicy,
+			&i.Run.JudgedOrder,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -229,28 +313,65 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 	return items, nil
 }
 
+const lockAnswerKey = `-- name: LockAnswerKey :exec
+SELECT pg_advisory_xact_lock($1::bigint)
+`
+
+// Orders, within one transaction, an answer from the record and the finish of an executed run of
+// the same key (design B74): the answer's re-check then sees a red that finished before it.
+func (q *Queries) LockAnswerKey(ctx context.Context, key int64) error {
+	_, err := q.db.Exec(ctx, lockAnswerKey, key)
+	return err
+}
+
+const lockQueuedRun = `-- name: LockQueuedRun :one
+SELECT state FROM runs WHERE id = $1 FOR UPDATE
+`
+
+// Takes the row lock of a run an answer is about to move (design B74), before its guarded
+// statement checks the source's age: a move that holds the row (a cancel) is waited for first.
+func (q *Queries) LockQueuedRun(ctx context.Context, id uuid.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, lockQueuedRun, id)
+	var state string
+	err := row.Scan(&state)
+	return state, err
+}
+
 const moveRun = `-- name: MoveRun :execrows
 UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
     exit_code = $5, summary = $6, cancelled_by = $7, image_digest = $8,
+    answered_from = $9, saved_seconds = $10,
+    workspace_commit = $11, execution_policy = $12,
     queued_at = CASE WHEN $1::text = 'queued' THEN now() ELSE queued_at END,
     started_at = CASE WHEN $1::text = 'running' THEN now() ELSE started_at END,
-    finished_at = CASE WHEN $1::text = 'finished' THEN now() ELSE finished_at END,
+    -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
+    -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
+    -- before it (design B74).
+    finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
+    -- an executed run the recipe judged takes its place in the key's order while it holds the
+    -- key's lock (design B74)
+    judged_order = CASE WHEN $13::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN now() ELSE cancelled_at END
-WHERE id = $9 AND state = $10
+WHERE id = $14 AND state = $15
 `
 
 type MoveRunParams struct {
-	State         string
-	Verdict       *string
-	CommitHash    *string
-	TreeHash      *string
-	ExitCode      *int32
-	Summary       string
-	CancelledBy   *uuid.UUID
-	ImageDigest   *string
-	ID            uuid.UUID
-	ExpectedState string
+	State           string
+	Verdict         *string
+	CommitHash      *string
+	TreeHash        *string
+	ExitCode        *int32
+	Summary         string
+	CancelledBy     *uuid.UUID
+	ImageDigest     *string
+	AnsweredFrom    *uuid.UUID
+	SavedSeconds    *int32
+	WorkspaceCommit *string
+	ExecutionPolicy *string
+	Judged          bool
+	ID              uuid.UUID
+	ExpectedState   string
 }
 
 // One guarded statement per transition (design B62): it writes only while the run is still in
@@ -266,6 +387,11 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.Summary,
 		arg.CancelledBy,
 		arg.ImageDigest,
+		arg.AnsweredFrom,
+		arg.SavedSeconds,
+		arg.WorkspaceCommit,
+		arg.ExecutionPolicy,
+		arg.Judged,
 		arg.ID,
 		arg.ExpectedState,
 	)
@@ -273,4 +399,88 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const newestJudgedRun = `-- name: NewestJudgedRun :one
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project,
+    (runs.finished_at >= now() - make_interval(secs => $1::double precision))::boolean AS within_age
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.project_id = $2 AND runs.tree_hash = $3 AND runs.image_digest = $4
+  AND runs.workspace_commit = $5 AND runs.execution_policy = $6
+  AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
+  AND runs.command = $7::text[] AND runs.kind = $8 AND runs.timeout_seconds = $9
+  AND runs.judged_order IS NOT NULL
+ORDER BY runs.judged_order DESC
+LIMIT 1
+`
+
+type NewestJudgedRunParams struct {
+	MaximumAgeSeconds float64
+	ProjectID         uuid.UUID
+	TreeHash          *string
+	ImageDigest       *string
+	WorkspaceCommit   *string
+	ExecutionPolicy   *string
+	Command           []string
+	Kind              string
+	TimeoutSeconds    int32
+}
+
+type NewestJudgedRunRow struct {
+	Run       Run
+	Project   string
+	WithinAge bool
+}
+
+// The newest executed run of the key of design B74 that the recipe judged (green or red; errored
+// is the infrastructure's): newest by judged_order, never by a clock, which can step back. Whether
+// it finished at most maximum_age_seconds ago by the database's clock comes beside it. The one read
+// that answers a run from the record, on the index runs_answer; only a green one within the age
+// answers.
+func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams) (NewestJudgedRunRow, error) {
+	row := q.db.QueryRow(ctx, newestJudgedRun,
+		arg.MaximumAgeSeconds,
+		arg.ProjectID,
+		arg.TreeHash,
+		arg.ImageDigest,
+		arg.WorkspaceCommit,
+		arg.ExecutionPolicy,
+		arg.Command,
+		arg.Kind,
+		arg.TimeoutSeconds,
+	)
+	var i NewestJudgedRunRow
+	err := row.Scan(
+		&i.Run.ID,
+		&i.Run.ProjectID,
+		&i.Run.Recipe,
+		&i.Run.Command,
+		&i.Run.TimeoutSeconds,
+		&i.Run.Kind,
+		&i.Run.Image,
+		&i.Run.ImageDigest,
+		&i.Run.State,
+		&i.Run.Verdict,
+		&i.Run.CommitHash,
+		&i.Run.TreeHash,
+		&i.Run.ExitCode,
+		&i.Run.Summary,
+		&i.Run.PushTokenHash,
+		&i.Run.RequestedBy,
+		&i.Run.CancelledBy,
+		&i.Run.CreatedAt,
+		&i.Run.QueuedAt,
+		&i.Run.StartedAt,
+		&i.Run.FinishedAt,
+		&i.Run.CancelledAt,
+		&i.Run.Fresh,
+		&i.Run.AnsweredFrom,
+		&i.Run.SavedSeconds,
+		&i.Run.WorkspaceCommit,
+		&i.Run.ExecutionPolicy,
+		&i.Run.JudgedOrder,
+		&i.Project,
+		&i.WithinAge,
+	)
+	return i, err
 }

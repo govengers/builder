@@ -93,6 +93,13 @@ the process list, the configuration files and every output.
 | `--ref <commit>` | judge this commit instead of the working tree: a revision of the repository in the working directory (`HEAD`, a branch, a short id) or a full commit id. It must be on the project's origin; nothing is snapshot or pushed. |
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
+| `--fresh` | execute the recipe even when the record could answer the run |
+
+A run whose tree, recipe and image were green in an earlier run of the project, at most seven
+days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a
+sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind
+`full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
+tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
@@ -115,10 +122,18 @@ Text output: progress lines and the summary go to standard error, the log to sta
 red  exit 1  run 0195f2a4-...  snapshot 41ms  push 180ms  queue 220ms  run 1m12.4s  total 1m13s  exit status 1
 ```
 
+A run answered from the record:
+
+```
+green  exit 0  run 0195f2b7-...  snapshot 40ms  push 9ms  total 80ms  saved 1m12s  answered from run 0195f2a4-..., green 3 min ago
+```
+
 ### `builder log <run id>`
 
 Follows a run's log from its start to its verdict and exits with the verdict's code; works for a
 running and for an ended run. `--offset <bytes>` starts later in the log. Ctrl-C stops (exit 4).
+`--source` follows, for a run answered from the record, the log of the run that answered it
+(design B74); the log of the answered run itself is one line that names that run.
 
 ### `builder runs`
 
@@ -152,10 +167,10 @@ is written to standard output. A command line the CLI cannot parse is an `error`
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown} | the run ended |
+| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt` (absent when empty) | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt` (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4) | the CLI could not do its work |
 
@@ -166,7 +181,7 @@ A run, as an agent reads it:
 {"event":"requested","run":"0195f2a4-...","project":"builder","recipe":"check","state":"waiting"}
 {"event":"pushed","run":"0195f2a4-...","ref":"refs/runs/0195f2a4-...","durationMs":170}
 {"event":"log","run":"0195f2a4-...","text":"ok  github.com/govengers/builder/internal/cli  1.5s"}
-{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500}}
+{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null}
 ```
 
 Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke

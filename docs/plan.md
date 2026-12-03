@@ -20,7 +20,8 @@ deployed instance and exits with the verdict.
 
 | Package | Scope | Status |
 |---------|-------|--------|
-| W5 | Verdict by tree (B3): a run whose tree, recipe and image were green is answered without a sandbox. Trust computation and the origin mirror (B12). Pull request #11 splits it into W5a (B74) and W5b (trust and the origin mirror); W5b also brings the `clean` writer of the build cache store and the overlay layers and discards the interim `job` class (B94, B95). | open |
+| W5a | Answered from the record (B3, B74): a queued run whose tree, recipe and image digest were green in an executed run is finished green without a slot and without a sandbox; `fresh`, the CLI's `--fresh` and `builder log --source`, metrics of the answers and the time saved. | in review |
+| W5b | Trust computation and the origin mirror (B12); also the `clean` writer of the build cache store and the overlay layers, discarding the interim `job` class (B94, B95). | open |
 | W6 | The UI: shell, login by API key, the Live page from `docs/mockups/live.html` on live subscriptions (B43), the Run page with the live log. | open |
 | W7 | Fact records and stage times of a run (B8, B41), Prometheus metrics, the rollups Live reads. | open |
 | W17 | Housekeeping on a schedule: prune `refs/accepted/*` and unreferenced objects (`git gc`), old run logs and leftover workspaces; the limits it keeps are configuration. Known limit until then: the data directory grows with the runs (`docs/deployment.md`). | open |
