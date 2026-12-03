@@ -101,41 +101,90 @@ func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snap
 	if err := borrowObjects(ctx, scratch, source); err != nil {
 		return "", notSent(err)
 	}
-	bases, err := p.readBases(ctx, remote, scratch, target)
-	if err != nil {
-		return "", notSent(fmt.Errorf("push to run %s: read the server's references: %w", target.RunID, redact(err, target)))
-	}
-	commit, err := commitToPush(ctx, scratch, taken, newestLocalBase(ctx, scratch, bases))
+	session := pushSession{pusher: p, remote: remote, scratch: scratch, target: target, taken: taken, objectFormat: source.format}
+	commit, err := session.prepare(ctx)
 	if err != nil {
 		return "", notSent(err)
 	}
-	invocation := git.Invocation{
-		Directory:   scratch,
-		Arguments:   []string{"push", "--quiet", "--no-verify", remote, commit + ":refs/runs/" + target.RunID},
-		Environment: pushEnvironment(scratch, target),
-	}
 	// From here on a pack may reach the server, whatever git reports: no failure is ErrNotSent.
-	err = p.retrying(ctx, func() error {
-		_, err := git.Run(ctx, invocation)
-		return err
-	})
+	err = session.send(ctx, commit)
+	if err != nil && commit != taken.Commit && refusedForItsBase(err) {
+		// The base was pruned between the read of the advertisement and the push (B68): read
+		// it again and push once more, onto the newest base now or as P(T).
+		if again, prepareError := session.prepare(ctx); prepareError == nil {
+			commit, err = again, session.send(ctx, again)
+		}
+	}
 	if err != nil {
 		return commit, fmt.Errorf("push %s to run %s: %w", shortCommit(commit), target.RunID, redact(err, target))
 	}
 	return commit, nil
 }
 
-// readBases is the push's pre-flight: the server's advertisement, read as the push would be
-// sent. When it fails, the server is unreachable or refuses the run's credentials, and git push
-// is not started at all, so the failure is known to have sent no pack.
-func (p *Pusher) readBases(ctx context.Context, remote, scratch string, target Target) ([]base, error) {
-	var bases []base
-	err := p.retrying(ctx, func() error {
+// pushSession is one push of a snapshot to a run's ref.
+type pushSession struct {
+	pusher       *Pusher
+	remote       string
+	scratch      string
+	target       Target
+	taken        snapshot.Snapshot
+	objectFormat string
+}
+
+// prepare is the push's pre-flight: it reads the server's advertisement as the push would be
+// sent, refuses a repository whose object format the server does not use, and answers the commit
+// to push. When it fails, git push is not started at all, so no pack can have been sent.
+func (s pushSession) prepare(ctx context.Context) (string, error) {
+	var offered advertisement
+	err := s.pusher.retrying(ctx, func() error {
 		var err error
-		bases, err = advertisedBases(ctx, remote, scratch, target)
+		offered, err = advertisedBases(ctx, s.remote, s.scratch, s.target)
 		return err
 	})
-	return bases, err
+	if err != nil {
+		return "", fmt.Errorf("push to run %s: read the server's references: %w", s.target.RunID, redact(err, s.target))
+	}
+	if err := sameObjectFormat(s.objectFormat, offered.objectFormat); err != nil {
+		return "", err
+	}
+	return commitToPush(ctx, s.scratch, s.taken, newestLocalBase(ctx, s.scratch, offered.bases))
+}
+
+func (s pushSession) send(ctx context.Context, commit string) error {
+	invocation := git.Invocation{
+		Directory:   s.scratch,
+		Arguments:   []string{"push", "--quiet", "--no-verify", s.remote, commit + ":refs/runs/" + s.target.RunID},
+		Environment: pushEnvironment(s.scratch, s.target),
+	}
+	return s.pusher.retrying(ctx, func() error {
+		_, err := git.Run(ctx, invocation)
+		return err
+	})
+}
+
+// ErrObjectFormat is a repository whose hash algorithm the server's repositories do not use; git
+// would stop the push right after the discovery.
+var ErrObjectFormat = errors.New("the server does not take this repository's object format")
+
+// sameObjectFormat compares the caller's object format with the server's; a server that does not
+// say uses sha1, git's default.
+func sameObjectFormat(caller, server string) error {
+	if server == "" {
+		server = "sha1"
+	}
+	if caller == server {
+		return nil
+	}
+	return fmt.Errorf("this server's repositories use %s; a %s repository cannot push to it yet: %w", server, caller, ErrObjectFormat)
+}
+
+// baseRefusal is the server hook's refusal of a parent that is not an advertised base (B68): the
+// text is the server's, part of its contract with the CLI.
+const baseRefusal = "the parent of a snapshot must be one of the advertised base refs"
+
+func refusedForItsBase(err error) bool {
+	var exitError *git.ExitError
+	return errors.As(err, &exitError) && strings.Contains(exitError.Stderr, baseRefusal)
 }
 
 // ErrNotSent marks a push that failed before git push was started: no pack can have reached the

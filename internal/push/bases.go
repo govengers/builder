@@ -68,10 +68,10 @@ func newestLocalBase(ctx context.Context, scratch string, bases []base) string {
 // advertisedBases reads the refs/bases/* of the server's receive-pack advertisement through
 // git's own remote helper (`list for-push` of gitremote-helpers), so it travels exactly as the
 // push does: the same configuration, credentials, proxies and certificate authorities.
-func advertisedBases(ctx context.Context, remote, scratch string, target Target) ([]base, error) {
+func advertisedBases(ctx context.Context, remote, scratch string, target Target) (advertisement, error) {
 	address, err := url.Parse(remote)
 	if err != nil {
-		return nil, err
+		return advertisement{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, advertisementTimeout)
 	defer cancel()
@@ -79,13 +79,13 @@ func advertisedBases(ctx context.Context, remote, scratch string, target Target)
 		Directory:          scratch,
 		Arguments:          []string{"remote-" + address.Scheme, remote, remote},
 		Environment:        pushEnvironment(scratch, target),
-		Stdin:              strings.NewReader("list for-push\n\n"),
+		Stdin:              strings.NewReader("option object-format true\nlist for-push\n\n"),
 		MaximumOutputBytes: maximumAdvertisementBytes,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read the advertisement: %w", err)
+		return advertisement{}, fmt.Errorf("read the advertisement: %w", err)
 	}
-	return parseRefList(string(output)), nil
+	return parseAdvertisement(string(output)), nil
 }
 
 // The names a base ref must have: a canonical UUIDv7 run id and a full object id.
@@ -93,6 +93,28 @@ var (
 	runIDPattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	objectIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 )
+
+// advertisement is what the server offers a push: its object format and its bases.
+type advertisement struct {
+	// objectFormat is the hash algorithm of the server's repository, sha1 or sha256; empty when
+	// the server did not say, which means sha1.
+	objectFormat string
+	bases        []base
+}
+
+// parseAdvertisement reads the remote helper's answer to "option object-format true" ("ok" or
+// "unsupported") and "list for-push", whose first line is ":object-format <algorithm>" when the
+// option was taken.
+func parseAdvertisement(answer string) advertisement {
+	var read advertisement
+	for line := range strings.SplitSeq(answer, "\n") {
+		if format, found := strings.CutPrefix(line, ":object-format "); found {
+			read.objectFormat = format
+		}
+	}
+	read.bases = parseRefList(answer)
+	return read
+}
 
 // parseRefList reads the answer of `list for-push`: "<object id> <ref>" per line, symbolic refs
 // as "@<target> <ref>", a blank line at the end. It keeps the base refs with a canonical name

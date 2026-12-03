@@ -410,6 +410,44 @@ func TestPushReadsGitsMessagesWhateverTheCallersLocale(t *testing.T) {
 	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
 
+func TestPushRefusesARepositoryInAnotherObjectFormat(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t) // sha1, as every server repository in this milestone
+	caller := newCallerRepositoryAt(t, t.TempDir(), "sha256")
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	_, err = newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.ErrorIs(t, err, push.ErrObjectFormat)
+	require.ErrorIs(t, err, push.ErrNotSent, "git push was not started")
+	require.ErrorContains(t, err, "this server's repositories use sha1; a sha256 repository cannot push to it yet")
+	require.Zero(t, remote.packs, "no pack was sent")
+}
+
+func TestPushTriesAgainWhenItsBaseWasPruned(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.refuseUnadvertisedParents()
+	caller := newCallerRepository(t)
+	first, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	_, err = newPusher(t).Push(t.Context(), caller.root, first, remote.target())
+	require.NoError(t, err)
+	remote.acceptAsBase(first)
+	caller.write("file.txt", "a change on top of the base\n")
+	second, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	// Another run pushes the base out between this push's read of the advertisement and its push.
+	remote.pruneBasesAtDiscovery = remote.discoveries + 2
+
+	pushed, err := newPusher(t).Push(t.Context(), caller.root, second, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, second.Commit, pushed, "read again: no base left, so P(T)")
+	require.Equal(t, second.Commit, remote.git("rev-parse", "refs/runs/"+runID))
+}
+
 func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 	testCases := []struct {
 		name   string
@@ -447,6 +485,10 @@ type gitRemote struct {
 	packFailures int
 	packStatus   int
 	packs        int
+	// discoveries counts the GETs of info/refs; at number pruneBasesAtDiscovery every base ref
+	// is deleted, as when other runs push it out.
+	discoveries           int
+	pruneBasesAtDiscovery int
 }
 
 // count increments counter and answers its new value.
@@ -517,6 +559,11 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 		writer.Header().Set("WWW-Authenticate", `Basic realm="builder"`)
 		writer.WriteHeader(http.StatusUnauthorized)
 		return
+	}
+	if request.Method == http.MethodGet && r.count(&r.discoveries) == r.pruneBasesAtDiscovery {
+		for _, ref := range strings.Fields(r.git("for-each-ref", "--format=%(refname)", "refs/bases/")) {
+			r.git("update-ref", "-d", ref)
+		}
 	}
 	if r.count(&r.unavailable) <= r.failures {
 		writer.WriteHeader(http.StatusServiceUnavailable)
@@ -691,4 +738,21 @@ func (r *gitRemote) acceptAsBase(accepted snapshot.Snapshot) {
 	r.mutex.Unlock()
 	r.git("update-ref", name, serverP)
 	r.git("update-ref", "-d", "refs/runs/"+runID)
+}
+
+// refuseUnadvertisedParents installs the server's rule (B68) as a pre-receive hook: the parent of
+// a pushed snapshot must be one of the base refs.
+func (r *gitRemote) refuseUnadvertisedParents() {
+	r.t.Helper()
+	hook := `#!/bin/sh
+while read old new ref; do
+	parent=$(git rev-parse -q --verify "$new^" 2>/dev/null) || continue
+	git for-each-ref --format='%(objectname)' refs/bases/ | grep -qx "$parent" && continue
+	echo "builder: the parent of a snapshot must be one of the advertised base refs" >&2
+	exit 1
+done
+`
+	path := filepath.Join(r.root, "project.git", "hooks", "pre-receive")
+	require.NoError(r.t, os.MkdirAll(filepath.Dir(path), 0o750))
+	require.NoError(r.t, os.WriteFile(path, []byte(hook), 0o700)) //nolint:gosec // G306: a hook must be executable
 }
