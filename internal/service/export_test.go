@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // Admit holds the admission of a run's pushes, as a push does, for tests outside the package.
@@ -36,4 +38,28 @@ func (d *Dispatcher) Counts() (executing, waiting int) {
 // KeepUnread bounds the runs kept for another read; set it before Run.
 func (d *Dispatcher) KeepUnread(runs int) {
 	d.maximumUnread = runs
+}
+
+// OnSync calls hook with the run directory of every saved outcome the service syncs, before it
+// syncs it. Set it before the service executes.
+func (s *ExecutionService) OnSync(hook func(directory string)) {
+	s.syncOutcome = func(directory string) error {
+		hook(directory)
+		return syncOutcome(directory)
+	}
+}
+
+// Finish records the outcome of a run as an execution that decided it does.
+func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, outcome model.Outcome) string {
+	return s.finish(ctx, server, run, nil, ending{outcome: outcome, started: true})
+}
+
+// FinishRecovered writes a verdict a stopped server left to the record, as the startup does.
+func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
+	return d.finishRecovered(ctx, run, outcome)
+}
+
+// Stop stops what the dispatcher started and waits for it, as the end of Run does.
+func (d *Dispatcher) Stop() {
+	d.stop()
 }
