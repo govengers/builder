@@ -1,0 +1,202 @@
+package protocol_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/runner/protocol"
+)
+
+func TestEveryMessageTravelsThroughAFrameUnchanged(t *testing.T) {
+	t.Parallel()
+	moment := time.Date(2026, 12, 3, 12, 0, 0, 123456789, time.UTC)
+	fromRunner := []protocol.Message{
+		protocol.Hello{Version: protocol.Version, PID: 1},
+		protocol.Started{PID: 7, At: moment},
+		protocol.Failed{Reason: "exec: no such file"},
+		protocol.Output("line\n\x00binary"),
+		protocol.Exited{Status: 143, Signal: 15, At: moment, Cut: true},
+		protocol.Echo{Nonce: 42},
+	}
+	fromAgent := []protocol.Message{
+		protocol.Job{Command: []string{"just", "check"}, Environment: []string{"BUILDER_RUN_ID=0193", "EMPTY="}},
+		protocol.Stop{GraceSeconds: 5},
+		protocol.Release{},
+		protocol.Probe{Nonce: 1 << 63},
+	}
+	for _, message := range fromRunner {
+		require.Equal(t, message, roundTrip(t, message, protocol.DecodeFromRunner))
+	}
+	for _, message := range fromAgent {
+		require.Equal(t, message, roundTrip(t, message, protocol.DecodeFromAgent))
+	}
+}
+
+func roundTrip(t *testing.T, message protocol.Message, decode func(protocol.Frame) (protocol.Message, error)) protocol.Message {
+	t.Helper()
+	frame, err := protocol.Encode(message)
+	require.NoError(t, err)
+	var wire bytes.Buffer
+	require.NoError(t, protocol.WriteFrame(&wire, frame))
+	read, err := protocol.ReadFrame(&wire)
+	require.NoError(t, err)
+	decoded, err := decode(read)
+	require.NoError(t, err)
+	return decoded
+}
+
+func TestAFrameOfTheOtherDirectionBreaksTheProtocol(t *testing.T) {
+	t.Parallel()
+	job, err := protocol.Encode(protocol.Job{Command: []string{"true"}})
+	require.NoError(t, err)
+	_, err = protocol.DecodeFromRunner(job)
+	require.ErrorIs(t, err, protocol.ErrBroken)
+	hello, err := protocol.Encode(protocol.Hello{Version: 1, PID: 1})
+	require.NoError(t, err)
+	_, err = protocol.DecodeFromAgent(hello)
+	require.ErrorIs(t, err, protocol.ErrBroken)
+}
+
+func TestMalformedPayloadsBreakTheProtocol(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		frame protocol.Frame
+	}{
+		{"unknown type", protocol.Frame{Type: 0x7f, Payload: []byte("{}")}},
+		{"unknown field", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":1,"extra":true}`)}},
+		{"data after the object", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":1}{}`)}},
+		{"null", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`null`)}},
+		{"not JSON", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`nonce`)}},
+		{"empty command", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":[],"environment":[]}`)}},
+		{"variable without a name", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["=x"]}`)}},
+		{"variable without a value sign", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["PATH"]}`)}},
+		{"NUL in an argument", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["a\u0000b"],"environment":[]}`)}},
+		{"negative grace", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":-1}`)}},
+		{"grace over the bound", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":3601}`)}},
+		{"release with a payload", protocol.Frame{Type: protocol.TypeRelease, Payload: []byte(`{}`)}},
+		{"wrong field type", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"nonce":"1"}`)}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := protocol.DecodeFromAgent(testCase.frame)
+			require.ErrorIs(t, err, protocol.ErrBroken)
+		})
+	}
+}
+
+func TestTheRunnersFramesAreValidated(t *testing.T) {
+	t.Parallel()
+	invalid := []protocol.Message{
+		protocol.Hello{},
+		protocol.Started{PID: 1},
+		protocol.Failed{},
+		protocol.Exited{Status: 256, At: time.Now()},
+		protocol.Exited{Signal: 65, At: time.Now()},
+		protocol.Exited{},
+	}
+	for _, message := range invalid {
+		_, err := protocol.Encode(message)
+		require.ErrorIs(t, err, protocol.ErrBroken, "%#v", message)
+	}
+}
+
+func TestAFrameOverTheBoundIsRefusedBeforeItsPayloadIsRead(t *testing.T) {
+	t.Parallel()
+	header := []byte{byte(protocol.TypeOutput), 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(header[1:], protocol.MaximumPayload+1)
+	_, err := protocol.ReadFrame(io.MultiReader(bytes.NewReader(header), neverEnding{}))
+	require.ErrorIs(t, err, protocol.ErrTooLarge)
+
+	err = protocol.WriteFrame(io.Discard, protocol.Frame{Type: protocol.TypeOutput, Payload: make([]byte, protocol.MaximumPayload+1)})
+	require.ErrorIs(t, err, protocol.ErrTooLarge)
+	_, err = protocol.Encode(protocol.Output(make([]byte, protocol.MaximumPayload+1)))
+	require.ErrorIs(t, err, protocol.ErrTooLarge)
+
+	largest := protocol.Frame{Type: protocol.TypeOutput, Payload: make([]byte, protocol.MaximumPayload)}
+	var wire bytes.Buffer
+	require.NoError(t, protocol.WriteFrame(&wire, largest))
+	read, err := protocol.ReadFrame(&wire)
+	require.NoError(t, err)
+	require.Len(t, read.Payload, protocol.MaximumPayload)
+}
+
+// neverEnding would hand out bytes forever: a reader that trusted the header would hang on it.
+type neverEnding struct{}
+
+func (neverEnding) Read(buffer []byte) (int, error) { return len(buffer), nil }
+
+func TestACleanCloseIsEOFAndACutFrameIsNot(t *testing.T) {
+	t.Parallel()
+	_, err := protocol.ReadFrame(strings.NewReader(""))
+	require.ErrorIs(t, err, io.EOF)
+	_, err = protocol.ReadFrame(strings.NewReader("\x04\x00"))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = protocol.ReadFrame(strings.NewReader("\x04\x00\x00\x00\x05abc"))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NotErrorIs(t, err, io.EOF)
+}
+
+// FuzzReadFrame: whatever arrives, the reader neither panics nor returns more than the bound, and
+// a frame it accepts is written back byte for byte.
+func FuzzReadFrame(f *testing.F) {
+	f.Add([]byte("\x81\x00\x00\x00\x02{}"))
+	f.Add([]byte("\x04\x00\x10\x00\x00"))
+	f.Add([]byte("\x83\x00\x00\x00\x00\x84"))
+	f.Fuzz(func(t *testing.T, wire []byte) {
+		frame, err := protocol.ReadFrame(bytes.NewReader(wire))
+		if err != nil {
+			return
+		}
+		require.LessOrEqual(t, len(frame.Payload), protocol.MaximumPayload)
+		var written bytes.Buffer
+		require.NoError(t, protocol.WriteFrame(&written, frame))
+		require.Equal(t, wire[:written.Len()], written.Bytes())
+	})
+}
+
+// FuzzDecode: every frame either breaks the protocol or decodes to a message that encodes and
+// decodes to itself, in both directions.
+func FuzzDecode(f *testing.F) {
+	f.Add(byte(protocol.TypeJob), []byte(`{"command":["sh","-c","exit 3"],"environment":["A=1"]}`))
+	f.Add(byte(protocol.TypeStop), []byte(`{"graceSeconds":10}`))
+	f.Add(byte(protocol.TypeProbe), []byte(`{"nonce":18446744073709551615}`))
+	f.Add(byte(protocol.TypeExited), []byte(`{"status":0,"signal":0,"at":"2026-12-03T12:00:00Z","cut":false}`))
+	f.Add(byte(protocol.TypeHello), []byte(`{"version":1,"pid":1}`))
+	f.Fuzz(func(t *testing.T, frameType byte, payload []byte) {
+		frame := protocol.Frame{Type: protocol.Type(frameType), Payload: payload}
+		for _, decode := range []func(protocol.Frame) (protocol.Message, error){protocol.DecodeFromAgent, protocol.DecodeFromRunner} {
+			message, err := decode(frame)
+			if err != nil {
+				require.ErrorIs(t, err, protocol.ErrBroken)
+				continue
+			}
+			encoded, err := protocol.Encode(message)
+			require.NoError(t, err)
+			again, err := decode(encoded)
+			require.NoError(t, err)
+			require.Equal(t, normalised(message), normalised(again))
+		}
+	})
+}
+
+// normalised compares times by instant: JSON keeps the instant, not the location's name.
+func normalised(message protocol.Message) protocol.Message {
+	switch typed := message.(type) {
+	case protocol.Started:
+		typed.At = typed.At.UTC()
+		return typed
+	case protocol.Exited:
+		typed.At = typed.At.UTC()
+		return typed
+	default:
+		return message
+	}
+}
