@@ -75,7 +75,7 @@ type configuration struct {
 	readinessDelaySeconds int
 }
 
-// readinessDelay is READINESS_DELAY_SECONDS as a duration.
+// readinessDelay is READINESS_DELAY_SECONDS as a duration; loadConfiguration bounded it first.
 func (c *configuration) readinessDelay() time.Duration {
 	return time.Duration(c.readinessDelaySeconds) * time.Second
 }
@@ -137,7 +137,8 @@ func loadConfiguration() (*configuration, error) {
 	if values.maximumConnections < 1 || values.maximumConnections > maximumConnections {
 		return nil, fmt.Errorf("DATABASE_MAXIMUM_CONNECTIONS must be 1 to %d", maximumConnections)
 	}
-	if values.readinessDelaySeconds < 0 || values.readinessDelay() > maximumReadinessDelay {
+	// the seconds against the bound before they become a duration, which a large value overflows
+	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
 	}
 	return values, nil
