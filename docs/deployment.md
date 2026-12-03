@@ -69,7 +69,7 @@ fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` pack
 database) goes into the caches the server mounts (B70), or over the network.
 
 A run as B70 starts it, in which this repository's `just check-sandbox` passes. The process, CPU and memory
-limits come from the server's configuration; the values here are the ones the measurements below used.
+limits come from the server's configuration; the values here are those of "Measured" below.
 `--init` puts a minimal init in front of the recipe's command, so the processes a recipe leaves behind
 (PostgreSQL's, a test server's) are reaped and the stop signal reaches the command:
 
@@ -92,4 +92,19 @@ whose PostgreSQL the image bakes in.
 
 The four caches are directories the server creates per project for uid 1000 (B70): `go-build`, `go-mod`,
 `bun` and `golangci-lint`; the golangci-lint cache keeps the linter from analysing every package anew.
-Times are below in "Measured".
+
+### Measured
+
+On 03.12.2026, on a virtual machine with 32 x86-64 cores and 121 GiB of memory, the sandbox limited to 8 CPUs
+and 16 GiB, caches on the machine's local disk; the recipe list `check-sandbox` runs (lint, generate-check,
+db-check, test, test-e2e, vulncheck):
+
+| Caches | Workspace | Wall time |
+|--------|-----------|-----------|
+| empty | fresh | 218 s |
+| warm (Go build, Go modules, Bun) | fresh: the end-to-end suite and the vulnerability scan run again, their skip markers live in the workspace's `sandbox/` | 31 to 43 s |
+| warm | kept, with its `sandbox/` | 22 s |
+| warm, golangci-lint cache added | fresh | open: not measured yet |
+
+The sandbox workflow (`.github/workflows/sandbox.yml`) runs the same command on every change of the image and
+prints its times in the job log.
