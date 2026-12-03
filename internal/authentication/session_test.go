@@ -48,7 +48,13 @@ func newBrowser(t *testing.T, refresh time.Duration) *browser {
 	return &browser{server: server, client: client, keys: keys, auth: authenticator}
 }
 
-func (b *browser) do(t *testing.T, method, path, body string, headers map[string]string) *http.Response {
+// answer is what a test reads of a response: the body is read and closed already.
+type answer struct {
+	StatusCode int
+	Header     http.Header
+}
+
+func (b *browser) do(t *testing.T, method, path, body string, headers map[string]string) answer {
 	t.Helper()
 	request, err := http.NewRequestWithContext(t.Context(), method, b.server.URL+path, strings.NewReader(body))
 	require.NoError(t, err)
@@ -58,10 +64,10 @@ func (b *browser) do(t *testing.T, method, path, body string, headers map[string
 	response, err := b.client.Do(request)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
-	return response
+	return answer{StatusCode: response.StatusCode, Header: response.Header}
 }
 
-func (b *browser) login(t *testing.T, key string) *http.Response {
+func (b *browser) login(t *testing.T, key string) answer {
 	t.Helper()
 	return b.do(t, http.MethodPost, authentication.LoginPath, `{"key":"`+key+`"}`, map[string]string{"Content-Type": "application/json"})
 }

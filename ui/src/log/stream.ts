@@ -1,0 +1,197 @@
+// The client of a run's log stream (design B72): `GET /api/v1/runs/{id}/log?offset=N` upgraded to
+// a WebSocket. Binary frames are log bytes from the offset, then live; once the run ended and
+// every byte was sent, one text frame {"type":"end","state","verdict","exitCode","offset"} follows
+// and the server closes. A connection that drops before that frame is opened again from the
+// bytes received, after a backoff; a closed socket never says anything about the verdict. A
+// socket that fails before it opened is asked once over plain HTTP why: a 404 means the run has
+// no log (yet), which the page shows until the run's state changes and it calls `retry()`; a
+// 401 or 403 is a refusal, which a reconnect would not change.
+// The browser authenticates the socket with the session cookie of its upgrade; nothing else.
+import type { RunState, Verdict } from '@/api/types'
+
+/** The closing frame of a log. */
+export interface LogEnd {
+  type: 'end'
+  state: RunState
+  verdict: Verdict | null
+  exitCode: number | null
+  offset: number
+}
+
+export type LogStatus = 'connecting' | 'open' | 'reconnecting' | 'missing' | 'refused' | 'ended' | 'closed'
+
+/** What the stream needs of a WebSocket; the browser's, or a fake in tests. */
+export interface SocketLike {
+  binaryType: string
+  onopen: ((event: unknown) => void) | null
+  onmessage: ((event: { data: unknown }) => void) | null
+  onclose: ((event: { code: number }) => void) | null
+  onerror: ((event: unknown) => void) | null
+  close(code?: number): void
+}
+
+export interface LogStreamOptions {
+  /** The run whose log to follow. */
+  runID: string
+  /** Receives every chunk of bytes in order, with the offset after it. */
+  onBytes: (bytes: Uint8Array, offset: number) => void
+  /** Receives the closing frame, once. */
+  onEnd: (end: LogEnd) => void
+  onStatus?: (status: LogStatus) => void
+  /** The page's origin: `location` in the browser. */
+  origin?: { protocol: string; host: string }
+  /** Makes the socket: the browser's WebSocket by default. */
+  connect?: (url: string) => SocketLike
+  /** Asks the route over plain HTTP: fetch by default; answers the status. */
+  probe?: (url: string) => Promise<number>
+  /** Waits before a reconnect; a deadline, never a poll (design B1). */
+  delay?: (milliseconds: number, run: () => void) => () => void
+}
+
+/** The backoff before the n-th reconnect in a row: 0.5 s doubling up to 10 s. */
+export function backoff(attempt: number): number {
+  return Math.min(10_000, 500 * 2 ** Math.max(0, attempt - 1))
+}
+
+/** Parses a text frame; anything but a well-formed end frame is undefined. */
+export function parseEnd(text: string): LogEnd | undefined {
+  try {
+    const frame = JSON.parse(text) as Partial<LogEnd>
+    if (frame.type !== 'end' || typeof frame.state !== 'string' || typeof frame.offset !== 'number') return undefined
+    return { type: 'end', state: frame.state, verdict: frame.verdict ?? null, exitCode: frame.exitCode ?? null, offset: frame.offset }
+  } catch {
+    return undefined
+  }
+}
+
+export class LogStream {
+  private offset = 0
+  private socket: SocketLike | undefined
+  private attempts = 0
+  private cancelDelay: (() => void) | undefined
+  private state: LogStatus = 'connecting'
+  private readonly options: Required<Omit<LogStreamOptions, 'onStatus'>> & Pick<LogStreamOptions, 'onStatus'>
+
+  constructor(options: LogStreamOptions) {
+    this.options = {
+      origin: globalThis.location,
+      connect: (url) => new WebSocket(url) as unknown as SocketLike,
+      probe: async (url) => (await fetch(url, { credentials: 'same-origin', cache: 'no-store' })).status,
+      delay: (milliseconds, run) => {
+        const timer = setTimeout(run, milliseconds)
+        return () => clearTimeout(timer)
+      },
+      ...options,
+    }
+    this.open()
+  }
+
+  /** The status of the stream. */
+  get status(): LogStatus {
+    return this.state
+  }
+
+  /** The bytes received so far: where a reconnect resumes. */
+  get received(): number {
+    return this.offset
+  }
+
+  /** Opens the stream again after `missing` (the run's state changed) or a long wait; no effect otherwise. */
+  retry(): void {
+    if (this.state !== 'missing' && this.state !== 'reconnecting') return
+    this.cancelDelay?.()
+    this.cancelDelay = undefined
+    this.attempts = 0
+    this.open()
+  }
+
+  /** Stops following; nothing is reported afterwards. */
+  close(): void {
+    if (this.state === 'ended' || this.state === 'closed') return
+    this.setStatus('closed')
+    this.cancelDelay?.()
+    this.release()
+  }
+
+  private url(scheme: 'ws' | 'http'): string {
+    const { protocol, host } = this.options.origin
+    const secure = protocol === 'https:'
+    const prefix = scheme === 'ws' ? (secure ? 'wss' : 'ws') : secure ? 'https' : 'http'
+    return `${prefix}://${host}/api/v1/runs/${encodeURIComponent(this.options.runID)}/log?offset=${this.offset}`
+  }
+
+  private open(): void {
+    this.setStatus(this.attempts === 0 ? 'connecting' : 'reconnecting')
+    let opened = false
+    const socket = this.options.connect(this.url('ws'))
+    this.socket = socket
+    socket.binaryType = 'arraybuffer'
+    socket.onopen = () => {
+      opened = true
+      this.attempts = 0
+      this.setStatus('open')
+    }
+    socket.onmessage = (event) => this.receive(event.data)
+    socket.onerror = () => undefined // the close event follows and decides
+    socket.onclose = () => {
+      if (this.socket !== socket) return
+      this.socket = undefined
+      if (this.state === 'ended' || this.state === 'closed') return
+      if (opened) this.reconnect()
+      else void this.diagnose()
+    }
+  }
+
+  private receive(data: unknown): void {
+    if (this.state === 'ended' || this.state === 'closed') return
+    if (typeof data === 'string') {
+      const end = parseEnd(data)
+      if (end === undefined) return
+      this.setStatus('ended')
+      this.release()
+      this.options.onEnd(end)
+      return
+    }
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : undefined
+    if (bytes === undefined || bytes.byteLength === 0) return
+    this.offset += bytes.byteLength
+    this.options.onBytes(bytes, this.offset)
+  }
+
+  /** A socket that never opened: a 404 is a run without a log; anything else is retried. */
+  private async diagnose(): Promise<void> {
+    let status = 0
+    try {
+      status = await this.options.probe(this.url('http'))
+    } catch {
+      status = 0 // unreachable: retried like a drop
+    }
+    if (this.state === 'closed') return
+    if (status === 404) this.setStatus('missing')
+    else if (status === 401 || status === 403) this.setStatus('refused')
+    else this.reconnect()
+  }
+
+  private reconnect(): void {
+    this.attempts++
+    this.setStatus('reconnecting')
+    this.cancelDelay = this.options.delay(backoff(this.attempts), () => {
+      this.cancelDelay = undefined
+      if (this.state === 'reconnecting') this.open()
+    })
+  }
+
+  private release(): void {
+    const socket = this.socket
+    this.socket = undefined
+    if (socket === undefined) return
+    socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null
+    socket.close(1000)
+  }
+
+  private setStatus(status: LogStatus): void {
+    if (this.state === status) return
+    this.state = status
+    this.options.onStatus?.(status)
+  }
+}

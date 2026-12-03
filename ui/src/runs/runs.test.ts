@@ -1,0 +1,121 @@
+import { describe, expect, test } from 'bun:test'
+import type { RunItem } from '@/api/types'
+import { liveFigures } from './figures'
+import { isOpen, shortID, statusLooks, statusOf } from './status'
+import { between, elapsed, formatClock, median, stageSpans, startOfDay, timeline, timeToVerdict } from './time'
+
+const at = (seconds: number): string => new Date(Date.UTC(2026, 11, 3, 10, 0, seconds)).toISOString()
+const t0 = Date.parse(at(0))
+
+function run(change: Partial<RunItem>): RunItem {
+  return {
+    id: '0192f0aa-0000-7000-8000-00000000abcd', project: 'shop', recipe: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check',
+    image: 'example.com/go:1', imageDigest: null, state: 'waiting', verdict: null, commit: null, tree: null, exitCode: null, summary: '',
+    requestedBy: 'k', requestedByName: 'ci', cancelledBy: null, createdAt: at(0), queuedAt: null, startedAt: null, finishedAt: null, cancelledAt: null,
+    ...change,
+  }
+}
+
+describe('time', () => {
+  test('the clock reads tenths under a minute, then minutes, then hours', () => {
+    expect(formatClock(0)).toBe('0.0 s')
+    expect(formatClock(12_160)).toBe('12.1 s')
+    expect(formatClock(184_000)).toBe('3 min 04 s')
+    expect(formatClock(7_500_000)).toBe('2 h 05 min')
+    expect(formatClock(-5)).toBe('0.0 s')
+  })
+
+  test('the median of an odd and an even count, and of none', () => {
+    expect(median([3, 1, 2])).toBe(2)
+    expect(median([4, 1, 3, 2])).toBe(2.5)
+    expect(median([])).toBeUndefined()
+  })
+
+  test('between never goes negative', () => {
+    expect(between(at(5), at(2))).toBe(0)
+    expect(between(at(2), at(5))).toBe(3000)
+  })
+
+  test('a waiting run spends its whole time waiting, ticking to now', () => {
+    expect(stageSpans(run({}), t0 + 4000)).toEqual([{ stage: 'waiting', milliseconds: 4000, current: true }])
+    expect(elapsed(run({}), t0 + 4000)).toBe(4000)
+  })
+
+  test('a running run has three spans, the last one current', () => {
+    const running = run({ state: 'running', queuedAt: at(2), startedAt: at(3) })
+    expect(stageSpans(running, t0 + 10_000)).toEqual([
+      { stage: 'waiting', milliseconds: 2000, current: false },
+      { stage: 'queued', milliseconds: 1000, current: false },
+      { stage: 'running', milliseconds: 7000, current: true },
+    ])
+  })
+
+  test('a run with a ref skips waiting; a finished run stops its clock', () => {
+    const finished = run({ state: 'finished', verdict: 'green', queuedAt: at(0), startedAt: at(1), finishedAt: at(9) })
+    expect(stageSpans(finished, t0 + 60_000).map((span) => [span.stage, span.milliseconds, span.current])).toEqual([['queued', 1000, false], ['running', 8000, false]])
+    expect(elapsed(finished, t0 + 60_000)).toBe(9000)
+    expect(timeToVerdict(finished)).toBe(9000)
+    expect(timeToVerdict(run({}))).toBeUndefined()
+  })
+
+  test('a run cancelled while waiting ends its waiting at the cancel', () => {
+    const cancelled = run({ state: 'cancelled', cancelledAt: at(30) })
+    expect(stageSpans(cancelled, t0 + 99_000)).toEqual([{ stage: 'waiting', milliseconds: 30_000, current: false }])
+  })
+
+  test('the timeline names every time reached with the span since the one before', () => {
+    expect(timeline(run({ state: 'running', queuedAt: at(2), startedAt: at(5) }))).toEqual([
+      { label: 'Requested', at: at(0), since: undefined },
+      { label: 'Queued', at: at(2), since: 2000 },
+      { label: 'Started', at: at(5), since: 3000 },
+    ])
+  })
+
+  test('the start of the day is local midnight', () => {
+    const midnight = startOfDay(t0)
+    expect(new Date(midnight).getHours()).toBe(0)
+    expect(t0 - midnight).toBeLessThan(86_400_000)
+  })
+})
+
+describe('status', () => {
+  test('a finished run shows its verdict, an open one its state, every one a label and a glyph', () => {
+    expect(statusOf({ state: 'finished', verdict: 'red' })).toBe('red')
+    expect(statusOf({ state: 'finished', verdict: null })).toBe('errored')
+    expect(statusOf({ state: 'queued', verdict: null })).toBe('queued')
+    expect(new Set(Object.values(statusLooks).map((look) => look.glyph)).size).toBe(Object.keys(statusLooks).length)
+    expect(isOpen({ state: 'running' })).toBe(true)
+    expect(isOpen({ state: 'cancelled' })).toBe(false)
+  })
+
+  test('the short id is the random tail of the UUID', () => {
+    expect(shortID('0192f0aa-0000-7000-8000-00000000abcd')).toBe('0000abcd')
+  })
+})
+
+describe('figures', () => {
+  test('the tiles count open runs, the day by status, and the median time to verdict', () => {
+    const open = [run({ state: 'running', queuedAt: at(0), startedAt: at(1) }), run({ state: 'queued', queuedAt: at(10) }), run({})]
+    const ended = [
+      run({ state: 'finished', verdict: 'green', finishedAt: at(10) }),
+      run({ state: 'finished', verdict: 'red', finishedAt: at(30) }),
+      run({ state: 'finished', verdict: 'green', finishedAt: at(20) }),
+      run({ state: 'cancelled', cancelledAt: at(5) }),
+    ]
+    const figures = liveFigures(open, ended, startOfDay(t0), t0 + 40_000)
+    expect([figures.running, figures.queued, figures.waiting]).toEqual([1, 1, 1])
+    expect(figures.longestQueued).toBe(30_000)
+    expect(figures.medianToVerdict).toBe(20_000)
+    expect(figures.finished).toBe(3)
+    expect(figures.byStatus).toEqual({ green: 2, red: 1, errored: 0, cancelled: 1 })
+    expect(figures.endedPerHour.reduce((sum, value) => sum + value, 0)).toBe(4)
+    expect(figures.endedPerHour).toHaveLength(new Date(t0 + 40_000).getHours() + 1)
+    expect(figures.verdicts.map((verdict) => verdict.milliseconds)).toEqual([10_000, 20_000, 30_000])
+  })
+
+  test('no runs: no median and no longest wait', () => {
+    const figures = liveFigures([], [], startOfDay(t0), t0)
+    expect(figures.medianToVerdict).toBeUndefined()
+    expect(figures.longestQueued).toBeUndefined()
+  })
+})
