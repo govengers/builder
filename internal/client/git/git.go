@@ -74,7 +74,7 @@ type Repositories struct {
 	maximumFiles     int64
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
-	bases sync.Map // uuid.UUID -> *sync.Mutex
+	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
 }
 
 // New checks the options; Prepare creates the directories.
@@ -210,10 +210,15 @@ func BaseCommit(tree string) []byte {
 // pushed commit, so no base chains to an older snapshot and every old snapshot can be pruned.
 // The refs move in one transaction; accepting twice is harmless.
 func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
-	lock, _ := r.bases.LoadOrStore(project, &sync.Mutex{})
-	mutex := lock.(*sync.Mutex) //nolint:forcetypeassert // the map holds mutexes only
-	mutex.Lock()
-	defer mutex.Unlock()
+	// The project's lock is a channel, so waiting for it ends with ctx (CON-003).
+	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
+	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
+	select {
+	case held <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("accept the push of run %s: wait for the project's repository: %w", run, ctx.Err())
+	}
+	defer func() { <-held }()
 	path := r.Path(project)
 	base, err := r.git(ctx, path, gitCall{arguments: []string{"hash-object", "-w", "-t", "commit", "--stdin"}, stdin: bytes.NewReader(BaseCommit(snapshot.Tree))})
 	if err != nil {
@@ -385,5 +390,5 @@ func isolatedEnvironment() []string {
 	environment := slices.DeleteFunc(os.Environ(), func(entry string) bool {
 		return strings.HasPrefix(entry, "GIT_")
 	})
-	return append(environment, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
+	return append(environment, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
 }

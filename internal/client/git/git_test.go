@@ -2,6 +2,7 @@ package git_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -475,4 +477,59 @@ func TestACheckoutHoldsTheBlobsAsTheyAreAndNoSubmodule(t *testing.T) {
 	_, err = repositories.Checkout(t.Context(), project, withSubmodule, other)
 	require.ErrorIs(t, err, model.ErrSubmodules)
 	require.NoDirExists(t, other, "nothing is checked out")
+}
+
+// recordingRunner runs git and keeps the environment of every call.
+type recordingRunner struct {
+	mutex        sync.Mutex
+	environments [][]string
+}
+
+func (r *recordingRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	r.mutex.Lock()
+	r.environments = append(r.environments, invocation.Environment)
+	r.mutex.Unlock()
+	return process.Exec{}.Run(ctx, invocation)
+}
+
+// Every git process ignores the system's attributes as it ignores the system's configuration
+// (B69): a system gitattributes cannot transform a checkout.
+func TestEveryGitProcessIgnoresTheSystemsAttributes(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{}
+	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 100})
+	require.NoError(t, err)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("a.txt", "a")
+	commit := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/a")
+	_, err = repositories.Checkout(t.Context(), project, commit, filepath.Join(t.TempDir(), "workspace"))
+	require.NoError(t, err)
+	runner.mutex.Lock()
+	defer runner.mutex.Unlock()
+	require.NotEmpty(t, runner.environments)
+	for _, environment := range runner.environments {
+		require.Contains(t, environment, "GIT_ATTR_NOSYSTEM=1")
+		require.Contains(t, environment, "GIT_CONFIG_NOSYSTEM=1")
+	}
+}
+
+func TestAcceptStopsWaitingForTheProjectWithItsContext(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	served.run = uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("a.txt", "a")
+	tree := caller.tree()
+	commit := caller.commit(tree)
+	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = served.repositories.Accept(ended, served.project, served.run, model.Snapshot{Commit: commit, Tree: tree})
+	if err != nil {
+		require.ErrorIs(t, err, context.Canceled, "a free lock may be taken; a wait ends with the context")
+	}
 }
