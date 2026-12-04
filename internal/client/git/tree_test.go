@@ -233,11 +233,14 @@ func repeatedTree(t *testing.T, caller *checkout, levels int) string {
 	return strings.TrimSpace(below)
 }
 
-// A tree whose first subtree expands to 10^12 files is refused at the bound by both counts, which
-// stop there (B92). The refusal alone proves nothing: subtrees are counted once by id, so even a
-// count that went on would read only a few objects and finish fast. So a poisoned subtree follows
-// the huge one, an id the repository lacks: a count that read past the bound would fail on it
-// instead of answering the refusal.
+// Both counts stop at B92's bound the moment they pass it (B92). The refusal alone proves
+// nothing: subtrees are counted once by id, so even a count that went on would read only a few
+// objects and finish fast. So each tree here is poisoned past the bound with an id the repository
+// lacks: a count that read on would fail on it instead of answering the refusal. Two trees: one
+// whose first subtree expands to 10^12 files, followed by a missing subtree; and a flat one of
+// 10,001 leaves directly followed by a missing blob, which pins the stop to the leaf that passes
+// the bound, not to the end of the subtree it is in. The 2-minute context turns a broken cache of
+// subtrees (which would make the uncut walks read some 10^9 objects) into this test's failure.
 func TestACountStopsAtTheBound(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
@@ -249,20 +252,32 @@ func TestACountStopsAtTheBound(t *testing.T) {
 	small := caller.tree()
 	caller.git("push", "--quiet", repositories.Path(project), caller.commit(huge)+":refs/bases/huge", caller.commit(small)+":refs/bases/small")
 	missing := strings.Repeat("e", 40) // no object of the repository
-	poisoned := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+	blob := strings.TrimSpace(caller.git("rev-parse", small+":a.txt"))
+	deep := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
 		add("40000", "a", huge)    // read first: past the bound on its own
 		add("40000", "z", missing) // read only by a count that went on
 	})
+	flat := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+		for index := range 10001 { // one past the bound
+			add("100644", fmt.Sprintf("%05d", index), blob)
+		}
+		add("100644", "z", missing) // read only by a count that went on past the leaf at the bound
+	})
 	bounds := model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
 	refusal := model.ErrWorkspaceTooLarge.Error() + ": more than 10000 files, at most 10000 files of 1073741824 bytes"
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
 
-	_, err := repositories.WalkUncut(t.Context(), project, poisoned)
-	require.Error(t, err, "the poison works: a count that reads the whole tree fails on it")
-	require.NotErrorIs(t, err, model.ErrWorkspaceTooLarge)
-	_, err = repositories.Walk(t.Context(), project, poisoned, bounds)
-	require.EqualError(t, err, refusal, "the walk stopped at the bound, before the poisoned subtree")
-	_, err = repositories.Difference(t.Context(), project, small, poisoned, bounds)
-	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "the new sides alone pass the bound, before the poisoned subtree")
+	for name, poisoned := range map[string]string{"deep": deep, "flat": flat} {
+		_, err := repositories.WalkUncut(ctx, project, poisoned)
+		require.ErrorContains(t, err, missing+" missing", "%s: the poison works: a walk of the whole tree reads it", name)
+		_, err = repositories.DifferenceUncut(ctx, project, small, poisoned)
+		require.ErrorContains(t, err, missing+" missing", "%s: the poison works: a difference of the whole tree reads it", name)
+		_, err = repositories.Walk(ctx, project, poisoned, bounds)
+		require.EqualError(t, err, refusal, "%s: the walk stopped at the bound, before the poison", name)
+		_, err = repositories.Difference(ctx, project, small, poisoned, bounds)
+		require.EqualError(t, err, refusal, "%s: the difference stopped at the bound, before the poison", name)
+	}
 }
 
 // rawTree writes a tree object of entries ("<mode> <name>" and an object id each, in git's order)
