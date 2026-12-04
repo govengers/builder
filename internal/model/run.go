@@ -47,6 +47,9 @@ func (s RunState) CanBecome(next RunState) bool {
 	return slices.Contains(runTransitions[s], next)
 }
 
+// Ended says whether a run in this state ended: finished or cancelled.
+func (s RunState) Ended() bool { return s == RunStateFinished || s == RunStateCancelled }
+
 // Verdict is the answer of a finished run (B14): `red` is a statement about the tree, `errored`
 // one about the infrastructure, never a red.
 type Verdict string

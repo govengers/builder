@@ -61,6 +61,9 @@ type AgentObserver interface {
 type AgentWelcome struct {
 	Assignments []protocol.Assign
 	Settled     []protocol.Settled
+	// Sent, if set, is called once the welcome and its settled frames went out: frames for the
+	// connection wait until then.
+	Sent func()
 }
 
 // closeInternalError is the close of a connection the server cannot serve (1011): the agent dials
@@ -282,7 +285,11 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
 	if err != nil {
 		// No welcome: the connection is no connection, so nothing keeps it current.
-		connection.Close(closeInternalError, "the record could not be read")
+		if errors.Is(err, errAssignmentsInFlight) {
+			connection.Close(protocol.CloseTryAgain, "the agent's assignments are being written; dial again")
+		} else {
+			connection.Close(closeInternalError, "the record could not be read")
+		}
 		h.Disconnect(ctx, key, generation, DisconnectClosed)
 		return 0, AgentWelcome{}, err
 	}

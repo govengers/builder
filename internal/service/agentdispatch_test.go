@@ -1,12 +1,14 @@
 package service_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -309,4 +311,122 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, lost, func(model.Run) bool { return true }).State, "not finished as a leftover")
 	finished := awaitRun(t, application, delivered, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
+}
+
+// A verdict whose writes keep failing is tried again for as long as its agent stays connected:
+// a row lock held across many attempts delays it, never drops it (B66).
+func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	time.Sleep(3 * time.Second) //nolint:forbidigo // fifteen attempt bounds pass while the row is locked
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+}
+
+// A welcome that cannot wait for the agent's assignments in flight within the agent's dial window
+// closes the dial with 1013: the agent dials again (B82).
+func TestAWelcomeThatCannotWaitForTheAssignmentsClosesWith1013(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+	first.Capacity(2, 1, 0) // the assignment's write waits for the row lock
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Send(hello)
+	require.Equal(t, protocol.CloseTryAgain, again.AwaitClose())
+}
+
+// pausedLeading is a leading application with agents whose pause a test starts and ends.
+func pausedLeading(t *testing.T) (*testapplication.Application, *pgx.Conn, gate) {
+	t.Helper()
+	url := postgres.Database(t)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+	})
+	return application, connect(t, url), resumes
+}
+
+// A run cancelled while the server was paused is settled on its agent at the resume: the
+// resynchronisation reads only the open runs (B81, B86).
+func TestARunCancelledDuringAPauseIsSettledAtTheResume(t *testing.T) {
+	t.Parallel()
+	application, observer, resumes := pausedLeading(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, run)
+	require.NoError(t, err)
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "cancelled"}, settled)
+}
+
+// A verdict waiting in its backoff is tried at once at the resume (B81).
+func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
+	t.Parallel()
+	application, observer, resumes := pausedLeading(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	time.Sleep(3500 * time.Millisecond) //nolint:forbidigo // three attempts fail on the pause; the next waits about 4 s
+	resumes <- struct{}{}
+	resumed := time.Now()
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+
+	awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Less(t, time.Since(resumed), 2*time.Second, "not after the backoff")
 }

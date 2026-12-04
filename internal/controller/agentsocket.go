@@ -182,20 +182,29 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
 		return uuid.Nil, 0, ""
 	}
-	welcome := protocol.Welcome{
+	c.welcome(socket, generation, admitted)
+	return key.ID, generation, service.ConnectionAccepted
+}
+
+// welcome sends the welcome and the settled frames that follow it (B82, B86); then the frames
+// the hub kept for the connection go.
+func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, admitted service.AgentWelcome) {
+	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
 		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
-	}
-	if err := socket.Send(welcome); err != nil {
-		socket.Close(websocket.CloseAbnormalClosure, "")
-	}
+	}}
 	for _, settled := range admitted.Settled {
-		if err := socket.Send(settled); err != nil {
+		frames = append(frames, settled)
+	}
+	for _, frame := range frames {
+		if err := socket.Send(frame); err != nil {
 			socket.Close(websocket.CloseAbnormalClosure, "")
 			break
 		}
 	}
-	return key.ID, generation, service.ConnectionAccepted
+	if admitted.Sent != nil {
+		admitted.Sent()
+	}
 }
 
 // heldRuns are the runs a hello holds, with their fences (B86).

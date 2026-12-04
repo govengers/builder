@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -17,7 +18,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[uuid.UUID]pendingVerdict{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[uuid.UUID]*pendingVerdict{}, endedMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -49,7 +50,7 @@ func (c *brokenConnection) Close(code int, _ string) { c.code = code }
 func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	t.Parallel()
 	connection := &brokenConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
 	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}}
 
 	dispatch.mutex.Lock()
@@ -57,4 +58,54 @@ func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 
 	require.Equal(t, int64(1), seq)
 	require.Equal(t, closeInternalError, connection.code)
+}
+
+// recordingConnection records the frames sent to it.
+type recordingConnection struct{ frames []any }
+
+func (c *recordingConnection) Send(frame any) error { c.frames = append(c.frames, frame); return nil }
+func (*recordingConnection) Close(int, string)      {}
+
+// newDispatchOf is a dispatch with one connected agent whose welcome went out.
+func newDispatchOf(connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
+	return &AgentDispatch{
+		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
+		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
+		verdicts: map[uuid.UUID]*pendingVerdict{},
+	}, agent
+}
+
+// A resume that found an assignment's commit while its write was in flight records the run as the
+// agent's but leaves its delivery to the write: the write still sends assign (B81, B83).
+func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
+	t.Parallel()
+	connection := &recordingConnection{}
+	dispatch, agent := newDispatchOf(connection)
+	run := model.Run{ID: uuid.New(), AssignmentFence: 1}
+	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = agent.key, 1, 1
+	dispatch.running[run.ID] = assignment{agent: agent.key, fence: 1} // the resume's read of the record
+
+	outcome, seq := dispatch.afterWrite(agent, waitingRun{run: run.ID}, &run, nil)
+
+	require.Equal(t, assignSent, outcome)
+	require.Equal(t, int64(1), seq)
+	require.Len(t, connection.frames, 1)
+}
+
+// Frames for a connection wait until its welcome went out, in their order (B82, B83).
+func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
+	t.Parallel()
+	connection := &recordingConnection{}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}}
+	first, second := uuid.New(), uuid.New()
+
+	agent.settle(first, 1, model.RunStateCancelled)
+	agent.settle(second, 1, model.RunStateFinished)
+	require.Empty(t, connection.frames, "before the welcome")
+	agent.open()
+
+	require.Len(t, connection.frames, 2)
+	require.Equal(t, first, connection.frames[0].(protocol.Settled).Run)
+	require.Equal(t, second, connection.frames[1].(protocol.Settled).Run)
 }
