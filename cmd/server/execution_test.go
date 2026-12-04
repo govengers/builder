@@ -139,3 +139,23 @@ func gaugeValue(t *testing.T, registry *prometheus.Registry) float64 {
 	require.Equal(t, "builder_runtime_memory_kills_reported", families[0].GetName())
 	return families[0].GetMetric()[0].GetGauge().GetValue()
 }
+
+// DOCKER_ENGINE_API with a runtime configuration the Engine API cannot follow refuses the start:
+// the answer lookup would read another engine's image than the one that runs the sandboxes (B74).
+// Without DOCKER_ENGINE_API the command line alone is asked, whatever it is configured to.
+func TestTheEngineAPIRefusesARuntimeItCannotFollow(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DOCKER_CONTEXT", "remote")
+	_, err := engineSocket(executionConfiguration{dockerEngineAPI: true})
+	require.ErrorIs(t, err, docker.ErrEngineUnreachable)
+	require.ErrorContains(t, err, "DOCKER_ENGINE_API")
+
+	socket, err := engineSocket(executionConfiguration{})
+	require.NoError(t, err)
+	require.Empty(t, socket, "the command line only")
+
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "unix:///run/builder-test.sock")
+	socket, err = engineSocket(executionConfiguration{dockerEngineAPI: true})
+	require.NoError(t, err)
+	require.Equal(t, "/run/builder-test.sock", socket)
+}

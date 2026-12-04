@@ -69,7 +69,7 @@ services:
       READINESS_DELAY_SECONDS: ${READINESS_DELAY_SECONDS:-5}
       DATA_DIRECTORY: ${DATA_DIRECTORY:-/var/lib/builder}
       DOCKER_BINARY: docker
-      DOCKER_SOCKET: /var/run/docker.sock
+      DOCKER_ENGINE_API: "true"
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
       EXECUTION: ${EXECUTION:-server}
       SANDBOX_CPUS: ${SANDBOX_CPUS:-4}

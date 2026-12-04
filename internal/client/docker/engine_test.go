@@ -57,7 +57,8 @@ func TestTheImageDigestIsAskedOfTheEngineAPI(t *testing.T) {
 			_, _ = writer.Write([]byte(`{"Id":"sha256:engine","RepoTags":["registry.example.com/team/sandbox:1"]}`))
 			return
 		}
-		http.Error(writer, `{"message":"No such image"}`, http.StatusNotFound)
+		writer.WriteHeader(http.StatusNotFound)
+		_, _ = writer.Write([]byte(`{"message":"No such image: example.com/missing:1"}`))
 	})
 	runtime := newFakeRuntime()
 	sandboxes := sandboxesWithEngine(t, runtime, socket)
@@ -91,4 +92,56 @@ func TestAFailingEngineAPILeavesTheDigestToTheCommandLine(t *testing.T) {
 			require.Len(t, runtime.commandsStartingWith("image", "inspect"), 1)
 		})
 	}
+}
+
+// The Engine API asks the engine the command line talks to, or none: a configuration it cannot
+// follow is refused, never another engine than the one that runs the sandboxes (B74).
+func TestTheEngineAPIFollowsTheCommandLinesEngine(t *testing.T) {
+	t.Parallel()
+	withContext := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(withContext, "config.json"), []byte(`{"currentContext":"remote"}`), 0o600))
+	withDefault := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(withDefault, "config.json"), []byte(`{"currentContext":"default","auths":{}}`), 0o600))
+	for name, testCase := range map[string]struct {
+		environment []string
+		socket      string
+	}{
+		"nothing set":                    {environment: []string{"HOME=" + t.TempDir()}, socket: "/var/run/docker.sock"},
+		"DOCKER_HOST a unix socket":      {environment: []string{"DOCKER_HOST=unix:///run/user/1000/docker.sock"}, socket: "/run/user/1000/docker.sock"},
+		"the default context":            {environment: []string{"DOCKER_CONTEXT=default", "DOCKER_CONFIG=" + withDefault}, socket: "/var/run/docker.sock"},
+		"DOCKER_HOST over a context":     {environment: []string{"DOCKER_HOST=unix:///other.sock", "DOCKER_CONFIG=" + withContext}, socket: "/other.sock"},
+		"DOCKER_HOST over TCP":           {environment: []string{"DOCKER_HOST=tcp://engine.example.com:2376"}},
+		"DOCKER_HOST over SSH":           {environment: []string{"DOCKER_HOST=ssh://builder@engine.example.com"}},
+		"DOCKER_CONTEXT":                 {environment: []string{"DOCKER_CONTEXT=remote"}},
+		"a context in the configuration": {environment: []string{"DOCKER_CONFIG=" + withContext}},
+		"TLS":                            {environment: []string{"DOCKER_HOST=unix:///var/run/docker.sock", "DOCKER_TLS_VERIFY=1"}},
+		"a certificate path":             {environment: []string{"DOCKER_CERT_PATH=/certs"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			socket, err := docker.EngineSocket(testCase.environment)
+			if testCase.socket == "" {
+				require.ErrorIs(t, err, docker.ErrEngineUnreachable)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, testCase.socket, socket)
+		})
+	}
+}
+
+// A 404 is an image the runtime does not hold only by the engine's own "No such image"; any other
+// 404 on the socket (a proxy, a route it lacks) leaves the answer to the command line (ERR-005).
+func TestOnlyTheEnginesNoSuchImageIsAnImageNotHeld(t *testing.T) {
+	t.Parallel()
+	socket, _ := engineAt(t, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusNotFound)
+		_, _ = writer.Write([]byte(`{"message":"page not found"}`))
+	})
+	runtime := newFakeRuntime()
+	digest, held, err := sandboxesWithEngine(t, runtime, socket).LocalImageDigest(t.Context(), "example.com/sandbox:1")
+	require.NoError(t, err)
+	require.True(t, held, "the command line holds it")
+	require.Equal(t, "sha256:feed", digest)
+	require.Len(t, runtime.commandsStartingWith("image", "inspect"), 1)
 }
