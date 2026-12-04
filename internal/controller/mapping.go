@@ -32,7 +32,7 @@ func toRunItem(run model.Run) api.RunItem {
 		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
-		FilesPrunedAt: run.FilesPrunedAt,
+		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil,
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
@@ -47,6 +47,14 @@ func toRunItem(run model.Run) api.RunItem {
 		item.Tree = &run.Tree
 	}
 	return item
+}
+
+func toAgentItem(agent model.Agent) api.AgentItem {
+	return api.AgentItem{
+		ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, CPUs: agent.Limits.CPUs,
+		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
+		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt,
+	}
 }
 
 func toKeyItem(key model.APIKey) api.KeyItem {

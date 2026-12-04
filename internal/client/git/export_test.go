@@ -64,3 +64,6 @@ func CheckPackIndex(path string) error {
 
 // GitSays exposes the test of git's own lines.
 func GitSays(text, phrase string) bool { return gitSays(text, phrase) }
+
+// RemoveLeftovers is the cleanup before and after a window's work, for a test that bounds it.
+func RemoveLeftovers(ctx context.Context, path string) error { return removeLeftovers(ctx, path) }
