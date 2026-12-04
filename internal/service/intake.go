@@ -272,7 +272,7 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	}
 	recovering, stopRecovering := s.recovery(ctx)
 	defer stopRecovering()
-	queued, err := s.take(recovering, push)
+	queued, err := s.take(recovering, push, s.keepReserve())
 	if err == nil || errors.Is(err, model.ErrConflict) {
 		s.LeftWaiting(push.Run) // the run left waiting: no landed push of it waits for a count
 	}
@@ -326,8 +326,8 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 
 // keepForCount moves a landed push's snapshot to refs/accepted, out of the advertisement, without
 // a base (its tree is not counted yet), and hands the run's intake to countLater. Its time is what
-// is left of the taking's window (ctx): the taking's count ends a third of that window (keepShare)
-// before it.
+// is left of the taking's window (ctx): the taking's wait for a free count and its count end
+// keepReserve before that window does.
 func (s *IntakeService) keepForCount(keeping context.Context, push Push) error {
 	snapshot, err := s.remote.Snapshot(keeping, push.Project, push.Run)
 	if err != nil {
@@ -385,19 +385,26 @@ func (s *IntakeService) AfterPush(run uuid.UUID, then func()) {
 	}
 }
 
-// countWindow is the part of a taking's window (ctx's deadline) its count may use: all but a
-// third, which stays for keeping a push that found no free count (keepForCount), so count and keep
-// together end within the one window. A ctx without a deadline is not shortened.
-func (s *IntakeService) countWindow(ctx context.Context) (context.Context, context.CancelFunc) {
+// countWindow is the part of a taking's window (ctx's deadline) its wait for a free count and its
+// count may use: all but reserve, which stays for keeping a push that found no free count
+// (keepForCount), so count and keep together end within the one window. The count itself keeps
+// its own timeout within it; the window's end cutting it is a count out of time (RunService). A
+// ctx without a deadline, or no reserve, is not shortened.
+func countWindow(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
 	deadline, bounded := ctx.Deadline()
-	if !bounded {
+	if !bounded || reserve <= 0 {
 		return context.WithCancel(ctx)
 	}
-	return context.WithDeadline(ctx, deadline.Add(-s.recoveryTimeout/keepShare))
+	return context.WithDeadline(ctx, deadline.Add(-reserve))
 }
 
-// keepShare: a third of the recovery window is kept for keepForCount.
-const keepShare = 3
+// keepReserve is the part of a push's recovery window kept for keepForCount: a tenth, 3 s at the
+// default. The keep is a read of the pushed ref and one ref transaction, milliseconds; the rest
+// is the count's (its slot wait and its 20 s timeout).
+func (s *IntakeService) keepReserve() time.Duration { return s.recoveryTimeout / keepShare }
+
+// keepShare: a tenth of the recovery window is kept for keepForCount.
+const keepShare = 10
 
 // defaultRecoveryTimeout bounds taking a push after its client went (B66).
 const defaultRecoveryTimeout = 30 * time.Second
@@ -508,7 +515,7 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		_, err = s.takeRef(ctx, run)
 		return err == nil, err
 	}
-	_, err = s.take(ctx, s.waitingCount(run))
+	_, err = s.take(ctx, s.waitingCount(run), 0) // it never keeps: its caller's whole window counts
 	if err == nil || errors.Is(err, model.ErrConflict) {
 		// decided, or no longer waiting: no landed push of the run waits for a count. A transient
 		// failure keeps the push's start for the next try (B66).
@@ -528,8 +535,11 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 // the run errored and drops its refs (abandon). A push of a client (Began set) that began after
 // its run's deadline or ran over PushDuration is refused and its run cancelled (B66): its ref is
 // dropped and model.ErrConflict answered. A run that no longer waits (cancelled while its push
-// ran) gets neither: its ref is dropped and model.ErrConflict answered (B65).
-func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error) {
+// ran) gets neither: its ref is dropped and model.ErrConflict answered (B65). The wait for a free
+// count and the count end keepReserve before ctx does (Receive keeps that much for keepForCount;
+// Reconcile never keeps and passes 0): a wait that ends there is ErrNoCount, the push kept for a
+// later count; a count that ends there ran out of time.
+func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Duration) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
 		return nil, err
@@ -537,7 +547,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	counting, stopCounting := s.countWindow(ctx)
+	counting, stopCounting := countWindow(ctx, keepReserve)
 	counted, err := s.runs.CountPushed(counting, push.Project, snapshot)
 	stopCounting()
 	if errors.Is(err, model.ErrNotCounted) {
