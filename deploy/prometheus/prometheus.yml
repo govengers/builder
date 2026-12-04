@@ -1,0 +1,14 @@
+# A scrape configuration for builder's metrics (MET-008), to merge into a Prometheus of the same network:
+# /metrics is served on the internal listener METRICS_ADDRESS (9090), never published (docs/deployment.md).
+# In the compose deployment the server's service name is `server`.
+global:
+  scrape_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: builder
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["server:9090"]

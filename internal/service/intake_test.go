@@ -333,7 +333,7 @@ func TestAChildOfABaseOverTheBoundsOfTheMomentIsWalked(t *testing.T) {
 	// its totals, stored when the bound was wider
 	wide, err := intake.application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	_, err = intake.application.Runs.Queue(t.Context(), wide.ID, model.Snapshot{Commit: base, Tree: baseTree}, model.TreeTotals{Files: 31, Bytes: 31})
+	_, err = intake.application.Runs.Queue(t.Context(), wide.ID, model.Snapshot{Commit: base, Tree: baseTree}, model.TreeTotals{Files: 31, Bytes: 31}, model.Stages{})
 	require.NoError(t, err)
 	intake.caller.Git("rm", "--quiet", "-r", "-f", "big")
 	child := intake.snapshot(t, base)

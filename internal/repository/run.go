@@ -387,7 +387,7 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		}
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
-			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom,
+			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom, ServerVersion: optionalText(next.ServerVersion),
 			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
 			ProjectID:    key.Project, Command: key.Command, Kind: string(key.Kind),
 			TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
@@ -433,10 +433,18 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 }
 
 func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
+	stages := run.Stages
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
 		CommitHash: optionalText(run.Commit), TreeHash: optionalText(run.Tree), Verdict: optionalText(string(run.Verdict)),
-		ImageDigest: optionalText(run.ImageDigest), AnsweredFrom: run.AnsweredFrom,
+		ImageDigest: optionalText(run.ImageDigest), ServerVersion: optionalText(run.ServerVersion),
+		PushBeganAt: stages.PushBegan, PushReceivedAt: stages.PushReceived, PackBytes: stages.PackBytes, PackObjects: stages.PackObjects,
+		SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
+		LogBytes:        stages.LogBytes,
+		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 	}
 	if run.SavedSeconds != nil {
@@ -473,6 +481,15 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
+		Stages: model.Stages{
+			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
+			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
+			CheckoutFiles: row.CheckoutFiles, CheckoutBytes: row.CheckoutBytes, SandboxPrepared: row.SandboxPreparedAt,
+			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
+			SandboxCreated: row.SandboxCreatedAt,
+			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
+			LogBytes: row.LogBytes,
+		},
 	}
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit
@@ -482,6 +499,9 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	}
 	if row.SavedSeconds != nil {
 		run.SavedSeconds = new(int(*row.SavedSeconds))
+	}
+	if row.ServerVersion != nil {
+		run.ServerVersion = *row.ServerVersion
 	}
 	if row.Verdict != nil {
 		run.Verdict = model.Verdict(*row.Verdict)
@@ -517,4 +537,73 @@ func enumValues[T ~string](values []T) []string {
 		texts = append(texts, string(value))
 	}
 	return texts
+}
+
+// figuresPage bounds one page of the figures' rebuild.
+const figuresPage = 1000
+
+// ForFigures hands each page of what the live figures are rebuilt from to each, in id order: the
+// open runs, the runs that ended since endedSince and those that got their slot since slotSince.
+// Every page is read in one REPEATABLE READ snapshot, so the pages fit together and nothing is
+// cut off.
+func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince time.Time, each func(runs []model.Run) error) error {
+	err := pgx.BeginTxFunc(ctx, r.transactions.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(transaction pgx.Tx) error {
+		queries := sqlc.New(transaction)
+		after := uuid.Nil
+		for {
+			rows, err := queries.ListRunsForFigures(ctx, sqlc.ListRunsForFiguresParams{
+				AfterID: after, EndedSince: endedSince, SlotSince: slotSince, Maximum: figuresPage,
+			})
+			if err != nil {
+				return err
+			}
+			runs := make([]model.Run, 0, len(rows))
+			for _, row := range rows {
+				runs = append(runs, *toRun(row.Run, row.Project, nil)) // the files' state matters to neither facts nor figures
+			}
+			if len(runs) > 0 {
+				if err := each(runs); err != nil {
+					return err
+				}
+			}
+			if len(rows) < figuresPage {
+				return nil
+			}
+			after = rows[len(rows)-1].Run.ID
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("runs for the figures: %w", err)
+	}
+	return nil
+}
+
+// RecordCancelledStages writes the stages a cancelled run's execution passed (B8), guarded on the
+// run being cancelled: no state changes (B62), and a stage the record holds stays. Outside the
+// engine it writes its own audit row (INT-001); a run that is not cancelled, or whose stages were
+// all known, is no change and writes none. It answers whether it wrote.
+func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID, stages model.Stages) (bool, error) {
+	written := false
+	change := Change{Operation: "recordCancelledStages", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		rows, err := queries.RecordCancelledRunStages(ctx, sqlc.RecordCancelledRunStagesParams{
+			ID: id, SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+			CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+			ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+			SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded,
+			SandboxRemovedAt: stages.SandboxRemoved, LogBytes: stages.LogBytes,
+		})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return errNoChange
+		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
+	}
+	return written, nil
 }

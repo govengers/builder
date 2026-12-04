@@ -116,10 +116,29 @@ on. Ctrl-C before the push ended asks the server to cancel the run (exit 3); if 
 already taken the push, that cancels a run that is queued or running.
 
 Text output: progress lines and the summary go to standard error, the log to standard output, so
-`builder run check > log.txt` keeps the log alone. The summary line:
+`builder run check > log.txt` keeps the log alone. The summary line, with the CLI's own times, and under
+it the server's stage table (design B8: where the time between the request and the verdict went):
 
 ```
 red  exit 1  run 0195f2a4-...  snapshot 41ms  push 180ms  queue 220ms  run 1m12.4s  total 1m13s  exit status 1
+  stage           time
+  request        1.21s
+  push           160ms
+  intake          12ms
+  queue            4ms
+  slot             3ms
+  checkout       180ms
+  prepare          2ms
+  image           38ms
+  network         95ms
+  container      140ms
+  events          31ms
+  start            5ms
+  launch           1ms
+  command     1m10.08s
+  remove         230ms
+  record           6ms
+  verdict     1m12.22s
 ```
 
 A run answered from the record:
@@ -167,10 +186,10 @@ is written to standard output. A command line the CLI cannot parse is an `error`
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null) | the run ended |
+| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt` (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4) | the CLI could not do its work |
 
@@ -181,7 +200,7 @@ A run, as an agent reads it:
 {"event":"requested","run":"0195f2a4-...","project":"builder","recipe":"check","state":"waiting"}
 {"event":"pushed","run":"0195f2a4-...","ref":"refs/runs/0195f2a4-...","durationMs":170}
 {"event":"log","run":"0195f2a4-...","text":"ok  github.com/govengers/builder/internal/cli  1.5s"}
-{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null}
+{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null,"stages":[{"stage":"request","milliseconds":1210},{"stage":"push","milliseconds":160},{"stage":"record","milliseconds":6},{"stage":"verdict","milliseconds":72220}]}
 ```
 
 Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke

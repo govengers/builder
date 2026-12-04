@@ -27,16 +27,18 @@ var (
 	filterSweepKind      = jobs.NewKind[struct{}]("livewire.filters.sweep", &jobs.KindOptions{Queue: QueueMaintenance})
 	idempotencySweepKind = jobs.NewKind[struct{}]("livewire.idempotency.sweep", &jobs.KindOptions{Queue: QueueMaintenance})
 	auditMaintainKind    = jobs.NewKind[struct{}]("livewire.audit.maintain", &jobs.KindOptions{Queue: QueueMaintenance})
+	factsMaintainKind    = jobs.NewKind[struct{}]("facts.maintain", &jobs.KindOptions{Queue: QueueMaintenance})
 )
 
-// JobController translates the maintenance jobs into calls of livewire's stores, and the
-// housekeeping passes into calls of the HousekeepingService, so one replica runs them, not every
-// engine (JOB-008, JOB-009).
+// JobController translates the maintenance jobs into calls of livewire's stores and of the fact
+// records' partitions, and the housekeeping passes into calls of the HousekeepingService, so one
+// replica runs them, not every engine (JOB-008, JOB-009).
 type JobController struct {
 	filters      *postgresadapter.FilterStore
 	idempotency  *postgresadapter.IdempotencyStore
 	audit        *postgresadapter.AuditStore
 	housekeeping *service.HousekeepingService
+	facts        *service.FactService
 }
 
 // JobControllerOptions are the dependencies of a JobController; every field is required.
@@ -45,15 +47,18 @@ type JobControllerOptions struct {
 	IdempotencyStore    *postgresadapter.IdempotencyStore
 	AuditStore          *postgresadapter.AuditStore
 	HousekeepingService *service.HousekeepingService
+	FactService         *service.FactService
 }
 
-// NewJobController fails without one of the stores or the HousekeepingService.
+// NewJobController fails without one of the stores, the HousekeepingService or the FactService.
 func NewJobController(options *JobControllerOptions) (*JobController, error) {
-	if options == nil || options.FilterStore == nil || options.IdempotencyStore == nil || options.AuditStore == nil || options.HousekeepingService == nil {
-		return nil, errors.New("controller: JobControllerOptions needs the three stores and the HousekeepingService")
+	if options == nil || options.FilterStore == nil || options.IdempotencyStore == nil || options.AuditStore == nil ||
+		options.HousekeepingService == nil || options.FactService == nil {
+		return nil, errors.New("controller: JobControllerOptions needs the three stores, the HousekeepingService and the FactService")
 	}
 	return &JobController{
-		filters: options.FilterStore, idempotency: options.IdempotencyStore, audit: options.AuditStore, housekeeping: options.HousekeepingService,
+		filters: options.FilterStore, idempotency: options.IdempotencyStore, audit: options.AuditStore,
+		housekeeping: options.HousekeepingService, facts: options.FactService,
 	}, nil
 }
 
@@ -62,9 +67,11 @@ func NewJobController(options *JobControllerOptions) (*JobController, error) {
 type ScheduleOptions struct {
 	// HousekeepingAt is the daily housekeeping pass's time (B75), jobs.DailyAt's Next.
 	HousekeepingAt func(now time.Time) time.Time
+	// FactsAt is the daily maintenance of the fact records' partitions and their catch-up (B41).
+	FactsAt func(now time.Time) time.Time
 }
 
-// Schedules are the maintenance jobs and the housekeeping pass every worker enqueues once per
+// Schedules are the maintenance jobs, the fact records' maintenance and the housekeeping pass every worker enqueues once per
 // period with every other worker (JOB-009); pass them as WorkerOptions.Schedules.
 func Schedules(options *ScheduleOptions) []jobs.Schedule {
 	return []jobs.Schedule{
@@ -75,6 +82,7 @@ func Schedules(options *ScheduleOptions) []jobs.Schedule {
 			Name: model.HousekeepingPassKind.Name(), Next: options.HousekeepingAt,
 			Job: model.HousekeepingPassKind.New(struct{}{}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey}),
 		},
+		{Name: factsMaintainKind.Name(), Next: options.FactsAt, Job: factsMaintainKind.New(struct{}{}, nil)},
 	}
 }
 
@@ -90,6 +98,7 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 			return err
 		})),
 		jobs.Handle(worker, auditMaintainKind, maintenance(c.audit.Maintain)),
+		jobs.Handle(worker, factsMaintainKind, maintenance(c.facts.Housekeep)),
 		jobs.Handle(worker, model.HousekeepingPassKind, maintenance(c.housekeeping.Pass)),
 		jobs.Handle(worker, model.ConsolidationKind, func(ctx context.Context, job *jobs.Job[model.ConsolidationPayload]) error {
 			return c.housekeeping.Consolidate(ctx, job.Payload.ProjectID)
