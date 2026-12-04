@@ -306,6 +306,12 @@ type AgentItem struct {
 	Generation     int64      `json:"generation"`
 	ConnectedAt    time.Time  `json:"connectedAt"`
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
+	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
+}
+
+// AgentParameters name one agent by its key.
+type AgentParameters struct {
+	ID uuid.UUID `path:"id"`
 }
 
 // CreateKeyRequest issues an API key.

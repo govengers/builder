@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -63,11 +64,16 @@ type Options struct {
 	Labels      map[string]string
 	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
 	ExitBound   time.Duration
+	// Socket is the runtime's Engine API (a unix socket's path, EngineSocket): the image's digest
+	// of an answer (B74) is asked there in one round trip, and every command line runs pinned to
+	// it; empty asks the command line, as its environment and configuration say.
+	Socket string
 }
 
 // Sandboxes create, run and remove the sandboxes of jobs.
 type Sandboxes struct {
 	options Options
+	engine  *engine
 	// watches are the event streams of the created sandboxes, opened before each create (B63).
 	mutex   sync.Mutex
 	watches map[uuid.UUID]*eventWatch
@@ -85,7 +91,11 @@ func New(options *Options) (*Sandboxes, error) {
 	if resolved.ExitBound <= 0 {
 		resolved.ExitBound = eventsBound
 	}
-	return &Sandboxes{options: resolved, watches: map[uuid.UUID]*eventWatch{}}, nil
+	if resolved.Socket != "" {
+		// One engine for both paths: the Engine API's lookups and every command line (B74).
+		resolved.Runner = pinnedRunner{Runner: resolved.Runner, environment: pinnedEnvironment(os.Environ(), resolved.Socket)}
+	}
+	return &Sandboxes{options: resolved, engine: newEngine(resolved.Socket), watches: map[uuid.UUID]*eventWatch{}}, nil
 }
 
 // Create makes the sandbox of a job: the image, pulled when missing, a network of the run's own
@@ -163,7 +173,7 @@ func (s *Sandboxes) image(ctx context.Context, image string, log io.Writer) (str
 // LocalImageDigest answers the id of an image the runtime holds, without pulling it: present is
 // false for an image the runtime does not hold (B74: such a run is not answered from the record).
 func (s *Sandboxes) LocalImageDigest(ctx context.Context, image string) (string, bool, error) {
-	digest, err := s.imageID(ctx, image)
+	digest, err := s.engineImageID(ctx, image)
 	if errors.Is(err, errNoSuchObject) {
 		return "", false, nil
 	}
@@ -171,6 +181,20 @@ func (s *Sandboxes) LocalImageDigest(ctx context.Context, image string) (string,
 		return "", false, err
 	}
 	return digest, true, nil
+}
+
+// engineImageID is the image's id from the Engine API, or from the command line without a socket
+// or when the API fails otherwise than with "no such image": both answer the same id.
+func (s *Sandboxes) engineImageID(ctx context.Context, image string) (string, error) {
+	if s.engine == nil {
+		return s.imageID(ctx, image)
+	}
+	digest, err := s.engine.imageID(ctx, image)
+	if err == nil || errors.Is(err, errNoSuchObject) || ctx.Err() != nil {
+		return digest, err
+	}
+	wideevent.FromContext(ctx).Err("runtime.engine_error", err).Bool("degraded", true)
+	return s.imageID(ctx, image)
 }
 
 func (s *Sandboxes) imageID(ctx context.Context, image string) (string, error) {

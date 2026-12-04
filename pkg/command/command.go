@@ -114,6 +114,7 @@ func Command() *cli.Command {
 			callCommand("request-run", "POST /api/v1/runs, answering 201", "POST", "/runs", true, nil),
 			callCommand("cancel-run", "POST /api/v1/runs/{id}/cancel, answering 200", "POST", "/runs/{id}/cancel", false, cancelRunParameters()),
 			callCommand("run-housekeeping", "POST /api/v1/housekeeping, answering 202", "POST", "/housekeeping", false, nil),
+			callCommand("forget-agent", "POST /api/v1/agents/{id}/forget, answering 200", "POST", "/agents/{id}/forget", false, forgetAgentParameters()),
 			callCommand("create-key", "POST /api/v1/keys, answering 201", "POST", "/keys", true, nil),
 			callCommand("revoke-key", "DELETE /api/v1/keys/{id}, answering 200", "DELETE", "/keys/{id}", false, revokeKeyParameters()),
 			batchCommand(),
@@ -678,6 +679,12 @@ func updateProjectParameters() []parameter {
 }
 
 func cancelRunParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func forgetAgentParameters() []parameter {
 	return []parameter{
 		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
 	}
