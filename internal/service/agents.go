@@ -21,9 +21,9 @@ import (
 
 // AgentRecords is what the hub writes and reads of the agents (repository.AgentRepository).
 type AgentRecords interface {
-	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten bool, err error)
+	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten *time.Time, err error)
 	Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error)
-	Reconciled(ctx context.Context, key, session uuid.UUID) error
+	Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
@@ -377,7 +377,7 @@ func (h *AgentHub) lockKey(ctx context.Context, key uuid.UUID) (func(), error) {
 }
 
 // connect writes the agent's hello, fenced and bounded.
-func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, bool, error) {
+func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, *time.Time, error) {
 	writing, release := h.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
@@ -388,19 +388,19 @@ func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return generation, forgotten, nil
 	case errors.Is(err, model.ErrNotFound):
 		h.Counted(ConnectionUnauthorized)
-		return 0, false, err
+		return 0, nil, err
 	}
 	// A pause ended the write: the fence's cause tells it even when the server leads again by now.
 	if cause := context.Cause(writing); cause != nil && ctx.Err() == nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, false, errors.Join(cause, err)
+		return 0, nil, errors.Join(cause, err)
 	}
 	if admitError := h.Admit(); admitError != nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, false, errors.Join(admitError, err)
+		return 0, nil, errors.Join(admitError, err)
 	}
 	h.Counted(ConnectionFailed)
-	return 0, false, err
+	return 0, nil, err
 }
 
 // closeGoingAway is the close of every agent connection at the server's stop.
@@ -829,12 +829,12 @@ func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, err
 
 // Reconciled ends the forgotten treatment of the agent's session once its forgotten hello's runs
 // were given up (B85): one fenced, bounded write.
-func (h *AgentHub) Reconciled(ctx context.Context, key, session uuid.UUID) error {
+func (h *AgentHub) Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error {
 	writing, release := h.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
 	defer cancel()
-	return h.records.Reconciled(bounded, key, session)
+	return h.records.Reconciled(bounded, key, session, forgottenAt)
 }
 
 // List answers the agents as the record knows them, the live resource agents' read.

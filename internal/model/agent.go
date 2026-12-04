@@ -45,8 +45,9 @@ type AgentConnection struct {
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun
 	Abandoned []HeldRun
-	// Forgotten says the hello is of the session an admin declared gone (B85).
-	Forgotten bool
+	// Forgotten is the forget (its time) whose session this hello is (B85); nil for an ordinary
+	// hello.
+	Forgotten *time.Time
 }
 
 // AgentGeneration is one connection of an agent in the record: its key and generation.

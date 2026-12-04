@@ -14,18 +14,20 @@ import (
 
 const clearForgottenSession = `-- name: ClearForgottenSession :execrows
 UPDATE agents SET forgotten_session = NULL
-WHERE key_id = $1 AND forgotten_session = $2
+WHERE key_id = $1 AND forgotten_session = $2 AND forgotten_at = $3
 `
 
 type ClearForgottenSessionParams struct {
-	KeyID   uuid.UUID
-	Session *uuid.UUID
+	KeyID       uuid.UUID
+	Session     *uuid.UUID
+	ForgottenAt *time.Time
 }
 
 // The forgotten session's hello was reconciled (B85): its runs were given up, and the session is
-// an ordinary one from now on. A newer forget of another session stays.
+// an ordinary one from now on. Only the forget the reconciliation answered (its time): a newer
+// forget, of this session or another, stays.
 func (q *Queries) ClearForgottenSession(ctx context.Context, arg ClearForgottenSessionParams) (int64, error) {
-	result, err := q.db.Exec(ctx, clearForgottenSession, arg.KeyID, arg.Session)
+	result, err := q.db.Exec(ctx, clearForgottenSession, arg.KeyID, arg.Session, arg.ForgottenAt)
 	if err != nil {
 		return 0, err
 	}
@@ -41,7 +43,7 @@ ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
     connected_at = EXCLUDED.connected_at, disconnected_at = NULL
-RETURNING generation, forgotten_session
+RETURNING generation, forgotten_session, forgotten_at
 `
 
 type ConnectAgentParams struct {
@@ -57,6 +59,7 @@ type ConnectAgentParams struct {
 type ConnectAgentRow struct {
 	Generation       int64
 	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
 }
 
 // An agent's hello (design B82): its row with the hello's session, version, limits and slots,
@@ -74,7 +77,7 @@ func (q *Queries) ConnectAgent(ctx context.Context, arg ConnectAgentParams) (Con
 		arg.KeyID,
 	)
 	var i ConnectAgentRow
-	err := row.Scan(&i.Generation, &i.ForgottenSession)
+	err := row.Scan(&i.Generation, &i.ForgottenSession, &i.ForgottenAt)
 	return i, err
 }
 

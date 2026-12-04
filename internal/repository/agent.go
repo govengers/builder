@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -37,7 +38,7 @@ func NewAgentRepository(options *AgentRepositoryOptions) (*AgentRepository, erro
 // Connect records an agent's hello and raises its generation, which it answers: the connection
 // of that generation is the agent's current one. A key that is no active agent key any more is
 // model.ErrNotFound: nothing is written.
-func (r *AgentRepository) Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten bool, err error) {
+func (r *AgentRepository) Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten *time.Time, err error) {
 	change := Change{Operation: "connectAgent", Parameters: map[string]any{
 		"agent": key, "session": connection.Session, "version": connection.Version, "capacity": connection.Capacity,
 	}}
@@ -46,11 +47,14 @@ func (r *AgentRepository) Connect(ctx context.Context, key uuid.UUID, connection
 			KeyID: key, Session: connection.Session, Version: connection.Version, Cpus: connection.Limits.CPUs,
 			MemoryBytes: connection.Limits.MemoryBytes, Processes: int64(connection.Limits.Processes), Capacity: int64(connection.Capacity),
 		})
-		generation, forgotten = row.Generation, row.ForgottenSession != nil && *row.ForgottenSession == connection.Session
+		generation = row.Generation
+		if row.ForgottenSession != nil && *row.ForgottenSession == connection.Session {
+			forgotten = row.ForgottenAt
+		}
 		return err
 	})
 	if err != nil {
-		return 0, false, fmt.Errorf("connect agent %s: %w", key, mapError(err))
+		return 0, nil, fmt.Errorf("connect agent %s: %w", key, mapError(err))
 	}
 	return generation, forgotten, nil
 }
@@ -130,12 +134,13 @@ func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {
 	return agents, nil
 }
 
-// Reconciled ends the forgotten treatment of the agent's session (B85): its forgotten hello's runs
-// were given up, and its later hellos are ordinary ones. A newer forget of another session stays.
-func (r *AgentRepository) Reconciled(ctx context.Context, key, session uuid.UUID) error {
-	change := Change{Operation: "reconcileForgottenAgent", Parameters: map[string]any{"agent": key, "session": session}}
+// Reconciled ends the forgotten treatment of the agent's session (B85) for the forget of
+// forgottenAt: its forgotten hello's runs were given up, and its later hellos are ordinary ones. A
+// newer forget stays.
+func (r *AgentRepository) Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error {
+	change := Change{Operation: "reconcileForgottenAgent", Parameters: map[string]any{"agent": key, "session": session, "forgottenAt": forgottenAt}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		cleared, err := queries.ClearForgottenSession(ctx, sqlc.ClearForgottenSessionParams{KeyID: key, Session: &session})
+		cleared, err := queries.ClearForgottenSession(ctx, sqlc.ClearForgottenSessionParams{KeyID: key, Session: &session, ForgottenAt: &forgottenAt})
 		if err == nil && cleared == 0 {
 			return errNoChange
 		}
