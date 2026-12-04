@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -49,8 +50,14 @@ type AgentDispatch struct {
 	// while one was, which no welcome delivers.
 	connecting     int
 	endedMeanwhile map[uuid.UUID]bool
-	// verdicts are the agents' verdicts not written yet (agentverdict.go).
-	verdicts map[uuid.UUID]*pendingVerdict
+	// verdicts are the agents' verdicts not written yet, by run and agent (agentverdict.go).
+	verdicts map[verdictKey]*pendingVerdict
+	// settling are the assignments that left running in a pause and still wait for their
+	// settled: the read of their state failed so far (settleEnded).
+	settling      map[uuid.UUID]assignment
+	settlingTries int
+	// readRun reads a run of the record (the RunService's ByID; a test's to fail).
+	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them.
 	graces    map[uuid.UUID]func() bool
@@ -90,7 +97,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout),
 		agents:         map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
-		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[uuid.UUID]*pendingVerdict{},
+		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
+		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
 		graces: map[uuid.UUID]func() bool{}, backstops: map[uuid.UUID]func() bool{}, afterFunc: options.AfterFunc,
 	}
 	if dispatch.afterFunc == nil {
@@ -127,8 +135,12 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 	if d.connecting > 0 {
 		d.endedMeanwhile[run] = true
 	}
-	d.dropVerdict(run)
+	d.dropVerdicts(run)
 	d.disarmBackstop(run)
+	if pending, settling := d.settling[run]; settling && !found(d.running, run) {
+		d.running[run] = pending // its settled goes now, below
+	}
+	delete(d.settling, run)
 	held, found := d.running[run]
 	delete(d.running, run)
 	agent := d.agents[held.agent]
@@ -224,13 +236,15 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	}
 	var deliveries []delivery
 	d.mutex.Lock()
-	ended := d.running
+	for run, held := range d.running {
+		d.settling[run] = held // until the record says it still runs or how it ended
+	}
 	d.running = map[uuid.UUID]assignment{}
 	for _, run := range running {
 		if run.AgentID == nil {
 			continue
 		}
-		delete(ended, run.ID)
+		delete(d.settling, run.ID)
 		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
 		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
 		agent := d.agents[*run.AgentID]
@@ -244,7 +258,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	}
 	d.armFromRecord(running)
 	d.mutex.Unlock()
-	failures := d.settleEnded(ctx, ended)
+	failures := d.settleEnded(ctx)
 	for _, next := range deliveries {
 		d.deliver(next.agent, next.run)
 	}
@@ -252,25 +266,50 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 }
 
 // settleEnded sends `settled` for each assignment that left running while the server was paused,
-// with the run's state from the record.
-func (d *AgentDispatch) settleEnded(ctx context.Context, ended map[uuid.UUID]assignment) []error {
+// with the run's state from the record. One whose read fails stays in settling and is read again
+// with backoff, and at every later resume: its agent's ownership is never forgotten unsettled.
+func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
+	d.mutex.Lock()
+	pending := maps.Clone(d.settling)
+	d.mutex.Unlock()
 	var failures []error
-	for run, held := range ended {
-		current, err := d.runs.ByID(ctx, run)
-		if err != nil {
-			if !errors.Is(err, model.ErrNotFound) {
-				failures = append(failures, err)
-			}
+	for run, held := range pending {
+		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+		current, err := d.readRun(reading, run)
+		cancel()
+		if err != nil && !errors.Is(err, model.ErrNotFound) {
+			failures = append(failures, err)
 			continue
 		}
 		d.mutex.Lock()
+		if d.settling[run] != held {
+			d.mutex.Unlock()
+			continue // settled meanwhile (Withdraw), or running again
+		}
+		delete(d.settling, run)
 		agent := d.agents[held.agent]
 		d.mutex.Unlock()
-		if agent != nil && current.State.Ended() {
+		if err == nil && agent != nil && current.State.Ended() {
 			agent.settle(run, held.fence, current.State)
 		}
 	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if len(d.settling) == 0 {
+		d.settlingTries = 0
+		return failures
+	}
+	d.settlingTries++
+	if serving := d.ctx; serving != nil {
+		time.AfterFunc(retryBackoff(d.settlingTries), func() { d.settleEnded(serving) })
+	}
 	return failures
+}
+
+// found says whether run is among the assignments.
+func found(assignments map[uuid.UUID]assignment, run uuid.UUID) bool {
+	_, ok := assignments[run]
+	return ok
 }
 
 // Run implements Agents: the dispatch's writes run on ctx until it ends.

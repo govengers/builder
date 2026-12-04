@@ -238,9 +238,9 @@ func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 		delete(d.agents, key)
 		d.armGrace(key)
 	}
-	for run, verdict := range d.verdicts {
+	for registered, verdict := range d.verdicts {
 		if verdict.key == key && verdict.generation == generation {
-			d.dropVerdict(run)
+			d.dropVerdict(registered)
 		}
 	}
 }
