@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +40,15 @@ const (
 	// variableJob makes this test binary one of the jobs below instead of a runner or the tests.
 	variableJob = "BUILDER_RUNNER_TEST_JOB"
 )
+
+// init keeps the main goroutine on the main thread, the leader, when this binary runs as a job:
+// init runs there, and TraceMeIsAllowed and TraceMeAndStop must trace that thread (a traced thread
+// that is not the leader leaves a zombie only its tracer reaps).
+func init() { //nolint:gochecknoinits // only init runs on the main thread, before main may move
+	if os.Getenv(variableJob) != "" {
+		runtime.LockOSThread()
+	}
+}
 
 func TestMain(m *testing.M) {
 	switch os.Getenv(variableJob) {
@@ -379,9 +389,10 @@ func TestAFrameThatBreaksTheProtocolEndsTheRunner(t *testing.T) {
 
 // TestEveryCatchableSignalIsTakenAndReapingGoesOn sends each signal the runner can catch while
 // its command runs: by kill, and queued with every negative si_code an unprivileged process may
-// forge, to the process and to each of its threads. Outside a pid namespace the kernel delivers
-// 32 to 34, which Go leaves at their default, so they are left to the container test, where PID
-// 1 never receives them.
+// forge, to the process and to each of its threads. 32 and 34, which Go leaves at their default,
+// are sent too: the runner catches them (B87), and outside a pid namespace the kernel would
+// otherwise deliver their default and end it; as PID 1 the default ended it too, when the signal
+// came while the runner's main thread blocked it (the container test).
 func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	t.Parallel()
 	agent := startRunner(t, runnerSettings{})
@@ -393,7 +404,7 @@ func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	pid := agent.process.Process.Pid
 	threads := threadsOf(t, pid)
 	for number := 1; number <= 64; number++ {
-		if number == int(syscall.SIGKILL) || number == int(syscall.SIGSTOP) || (number >= 32 && number <= 34) {
+		if number == int(syscall.SIGKILL) || number == int(syscall.SIGSTOP) {
 			continue
 		}
 		require.NoError(t, syscall.Kill(pid, syscall.Signal(number)), "signal %d", number)
@@ -466,10 +477,25 @@ func TestTheCommandInheritsOnlyItsStandardDescriptors(t *testing.T) {
 // Continued, the job exits only on SIGUSR1, so `stop`'s SIGTERM always ends it.
 func TestACommandThatTracesItselfAndStopsIsNotAnEnd(t *testing.T) {
 	t.Parallel()
-	probe := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary
+	// Bounded for real: a probe whose Wait does not return within 30 s fails the test instead of
+	// taking the run's 10 minutes (Wait itself may never return for a traced child).
+	probe := exec.Command(os.Args[0], "-test.run=^$") //nolint:gosec,noctx // G204: this test binary; the bound is the select below
 	probe.Env = append(os.Environ(), variableJob+"=traceme-allowed")
-	if output, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("PTRACE_TRACEME is refused here (%s), so no job can stop as the runner's tracee; the container test covers it", strings.TrimSpace(string(output)))
+	var probed bytes.Buffer
+	probe.Stdout, probe.Stderr, probe.WaitDelay = &probed, &probed, 5*time.Second
+	require.NoError(t, probe.Start())
+	waited := make(chan error, 1)
+	go func() { waited <- probe.Wait() }()
+	select {
+	case err := <-waited:
+		var exited *exec.ExitError
+		if errors.As(err, &exited) && exited.ExitCode() == 1 {
+			t.Skipf("PTRACE_TRACEME is refused here (%s), so no job can stop as the runner's tracee; the container test covers it", strings.TrimSpace(probed.String()))
+		}
+		require.NoError(t, err, "the probe of PTRACE_TRACEME: %s", probed.String())
+	case <-time.After(30 * time.Second):
+		_ = probe.Process.Kill() // a stopped tracee too
+		t.Fatalf("the probe of PTRACE_TRACEME hung: %s", probed.String())
 	}
 	continued := startRunner(t, runnerSettings{})
 	continued.Send(testJob("traceme"))

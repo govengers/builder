@@ -497,10 +497,16 @@ func (s *ExecutionService) checkout(ctx context.Context, run *model.Run, workspa
 	if err != nil {
 		return "", "", err
 	}
-	if commit, err = s.workspaceCommit(ctx, run); err != nil {
+	// One hold over P(T)'s write and the fetch that reads it (B117).
+	held, release, err := s.remote.Hold(ctx, run.ProjectID)
+	if err != nil {
 		return "", "", err
 	}
-	if tree, err = s.remote.Checkout(ctx, run.ProjectID, commit, workspace); err != nil {
+	defer release()
+	if commit, err = s.workspaceCommit(held, run); err != nil {
+		return "", "", err
+	}
+	if tree, err = s.remote.Checkout(held, run.ProjectID, commit, workspace); err != nil {
 		return "", "", err
 	}
 	if totals != nil { // the workspace holds the tree's blobs as they were counted (B92)

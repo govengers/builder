@@ -12,6 +12,10 @@ import (
 // the run is errored.
 var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
 
+// ErrObjectsCollected is a hold of a repository's objects that would wait: a collection's window
+// holds them (B117).
+var ErrObjectsCollected = errors.New("the project's repository is being collected")
+
 // ErrWorkspaceTooLarge is a commit whose files exceed the server's bound for a workspace; the
 // run is errored.
 var ErrWorkspaceTooLarge = errors.New("the tree is larger than a workspace may be")

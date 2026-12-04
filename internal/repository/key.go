@@ -147,3 +147,12 @@ func callerKeyID(ctx context.Context) *uuid.UUID {
 func toAPIKey(row sqlc.ApiKey) *model.APIKey {
 	return &model.APIKey{ID: row.ID, Name: row.Name, Role: model.Role(row.Role), CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, RevokedAt: row.RevokedAt}
 }
+
+// ByID answers a key, revoked or not, or model.ErrNotFound.
+func (r *KeyRepository) ByID(ctx context.Context, id uuid.UUID) (*model.APIKey, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetAPIKey(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("key %s: %w", id, mapError(err))
+	}
+	return toAPIKey(row), nil
+}

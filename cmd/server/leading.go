@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/govengers/livewire"
 	"github.com/govengers/telemetry"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
@@ -93,6 +95,7 @@ func standbyHandler(probes *health.Health) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET "+health.LivenessRoute, probes.LivenessHandler())
 	mux.Handle("GET "+health.ReadinessRoute, probes.ReadinessHandler())
+	mux.HandleFunc("GET "+controller.AgentSocketRoute, controller.RefuseAgent) // a standby is not the leader: 4503 (B82)
 	_, body := livewire.ResponseFor(errStandby)
 	mux.HandleFunc("/", func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Retry-After", "5")
@@ -139,6 +142,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	running, err := newApplication(&applicationOptions{
 		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
 		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Figures: values.figures, Housekeeping: values.housekeeping,
+		AgentGrace: time.Duration(values.agentGraceSeconds) * time.Second,
 	})
 	if err != nil {
 		return nil, err
@@ -200,7 +204,7 @@ func (f *front) Close(ctx context.Context) error {
 	if running == nil {
 		return nil
 	}
-	return socketClosers{running.engine, running.logStreams}.Close(ctx)
+	return socketClosers{running.engine, running.logStreams, running.agentSockets}.Close(ctx)
 }
 
 // close releases, once everything stopped, the pool, then the leadership (the database releases

@@ -311,10 +311,23 @@ func TestOnlyTheTwoGitRoutesExist(t *testing.T) {
 	require.Contains(t, response.Header.Get("WWW-Authenticate"), "Basic")
 }
 
-// logStream reads a run's log stream as the CLI does.
+// logStream reads a run's log stream as the CLI does. It reads from the moment it is dialled, on
+// a goroutine of its own, so the server's pings are answered while the test does other things (a
+// push that takes long on a busy runner): a client that answers no ping for 45 s is gone (B72).
 type logStream struct {
 	connection *websocket.Conn
+	messages   chan message
 }
+
+// message is one read of the stream: a frame, or the error that ended the reads.
+type message struct {
+	kind int
+	data []byte
+	err  error
+}
+
+// patience only ends a test that would otherwise hang; nothing waits for it to pass.
+const patience = 2 * time.Minute
 
 func dialLog(t *testing.T, application *testapplication.Application, run uuid.UUID, offset int64) *logStream {
 	t.Helper()
@@ -323,7 +336,32 @@ func dialLog(t *testing.T, application *testapplication.Application, run uuid.UU
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	t.Cleanup(func() { _ = connection.Close() })
-	return &logStream{connection: connection}
+	stream := &logStream{connection: connection, messages: make(chan message, 1<<12)}
+	go stream.read()
+	return stream
+}
+
+// read hands every frame to messages until a read fails, the close included.
+func (s *logStream) read() {
+	for {
+		kind, data, err := s.connection.ReadMessage()
+		s.messages <- message{kind: kind, data: data, err: err}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// next answers the stream's next frame, or the error that ended it.
+func (s *logStream) next(t *testing.T) (int, []byte, error) {
+	t.Helper()
+	select {
+	case read := <-s.messages:
+		return read.kind, read.data, read.err
+	case <-time.After(patience):
+		t.Fatalf("no frame within %s", patience)
+		return 0, nil, nil
+	}
 }
 
 // end is the end frame of a log stream.
@@ -339,9 +377,8 @@ type end struct {
 func (s *logStream) readToEnd(t *testing.T) (string, end) {
 	t.Helper()
 	var log bytes.Buffer
-	require.NoError(t, s.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
 	for {
-		kind, data, err := s.connection.ReadMessage()
+		kind, data, err := s.next(t)
 		require.NoError(t, err)
 		if kind == websocket.BinaryMessage {
 			log.Write(data)
@@ -350,7 +387,7 @@ func (s *logStream) readToEnd(t *testing.T) (string, end) {
 		var frame end
 		require.NoError(t, json.Unmarshal(data, &frame))
 		require.Equal(t, "end", frame.Type)
-		_, _, err = s.connection.ReadMessage()
+		_, _, err = s.next(t)
 		var closed *websocket.CloseError
 		require.ErrorAs(t, err, &closed)
 		require.Equal(t, websocket.CloseNormalClosure, closed.Code)
@@ -373,8 +410,7 @@ func TestTheLogStreamsBeforeDuringAndAfterTheRun(t *testing.T) {
 	<-started
 
 	during := dialLog(t, application, requested.ID, 5)
-	require.NoError(t, during.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
-	kind, data, err := during.connection.ReadMessage()
+	kind, data, err := during.next(t)
 	require.NoError(t, err)
 	require.Equal(t, websocket.BinaryMessage, kind)
 	require.Equal(t, "one\nline two\n", string(data), "a reader resumes at its offset, live")
@@ -478,7 +514,7 @@ func TestASlowReaderIsDroppedAndTheLogRefusesWhatItCannotServe(t *testing.T) {
 	require.NoError(t, slow.connection.Close())
 
 	beyond := dialLog(t, application, requested.ID, 2<<20)
-	_, _, err = beyond.connection.ReadMessage()
+	_, _, err = beyond.next(t)
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed)
 	require.Equal(t, websocket.ClosePolicyViolation, closed.Code)
@@ -542,8 +578,7 @@ func TestAShutdownClosesTheLogStreamsWithGoingAway(t *testing.T) {
 	requested := requestRun(t, application, "builder")
 	stream := dialLog(t, application, requested.ID, 0)
 	require.NoError(t, application.Execution.LogStream.Close(t.Context()))
-	require.NoError(t, stream.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
-	_, _, err := stream.connection.ReadMessage()
+	_, _, err := stream.next(t)
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed)
 	require.Equal(t, websocket.CloseGoingAway, closed.Code, "the client resumes by offset at the next server")
@@ -590,7 +625,7 @@ func TestTheLogOfAnAnsweredRunIsServedFromTheRecord(t *testing.T) {
 	inside, _ := dialLog(t, application, answered.ID, 10).readToEnd(t)
 	require.Equal(t, line[10:], inside)
 	beyond := dialLog(t, application, answered.ID, int64(len(line))+1)
-	_, _, err = beyond.connection.ReadMessage()
+	_, _, err = beyond.next(t)
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed)
 	require.Equal(t, websocket.ClosePolicyViolation, closed.Code, "an offset beyond the line, as beyond any log")
