@@ -290,17 +290,21 @@ func flushingBackend(t *testing.T, served *bareOrigin, keepAlive int, preparatio
 	})
 }
 
+// upload-pack's keepalives, one a second, keep a fetch whose pack takes longer than the stall
+// timeout to prepare alive; the same preparation without them is a stall. The stall timeout is four
+// keepalives long: a loaded host delays a keepalive through upload-pack, http-backend's pipe and the
+// relay's reader by up to seconds, and at twice the interval such a delay alone failed the fetch.
 func TestUploadPacksKeepalivesAreNoStallButItsSilenceIs(t *testing.T) {
 	served := newBareOrigin(t)
-	relay := newRelay(t, &origin.Options{StallTimeout: 2 * time.Second})
+	relay := newRelay(t, &origin.Options{StallTimeout: 4 * time.Second})
 
-	alive := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 1, 4*time.Second))})
+	alive := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 1, 6*time.Second))})
 	scratch, err := fetch(t, alive)
 	require.NoError(t, err, "relay: %v", alive.Failure())
 	require.Equal(t, served.main, runGit(t, scratch, "rev-parse", "refs/heads/main"))
 	require.NoError(t, alive.Close())
 
-	silent := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 0, 4*time.Second))})
+	silent := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 0, 6*time.Second))})
 	_, err = fetch(t, silent)
 	require.Error(t, err)
 	var refusal *origin.RefusalError
