@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -18,8 +19,11 @@ import (
 func TestAFailedStopReportsTheServersLogOfTheFirstStop(t *testing.T) {
 	t.Parallel()
 	database := NewRestartable(t)
+	pid, err := database.postmaster()
+	require.NoError(t, err, "the cleanup's kill recognises the real postmaster")
+	require.Positive(t, pid)
 	database.Stop(t)
-	err := database.pgctl(t.Context(), 10*time.Second, "stop", "-m", "fast")
+	err = database.pgctl(t.Context(), 10*time.Second, "stop", "-m", "fast")
 	require.Error(t, err)
 	require.ErrorContains(t, err, "the server's log:")
 	require.ErrorContains(t, err, "database system is shut down", "the shutdown of the test's first stop is in the log")
@@ -42,47 +46,72 @@ func TestAnOperationTheDeadlineCannotHoldIsRefused(t *testing.T) {
 }
 
 // stalled is a cluster whose pg_ctl never answers, with a stand-in postmaster whose command line
-// names the data directory (-D) when named, as a real postmaster's does.
-func stalled(t *testing.T, named bool) (*Restartable, *exec.Cmd) {
+// names directory as its -D (a real postmaster's names its data directory), or none. The stand-in
+// runs in a process group of its own, which the test's end kills and reaps whole.
+func stalled(t *testing.T, directory func(data string) string) (*Restartable, *exec.Cmd, func() error) {
 	t.Helper()
-	directory := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(directory, "bin"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(directory, "bin", "pg_ctl"), []byte("#!/bin/sh\nexec sleep 1000\n"), 0o700)) //nolint:gosec // G306: a program
-	data := filepath.Join(directory, "data")
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bin"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "bin", "pg_ctl"), []byte("#!/bin/sh\nexec sleep 1000\n"), 0o700)) //nolint:gosec // G306: a program
+	data := filepath.Join(root, "data")
 	require.NoError(t, os.Mkdir(data, 0o700))
 	arguments := []string{"-c", "while :; do sleep 1; done", "postgres"}
-	if named {
-		arguments = append(arguments, "-D", data)
+	if directory != nil {
+		arguments = append(arguments, "-D", directory(data))
 	}
 	postmaster := exec.Command("sh", arguments...) //nolint:noctx // the test's own stand-in, ended by the test
+	postmaster.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	require.NoError(t, postmaster.Start())
-	t.Cleanup(func() { _ = postmaster.Process.Kill() })
+	var reaped sync.Once
+	var waited error
+	wait := func() error { // reaps the stand-in once, whoever asks first
+		reaped.Do(func() { waited = postmaster.Wait() })
+		return waited
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-postmaster.Process.Pid, syscall.SIGKILL) // the group: the stand-in and its sleep
+		_ = wait()
+	})
 	require.NoError(t, os.WriteFile(filepath.Join(data, "postmaster.pid"), []byte(strconv.Itoa(postmaster.Process.Pid)+"\n"+data+"\n"), 0o600))
 	return &Restartable{
-		binaries: directory, data: data, serverLog: filepath.Join(directory, "postgres.log"), output: &lockedBuffer{},
-		fastStop: time.Second, immediateStop: time.Second,
-	}, postmaster
+		binaries: root, data: data, serverLog: filepath.Join(root, "postgres.log"), output: &lockedBuffer{},
+		fastStop: time.Second, immediateStop: time.Second, killGrace: 100 * time.Millisecond, waitGrace: 100 * time.Millisecond,
+	}, postmaster, wait
 }
 
 // The cleanup ends within its bounds even when pg_ctl never answers: both stops give up, and the
 // postmaster is killed.
 func TestTheCleanupKillsAPostmasterWhosePgCtlStalls(t *testing.T) {
 	t.Parallel()
-	restartable, postmaster := stalled(t, true)
+	restartable, _, wait := stalled(t, func(data string) string { return data })
 	began := time.Now()
 	restartable.stopForGood()
-	took := time.Since(began)
-	require.Less(t, took, 2*(time.Second+killGrace+waitGrace)+5*time.Second, "both stops gave up within their bounds")
-	err := postmaster.Wait()
+	require.Less(t, time.Since(began), 2*(time.Second+restartable.killGrace+restartable.waitGrace)+5*time.Second, "both stops gave up within their bounds")
+	err := wait()
 	var exited *exec.ExitError
 	require.True(t, errors.As(err, &exited), "the postmaster ended: %v", err)
 	require.Equal(t, syscall.SIGKILL, exited.Sys().(syscall.WaitStatus).Signal(), "killed") //nolint:forcetypeassert // a WaitStatus on unix
 }
 
-// The kill is for this cluster's postmaster only: a pid that names another process is left alone.
+// The kill is for this cluster's postmaster only: a process that names no data directory, or
+// another one whose path merely begins with this one's, is left alone.
 func TestTheCleanupKillsNoProcessThatIsNotThisClustersPostmaster(t *testing.T) {
 	t.Parallel()
-	restartable, other := stalled(t, false)
-	restartable.stopForGood()
-	require.NoError(t, other.Process.Signal(syscall.Signal(0)), "the other process lives")
+	for name, directory := range map[string]func(string) string{
+		"none":   nil,
+		"prefix": func(data string) string { return data + "-other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			restartable, _, wait := stalled(t, directory)
+			restartable.stopForGood()
+			ended := make(chan error, 1)
+			go func() { ended <- wait() }()
+			select {
+			case err := <-ended:
+				t.Fatalf("the other process was killed: %v", err)
+			case <-time.After(time.Second): // it lives on; the test's end kills it
+			}
+		})
+	}
 }

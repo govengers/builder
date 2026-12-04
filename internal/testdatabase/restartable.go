@@ -39,8 +39,10 @@ type Restartable struct {
 	data      string
 	serverLog string        // the server's own log (pg_ctl start -l) from the helper's restart on
 	output    *lockedBuffer // what embedded-postgres and every pg_ctl printed
-	// fastStop and immediateStop are the cleanup's two pg_ctl waits (stopForGood).
+	// fastStop and immediateStop are the cleanup's two pg_ctl waits (stopForGood); killGrace and
+	// waitGrace bound every pg_ctl call beyond its own wait (pgctl).
 	fastStop, immediateStop time.Duration
+	killGrace, waitGrace    time.Duration
 }
 
 const (
@@ -76,6 +78,7 @@ func NewRestartable(t *testing.T) *Restartable {
 		serverLog: filepath.Join(directory, "postgres.log"),
 		output:    &lockedBuffer{},
 		fastStop:  fastStop, immediateStop: immediateStop,
+		killGrace: killGrace, waitGrace: waitGrace,
 	}
 	// Registered before the first start: a start that gives up while the server still comes up
 	// leaves no server behind.
@@ -135,12 +138,12 @@ func operationWithin(now, deadline time.Time, bounded bool) (time.Duration, erro
 // pgctl runs pg_ctl's action and waits for it within bound; a failure says what pg_ctl and the
 // server said.
 func (r *Restartable) pgctl(ctx context.Context, bound time.Duration, action string, arguments ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, bound+killGrace) // pg_ctl's own -t gives up first
+	ctx, cancel := context.WithTimeout(ctx, bound+r.killGrace) // pg_ctl's own -t gives up first
 	defer cancel()
 	seconds := strconv.Itoa(max(1, int(bound.Seconds())))
 	command := exec.CommandContext(ctx, filepath.Join(r.binaries, "bin", "pg_ctl"), append([]string{action, "-w", "-t", seconds, "-D", r.data}, arguments...)...) //nolint:gosec // G204: the test's own pg_ctl
 	command.Stdout, command.Stderr = r.output, r.output
-	command.WaitDelay = waitGrace // a child of a killed pg_ctl that holds its output ends no wait
+	command.WaitDelay = r.waitGrace // a child of a killed pg_ctl that holds its output ends no wait
 	if err := command.Run(); err != nil {
 		serverLog, _ := os.ReadFile(r.serverLog) // absent before the helper's first start
 		return fmt.Errorf("pg_ctl %s within %s: %w\npg_ctl and embedded-postgres said:\n%s\nthe server's log:\n%s", action, bound, err, r.output.String(), serverLog)
@@ -165,8 +168,8 @@ func (r *Restartable) stopForGood() {
 }
 
 // postmaster answers the pid in the data directory's postmaster.pid when that process is still
-// this cluster's postmaster: its command line names this data directory (-D), so a pid the
-// system gave to another process since is never killed.
+// this cluster's postmaster: its command line's -D names exactly this data directory, so a pid
+// the system gave to another process since is never killed.
 func (r *Restartable) postmaster() (int, error) {
 	content, err := os.ReadFile(filepath.Join(r.data, "postmaster.pid"))
 	if err != nil {
@@ -183,10 +186,21 @@ func (r *Restartable) postmaster() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("process %d: %w", pid, err)
 	}
-	if !strings.Contains(string(arguments), "-D "+r.data) {
+	if !namesDataDirectory(strings.Fields(string(arguments)), r.data) {
 		return 0, fmt.Errorf("process %d is not this cluster's postmaster: %s", pid, strings.TrimSpace(string(arguments)))
 	}
 	return pid, nil
+}
+
+// namesDataDirectory says whether a command line's -D argument is exactly data: a postmaster of
+// another cluster whose path merely begins with it (data-other, t.TempDir's 001 and 0010) is not.
+func namesDataDirectory(arguments []string, data string) bool {
+	for index, argument := range arguments {
+		if argument == "-D" && index+1 < len(arguments) && arguments[index+1] == data {
+			return true
+		}
+	}
+	return false
 }
 
 // lockedBuffer collects what embedded-postgres and pg_ctl print, from any goroutine.
