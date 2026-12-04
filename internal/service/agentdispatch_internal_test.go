@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -35,4 +36,25 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	default:
 		t.Fatal("the end of the write was not announced")
 	}
+}
+
+// brokenConnection fails every send and records its close.
+type brokenConnection struct{ code int }
+
+func (*brokenConnection) Send(any) error             { return errors.New("broken pipe") }
+func (c *brokenConnection) Close(code int, _ string) { c.code = code }
+
+// An assign that cannot be sent closes the connection, so the agent dials again and its welcome
+// delivers the run (B83).
+func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	connection := &brokenConnection{}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection}
+	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}}
+
+	dispatch.mutex.Lock()
+	seq := dispatch.sendAssign(agent, model.Run{ID: uuid.New(), AssignmentFence: 1})
+
+	require.Equal(t, int64(1), seq)
+	require.Equal(t, closeInternalError, connection.code)
 }
