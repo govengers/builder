@@ -17,7 +17,7 @@ export interface Identity {
   roles: string[]
 }
 
-/** A refused sign-in: the server's code (`unauthenticated`, `invalid_request`) or `network`. */
+/** A refused sign-in: the server's code (`unauthenticated`, `invalid_request`), `paused` (a 503) or `network`. */
 export class SignInError extends Error {
   constructor(readonly code: string) {
     super(code)
@@ -43,15 +43,39 @@ export const pair = shallowRef<LivePair>(pairOf(null))
 /** Whether the session may manage projects. */
 export const isAdmin = (): boolean => identity.value?.roles.includes('admin') ?? false
 
-/** Reads who the cookie names and builds that identity's pair; nobody on a 401. */
-export async function resume(): Promise<void> {
-  const response = await fetch('/auth/me', { credentials: 'same-origin', cache: 'no-store' })
-  if (response.status === 401) {
-    replace(null)
+/**
+ * Reads who the cookie names and builds that identity's pair; nobody on a 401. A 503 is a server
+ * that waits for its database (design B81): it asks again after the answer's Retry-After (at most
+ * maximumRetryAfterSeconds) until the server answers, and calls onPaused before each wait, so a
+ * paused server never signs the browser out.
+ */
+export async function resume(onPaused?: () => void): Promise<void> {
+  for (;;) {
+    const response = await fetch('/auth/me', { credentials: 'same-origin', cache: 'no-store' })
+    if (response.status === 503) {
+      onPaused?.()
+      await new Promise((resolve) => setTimeout(resolve, retryAfterMilliseconds(response)))
+      continue
+    }
+    if (response.status === 401) {
+      replace(null)
+      return
+    }
+    if (!response.ok) throw new Error(`GET /auth/me answered ${response.status}`)
+    replace((await response.json()) as Identity)
     return
   }
-  if (!response.ok) throw new Error(`GET /auth/me answered ${response.status}`)
-  replace((await response.json()) as Identity)
+}
+
+/** The longest wait a 503's Retry-After may ask for; a missing or unreadable one waits the default. */
+const maximumRetryAfterSeconds = 30
+const defaultRetryAfterSeconds = 5
+
+/** The wait a 503 asks for, in whole seconds as the server sends it (B81), bounded. */
+export function retryAfterMilliseconds(response: Response): number {
+  const seconds = Number(response.headers.get('Retry-After'))
+  const bounded = Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, maximumRetryAfterSeconds) : defaultRetryAfterSeconds
+  return bounded * 1000
 }
 
 /** Signs in with an API key; throws a SignInError when the server refuses it. */
@@ -73,7 +97,8 @@ async function change(send: () => Promise<Response>): Promise<void> {
   let failure: SignInError | undefined
   try {
     const response = await send()
-    if (!response.ok) failure = new SignInError(await codeOf(response))
+    if (response.status === 503) failure = new SignInError('paused')
+    else if (!response.ok) failure = new SignInError(await codeOf(response))
   } catch {
     failure = new SignInError('network')
   }

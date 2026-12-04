@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // The projects (design "API of M1"), live: every project with its image, origin and recipes; an
 // admin creates one here.
+import { describeError } from '@/errors'
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { live } from '@/api/api'
@@ -29,7 +30,7 @@ const creating = ref(false)
       </template>
     </PageHeader>
     <Banner v-if="projects.error.value" variant="danger">
-      The projects could not be read ({{ projects.error.value.message }}).
+      The projects could not be read ({{ describeError(projects.error.value) }}).
       <template #action><Button size="sm" @click="projects.retry()">Retry</Button></template>
     </Banner>
     <Skeleton v-else-if="projects.loading.value" :lines="4" />

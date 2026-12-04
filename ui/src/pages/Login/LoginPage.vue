@@ -28,6 +28,7 @@ const sentences: Record<string, string> = {
   unauthenticated: 'This key is unknown or revoked.',
   invalid_request: 'Enter an API key.',
   network: 'The server cannot be reached. Try again.',
+  paused: 'The server waits for its database. Try again in a few seconds.',
 }
 
 async function submit(): Promise<void> {

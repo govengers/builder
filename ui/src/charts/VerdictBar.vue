@@ -1,15 +1,15 @@
 <script setup lang="ts">
-// The day's ended runs by status as one segmented bar with its legend (docs/mockups/live.html
+// The day's verdicts as one segmented bar with its legend (docs/mockups/live.html
 // .seg): every segment has a tooltip, the legend names each status with its glyph and count.
 import { computed } from 'vue'
-import { endedStatuses } from '@/runs/figures'
+import { verdicts } from '@/runs/figures'
 import { statusLooks } from '@/runs/status'
 import StatusBadge from './StatusBadge.vue'
 import { tipHandlers, tipLabel, type TipContent } from './tip'
 
-const props = defineProps<{ counts: Record<(typeof endedStatuses)[number], number> }>()
-const total = computed(() => endedStatuses.reduce((sum, status) => sum + props.counts[status], 0))
-const content = (status: (typeof endedStatuses)[number]): TipContent => ({
+const props = defineProps<{ counts: Record<(typeof verdicts)[number], number> }>()
+const total = computed(() => verdicts.reduce((sum, status) => sum + props.counts[status], 0))
+const content = (status: (typeof verdicts)[number]): TipContent => ({
   title: statusLooks[status].label,
   rows: [['runs', String(props.counts[status])], ['share', `${total.value === 0 ? 0 : Math.round((props.counts[status] / total.value) * 100)} %`]],
 })
@@ -17,13 +17,13 @@ const content = (status: (typeof endedStatuses)[number]): TipContent => ({
 
 <template>
   <div>
-    <div class="seg" role="list" aria-label="Ended runs by status">
-      <b v-for="status in endedStatuses.filter((each) => counts[each] > 0)" :key="status" role="listitem" class="seg__part" :data-status="status"
+    <div class="seg" role="list" aria-label="Today's verdicts">
+      <b v-for="status in verdicts.filter((each) => counts[each] > 0)" :key="status" role="listitem" class="seg__part" :data-status="status"
         :style="{ flexGrow: counts[status] }" :aria-label="tipLabel(content(status))" v-on="tipHandlers(() => content(status))" />
       <b v-if="total === 0" class="seg__part seg__part--empty" />
     </div>
     <ul class="legend">
-      <li v-for="status in endedStatuses" :key="status"><StatusBadge :status="status" /> <b class="num">{{ counts[status] }}</b></li>
+      <li v-for="status in verdicts" :key="status"><StatusBadge :status="status" /> <b class="num">{{ counts[status] }}</b></li>
     </ul>
   </div>
 </template>

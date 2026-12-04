@@ -107,6 +107,10 @@ test('a run the CLI pushed prints coloured output live, resumes by offset after 
   await expect(page.getByText('Green', { exact: true }).first()).toBeVisible()
   // the end frame's own verdict, as the server sent it
   await expect(log.getByText(/end of log at byte \d+ · finished, verdict green, exit code 0/)).toBeVisible()
+  // the stages the server measured (W7, B8), with the command's own and the total
+  const stages = page.getByRole('region', { name: 'Stages' })
+  await expect(stages.getByText('Command', { exact: true })).toBeVisible()
+  await expect(stages.getByText('Total', { exact: true })).toBeVisible()
   // resumed after the drop at the bytes it had, never from the start: every line once
   expect(offsets.length).toBeGreaterThanOrEqual(2)
   expect(Number(offsets[1])).toBeGreaterThan(0)

@@ -1,15 +1,10 @@
-// The day's figures of the Live page, computed from the live list of the runs that ended today:
-// no request per figure (design B1 to B8). The figures of now are counts the page reads itself.
-// W7's rollups replace these once the server keeps them.
+// The day's series of the Live page's sparklines, drawn from the live list of the runs that ended
+// today (its newest page). Every figure the page shows as a number is the server's live object
+// runFigures (design B43, docs/ui.md); these series only draw the shape of the day behind them.
 import type { RunItem, Verdict } from '@/api/types'
-import { statusOf, type Status } from './status'
-import { endedAt, median, startOfNextDay, timeToVerdict } from './time'
+import { endedAt, startOfNextDay, timeToVerdict } from './time'
 
-export interface DayFigures {
-  /** The median time to verdict of the day's finished runs, in milliseconds. */
-  medianToVerdict: number | undefined
-  finished: number
-  byStatus: Record<Exclude<Status, 'waiting' | 'queued' | 'running'>, number>
+export interface DaySeries {
   /** Runs that ended per hour of the day, from midnight to the current hour, for a sparkline. */
   endedPerHour: number[]
   /** The clock label of each of those hours ("03:00 to 04:00"), from the calendar. */
@@ -21,14 +16,9 @@ export interface DayFigures {
 /** How many of the day's verdicts the time-to-verdict sparkline shows. */
 export const recentVerdicts = 24
 
-/** The figures of the runs that ended since dayStart, at now. */
-export function dayFigures(ended: readonly RunItem[], dayStart: number, now: number): DayFigures {
+/** The series of the runs that ended since dayStart, at now. */
+export function daySeries(ended: readonly RunItem[], dayStart: number, now: number): DaySeries {
   const finished = ended.filter((run) => run.state === 'finished')
-  const byStatus = { green: 0, red: 0, errored: 0, cancelled: 0 }
-  for (const run of ended) {
-    const status = statusOf(run)
-    if (status in byStatus) byStatus[status as keyof typeof byStatus]++
-  }
   // the day's hours as calendar instants, each local clock hour's start: a day the clocks change
   // has fewer or longer hours, and a shift of 30 minutes gives a bucket that starts at :30
   const starts = hourStarts(dayStart, now)
@@ -46,9 +36,6 @@ export function dayFigures(ended: readonly RunItem[], dayStart: number, now: num
     .sort((a, b) => Date.parse(a.run.finishedAt!) - Date.parse(b.run.finishedAt!))
     .slice(-recentVerdicts)
   return {
-    medianToVerdict: median(finished.flatMap((run) => timeToVerdict(run) ?? [])),
-    finished: finished.length,
-    byStatus,
     endedPerHour,
     hourLabels,
     verdicts,
@@ -78,5 +65,5 @@ function clockTime(at: number): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-/** The verdicts in the order the Live page lists them, with cancelled runs last. */
-export const endedStatuses = ['green', 'red', 'errored', 'cancelled'] as const satisfies readonly (Verdict | 'cancelled')[]
+/** The verdicts in the order the Live page lists them. */
+export const verdicts = ['green', 'red', 'errored'] as const satisfies readonly Verdict[]

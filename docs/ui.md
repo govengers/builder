@@ -40,7 +40,7 @@ that changes state live on the Live page) run on every change.
 | `ui/src/charts/` | builder's own chart pieces in the library's style: `StatTile` (a figure with a sparkline), `Sparkline`, `StatusBadge` (the status cell), `StageBar`, `VerdictBar`, the one tooltip (`tip.ts`, `ChartTip.vue`), and `palette.css`, the data colours of `docs/mockups/live.html`. |
 | `ui/src/shell/AppHeader.vue` | the mockup's top bar with tabs; the library's `AppShell` navigates by sidebar. |
 | `ui/src/log/` | the log stream client (`stream.ts`), the ANSI parser (`ansi.ts`), the line buffer and the virtualised view. |
-| `ui/src/runs/` | pure functions of runs: status, times and durations, the Live page's figures. |
+| `ui/src/runs/` | pure functions of runs: status, times and durations, the server's stages named and sized (`stages.ts`), the series of the Live page's sparklines. |
 
 Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
 `dd.MM.yyyy`, in the browser's time zone; durations through `formatClock` (`ui/src/runs/time.ts`).
@@ -88,8 +88,8 @@ change ends the live pair before the request that changes the cookie and builds 
 | Route | Page | Reads |
 |-------|------|-------|
 | `/login` | sign in with a key | `POST /auth/login` |
-| `/` | Live: the figures, every open run, the runs that ended today | two live lists of runs (open; ended since midnight); the figures are computed from them |
-| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the live log, cancel | the live run, the log stream (B72) |
+| `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
+| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
 
 No page polls (B43). The only timers redraw the ticking clocks and move the Live page's day at
@@ -103,12 +103,12 @@ recovery delay of its own before it subscribes again (exponential, capped at 30 
 reset once every desired page answered; the list shows the last error with Retry meanwhile), every page but the first dropped when the socket goes and added back one at a time; a
 randomised model test against the generated client (answers in any order, refusals, error
 pushes, deadlines, Retry, lost sockets) checks it and says "showing the
-1 000 oldest of N open runs" past that; its figures of now are counts of each state (one-row lists
-and their totals), exact for any number. Each count is a subscription of its own, so while a run
-changes state it can be counted in both states, or in neither, for a moment. Likewise the pages of
-the open list update one by one, so when an older run ends a row can be missing from both
-neighbouring pages for one update. Both are accepted until the rollups. The day's figures cover the newest 100 ended runs and say
-so past that. W7's server-side rollups replace both cuts. The log stream makes one
+1 000 oldest of N open runs" past that. The pages of the open list update one by one, so when an
+older run ends a row can be missing from both neighbouring pages for one update; accepted. Every
+figure shown as a number (open runs by state, slots, waits, today's verdicts and durations, the
+time saved) is `runFigures`, one consistent snapshot per push; the figures' "today" is the server's
+`TIME_ZONE`, named on the page when it is not the browser's. The sparklines draw the newest 100
+ended runs and say so past that. The log stream makes one
 attempt at a time, reconnects after a drop with a backoff and resumes at the bytes it has; a
 route that answers 404 shows "no log yet" until the run's state changes (the server of W2 opens the stream of a run without output and waits, which shows "No output yet"); a 4401 close or a 401
 means the session ended, and the page goes to sign-in. A 1013 (the log is being pruned, design
@@ -124,6 +124,16 @@ Flakiness, Cache, Fleet and Insights appear in the navigation with their package
 
 For those pages: `StatTile`, `Sparkline`, `StatusBadge`, `VerdictBar` (any share by category), the
 tooltip and the palette are generic; `runs/status.ts` is the one place a run's status is named.
+
+## A paused server (W8b, design B81)
+
+A server that does not lead its installation (a standby, or a leader paused while its database is
+away) answers 503 with `Retry-After` to every route but the health routes, the version and the UI's
+files. The UI's files still load; the session check (`GET /auth/me`) waits the answer's
+`Retry-After` (at most 30 s) and asks again until the server answers, saying so instead of a blank
+page, so a pause never signs a browser out; a sign-in says the server waits for its database; a
+read or a write over HTTP names the pause instead of livewire's generic `internal`. A write over the
+live socket during a pause carries no status and shows the generic failure.
 
 ## The Live page's figures (W7, design B43)
 

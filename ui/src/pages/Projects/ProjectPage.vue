@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // One project, live: image, origin and recipes; an admin edits it here.
+import { describeError } from '@/errors'
 import { computed, ref } from 'vue'
 import { live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
@@ -28,7 +29,7 @@ const editing = ref(false)
       <template #action><Button :to="{ name: 'projects' }">All projects</Button></template>
     </EmptyState>
     <Banner v-else-if="read.error.value" variant="danger">
-      The project could not be read ({{ read.error.value.message }}).
+      The project could not be read ({{ describeError(read.error.value) }}).
       <template #action><Button size="sm" @click="read.retry()">Retry</Button></template>
     </Banner>
     <Skeleton v-else-if="!project" :lines="4" />

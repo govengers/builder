@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import type { RunItem } from '@/api/types'
-import { dayFigures } from './figures'
+import { ApiError } from '@/api/runtime'
+import { describeError, pausedSentence } from '@/errors'
+import { retryAfterMilliseconds } from '@/session'
+import { daySeries } from './figures'
+import { measuredSizes, measuredStages } from './stages'
 import { isOpen, shortID, statusLooks, statusOf } from './status'
 import { between, elapsed, formatClock, median, stageSpans, startOfDay, startOfNextDay, timeline, timeToVerdict } from './time'
 
@@ -115,17 +119,14 @@ describe('status', () => {
 })
 
 describe('figures', () => {
-  test('the day by status, the median time to verdict, the latest verdicts', () => {
+  test('the runs ended per hour and the latest verdicts', () => {
     const ended = [
       run({ state: 'finished', verdict: 'green', finishedAt: at(10) }),
       run({ state: 'finished', verdict: 'red', finishedAt: at(30) }),
       run({ state: 'finished', verdict: 'green', finishedAt: at(20) }),
       run({ state: 'cancelled', cancelledAt: at(5) }),
     ]
-    const figures = dayFigures(ended, startOfDay(t0), t0 + 40_000)
-    expect(figures.medianToVerdict).toBe(20_000)
-    expect(figures.finished).toBe(3)
-    expect(figures.byStatus).toEqual({ green: 2, red: 1, errored: 0, cancelled: 1 })
+    const figures = daySeries(ended, startOfDay(t0), t0 + 40_000)
     expect(figures.endedPerHour.reduce((sum, value) => sum + value, 0)).toBe(4)
     expect(figures.endedPerHour).toHaveLength(new Date(t0 + 40_000).getHours() + 1)
     expect(figures.verdicts.map((verdict) => verdict.milliseconds)).toEqual([10_000, 20_000, 30_000])
@@ -147,7 +148,7 @@ describe('figures', () => {
   test('the hours follow the calendar on the day the clocks spring forward', () => {
     inZone('Europe/Berlin', () => {
       const day = startOfDay(Date.parse('2026-03-29T12:00:00+02:00'))
-      const figures = dayFigures(endedAtTime('2026-03-29T03:30:00+02:00'), day, Date.parse('2026-03-29T23:59:00+02:00'))
+      const figures = daySeries(endedAtTime('2026-03-29T03:30:00+02:00'), day, Date.parse('2026-03-29T23:59:00+02:00'))
       expect(figures.endedPerHour).toHaveLength(23)
       expect(figures.hourLabels[figures.endedPerHour.indexOf(1)]).toBe('03:00 to 04:00')
       expect(figures.hourLabels[1]).toBe('01:00 to 03:00')
@@ -157,7 +158,7 @@ describe('figures', () => {
   test('a shift of 30 minutes gives a bucket that starts at the half hour', () => {
     inZone('Australia/Lord_Howe', () => {
       const day = startOfDay(Date.parse('2026-10-04T12:00:00+11:00'))
-      const figures = dayFigures(endedAtTime('2026-10-04T03:10:00+11:00'), day, Date.parse('2026-10-04T23:00:00+11:00'))
+      const figures = daySeries(endedAtTime('2026-10-04T03:10:00+11:00'), day, Date.parse('2026-10-04T23:00:00+11:00'))
       expect(figures.hourLabels[figures.endedPerHour.indexOf(1)]).toBe('03:00 to 04:00')
       expect(figures.hourLabels).toContain('02:30 to 03:00')
     })
@@ -166,13 +167,47 @@ describe('figures', () => {
   test('the day the clocks fall back has its long hour once', () => {
     inZone('Europe/Berlin', () => {
       const day = startOfDay(Date.parse('2026-10-25T12:00:00+01:00'))
-      const figures = dayFigures(endedAtTime('2026-10-25T02:30:00+01:00'), day, Date.parse('2026-10-25T23:59:00+01:00'))
+      const figures = daySeries(endedAtTime('2026-10-25T02:30:00+01:00'), day, Date.parse('2026-10-25T23:59:00+01:00'))
       expect(new Set(figures.hourLabels).size).toBe(figures.hourLabels.length)
       expect(figures.hourLabels[figures.endedPerHour.indexOf(1)]).toBe('02:00 to 03:00')
     })
   })
 
-  test('no runs: no median', () => {
-    expect(dayFigures([], startOfDay(t0), t0).medianToVerdict).toBeUndefined()
+  test('no runs: no verdicts, one empty hour', () => {
+    const series = daySeries([], startOfDay(t0), t0)
+    expect(series.verdicts).toEqual([])
+    expect(series.endedPerHour.every((count) => count === 0)).toBe(true)
+  })
+})
+
+describe('stages', () => {
+  test('the server\'s durations in its order, the total apart; sizes only once measured', () => {
+    const measured = run({
+      state: 'finished', verdict: 'green',
+      stageDurations: [{ stage: 'push', milliseconds: 1200 }, { stage: 'queue', milliseconds: 30 }, { stage: 'command', milliseconds: 9000 }, { stage: 'verdict', milliseconds: 10_400 }],
+    })
+    measured.stages = { ...measured.stages, packBytes: 2048, packObjects: 12, logBytes: 300 }
+    expect(measuredStages(measured)).toEqual({
+      stages: [{ label: 'Push', milliseconds: 1200 }, { label: 'Queue', milliseconds: 30 }, { label: 'Command', milliseconds: 9000 }],
+      total: 10_400,
+    })
+    expect(measuredSizes(measured)).toEqual([['Pushed pack', '2 kB, 12 objects'], ['Log', '300 B']])
+    // a run errored at intake before it was queued (W8c): what it passed, nothing invented
+    expect(measuredStages(run({ state: 'finished', verdict: 'errored', stageDurations: [{ stage: 'intake', milliseconds: 5 }] }))).toEqual({ stages: [{ label: 'Intake', milliseconds: 5 }], total: undefined })
+    expect(measuredStages(run({}))).toEqual({ stages: [], total: undefined })
+  })
+})
+
+describe('a paused server', () => {
+  const answer = (retryAfter: string | null) => new Response(null, { status: 503, headers: retryAfter === null ? {} : { 'Retry-After': retryAfter } })
+  test('waits what Retry-After asks, bounded, the default without one', () => {
+    expect(retryAfterMilliseconds(answer('5'))).toBe(5000)
+    expect(retryAfterMilliseconds(answer('3600'))).toBe(30_000)
+    expect(retryAfterMilliseconds(answer(null))).toBe(5000)
+    expect(retryAfterMilliseconds(answer('soon'))).toBe(5000)
+  })
+  test('a 503 reads as the pause, any other error as itself', () => {
+    expect(describeError(new ApiError(503, { code: 'internal', message: 'internal error' }))).toBe(pausedSentence)
+    expect(describeError(new ApiError(500, { code: 'internal', message: 'internal error' }))).toBe('internal error')
   })
 })

@@ -37,6 +37,9 @@ test('a run with a commit goes to the executor and ends errored live when the co
   await awaitState(admin, id, 'finished')
   await expect(ended.getByText('Errored')).toBeVisible()
   await expect(ended).toContainText('not in the project')
+  // the day's verdicts are the server's live figures (W7, B43): this one is among them
+  const verdicts = page.getByRole('group', { name: /^Verdicts, today/ }).locator('.stat-tile__value')
+  await expect.poll(async () => Number(await verdicts.textContent())).toBeGreaterThanOrEqual(1)
 })
 
 // The runs stay open: cancelled, 105 runs would fill the other journeys' "Ended today".

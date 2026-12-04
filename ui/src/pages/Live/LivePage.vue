@@ -1,21 +1,23 @@
 <script setup lang="ts">
 // Live (design B43, docs/mockups/live.html): the figures, every open run and the runs that ended
-// today, from two live subscriptions of the runs list: each starts with one snapshot per page and
-// then takes diffs; the figures are computed from them on the client, no request per row or
-// figure. The day's figures cover the newest `limit` ended runs and say so past that, until W7's
-// server-side rollups exist.
+// today. Every figure shown as a number is the server's live object runFigures (docs/ui.md): one
+// subscription, each push one consistent snapshot, nothing counted here. The open runs and the
+// runs that ended today are live subscriptions of the runs list: each starts with one snapshot per
+// page and then takes diffs; the sparklines draw the shape of the day from the newest page of
+// ended runs (runs/figures.ts).
 // The only timers are the clock that redraws the elapsed times and the deadline at midnight,
 // which moves the day's filter; neither fetches.
+import { describeError } from '@/errors'
 import { computed, onScopeDispose, ref } from 'vue'
 import { live } from '@/api/api'
 import type { RunsFilter } from '@/api/filters'
-import { useLiveConnection, useLiveList } from '@/api/vue'
+import { useLive, useLiveConnection, useLiveList } from '@/api/vue'
 import { useNow } from '@/clock'
 import Sparkline from '@/charts/Sparkline.vue'
 import StatTile from '@/charts/StatTile.vue'
 import type { TipContent } from '@/charts/tip'
 import VerdictBar from '@/charts/VerdictBar.vue'
-import { dayFigures } from '@/runs/figures'
+import { daySeries } from '@/runs/figures'
 import { useOpenRuns } from '@/runs/openRuns'
 import { replaceSockets } from '@/socket'
 import { formatClock, startOfDay, startOfNextDay } from '@/runs/time'
@@ -34,27 +36,19 @@ const now = useNow()
 const dayStart = ref(startOfDay(Date.now()))
 const todayFilter = (start: number): RunsFilter => ({ where: { field: 'endedAt', op: 'gte', value: new Date(start).toISOString() } })
 
-// The open runs, oldest first, at most ten pages, each one subscription (runs/openRuns.ts). The
-// figures of now come from a count of each state (a list of one row and its total), exact for any
-// number of open runs; past the cap the page says how many it shows. Each count is a subscription
-// of its own, so a run changing state can be counted in both states, or neither, for a moment:
-// accepted until W7's rollups replace these reads (docs/ui.md).
+// The open runs, oldest first, at most ten pages, each one subscription (runs/openRuns.ts); past
+// the cap the page says how many it shows.
 const openPages = 10
 const open = useOpenRuns(useLiveConnection(), limit, openPages, replaceSockets)
-const counted = (state: 'waiting' | 'queued' | 'running') => useLiveList(live.runs, { filter: { where: { field: 'state', op: 'eq', value: state } }, sort: ['createdAt'], limit: 1 })
-const running = counted('running')
-const waiting = counted('waiting')
-const queued = counted('queued') // its one row is the queued run that waits longest
 const openTotal = computed(() => open.total.value ?? open.items.value.length)
 const openNewestFirst = computed(() => [...open.items.value].reverse())
-const longestQueued = computed(() => {
-  const oldest = queued.items.value[0]
-  return oldest === undefined ? undefined : Math.max(0, now.value - Date.parse(oldest.queuedAt ?? oldest.createdAt))
-})
 const ended = useLiveList(live.runs, { filter: todayFilter(dayStart.value), sort: ['-endedAt'], limit })
+const figuresRead = useLive(live.runFigures, {})
+const figures = computed(() => figuresRead.data.value)
 
 // The deadline at the next midnight moves the day (design B1: a timer is a deadline, never a
 // poll); the next midnight comes from the calendar, so a day of 23 or 25 hours ends on time.
+// The figures' day is the server's (TIME_ZONE); its push at midnight moves them.
 let midnight: ReturnType<typeof setTimeout> | undefined
 function scheduleMidnight(): void {
   midnight = setTimeout(() => {
@@ -66,47 +60,63 @@ function scheduleMidnight(): void {
 scheduleMidnight()
 onScopeDispose(() => clearTimeout(midnight))
 
-const figures = computed(() => dayFigures(ended.items.value, dayStart.value, now.value))
+const series = computed(() => daySeries(ended.items.value, dayStart.value, now.value))
 const endedTotal = computed(() => ended.total.value ?? ended.items.value.length)
-/** The day's figures come from the newest `limit` ended runs; past that they say so. */
+/** The sparklines draw the newest `limit` ended runs; past that they say so. */
 const cut = computed(() => endedTotal.value > ended.items.value.length)
-const covered = computed(() => (cut.value ? `newest ${ended.items.value.length} of ${endedTotal.value} today` : 'today'))
+const drawn = computed(() => (cut.value ? `newest ${ended.items.value.length} of ${endedTotal.value} today` : 'today'))
 
-const error = computed(() => open.error.value ?? ended.error.value ?? running.error.value ?? waiting.error.value ?? queued.error.value)
-const loading = computed(() => open.loading.value || ended.loading.value || running.loading.value || waiting.loading.value || queued.loading.value)
+/** The figures' period: the server's day, with its zone when it is not the browser's. */
+const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+const today = computed(() => {
+  const zone = figures.value?.timeZone
+  return zone === undefined || zone === browserZone ? 'today' : `today, ${zone}`
+})
+const verdictCounts = computed(() => ({ green: figures.value?.green ?? 0, red: figures.value?.red ?? 0, errored: figures.value?.errored ?? 0 }))
+const verdictsToday = computed(() => verdictCounts.value.green + verdictCounts.value.red + verdictCounts.value.errored)
+const clockOrDash = (milliseconds: number | null | undefined): string => (milliseconds === null || milliseconds === undefined ? '-' : formatClock(milliseconds))
+/** What the figures' durations stand on: rebuilt from the record, or a sample past the server's capacity. */
+const durationsNote = computed(() => {
+  if (figures.value?.rebuilding === true) return 'being rebuilt, possibly behind'
+  if (figures.value?.truncated === true) return 'partial: past the server\'s sample capacity'
+  return undefined
+})
+
+const error = computed(() => open.error.value ?? ended.error.value ?? figuresRead.error.value)
+const loading = computed(() => open.loading.value || ended.loading.value || figuresRead.loading.value)
 
 function verdictTip(index: number): TipContent {
-  const verdict = figures.value.verdicts[index]
+  const verdict = series.value.verdicts[index]
   if (verdict === undefined) return { title: '' }
   return { title: `${verdict.run.project} · ${verdict.run.recipe}`, rows: [['time to verdict', formatClock(verdict.milliseconds)], ['verdict', verdict.run.verdict ?? '-']] }
 }
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`
 function retry(): void {
-  for (const list of [open, ended, running, waiting, queued]) list.retry()
+  for (const read of [open, ended, figuresRead]) read.retry()
 }
 </script>
 
 <template>
   <Page width="full" data-page="live" class="live">
     <Banner v-if="error" variant="danger">
-      The live runs could not be read ({{ error.message }}).
+      The live runs could not be read ({{ describeError(error) }}).
       <template #action><Button size="sm" @click="retry">Retry</Button></template>
     </Banner>
 
     <section class="kpis" aria-label="Figures">
-      <StatTile label="Active runs" period="now" :value="loading ? undefined : String((running.total.value ?? 0) + (waiting.total.value ?? 0))"
-        :foot="`${running.total.value ?? 0} running · ${waiting.total.value ?? 0} waiting for push`" />
-      <StatTile label="Queued runs" period="now" :value="loading ? undefined : String(queued.total.value ?? 0)"
-        :foot="longestQueued === undefined ? 'nothing waits for a sandbox' : `longest wait ${formatClock(longestQueued)}`" />
-      <StatTile label="Time to verdict" :period="`median, ${covered}`" :value="loading ? undefined : figures.medianToVerdict === undefined ? '-' : formatClock(figures.medianToVerdict)"
-        :foot="`of ${plural(figures.finished, 'finished run')}`">
-        <Sparkline :values="figures.verdicts.map((verdict) => verdict.milliseconds)" label="Time to verdict of today's latest runs, oldest first"
+      <StatTile label="Active runs" period="now" :value="loading || !figures ? undefined : String(figures.running + figures.waiting)"
+        :foot="`${figures?.running ?? 0} running · ${figures?.waiting ?? 0} waiting for push`" />
+      <StatTile label="Queued runs" period="now" :value="loading || !figures ? undefined : String(figures.queued)"
+        :foot="`${figures?.slotsInUse ?? 0} of ${figures?.slotsTotal ?? 0} slots in use · median wait ${clockOrDash(figures?.queueWaitMedianMs)} (last hour)`" />
+      <StatTile label="Time to verdict" :period="`median, ${today}`" :value="loading || !figures ? undefined : clockOrDash(figures.timeToVerdictMedianMs)"
+        :foot="durationsNote ?? `90th percentile ${clockOrDash(figures?.timeToVerdictPercentile90Ms)} · of ${plural(verdictsToday, 'verdict')}`">
+        <Sparkline :values="series.verdicts.map((verdict) => verdict.milliseconds)" label="Time to verdict of today's latest runs, oldest first"
           :describe="(index) => verdictTip(index)" />
       </StatTile>
-      <StatTile label="Runs ended" period="today" :value="loading ? undefined : String(endedTotal)"
-        :foot="`${cut ? `newest ${ended.items.value.length}: ` : ''}${figures.byStatus.green} green · ${figures.byStatus.red} red · ${figures.byStatus.errored} errored`">
-        <Sparkline :values="figures.endedPerHour" :label="`Runs ended per hour, ${covered}`"
-          :describe="(index) => ({ title: figures.hourLabels[index] ?? '', rows: [['ended', String(figures.endedPerHour[index])]] })" />
+      <StatTile label="Verdicts" :period="today" :value="loading || !figures ? undefined : String(verdictsToday)"
+        :foot="`${verdictCounts.green} green · ${verdictCounts.red} red · ${verdictCounts.errored} errored${figures && figures.savedSeconds > 0 ? ` · ${formatClock(figures.savedSeconds * 1000)} saved from the record` : ''}`">
+        <Sparkline :values="series.endedPerHour" :label="`Runs ended per hour, ${drawn}`"
+          :describe="(index) => ({ title: series.hourLabels[index] ?? '', rows: [['ended', String(series.endedPerHour[index])]] })" />
       </StatTile>
     </section>
 
@@ -130,9 +140,9 @@ function retry(): void {
 
       <section class="card" aria-labelledby="today">
         <div class="head"><h2 id="today">Today</h2><span class="sub num">{{ plural(endedTotal, 'run') }} ended</span></div>
-        <div class="big num">{{ figures.medianToVerdict === undefined ? '-' : formatClock(figures.medianToVerdict) }}<small>median time to verdict</small></div>
-        <VerdictBar :counts="figures.byStatus" />
-        <p v-if="cut" class="sub cut">The median and the shares are of the newest {{ ended.items.value.length }} of {{ endedTotal }} runs ended today.</p>
+        <div class="big num">{{ clockOrDash(figures?.timeToVerdictMedianMs) }}<small>median time to verdict</small></div>
+        <VerdictBar :counts="verdictCounts" />
+        <p v-if="durationsNote" class="sub cut">The durations are {{ durationsNote }}.</p>
       </section>
     </section>
 

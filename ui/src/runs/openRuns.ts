@@ -38,7 +38,7 @@
 //
 // The pages update one by one: a row that moves between two pages shows once (deduplicated by id),
 // and when an older run ends a row can be missing from both neighbouring pages for one update,
-// accepted until W7's rollups replace these reads (docs/ui.md).
+// accepted: the figures are runFigures, not counted from these pages (docs/ui.md).
 import { computed, onScopeDispose, shallowRef, toValue, triggerRef, watch, type MaybeRefOrGetter } from 'vue'
 import { live } from '@/api/api'
 import type { RunsFilter } from '@/api/filters'

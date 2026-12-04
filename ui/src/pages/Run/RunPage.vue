@@ -3,6 +3,7 @@
 // digest), what it judged (commit, tree), every time it reached with the span since the one
 // before, and its live log. A live read of the run: a state change arrives as a push. Cancel is
 // offered to its requester and to an admin while the run is open.
+import { describeError, isPaused, pausedSentence } from '@/errors'
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { calls, live } from '@/api/api'
@@ -12,6 +13,7 @@ import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
 import { identity, isAdmin } from '@/session'
@@ -42,7 +44,7 @@ async function cancel(): Promise<void> {
     await pair.value.connection.call(calls.cancelRun, { id: props.id }, undefined)
     confirming.value = false
   } catch (error) {
-    toast({ message: error instanceof ApiError && error.code === 'conflict' ? 'The run ended before the cancel arrived.' : 'The run could not be cancelled.', variant: 'danger' })
+    toast({ message: error instanceof ApiError && error.code === 'conflict' ? 'The run ended before the cancel arrived.' : isPaused(error) ? `The run could not be cancelled: ${pausedSentence}.` : 'The run could not be cancelled.', variant: 'danger' })
     confirming.value = false
   } finally {
     cancelling.value = false
@@ -67,8 +69,11 @@ const facts = computed(() => {
       : []),
     ...(current.fresh ? [['Fresh', 'executed whatever the record holds'] as const] : []),
     ...(current.filesPrunedAt === null ? [] : [['Files pruned', formatDateTime(current.filesPrunedAt)] as const]),
+    ...measuredSizes(current),
+    ...(current.serverVersion === null ? [] : [['Server version', current.serverVersion] as const]),
   ] as const
 })
+const stages = computed(() => (run.value === undefined ? undefined : measuredStages(run.value)))
 const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
 </script>
 
@@ -78,7 +83,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
       <template #action><Button :to="{ name: 'live' }">Go to Live</Button></template>
     </EmptyState>
     <Banner v-else-if="read.error.value" variant="danger">
-      The run could not be read ({{ read.error.value.message }}).
+      The run could not be read ({{ describeError(read.error.value) }}).
       <template #action><Button size="sm" @click="read.retry()">Retry</Button></template>
     </Banner>
     <Skeleton v-else-if="!run" :lines="6" />
@@ -125,6 +130,17 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
             </li>
           </ol>
         </section>
+        <section v-if="stages && stages.stages.length > 0" class="card" aria-labelledby="stages">
+          <h2 id="stages">Stages</h2>
+          <ol class="times">
+            <li v-for="stage in stages.stages" :key="stage.label">
+              <span class="times__label">{{ stage.label }}</span><span /><span class="times__since num">{{ formatClock(stage.milliseconds) }}</span>
+            </li>
+            <li v-if="stages.total !== undefined" class="times__total">
+              <span class="times__label">Total</span><span /><span class="times__since num">{{ formatClock(stages.total) }}</span>
+            </li>
+          </ol>
+        </section>
       </div>
 
       <section class="card" aria-labelledby="log-title">
@@ -160,6 +176,7 @@ h2 { font-size: var(--ui-text-sm); font-weight: var(--ui-weight-semibold); }
 .facts dd.mono { font-size: var(--ui-text-xs); }
 .times { display: grid; gap: var(--ui-space-2); margin: 0; padding: 0; list-style: none; font-size: var(--ui-text-sm); }
 .times li { display: grid; grid-template-columns: 6rem 1fr auto; gap: var(--ui-space-3); }
+.times__total { padding-top: var(--ui-space-2); border-top: var(--ui-border-width) solid var(--ui-border); font-weight: var(--ui-weight-semibold); }
 .times__label { color: var(--ui-muted); }
 .times__since { color: var(--ui-muted); }
 @media (max-width: 64rem) {

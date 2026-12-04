@@ -5,6 +5,7 @@
 // changed. The server validates; a refused field shows its sentence under the field.
 import { computed, ref, watch } from 'vue'
 import { calls } from '@/api/api'
+import { isPaused, pausedSentence } from '@/errors'
 import { ApiError } from '@/api/runtime'
 import type { ProjectItem } from '@/api/types'
 import { useLivePair } from '@/api/vue'
@@ -56,7 +57,8 @@ async function save(): Promise<void> {
   } catch (error) {
     if (error instanceof ApiError && Object.keys(error.fields).length > 0) fields.value = error.fields
     else if (error instanceof ApiError && error.code === 'conflict') fields.value = { name: 'A project of this name exists.' }
-    failure.value = error instanceof ApiError && error.code === 'forbidden' ? 'Only an admin key may change projects.' : 'The project was not saved. Check the fields.'
+    if (isPaused(error)) failure.value = `The project was not saved: ${pausedSentence}.`
+    else failure.value = error instanceof ApiError && error.code === 'forbidden' ? 'Only an admin key may change projects.' : 'The project was not saved. Check the fields.'
   } finally {
     saving.value = false
   }
