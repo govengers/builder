@@ -27,11 +27,13 @@ func newEngine(socket string) *engine {
 		return nil
 	}
 	dialer := &net.Dialer{}
+	// A unix socket's dial costs microseconds: each request has its own connection, so nothing
+	// of a request outlives it (no idle connection and its goroutines held for the next lookup).
 	return &engine{client: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", socket)
 		},
-		MaxIdleConns: 2,
+		DisableKeepAlives: true,
 	}}}
 }
 
@@ -54,7 +56,6 @@ func (e *engine) imageID(ctx context.Context, name string) (string, error) {
 	switch response.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		_, _ = io.Copy(io.Discard, body) // the connection is reused
 		return "", fmt.Errorf("inspect image %s: %w", name, errNoSuchObject)
 	default:
 		message, _ := io.ReadAll(body)
