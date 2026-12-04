@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -197,9 +198,10 @@ func (s *Socket) Run(ctx context.Context) error {
 }
 
 // healable says whether a leader's return can heal a loss that ended with code: not a refused key
-// (4401) or another version (4409), which wait for an admin, whatever the agent holds.
+// (4401) or another version (4409), which wait for an admin, nor another connection of the key
+// that replaced this one (4000), whatever the agent holds.
 func healable(code int) bool {
-	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion
+	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseReplaced
 }
 
 // pause waits before the next dial: wait with up to a fifth of jitter, then at most BackoffCap,
@@ -256,26 +258,42 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	deadline := time.Now().Add(s.rhythm.WelcomeTimeout)
 	dialing, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}}
+	// A stop closes the connection from its dial on, its handshake included, until the welcome;
+	// then serve's own stop closes it with 1001.
+	var unwatch func() bool
+	defer func() {
+		if unwatch != nil {
+			unwatch()
+		}
+	}()
+	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}, NetDialContext: func(dialContext context.Context, network, address string) (net.Conn, error) {
+		raw, err := (&net.Dialer{}).DialContext(dialContext, network, address)
+		if err == nil {
+			unwatch = context.AfterFunc(ctx, func() { _ = raw.Close() })
+		}
+		return raw, err
+	}}
 	conn, response, err := dialer.DialContext(dialing, s.url, s.header)
 	if response != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(dialing.Err(), context.DeadlineExceeded) {
+		if ctx.Err() == nil && (isTimeout(err) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(deadline)) {
 			return ending{err: fmt.Errorf("%w: the handshake: %w", errNoWelcome, err)}
 		}
 		return ending{err: err}
 	}
 	defer func() { _ = conn.Close() }()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() }) // a stop ends the greeting at once
-	current := &connection{conn: conn}
+	current := &connection{conn: conn, deadline: deadline}
 	s.listen(current)
 	welcome, err := s.greet(current, deadline)
-	stop()
 	if err != nil {
 		return ending{err: err}
 	}
+	if unwatch != nil && !unwatch() { // a stop came meanwhile and closed the connection
+		return ending{err: ctx.Err()}
+	}
+	unwatch = nil // serve closes it with 1001 at a stop
 	we.Int64("agent.generation", welcome.Generation).Int64("agent.epoch", welcome.Epoch)
 	// The agent sees the welcome before anything of its own goes out on the connection: no frame
 	// built for the old generation reaches the new one.
@@ -290,9 +308,10 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	return ending{welcomed: true, err: err}
 }
 
-// listen installs the connection's ping and pong handlers before its greeting: every frame from
-// the server feeds the self-fence's clock; once the connection delivers, it also keeps the idle
-// bound away (alive).
+// listen installs the connection's ping and pong handlers before its greeting. Before the welcome
+// a pong is written by the dial's deadline and nothing counts for the self-fence's clock (the
+// server has not shown that it leads, B85); from the welcome on every frame feeds it and keeps the
+// idle bound away (alive).
 func (s *Socket) listen(current *connection) {
 	conn := current.conn
 	conn.SetPongHandler(func(string) error { return s.alive(current) })
@@ -300,24 +319,24 @@ func (s *Socket) listen(current *connection) {
 		if err := s.alive(current); err != nil {
 			return err
 		}
-		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(writeTimeout))
+		return conn.WriteControl(websocket.PongMessage, []byte(data), current.controlDeadline())
 	})
 }
 
-// alive notes a frame from the server: the self-fence's clock, and on a delivering connection a
-// fresh idle bound; before the welcome the dial's deadline stays.
+// alive notes a frame from the server on a delivering connection: the self-fence's clock and a
+// fresh idle bound. Before the welcome the dial's deadline stays and the clock runs on.
 func (s *Socket) alive(current *connection) error {
-	s.fence.frame()
 	if !current.delivering.Load() {
 		return nil
 	}
+	s.fence.frame()
 	return current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
 }
 
 // greet sends the hello and reads the welcome by deadline, the dial's.
 func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welcome, error) {
 	if err := current.writeBy(s.hello(), deadline); err != nil {
-		return nil, noWelcomeIfLate(fmt.Errorf("hello: %w", err))
+		return nil, s.closeCause(current, deadline, noWelcomeIfLate(fmt.Errorf("hello: %w", err)))
 	}
 	if err := current.conn.SetReadDeadline(deadline); err != nil {
 		return nil, err
@@ -335,6 +354,20 @@ func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welco
 		return nil, current.closeMalformed(err)
 	}
 	return &welcome, nil
+}
+
+// closeCause reads once more, by the dial's deadline, after a failed hello: a server that closed
+// with a code (4401, 4409) answers it, so its refusal is told apart from a healable loss; else err.
+func (s *Socket) closeCause(current *connection, deadline time.Time, err error) error {
+	if current.conn.SetReadDeadline(deadline) != nil {
+		return err
+	}
+	_, _, readError := current.conn.ReadMessage()
+	var closed *websocket.CloseError
+	if errors.As(readError, &closed) {
+		return fmt.Errorf("%w: %w", err, closed)
+	}
+	return err
 }
 
 // noWelcomeIfLate is err as errNoWelcome when the dial's deadline passed.
@@ -409,11 +442,22 @@ func isTimeout(err error) bool {
 	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
-// connection is one connection, its writes one at a time; delivering once it was welcomed.
+// connection is one connection, its writes one at a time; delivering once it was welcomed, and
+// bound by its dial's deadline until then.
 type connection struct {
 	conn       *websocket.Conn
 	writing    sync.Mutex
 	delivering atomic.Bool
+	deadline   time.Time
+}
+
+// controlDeadline bounds a control frame's write: the dial's deadline before the welcome,
+// writeTimeout after it.
+func (c *connection) controlDeadline() time.Time {
+	if c.delivering.Load() {
+		return time.Now().Add(writeTimeout)
+	}
+	return c.deadline
 }
 
 // write sends frame as a text frame within writeTimeout.

@@ -422,11 +422,12 @@ func TestAMalformedKnownFrameClosesWith1007(t *testing.T) {
 	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-fake.codes)
 }
 
-// Pings before the welcome feed the self-fence's clock too; the dial's deadline stays.
-func TestPingsBeforeTheWelcomeFeedTheFence(t *testing.T) {
+// Pings before the welcome do not feed the self-fence's clock (the server has not shown that it
+// leads, B85), and do not extend the dial's deadline.
+func TestPingsBeforeTheWelcomeDoNotFeedTheFence(t *testing.T) {
 	t.Parallel()
 	fake := newFrameServer(t, func(conn *websocket.Conn) {
-		for range 20 { // pings until the dial's deadline, no welcome
+		for range 40 { // pings, no welcome
 			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
 				return
 			}
@@ -437,8 +438,46 @@ func TestPingsBeforeTheWelcomeFeedTheFence(t *testing.T) {
 	rhythm.WelcomeTimeout = 2 * time.Second
 	rhythm.FenceAfter = 600 * time.Millisecond
 	side := run(t, fake.server.URL, "bld_key", rhythm)
-	time.Sleep(900 * time.Millisecond)
-	require.Zero(t, side.fences.Load(), "the server's pings keep the clock while the agent waits for the welcome")
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 2*time.Second, 10*time.Millisecond,
+		"fenced while a server that never welcomed it pings")
 	_, dials := fake.largestGap()
-	require.Equal(t, 1, dials, "the pings do not extend the dial's deadline beyond its 2 s")
+	require.Equal(t, 1, dials, "within the dial's 2 s")
+}
+
+// A stop right after the connection's accept ends the dial at once, its handshake included.
+func TestAStopEndsAHandshakeAtOnce(t *testing.T) {
+	t.Parallel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() { _ = listener.Close() })
+	rhythm := quick
+	rhythm.WelcomeTimeout = 5 * time.Second
+	side := run(t, "http://"+listener.Addr().String(), "bld_key", rhythm)
+	conn := <-accepted
+	defer func() { _ = conn.Close() }()
+	stopping := time.Now()
+	side.stop()
+	require.Less(t, time.Since(stopping), 300*time.Millisecond, "not the dial's 5 s")
+}
+
+// A connection another of the key replaced (4000) backs off past the holding cap even while the
+// agent holds a run: two holding agents on one key do not swap every second (B82).
+func TestAReplacedConnectionBacksOffPastTheHoldingCap(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		welcome(conn)
+		closeWith(protocol.CloseReplaced)(conn)
+	})
+	side := run(t, fake.server.URL, "bld_key", quick)
+	side.holding.Store(true)
+	time.Sleep(2 * time.Second)
+	gap, _ := fake.largestGap()
+	require.Greater(t, gap, 250*time.Millisecond, "past the 0.1 s holding cap")
 }
