@@ -82,12 +82,15 @@ type ExecutionService struct {
 	caches    string
 	policy    string
 	leader    Leadership
-	// attemptTimeout bounds one write of a start or a verdict.
+	// attemptTimeout bounds one write of a start or a verdict, and one read.
 	attemptTimeout time.Duration
-	emitter        wideevent.Emitter
-	metrics        executionMetrics
-	mutex          sync.Mutex
-	cancels        map[uuid.UUID]context.CancelCauseFunc
+	// readEnd reads a run whose end met a verdict or a start before the change feed told it
+	// (finishedElsewhere): the record's, a test's that fails.
+	readEnd func(ctx context.Context, id uuid.UUID) (*model.Run, error)
+	emitter wideevent.Emitter
+	metrics executionMetrics
+	mutex   sync.Mutex
+	cancels map[uuid.UUID]context.CancelCauseFunc
 	// pendingStages are the cancelled runs whose stages wait in their outcome file for the
 	// record (settleCancelled), guarded by mutex.
 	pendingStages map[uuid.UUID]struct{}
@@ -182,6 +185,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, leader: options.Leadership, attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{}, unreadable: map[uuid.UUID]error{}, syncOutcome: syncOutcome,
+		readEnd: options.RunService.ByID,
 	}, nil
 }
 
@@ -241,7 +245,7 @@ func (s *ExecutionService) read(ctx context.Context, id uuid.UUID) (*model.Run, 
 	we := wideevent.FromContext(ctx)
 	var run *model.Run
 	attempts, err := retry(ctx, func() error {
-		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		read, cancel := context.WithTimeout(ctx, s.attemptTimeout)
 		defer cancel()
 		var err error
 		run, err = s.runs.ByID(read, id)
@@ -402,20 +406,36 @@ func (s *ExecutionService) endedMeanwhile(ctx, server context.Context, run *mode
 
 // finishedElsewhere says whether the run's end in the record is a finish by another hand, not a
 // cancel: the cause Cancel gave, else (a conflict the change feed has not announced yet) one
-// bounded read of the run. A read that fails takes the end for a cancel, whose guarded stage write
-// changes nothing on a finished run.
+// bounded read of the run. A read that fails asks the cause again (the feed may have told it
+// meanwhile); without one it takes the end for a cancel, whose guarded stage write changes nothing
+// on a finished run, and says so on the execution's event (LOG-002).
 func (s *ExecutionService) finishedElsewhere(ctx, server context.Context, id uuid.UUID) bool {
-	cause := context.Cause(ctx)
+	if finished, known := endedAs(context.Cause(ctx)); known {
+		return finished
+	}
+	read, cancel := context.WithTimeout(server, s.attemptTimeout)
+	defer cancel()
+	current, err := s.readEnd(read, id)
+	if err == nil {
+		return current.State == model.RunStateFinished
+	}
+	if finished, known := endedAs(context.Cause(ctx)); known {
+		return finished
+	}
+	wideevent.FromContext(ctx).Err("run.end_read_error", err).String("run.end_fallback", "taken for a cancel").Bool("degraded", true)
+	return false
+}
+
+// endedAs reads a cause Cancel gave: finished by another hand, or cancelled; known is false for
+// none of them.
+func endedAs(cause error) (finished, known bool) {
 	switch {
 	case errors.Is(cause, errRunEndedElsewhere):
-		return true
+		return true, true
 	case errors.Is(cause, errRunCancelled):
-		return false
+		return false, true
 	}
-	read, cancel := context.WithTimeout(server, recordAttemptTimeout)
-	defer cancel()
-	current, err := s.runs.ByID(read, id)
-	return err == nil && current.State == model.RunStateFinished
+	return false, false
 }
 
 // endedElsewhere ends the execution of a run another hand finished: what it kept for the record
