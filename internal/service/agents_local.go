@@ -1,0 +1,307 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// Agents is where the dispatcher's queued runs execute (design B80): the dispatcher keeps the
+// record's side (lookups, deadlines, the reconciliation of the rows) and hands a run that the
+// record did not answer to Agents, which owns the slots. Version 1 has two implementations,
+// chosen by EXECUTION: M1's executor in the server's process (server, localAgents) and the agents'
+// hub (agent, W8d).
+type Agents interface {
+	// Offer takes a queued run: it starts when a slot is free, else it waits, oldest first.
+	Offer(run uuid.UUID, queuedAt time.Time)
+	// Withdraw drops a run that ended in the record (state) from the slots and stops it.
+	Withdraw(run uuid.UUID, state model.RunState)
+	// Held says whether something of an earlier execution of the run still holds it back.
+	Held(run uuid.UUID) bool
+	// Executing answers the runs that execute now.
+	Executing() []uuid.UUID
+	// Slots answers the slots in use and their total; Counts the runs executing and waiting.
+	Slots() (inUse, total int)
+	Counts() (executing, waiting int)
+	// Pause holds every free slot while the server does not lead (B81).
+	Pause(paused bool)
+	// Ready says why Agents cannot run with all of its slots, nil when it can.
+	Ready() error
+	// Reconcile settles at the start what an earlier server left of the executions (B66).
+	Reconcile(ctx, server context.Context) []error
+	// Run executes the started runs on ctx until it ends; Stop ends every start after it.
+	Run(ctx context.Context)
+	Stop()
+}
+
+// localAgents is M1's execution in the server's own process (EXECUTION=server): the Scheduler's
+// slots, the ExecutionService and the leftover sandboxes of the container runtime.
+type localAgents struct {
+	scheduler  *Scheduler
+	executions *ExecutionService
+	sandboxes  Sandboxes
+	logs       *runlog.Logs
+	emitter    wideevent.Emitter
+	afterFunc  func(delay time.Duration, work func()) (stop func() bool)
+	// goOwned runs work on a goroutine the dispatcher waits for; redispatch reads a run again and
+	// acts on it (a queued run whose leftover went).
+	goOwned    func(work func())
+	redispatch func(ctx context.Context, run uuid.UUID)
+	// starts carries the runs the Scheduler gave a slot to Run, which executes them on its
+	// context; closed ends a send after Run stopped.
+	starts  chan uuid.UUID
+	closed  chan struct{}
+	closing sync.Once
+	mutex   sync.Mutex
+	// stuck are leftover sandboxes whose removal failed, each holding a slot; unknownLeftovers is
+	// a runtime that could not list them, which holds every slot.
+	stuck            map[uuid.UUID]uuid.UUID // leftover run -> the holder of its slot
+	unknownLeftovers bool
+}
+
+// localAgentsOptions are what localAgents needs of the dispatcher.
+type localAgentsOptions struct {
+	executions   *ExecutionService
+	sandboxes    Sandboxes
+	logs         *runlog.Logs
+	emitter      wideevent.Emitter
+	afterFunc    func(delay time.Duration, work func()) (stop func() bool)
+	slots        int
+	slotsChanged func()
+	goOwned      func(work func())
+	redispatch   func(ctx context.Context, run uuid.UUID)
+}
+
+func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
+	agents := &localAgents{
+		executions: options.executions, sandboxes: options.sandboxes, logs: options.logs, emitter: options.emitter, afterFunc: options.afterFunc,
+		goOwned: options.goOwned, redispatch: options.redispatch, starts: make(chan uuid.UUID), closed: make(chan struct{}),
+		stuck: map[uuid.UUID]uuid.UUID{},
+	}
+	scheduler, err := NewScheduler(&SchedulerOptions{Slots: options.slots, Start: agents.startExecution, Changed: options.slotsChanged})
+	if err != nil {
+		return nil, err
+	}
+	agents.scheduler = scheduler
+	return agents, nil
+}
+
+// Offer implements Agents.
+func (a *localAgents) Offer(run uuid.UUID, queuedAt time.Time) { a.scheduler.Offer(run, queuedAt) }
+
+// Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
+func (a *localAgents) Withdraw(run uuid.UUID, state model.RunState) {
+	a.scheduler.Withdraw(run)
+	a.executions.Cancel(run, state) // drops a failed read of it too
+}
+
+// Held implements Agents: a leftover sandbox of the run is still being removed.
+func (a *localAgents) Held(run uuid.UUID) bool { return a.leftBehind(run) }
+
+// Executing implements Agents.
+func (a *localAgents) Executing() []uuid.UUID { return a.executions.Executing() }
+
+// Slots implements Agents: the slots in use, by runs and by leftovers the runtime keeps, and
+// their total.
+func (a *localAgents) Slots() (inUse, total int) {
+	executing, _ := a.scheduler.Counts()
+	return executing, a.scheduler.Slots()
+}
+
+// Counts implements Agents.
+func (a *localAgents) Counts() (executing, waiting int) { return a.scheduler.Counts() }
+
+// Pause implements Agents.
+func (a *localAgents) Pause(paused bool) { a.scheduler.Pause(paused) }
+
+// Ready implements Agents: not while a leftover sandbox the runtime did not remove holds a slot,
+// or while the runtime cannot be asked for them (readiness, design B66).
+func (a *localAgents) Ready() error {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	switch {
+	case a.unknownLeftovers:
+		return errors.New("the runtime cannot be asked for leftover sandboxes; no run starts")
+	case len(a.stuck) > 0:
+		return fmt.Errorf("%d leftover sandboxes could not be removed; each holds a slot", len(a.stuck))
+	}
+	return nil
+}
+
+// Reconcile implements Agents: reconcileSandboxes.
+func (a *localAgents) Reconcile(ctx, server context.Context) []error {
+	return a.reconcileSandboxes(ctx, server)
+}
+
+// Run implements Agents: executeStarts.
+func (a *localAgents) Run(ctx context.Context) { a.executeStarts(ctx) }
+
+// Stop implements Agents: no start is taken any more.
+func (a *localAgents) Stop() { a.closeStarts() }
+
+// reconcileSandboxes removes every leftover sandbox and workspace; a leftover the runtime does
+// not remove holds a slot (holdLeftover), a runtime that cannot be asked holds them all.
+func (a *localAgents) reconcileSandboxes(ctx, server context.Context) []error {
+	var failures []error
+	leftovers, err := a.sandboxes.Leftovers(ctx)
+	if err != nil {
+		failures = append(failures, err)
+		a.retryLeftovers(server, 1)
+	}
+	stuck := 0
+	for _, leftover := range leftovers {
+		if err := a.sandboxes.RemoveLeftover(ctx, leftover); err != nil {
+			failures = append(failures, err)
+			stuck++
+			a.holdLeftover(server, leftover, 1)
+		}
+	}
+	workspaces, err := filepath.Glob(filepath.Join(a.logs.Root(), "*", "workspace"))
+	failures = append(failures, err)
+	for _, workspace := range workspaces {
+		failures = append(failures, removeTree(workspace))
+	}
+	wideevent.FromContext(ctx).Int("reconcile.leftover_sandboxes", len(leftovers)).Int("reconcile.leftovers_stuck", stuck).
+		Int("reconcile.workspaces", len(workspaces))
+	return failures
+}
+
+// holdLeftover keeps one slot taken for a leftover sandbox the runtime did not remove and tries
+// again after a backoff, a deadline timer each time, on exactly the ids it found; the slot is
+// freed once it is gone, so the runs executing and the sandboxes alive never exceed the slots
+// (B71), and a queued run of that id waits for it. Readiness reports it.
+func (a *localAgents) holdLeftover(ctx context.Context, leftover model.Leftover, attempt int) {
+	run := leftover.Run
+	a.mutex.Lock()
+	holder, held := a.stuck[run]
+	if !held {
+		// A slot of its own, not the run's: a queued run of that id is still offered.
+		holder = uuid.New()
+		a.stuck[run] = holder
+	}
+	a.mutex.Unlock()
+	if !held {
+		a.scheduler.Reserve(holder)
+		// A queued run of that id that waits for a slot must not get one before its leftover is
+		// gone (it is offered again then).
+		a.scheduler.Withdraw(run)
+	}
+	a.afterFunc(backoff(attempt), func() {
+		a.goOwned(func() {
+			we := wideevent.Begin(a.emitter, "startup.leftover")
+			defer we.Emit()
+			we.UUID("run.id", run).Int("leftover.attempt", attempt+1)
+			if err := a.sandboxes.RemoveLeftover(wideevent.NewContext(ctx, we), leftover); err != nil {
+				we.Err("leftover.error", err).Bool("degraded", true).Success()
+				a.holdLeftover(ctx, leftover, attempt+1)
+				return
+			}
+			a.mutex.Lock()
+			delete(a.stuck, run)
+			a.mutex.Unlock()
+			a.scheduler.Done(holder)
+			// A queued run of that id waited for its leftover to go; now it may run.
+			a.redispatch(wideevent.NewContext(ctx, we), run)
+			we.Success()
+		})
+	})
+}
+
+// retryLeftovers asks the runtime for the leftovers again after a backoff while it could not
+// answer; meanwhile every slot stays taken.
+func (a *localAgents) retryLeftovers(ctx context.Context, attempt int) {
+	a.mutex.Lock()
+	a.unknownLeftovers = true
+	a.mutex.Unlock()
+	a.scheduler.Block(true)
+	a.afterFunc(backoff(attempt), func() {
+		a.goOwned(func() {
+			we := wideevent.Begin(a.emitter, "startup.leftovers")
+			defer we.Emit()
+			leftovers, err := a.sandboxes.Leftovers(wideevent.NewContext(ctx, we))
+			if err != nil {
+				we.Err("leftover.error", err).Bool("degraded", true).Success()
+				a.retryLeftovers(ctx, attempt+1)
+				return
+			}
+			for _, leftover := range leftovers {
+				if err := a.sandboxes.RemoveLeftover(ctx, leftover); err != nil {
+					a.holdLeftover(ctx, leftover, 1)
+				}
+			}
+			a.mutex.Lock()
+			a.unknownLeftovers = false
+			a.mutex.Unlock()
+			a.scheduler.Block(false)
+			we.Int("reconcile.leftover_sandboxes", len(leftovers)).Success()
+		})
+	})
+}
+
+// startExecution is the Scheduler's Start: it hands the run to executeStarts, which runs it on
+// Run's context; after Run stopped it drops it (the run stays queued for the next start).
+func (a *localAgents) startExecution(run uuid.UUID) {
+	select {
+	case a.starts <- run:
+	case <-a.closed:
+	}
+}
+
+// turnAway frees the slot of a run turned away for its held leftover, then reads the held state
+// again: a removal that ended meanwhile offered the run while its slot was still taken, which the
+// Scheduler ignored, so the offer is made again here.
+func (a *localAgents) turnAway(ctx context.Context, run uuid.UUID) {
+	a.scheduler.Done(run)
+	if !a.leftBehind(run) {
+		a.redispatch(ctx, run)
+	}
+}
+
+// leftBehind says whether a leftover sandbox of the run is still being removed.
+func (a *localAgents) leftBehind(run uuid.UUID) bool {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	_, held := a.stuck[run]
+	return held
+}
+
+// closeStarts ends every send of a start, once.
+func (a *localAgents) closeStarts() {
+	a.closing.Do(func() { close(a.closed) })
+}
+
+// executeStarts executes every run the Scheduler started, each on a goroutine of its own that
+// frees its slot when done, until ctx ends.
+func (a *localAgents) executeStarts(ctx context.Context) {
+	// No start is taken any more: a run the Scheduler offers from now on stays queued for the next
+	// server, and its sender does not wait for a receiver that is gone (CON-005).
+	defer a.closeStarts()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case run := <-a.starts:
+			if a.leftBehind(run) {
+				// Its old sandbox is still being removed; the removal offers it again. The slot is
+				// freed on a goroutine of its own (freeing it may hand a start back to this loop),
+				// and then the held state is read again: a removal that ended meanwhile offered the
+				// run while its slot was still taken, so the offer is made again here.
+				a.goOwned(func() { a.turnAway(ctx, run) })
+				continue
+			}
+			a.goOwned(func() {
+				defer a.scheduler.Done(run)
+				a.executions.Execute(ctx, run)
+			})
+		}
+	}
+}
