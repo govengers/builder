@@ -61,8 +61,9 @@ type AgentDispatch struct {
 	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them and the settlements' retry.
-	graces    map[uuid.UUID]func() bool
-	backstops map[uuid.UUID]func() bool
+	graces    map[uuid.UUID]*deadline
+	backstops map[uuid.UUID]*deadline
+	stopped   bool // Stop: no deadline is armed any more
 	afterFunc func(delay time.Duration, work func()) func() bool
 	paused    bool
 	retry     bool // a retry of the assignment is armed
@@ -100,7 +101,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
-		graces: map[uuid.UUID]func() bool{}, backstops: map[uuid.UUID]func() bool{}, afterFunc: options.AfterFunc,
+		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, afterFunc: options.AfterFunc,
 	}
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
@@ -210,13 +211,15 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 		return []error{err}
 	}
 	d.mutex.Lock()
-	defer d.mutex.Unlock()
 	for _, run := range running {
 		if run.AgentID != nil {
 			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
 		}
 	}
 	d.armFromRecord(running)
+	owners := d.ownersLocked()
+	d.mutex.Unlock()
+	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
 	return nil
 }
 
@@ -258,7 +261,9 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 		signal(verdict.wake)
 	}
 	d.armFromRecord(running)
+	owners := d.ownersLocked()
 	d.mutex.Unlock()
+	d.hub.Check(owners...) // a revocation while the server was paused (B82)
 	failures := d.settleEnded(ctx)
 	for _, next := range deliveries {
 		d.deliver(next.agent, next.run)
@@ -303,7 +308,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 	}
 	d.settlingTries++
 	serving := d.ctx
-	if serving == nil || serving.Err() != nil || d.settleArmed {
+	if serving == nil || serving.Err() != nil || d.settleArmed || d.stopped {
 		return failures
 	}
 	d.settleArmed = true
@@ -334,8 +339,18 @@ func (d *AgentDispatch) Run(ctx context.Context) error {
 	return nil
 }
 
-// Stop implements Agents.
-func (*AgentDispatch) Stop() {}
+// Stop implements Agents: the server stops, and its deadlines with it; none is armed after.
+func (d *AgentDispatch) Stop() {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.stopped = true
+	for key := range d.graces {
+		d.disarmGrace(key)
+	}
+	for run := range d.backstops {
+		d.disarmBackstop(run)
+	}
+}
 
 // assign gives every waiting run it can an agent with a free slot, oldest run first, the agent
 // with the most free slots first; each assignment is written on a goroutine of its own.

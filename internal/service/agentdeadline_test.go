@@ -239,3 +239,112 @@ func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
 	again.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, assign.Run, settled.Run)
 }
+
+// A grace callback that fired before a hello, or before a newer grace was armed, acts on nothing:
+// only the agent's current grace gives its runs away (B85).
+func TestAStaleGraceCallbackActsOnNothing(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+
+	require.NoError(t, agent.Connection.Close())
+	first := awaitTimer(t, armed, isGrace) // it fires, but its callback is late
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(hello) // a hello races the grace's expiry
+	first.work()
+	require.NoError(t, again.Connection.Close())
+	second := awaitTimer(t, armed, isGrace)
+	first.work()                       // again, after a newer grace was armed
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+
+	second.work()
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+}
+
+// A revocation of an agent without a connection that no feed delivered (the server was paused) is
+// found at the resume: its runs end "the agent's key was revoked", without the grace (B82).
+func TestARevocationMissedInAPauseEndsTheRunsAtTheResume(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	afterFunc, _ := deadlines()
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
+		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	_, err := observer.Exec(t.Context(), `UPDATE api_keys SET revoked_at = now(), revoked_by = id WHERE id = $1`, keyID)
+	require.NoError(t, err)
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+
+	endedWith(t, application, assign.Run, model.SummaryAgentRevoked)
+}
+
+// A held run whose record went back to queued under a lower fence is told to stop and reported:
+// the lost assignment B86 detects.
+func TestAHeldRunTheRecordHasQueuedIsSettledAndReported(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit) // queued, fence 0: no agent has a free slot
+	hello := testapplication.NewHello()
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "queued"}, settled)
+	application.Events.AwaitFields(t, map[string]string{"name": "agent.unknown_run", "run.id": run.String()})
+}
+
+// A run a hello abandoned is never delivered again, even when its end's write meets a pause and
+// a resume reads it running on the agent's session (B85, B86).
+func TestAnAbandonedRunIsNotDeliveredAgainByAResume(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	afterFunc, _ := deadlines()
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
+		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc},
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	_, assign := assigned(t, application, key, hello)
+	holder := connect(t, url)
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+
+	abandoning := hello
+	abandoning.Abandoned = []protocol.RunFence{{Run: assign.Run, Fence: assign.Fence}}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, again.Hello(abandoning).Assignments)
+	awaitLockWaiter(t, holder) // the end's write waits
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	require.NoError(t, locking.Rollback(t.Context()))
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	var settled protocol.Settled
+	again.Read(protocol.TypeSettled, &settled) // the first frame after the welcome: no assign came
+	require.Equal(t, assign.Run, settled.Run)
+}
