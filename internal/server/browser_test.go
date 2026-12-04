@@ -452,3 +452,15 @@ func TestAnOpenLogStreamEndsWhenItsIdentityIsGone(t *testing.T) {
 	closesGone(t, bearerStream)
 	staysOpen(t, otherStream)
 }
+
+func TestAnAgentKeySignsNoBrowserIn(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	issued, err := admin.CreateKey(t.Context(), api.CreateKeyRequest{Name: "agent-1", Role: api.RoleAgent}, nil)
+	require.NoError(t, err)
+	status := send(t, application, browserRequest{
+		method: http.MethodPost, path: "/auth/login", body: `{"key":"` + issued.Key + `"}`, headers: map[string]string{"Content-Type": "application/json"},
+	})
+	require.Equal(t, http.StatusUnauthorized, status, "an agent key dials only the agents' socket (B82)")
+}
