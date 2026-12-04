@@ -233,9 +233,14 @@ func repeatedTree(t *testing.T, caller *checkout, levels int) string {
 	return strings.TrimSpace(below)
 }
 
-// A tree that expands to 10^12 files is refused at the bound by both counts, after reading at most
-// the bound plus one entry (B92). A count that read on would never end: the refusal answered at all
-// proves it stopped, and the 2-minute context only ends a regression instead of hanging the run.
+// Both counts stop at B92's bound the moment they pass it (B92). The refusal alone proves
+// nothing: subtrees are counted once by id, so even a count that went on would read only a few
+// objects and finish fast. So each tree here is poisoned past the bound with an id the repository
+// lacks: a count that read on would fail on it instead of answering the refusal. Two trees: one
+// whose first subtree expands to 10^12 files, followed by a missing subtree; and a flat one of
+// 10,001 leaves directly followed by a missing blob, which pins the stop to the leaf that passes
+// the bound, not to the end of the subtree it is in. The 2-minute context turns a broken cache of
+// subtrees (which would make the uncut walks read some 10^9 objects) into this test's failure.
 func TestACountStopsAtTheBound(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
@@ -246,14 +251,33 @@ func TestACountStopsAtTheBound(t *testing.T) {
 	caller.write("a.txt", "a")
 	small := caller.tree()
 	caller.git("push", "--quiet", repositories.Path(project), caller.commit(huge)+":refs/bases/huge", caller.commit(small)+":refs/bases/small")
+	missing := strings.Repeat("e", 40) // no object of the repository
+	blob := strings.TrimSpace(caller.git("rev-parse", small+":a.txt"))
+	deep := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+		add("40000", "a", huge)    // read first: past the bound on its own
+		add("40000", "z", missing) // read only by a count that went on
+	})
+	flat := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+		for index := range 10001 { // one past the bound
+			add("100644", fmt.Sprintf("%05d", index), blob)
+		}
+		add("100644", "z", missing) // read only by a count that went on past the leaf at the bound
+	})
 	bounds := model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
-
+	refusal := model.ErrWorkspaceTooLarge.Error() + ": more than 10000 files, at most 10000 files of 1073741824 bytes"
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	_, err := repositories.Walk(ctx, project, huge, bounds)
-	require.EqualError(t, err, model.ErrWorkspaceTooLarge.Error()+": more than 10000 files, at most 10000 files of 1073741824 bytes")
-	_, err = repositories.Difference(ctx, project, small, huge, bounds)
-	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "the new sides alone pass the bound")
+
+	for name, poisoned := range map[string]string{"deep": deep, "flat": flat} {
+		_, err := repositories.WalkUncut(ctx, project, poisoned)
+		require.ErrorContains(t, err, missing+" missing", "%s: the poison works: a walk of the whole tree reads it", name)
+		_, err = repositories.DifferenceUncut(ctx, project, small, poisoned)
+		require.ErrorContains(t, err, missing+" missing", "%s: the poison works: a difference of the whole tree reads it", name)
+		_, err = repositories.Walk(ctx, project, poisoned, bounds)
+		require.EqualError(t, err, refusal, "%s: the walk stopped at the bound, before the poison", name)
+		_, err = repositories.Difference(ctx, project, small, poisoned, bounds)
+		require.EqualError(t, err, refusal, "%s: the difference stopped at the bound, before the poison", name)
+	}
 }
 
 // rawTree writes a tree object of entries ("<mode> <name>" and an object id each, in git's order)
