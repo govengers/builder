@@ -224,7 +224,10 @@ func TestAFrameThatIsNotUTF8Closes(t *testing.T) {
 // A hello is read within the socket's read limit, never into unbounded memory.
 func TestAHelloOverTheReadLimitCloses(t *testing.T) {
 	t.Parallel()
-	application := agentApplication(t)
+	// Writing the 5 MiB takes longer than the other tests' hello bound on a loaded runner.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, PingInterval: 5 * time.Second},
+	})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	_ = agent.Connection.WriteMessage(websocket.TextMessage, []byte(oversizedHello())) // the server may close before it is written
