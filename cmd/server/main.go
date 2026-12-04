@@ -443,7 +443,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	origins, err := newOrigins(options, businessServices, reached, feedErrors)
+	origins, webhooks, err := newOrigins(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +456,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Public: executing.git.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Engine: engine, Public: func(router gin.IRouter) { executing.git.Register(router); webhooks.Register(router) }, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
 	})
 	if err != nil {

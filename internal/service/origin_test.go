@@ -268,12 +268,17 @@ func waitForLeading(t *testing.T, harness *originHarness) {
 	require.Eventually(t, func() bool { return harness.repositories.cleaned.Load() > 0 }, 10*time.Second, time.Millisecond)
 }
 
-// projectsFeed delivers the changes the test sends.
+// projectsFeed delivers the changes the test sends, after its first resync, which waits for
+// connected when set.
 type projectsFeed struct {
-	changes chan livewire.Change
+	changes   chan livewire.Change
+	connected chan struct{}
 }
 
 func (f *projectsFeed) Run(ctx context.Context, onChange func(livewire.Change), onResync func()) error {
+	if f.connected != nil {
+		<-f.connected
+	}
 	onResync()
 	for {
 		select {
@@ -299,7 +304,7 @@ func (p *generationsProjects) ByID(_ context.Context, id uuid.UUID) (*model.Proj
 		return nil, model.ErrNotFound
 	}
 	return &model.Project{
-		ID: id, OriginURL: new("https://example.com/x.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+		ID: id, Name: id.String(), OriginURL: new("https://example.com/x.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
 		OriginGeneration: generation,
 	}, nil
 }
@@ -320,10 +325,15 @@ func (p *generationsProjects) set(id uuid.UUID, generation int64) {
 	p.generations[id] = generation
 }
 
-func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
-	existing, created := uuid.New(), uuid.New()
-	projects := &generationsProjects{generations: map[uuid.UUID]int64{existing: 3}}
-	feed := &projectsFeed{changes: make(chan livewire.Change)}
+func (p *generationsProjects) remove(id uuid.UUID) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	delete(p.generations, id)
+}
+
+// newFollowingOrigins runs an origin service on the feed, telling each fetch's end.
+func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *projectsFeed) (*service.OriginService, <-chan uuid.UUID) {
+	t.Helper()
 	requested := make(chan uuid.UUID, 16)
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: &fetches{}})
 	require.NoError(t, err)
@@ -343,7 +353,15 @@ func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = origins.Run(ctx) }()
-	defer func() { cancel(); <-done }()
+	t.Cleanup(func() { cancel(); <-done })
+	return origins, requested
+}
+
+func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
+	existing, created := uuid.New(), uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{existing: 3}}
+	feed := &projectsFeed{changes: make(chan livewire.Change)}
+	_, requested := newFollowingOrigins(t, projects, feed)
 
 	require.Equal(t, existing, awaitFetch(t, requested), "the first resync fetches every mirrored project")
 
@@ -361,6 +379,33 @@ func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
 		t.Fatalf("an unchanged generation fetched %s", project)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+func TestTheWebhookTargetsAreLoadedByTheFirstResyncAndKeptCurrent(t *testing.T) {
+	mirrored := uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}
+	feed := &projectsFeed{changes: make(chan livewire.Change), connected: make(chan struct{})}
+	origins, requested := newFollowingOrigins(t, projects, feed)
+
+	_, _, err := origins.WebhookTarget(mirrored.String())
+	require.ErrorIs(t, err, service.ErrTargetsLoading, "before the first resync a delivery is answered as a standby's")
+
+	close(feed.connected)
+	require.Equal(t, mirrored, awaitFetch(t, requested))
+	target, found, err := origins.WebhookTarget(mirrored.String())
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, mirrored, target.Project)
+	_, found, err = origins.WebhookTarget("unknown")
+	require.NoError(t, err)
+	require.False(t, found)
+
+	projects.remove(mirrored)
+	feed.changes <- livewire.Change{Table: "projects", ID: mirrored.String()}
+	require.Eventually(t, func() bool {
+		_, found, _ := origins.WebhookTarget(mirrored.String())
+		return !found
+	}, 10*time.Second, 5*time.Millisecond, "a project gone or no longer mirrored has no target")
 }
 
 func awaitFetch(t *testing.T, ended <-chan uuid.UUID) uuid.UUID {

@@ -74,6 +74,8 @@ type OriginService struct {
 	feed         livewire.ChangeFeed
 	secrets      *OriginSecrets
 
+	targets targetRegistry
+
 	mutex   sync.Mutex
 	run     context.Context //nolint:containedctx // the current leading period's, which every fetch derives from
 	states  map[uuid.UUID]*originState
@@ -136,6 +138,7 @@ func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 		atOnce: options.AtOnce, freeBytes: options.FreeBytes, unavailable: options.Unavailable, metrics: options.Metrics,
 		emitter: options.Emitter, ended: options.Ended, states: map[uuid.UUID]*originState{},
 		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed, secrets: orSecrets(options.Secrets),
+		targets: targetRegistry{byName: map[string]WebhookTarget{}, names: map[uuid.UUID]string{}},
 	}, nil
 }
 
@@ -196,6 +199,7 @@ func (s *OriginService) begin(ctx context.Context) {
 
 // end stops every timer of the period; its fetches end with its context.
 func (s *OriginService) end() {
+	s.forgetTargets()
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	for _, state := range s.states {

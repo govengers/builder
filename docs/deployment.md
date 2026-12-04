@@ -53,6 +53,7 @@ health check of the compose deployment.
 | `/api/v1/version` | `LISTEN_ADDRESS` | none |
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
+| `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
 
@@ -112,6 +113,7 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  tmp/hooks/                   a webhook delivery over 1 MiB while it is verified (design B112)
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
