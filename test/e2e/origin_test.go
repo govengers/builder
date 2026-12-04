@@ -61,7 +61,9 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	require.NoError(t, os.WriteFile(certificates, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw}), 0o600))
 	host, _, err := net.SplitHostPort(listener.Addr().String())
 	require.NoError(t, err)
-	server := start(t, "ORIGIN_ALLOWED_NETWORKS="+host+"/32", "SSL_CERT_FILE="+certificates)
+	// A small pack limit: its scratch quota, which a fetch reserves on the data volume, fits a runner.
+	server := start(t, "ORIGIN_ALLOWED_NETWORKS="+host+"/32", "SSL_CERT_FILE="+certificates,
+		"ORIGIN_PACK_MAXIMUM_MEBIBYTES=16", "ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES=64")
 	check := server.events.await(t, time.Minute, func(event map[string]any) bool { return event["name"] == "startup.mirror" })
 	if mirror := check["mirror"].(map[string]any); mirror["available"] != true {
 		t.Skipf("the server's git cannot mirror here (B111's start check): %v", mirror["error"])
@@ -74,11 +76,12 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 
 	fetched := server.events.await(t, time.Minute, func(event map[string]any) bool {
-		return event["name"] == "origin.fetch" && event["project"] != nil &&
-			event["project"].(map[string]any)["id"] == project.ID.String()
+		identified, isProject := event["project"].(map[string]any)
+		return event["name"] == "origin.fetch" && isProject && identified["id"] == project.ID.String()
 	})
-	steps := fetched["fetch"].(map[string]any)
-	require.Equal(t, "published", steps["protected"].(map[string]any)["outcome"], "%v", fetched)
+	steps, _ := fetched["fetch"].(map[string]any)
+	protected, _ := steps["protected"].(map[string]any)
+	require.Equal(t, "published", protected["outcome"], "the fetch's event: %v", fetched)
 	mirrored := runCommand(t, filepath.Join(server.data, "git", project.ID.String()+".git"), "git", "rev-parse", "refs/origin/heads/main")
 	require.Equal(t, head, mirrored)
 
