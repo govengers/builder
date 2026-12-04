@@ -9,3 +9,4 @@ sandbox/
 /migrate
 /generate
 /fakedocker
+/server

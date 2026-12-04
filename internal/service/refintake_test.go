@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -21,6 +22,10 @@ import (
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
+
+// heldCountTimeout is the count timeout of a test that holds counts until it releases them: far
+// beyond any test, so a slow runner never frees a held count by its timeout.
+const heldCountTimeout = time.Hour
 
 // heldTrees count with the git remote but hold every walk until released or until its context
 // ends, and signal each walk they hold.
@@ -79,7 +84,7 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 	t.Parallel()
 	const requests = 25
 	trees := &heldTrees{walking: make(chan struct{}, requests), released: make(chan struct{})}
-	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{}))
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{CountTimeout: heldCountTimeout}))
 	projectID, _ := project(t, application)
 	client := application.Client(t, testapplication.AdminKey)
 	commits := make([]string, requests) // a tree each, so each is a count of its own
@@ -154,6 +159,199 @@ func TestACountThatRunsOutOfTimeEndsTheRunErrored(t *testing.T) {
 	require.Nil(t, withRef.QueuedAt, "never queued")
 }
 
+// At the production ratio of count timeout to recovery window (20 s to 30 s, here 4 s to 6 s) a
+// push's count that never returns is a count out of time: the run ends errored with B92's
+// summary, never waiting for its deadline and never "no push received" (review of PR #30). The
+// count starts at once, so its own timeout (4 s) ends it, not the window's 5.4 s; a count the window
+// cuts first is TestACountTheWindowCutsIsCountedLater's.
+func TestACountTheTakingsWindowEndsIsACountOutOfTime(t *testing.T) {
+	t.Parallel()
+	trees := &heldTrees{walking: make(chan struct{}, 2), released: make(chan struct{})}
+	defer close(trees.released)
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: 4 * time.Second, RecoveryTimeout: 6 * time.Second,
+	}))
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	ended, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, ended.State, "never left waiting")
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	require.True(t, strings.HasPrefix(ended.Summary, model.ErrNotCounted.Error()+": not within "), ended.Summary)
+	require.NotEqual(t, model.SummaryNoPush, ended.Summary)
+}
+
+// pacedTrees holds the first walks (the counts that take every slot) until release, whatever
+// their own timeout says, so the slots stay taken until then; every later walk takes delay.
+type pacedTrees struct {
+	*git.Repositories
+	walks   atomic.Int32
+	held    int32
+	release chan struct{}
+	delay   time.Duration
+}
+
+// releaseAfter ends the held walks after delay, and at the test's end at the latest: a held walk
+// waits for nothing else.
+func (p *pacedTrees) releaseAfter(t *testing.T, delay time.Duration) {
+	var once sync.Once
+	release := func() { once.Do(func() { close(p.release) }) }
+	timer := time.AfterFunc(delay, release)
+	t.Cleanup(func() {
+		timer.Stop()
+		release()
+	})
+}
+
+func (p *pacedTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
+	if p.walks.Add(1) <= p.held {
+		<-p.release
+		return p.Repositories.Walk(ctx, project, revision, bounds)
+	}
+	timer := time.NewTimer(p.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return p.Repositories.Walk(ctx, project, revision, bounds)
+	case <-ctx.Done():
+		return model.TreeTotals{}, ctx.Err()
+	}
+}
+
+// At the production ratio (count timeout 20 s, recovery window 30 s; here 6 s and 9 s) a push's
+// wait for a free count and its count that fit the window less the keep's reserve (a tenth) are
+// taken: 2.5 s of waiting and a 4.5 s count end queued, within the 8.1 s the count may use and the
+// count's own 6 s (review of PR #30: a third kept back cut this count).
+func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
+	t.Parallel()
+	trees := &pacedTrees{held: service.CountsAtOnce, release: make(chan struct{}), delay: 4500 * time.Millisecond}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		CountTimeout: 6 * time.Second, RecoveryTimeout: 9 * time.Second,
+		Trees: func(remote *git.Repositories) service.Trees {
+			trees.Repositories = remote
+			return trees
+		},
+	})
+	projectID, _ := project(t, application)
+	for index := range service.CountsAtOnce {
+		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond, "every count held")
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	trees.releaseAfter(t, 2500*time.Millisecond)
+
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "accepted", "run.id": requested.ID.String()})
+	taken, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, taken.State)
+	require.Empty(t, taken.Summary, "counted, not errored")
+	require.NotNil(t, taken.TreeTotals)
+}
+
+// A push's count that gets its slot late is cut by the taking's window before its own timeout:
+// that is the server's load, not the tree's size, so the push is kept and counted later with its
+// whole timeout (B92). Production ratio, count timeout 6 s, window 9 s (8.1 s for the count): the
+// slots are busy until 6.5 s, the count needs 5 s, so the window cuts it after 1.6 s plus the time
+// the push took to reach its taking, and the later intake counts it within its 6 s (review of
+// PR #30).
+func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
+	t.Parallel()
+	trees := &pacedTrees{held: service.CountsAtOnce, release: make(chan struct{}), delay: 5 * time.Second}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		CountTimeout: 6 * time.Second, RecoveryTimeout: 9 * time.Second,
+		Trees: func(remote *git.Repositories) service.Trees {
+			trees.Repositories = remote
+			return trees
+		},
+	})
+	projectID, _ := project(t, application)
+	for index := range service.CountsAtOnce {
+		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond, "every count held")
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	trees.releaseAfter(t, 6500*time.Millisecond)
+
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "waiting for a count", "run.id": requested.ID.String()})
+	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String()})
+	taken, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, taken.State)
+	require.Empty(t, taken.Summary, "counted later, never errored for the server's load")
+	require.NotNil(t, taken.TreeTotals)
+}
+
+// The intake at a run's deadline or the next start keeps nothing for later: a count that its
+// caller's deadline ends before the count's own timeout is a count out of time there, the run
+// errored with B92's summary, never left waiting (review of PR #30).
+func TestReconcileErrorsARunWhoseCountItsDeadlineEnds(t *testing.T) {
+	t.Parallel()
+	trees := &heldTrees{walking: make(chan struct{}, 2), released: make(chan struct{})}
+	defer close(trees.released)
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{Idle: true}))
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":"+requested.RefName)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second) // far below the 20 s count timeout
+	defer cancel()
+	taken, err := application.Execution.Intake.Reconcile(ctx, *waiting)
+	require.NoError(t, err)
+	require.True(t, taken)
+	ended, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, ended.State, "never left waiting")
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	require.True(t, strings.HasPrefix(ended.Summary, model.ErrNotCounted.Error()+": "), ended.Summary)
+}
+
+// The intake of a run whose push landed but was never taken (Reconcile, at its deadline or the
+// next start) keeps nothing for later, so its count may use its caller's whole window: with 2 s
+// left of it, less than the keep's reserve of a 30 s window, the run is still taken (review of
+// PR #30).
+func TestReconcileCountsWithinItsCallersWholeWindow(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":"+requested.RefName)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	taken, err := application.Execution.Intake.Reconcile(ctx, *waiting)
+	require.NoError(t, err)
+	require.True(t, taken)
+	queued, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+}
+
 // A server that stopped between a request with ref and its intake leaves a waiting run: the
 // next start's reconciliation takes its intake (B66, B92).
 func TestAWaitingRunWithARefIsTakenAtTheNextStart(t *testing.T) {
@@ -174,7 +372,9 @@ func TestAWaitingRunWithARefIsTakenAtTheNextStart(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
-	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String()})
+	// The reconciliation and the first resync may both start its intake; one decides, the other
+	// finds it under way.
+	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String(), "run.intake": "decided"})
 	stop()
 	require.NoError(t, <-stopped)
 
@@ -319,7 +519,7 @@ func newCommit(t *testing.T, application *testapplication.Application, project u
 func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
 	t.Parallel()
 	trees := &scriptedTrees{held: 1, release: make(chan struct{})}
-	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: heldCountTimeout}))
 	projectID, commit := project(t, application)
 	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
 	require.NoError(t, err)
@@ -342,13 +542,17 @@ func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
 	}
 }
 
+// keepingWindow is the recovery window of the tests that keep a push for a later count: its tenth,
+// the keep's reserve, leaves a busy test runner room for the keep's ref reads and transaction.
+const keepingWindow = 5 * time.Second
+
 // A push whose count finds no free count within its taking has landed all the same: it answers
 // taken, keeps its snapshot, and its run is counted as soon as a count is free, never "no push
 // received" (review of W8c, B66, B92).
 func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	t.Parallel()
 	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
-	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: time.Second}))
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: keepingWindow, CountTimeout: heldCountTimeout}))
 	projectID, _ := project(t, application)
 	for index := range service.CountsAtOnce {
 		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
@@ -383,6 +587,47 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	require.InDelta(t, float64(*taken.Stages.PackBytes), sizes.GetSampleSum(), 0)
 }
 
+// failingKeeps is a remote whose keep of a push without a base never succeeds.
+type failingKeeps struct{ *git.Repositories }
+
+func (f failingKeeps) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
+	if !base {
+		return errors.New("git update-ref: a lasting trouble")
+	}
+	return f.Repositories.Accept(ctx, project, run, snapshot, base)
+}
+
+// After receive-pack's report the server cannot send a keepalive, so a push's taking, its wait for
+// a free count and the keep of a push that found none together, stays within one recovery window:
+// the CLI's stall rule (below 1 B/s for 60 s in a row, docs/cli.md) lies above it (review of PR #30).
+func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
+	t.Parallel()
+	const window = 2 * time.Second
+	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
+	defer close(trees.release)
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		RecoveryTimeout: window,
+		IntakeRemote:    func(remote *git.Repositories) service.Remote { return failingKeeps{Repositories: remote} },
+	}))
+	projectID, _ := project(t, application)
+	for index := range service.CountsAtOnce {
+		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond, "every count held")
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+
+	began := time.Now()
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	took := time.Since(began)
+	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended")
+	require.Less(t, took, window+time.Second, "count wait and keep share one window, not one each")
+}
+
 // A count of a tree that ends with an error of its own (not the tree's answer) or a panic is no
 // answer for the runs that waited for it: they count themselves, and the panic leaves no count of
 // the tree behind that later counts would wait for (review of W8c).
@@ -394,7 +639,7 @@ func TestOnlyATreesOwnAnswerIsShared(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+			application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: heldCountTimeout}))
 			projectID, commit := project(t, application)
 			tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
 			require.NoError(t, err)
@@ -473,7 +718,7 @@ func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
 		t.Parallel()
 		trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
 		defer close(trees.release)
-		application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: time.Second}))
+		application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: keepingWindow, CountTimeout: heldCountTimeout}))
 		projectID, _ := project(t, application)
 		for index := range service.CountsAtOnce {
 			requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
@@ -587,4 +832,65 @@ func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State)
 	require.Zero(t, application.Execution.Intake.WaitingCounts())
+}
+
+// A reconciliation that abandons a count runs into its record's row lock: the server's stop ends
+// it within its bound, never waiting for the lock (B66, B92, LAY-003).
+func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
+	t.Parallel()
+	trees := &heldTrees{walking: make(chan struct{}, 4), released: make(chan struct{})}
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: 100 * time.Millisecond,
+	}))
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
+	holder, err := pgx.Connect(t.Context(), application.Pool.Config().ConnString())
+	require.NoError(t, err)
+	defer func() { _ = holder.Close(context.WithoutCancel(t.Context())) }()
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", requested.ID) // the refuse waits for it
+	require.NoError(t, err)
+
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	<-trees.walking // the reconciliation counts, runs into the count's timeout and refuses the run
+	awaitLockWaiter(t, holder)
+
+	stop()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop waited for the row lock")
+	}
+}
+
+// awaitLockWaiter waits until a session of the test's database waits for a row lock.
+func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
+	t.Helper()
+	for {
+		var waiting bool
+		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
+		if waiting {
+			return
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatal("nothing waits for the lock")
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
+		}
+	}
 }

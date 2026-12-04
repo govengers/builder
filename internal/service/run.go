@@ -239,6 +239,11 @@ func (s *RunService) walk(ctx context.Context, project uuid.UUID, tree string, f
 	return totals, err
 }
 
+// ErrCountCut marks a count out of time that its caller's deadline ended before the count's own
+// timeout: a count that got its slot late, which says nothing about the tree when the caller can
+// count it again later (a push's taking that keeps the push, B92).
+var ErrCountCut = errors.New("the count's caller ran out of time first")
+
 // ErrNoCount is a count that found no free count before its caller's context ended (B92): nothing
 // was counted, and the run's intake is to be taken again.
 var ErrNoCount = errors.New("no count was free")
@@ -345,16 +350,29 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
 		return counted, err
 	}
-	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
+	// The count's time is its timeout, or less when the caller's deadline comes first (a push's
+	// taking keeps part of its window for keeping the push, B66): either one passing is a count
+	// that ran out of time, B92's errored run, never a failed taking that leaves the run waiting.
+	// Only a cancel of the caller (the server's stop) is no answer.
+	limit := s.countTimeout
+	if deadline, bounded := ctx.Deadline(); bounded {
+		limit = min(limit, max(0, time.Until(deadline)).Round(time.Millisecond))
+	}
+	bounded, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	totals, err := count(bounded)
 	switch {
 	case model.Refused(err):
 		wideevent.FromContext(ctx).String("tree.count", "cut")
 		return TreeCount{Refusal: err}, nil
-	case err != nil && ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded):
+	case err != nil && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(bounded.Err(), context.DeadlineExceeded):
 		wideevent.FromContext(ctx).String("tree.count", "timed out")
-		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
+		if limit < s.countTimeout {
+			// The caller's deadline, not the count's own timeout, ended it: the caller says
+			// whether that is the tree's (ErrCountCut, see IntakeService.take).
+			return TreeCount{}, fmt.Errorf("%w: %w: not within %s", model.ErrNotCounted, ErrCountCut, limit)
+		}
+		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, limit)
 	case err != nil:
 		return TreeCount{}, err
 	}

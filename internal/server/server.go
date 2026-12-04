@@ -6,11 +6,13 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/ginadapter"
@@ -37,11 +39,13 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required but Public and Authenticated. Public
+// Options configures the router; every field is required but Public, Authenticated and Available. Public
 // mounts routes on the router's root outside the API key, with the wide events and the request
 // metrics of every route: the git remote, which takes HTTP basic authentication with a run's push
 // token (design B64). Authenticated mounts routes beside livewire's, behind the API key: the log
-// stream (B72).
+// stream (B72). Available, when set, answers an error while the server cannot serve the API (a
+// server that does not lead its installation, B81): every route but the health routes and the
+// version answers 503 then; sockets already open stay.
 type Options struct {
 	Engine         *livewire.Engine
 	Authentication *authentication.Authentication
@@ -51,6 +55,11 @@ type Options struct {
 	Version        string
 	Public         func(router gin.IRouter)
 	Authenticated  func(router gin.IRouter)
+	Available      func() error
+	// Fence, when set, bounds a request's database work by the leadership (B81): a pause ends
+	// its context. A socket's upgrade is not fenced: the socket outlives a pause, its units are
+	// fenced one by one (NewUnitStarter).
+	Fence func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // version is the body of VersionPath.
@@ -88,6 +97,9 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	router.NoRoute(func(ginContext *gin.Context) { writeError(ginContext, livewire.NotFound()) })
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
+	if options.Available != nil {
+		router.Use(available(options.Available, options.Fence))
+	}
 	if options.Public != nil {
 		options.Public(router)
 	}
@@ -108,6 +120,31 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	})
 	return router, nil
 }
+
+// available answers 503 while the server cannot serve, and fences every request but a socket's
+// upgrade, before authentication, which reads the
+// record too; the error is recorded on the request's wide event.
+func available(check func() error, fence func(ctx context.Context) (context.Context, context.CancelFunc)) gin.HandlerFunc {
+	return func(ginContext *gin.Context) {
+		err := check()
+		if err == nil {
+			if fence != nil && !websocket.IsWebSocketUpgrade(ginContext.Request) {
+				fenced, release := fence(ginContext.Request.Context())
+				defer release()
+				ginContext.Request = ginContext.Request.WithContext(fenced)
+			}
+			ginContext.Next()
+			return
+		}
+		wideevent.FromContext(ginContext.Request.Context()).Err("server.unavailable", err)
+		_, body := livewire.ResponseFor(err)
+		ginContext.Header("Retry-After", retryAfterSeconds)
+		ginContext.AbortWithStatusJSON(http.StatusServiceUnavailable, body)
+	}
+}
+
+// retryAfterSeconds is what a 503 of a server that does not lead tells a client to wait.
+const retryAfterSeconds = "5"
 
 // recovery answers a panic with the one error body and prints nothing, so no header or API key
 // reaches a log (LOG-009); the wide-event middleware inside it recorded the panic.

@@ -167,12 +167,15 @@ func TestAnExecutionOfARunCancelledBeforeItStartedDoesNothing(t *testing.T) {
 	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": blocking.String(), "run.verdict": "cancelled"})
 }
 
-// clock arms the dispatcher's deadlines for the test to fire.
+// clock arms the dispatcher's deadlines for the test to fire. Like time.AfterFunc's, a stop
+// after the work fired does not undo it and answers false: the dispatcher's arm may stop a
+// deadline whose work already ran (its expire took the claim), and that work fires again.
 type clock struct {
-	mutex  sync.Mutex
-	armed  chan time.Duration
-	work   []func()
-	cancel []bool
+	mutex   sync.Mutex
+	armed   chan time.Duration
+	work    []func()
+	stopped []bool
+	fired   []bool
 }
 
 func newClock() *clock { return &clock{armed: make(chan time.Duration, 16)} }
@@ -182,21 +185,27 @@ func (c *clock) AfterFunc(delay time.Duration, work func()) func() bool {
 	defer c.mutex.Unlock()
 	index := len(c.work)
 	c.work = append(c.work, work)
-	c.cancel = append(c.cancel, false)
+	c.stopped = append(c.stopped, false)
+	c.fired = append(c.fired, false)
 	c.armed <- delay
 	return func() bool {
 		c.mutex.Lock()
 		defer c.mutex.Unlock()
-		c.cancel[index] = true
+		if c.fired[index] {
+			return false
+		}
+		c.stopped[index] = true
 		return true
 	}
 }
 
+// fireAll runs the work of every deadline not stopped before it fired, again for one that fired.
 func (c *clock) fireAll() {
 	c.mutex.Lock()
 	var due []func()
 	for index, work := range c.work {
-		if !c.cancel[index] {
+		if !c.stopped[index] {
+			c.fired[index] = true
 			due = append(due, work)
 		}
 	}
