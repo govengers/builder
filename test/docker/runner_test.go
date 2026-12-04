@@ -187,6 +187,7 @@ func startSandbox(t *testing.T, binaries runnerBinaries) (*runnertest.Agent, san
 	agent := runnertest.Listen(t, filepath.Join(socketDirectory, "agent.sock"))
 	created := sandbox{name: "builder-runner-test-" + uuid.NewString()}
 	t.Cleanup(func() { _ = exec.CommandContext(context.Background(), "docker", "rm", "--force", created.name).Run() }) // gone already after a release
+	t.Cleanup(func() { created.report(t) }) // runs before the removal above
 	run := exec.CommandContext(t.Context(), "docker", "run", "--detach", "--name", created.name, "--label", "builder.test=1",
 		"--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--pids-limit", "256", "--cpus", "1", "--memory", "256m", "--memory-swap", "256m", "--no-healthcheck", "--network", "none",
@@ -201,6 +202,20 @@ func startSandbox(t *testing.T, binaries runnerBinaries) (*runnertest.Agent, san
 	hello := agent.Accept()
 	require.Equal(t, 1, hello.PID, "the runner is PID 1")
 	return agent, created
+}
+
+// report logs, for a failed test, the runner's standard error (its only report of a failure,
+// cmd/builder runRunner) and how its container ended, as far as the runtime still has them.
+func (s sandbox) report(t *testing.T) {
+	t.Helper()
+	if !t.Failed() {
+		return
+	}
+	logs, err := exec.CommandContext(context.Background(), "docker", "logs", s.name).CombinedOutput()
+	t.Logf("docker logs %s (%v):\n%s", s.name, err, logs)
+	state, err := exec.CommandContext(context.Background(), "docker", "inspect", "--format",
+		"status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", s.name).CombinedOutput()
+	t.Logf("docker inspect %s (%v): %s", s.name, err, state)
 }
 
 // wait is the container's exit code once it ended.
