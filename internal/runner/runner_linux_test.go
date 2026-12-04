@@ -467,9 +467,13 @@ func TestTheCommandInheritsOnlyItsStandardDescriptors(t *testing.T) {
 // Continued, the job exits only on SIGUSR1, so `stop`'s SIGTERM always ends it.
 func TestACommandThatTracesItselfAndStopsIsNotAnEnd(t *testing.T) {
 	t.Parallel()
-	probe := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary
+	// Bounded: a probe that hangs fails the test within 30 s instead of the run's 10 minutes.
+	probing, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	probe := exec.CommandContext(probing, os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary
 	probe.Env = append(os.Environ(), variableJob+"=traceme-allowed")
 	if output, err := probe.CombinedOutput(); err != nil {
+		require.NoError(t, probing.Err(), "the probe of PTRACE_TRACEME hung")
 		t.Skipf("PTRACE_TRACEME is refused here (%s), so no job can stop as the runner's tracee; the container test covers it", strings.TrimSpace(string(output)))
 	}
 	continued := startRunner(t, runnerSettings{})
