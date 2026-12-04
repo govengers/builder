@@ -381,3 +381,52 @@ func TestAKeyReadThatFailedInAPauseRefusesTheDialAsNotTheLeader(t *testing.T) {
 	require.ErrorIs(t, err, leadership.ErrNotLeading)
 	require.Equal(t, protocol.CloseNotLeader, connection.closed())
 }
+
+// flakyKeys fail a key's read first, then answer it revoked.
+type flakyKeys struct{ reads atomic.Int32 }
+
+func (k *flakyKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
+	if k.reads.Add(1) == 1 {
+		return nil, errors.New("the database is away")
+	}
+	return nil, model.ErrNotFound
+}
+
+// revocations is an observer that owns the runs of one agent and records its revocations.
+type revocations struct {
+	owner   uuid.UUID
+	revoked chan uuid.UUID
+}
+
+func (*revocations) Connected(context.Context, uuid.UUID, int64, model.AgentConnection, service.AgentConnection) (service.AgentWelcome, error) {
+	return service.AgentWelcome{}, nil
+}
+func (*revocations) Received(uuid.UUID, int64, string, []byte) error { return nil }
+func (*revocations) ReceivedLog(uuid.UUID, int64, []byte) error      { return nil }
+func (*revocations) Disconnected(uuid.UUID, int64)                   {}
+func (r *revocations) Revoked(key uuid.UUID)                         { r.revoked <- key }
+func (r *revocations) Owners() []uuid.UUID                           { return []uuid.UUID{r.owner} }
+
+// A key check that failed is checked again: the revocation of an agent without a connection is
+// not lost to a failed read (B82).
+func TestAFailedKeyCheckIsCheckedAgain(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{}, AgentKeys: &flakyKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	observer := &revocations{owner: uuid.New(), revoked: make(chan uuid.UUID, 1)}
+	hub.SetObserver(observer)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = hub.Run(ctx) }()
+
+	hub.Check(observer.owner)
+	select {
+	case key := <-observer.revoked:
+		require.Equal(t, observer.owner, key)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the failed check was not checked again")
+	}
+}

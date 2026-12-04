@@ -191,10 +191,10 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 	return nil
 }
 
-// settledOfHeld answers `settled`, and reports agent.unknown_run, for each run the agent holds or
-// abandoned that is no running assignment of this agent with that fence (B86): one that ended (its
+// settledOfHeld answers `settled` for each run the agent holds or abandoned that is no running
+// assignment of this agent with that fence (B86), with the record's state: one that ended (its
 // `settled` was lost), runs under another agent or fence, went back to queued, or is unknown. The
-// record's state goes with it.
+// last three are also reported (agent.unknown_run): a database that lost a commit shows.
 func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, running []model.Run) ([]protocol.Settled, error) {
 	settled := []protocol.Settled{}
 	for _, held := range holding {
@@ -211,7 +211,9 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 			return nil, err
 		}
 		settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: run.ID, Fence: held.Fence, State: string(run.State)})
-		d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
+		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
+			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
+		}
 	}
 	return settled, nil
 }
