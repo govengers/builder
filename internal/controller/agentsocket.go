@@ -130,7 +130,7 @@ func (c *AgentSocketController) serve(ginContext *gin.Context) {
 		return
 	}
 	we.UUID("agent.key", key).Int64("agent.generation", generation)
-	reason := c.follow(socket)
+	reason := c.follow(socket, key, generation)
 	c.hub.Disconnect(ctx, key, generation, reason)
 	we.String("agent.disconnect", reason).Int("agent.close_code", socket.closeCode()).Success()
 }
@@ -164,8 +164,8 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	if outcome != "" {
 		return uuid.Nil, 0, outcome
 	}
-	generation, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs,
+	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
 	}, socket)
 	if err != nil {
@@ -182,14 +182,54 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
 		return uuid.Nil, 0, ""
 	}
-	welcome := protocol.Welcome{
-		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: []json.RawMessage{}, PoolTargets: []json.RawMessage{},
-	}
-	if err := socket.send(welcome); err != nil {
-		socket.Close(websocket.CloseAbnormalClosure, "")
-	}
+	c.welcome(socket, generation, admitted)
 	return key.ID, generation, service.ConnectionAccepted
+}
+
+// welcome sends the welcome and the settled frames that follow it (B82, B86); then the frames
+// the hub kept for the connection go.
+func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, admitted service.AgentWelcome) {
+	frames := []any{protocol.Welcome{
+		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
+		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
+	}}
+	for _, settled := range admitted.Settled {
+		frames = append(frames, settled)
+	}
+	for _, frame := range frames {
+		if err := socket.Send(frame); err != nil {
+			socket.Close(websocket.CloseAbnormalClosure, "")
+			break
+		}
+	}
+	if admitted.Sent != nil {
+		admitted.Sent()
+	}
+}
+
+// heldRuns are the runs a hello holds, with their fences and the outcomes the agent kept (B86).
+func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
+	held := make([]model.HeldRun, 0, len(hello.Holding))
+	for _, run := range hello.HeldRuns() {
+		entry := model.HeldRun{Run: run.Run, Fence: run.Fence}
+		if run.Outcome != nil {
+			entry.Verdict = &model.AgentVerdict{
+				Agent: key, Fence: run.Fence, Digest: run.Digest,
+				Outcome: model.Outcome{Verdict: model.Verdict(run.Outcome.Verdict), ExitCode: run.Outcome.ExitCode, Summary: run.Outcome.Summary},
+			}
+		}
+		held = append(held, entry)
+	}
+	return held
+}
+
+// abandonedRuns are the runs a hello stopped for a lost leader (B85).
+func abandonedRuns(hello *protocol.Hello) []model.HeldRun {
+	abandoned := make([]model.HeldRun, 0, len(hello.Abandoned))
+	for _, run := range hello.Abandoned {
+		abandoned = append(abandoned, model.HeldRun{Run: run.Run, Fence: run.Fence})
+	}
+	return abandoned
 }
 
 // agentKey is the active agent key of the dial's `Authorization: Bearer`.
@@ -237,7 +277,7 @@ func readHello(socket *agentSocket, timeout time.Duration) (*protocol.Hello, str
 
 // follow pings and reads the connection's frames until it ends, and answers why it ended.
 // Frames of a type this version does not handle are ignored (B82).
-func (c *AgentSocketController) follow(socket *agentSocket) string {
+func (c *AgentSocketController) follow(socket *agentSocket, key uuid.UUID, generation int64) string {
 	alive := func() { _ = socket.connection.SetReadDeadline(time.Now().Add(c.rhythm.IdleTimeout)) }
 	alive()
 	socket.connection.SetReadLimit(agentReadLimit)
@@ -257,7 +297,13 @@ func (c *AgentSocketController) follow(socket *agentSocket) string {
 		if kind != websocket.TextMessage {
 			continue // log bytes (B89) arrive with the assignments
 		}
-		if _, err := protocol.TypeOf(data); err != nil {
+		frameType, err := protocol.TypeOf(data)
+		if err != nil {
+			socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
+			return service.DisconnectMalformed
+		}
+		// A frame of an older connection is dropped; one the hub cannot decode ends the connection.
+		if err := c.hub.Receive(key, generation, frameType, data); err != nil {
 			socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
 			return service.DisconnectMalformed
 		}
@@ -337,8 +383,8 @@ func (s *agentSocket) closeCode() int {
 	return s.code
 }
 
-// send writes one text frame within the write timeout.
-func (s *agentSocket) send(frame any) error {
+// Send writes one text frame within the write timeout.
+func (s *agentSocket) Send(frame any) error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	_ = s.connection.SetWriteDeadline(time.Now().Add(agentWriteTimeout))

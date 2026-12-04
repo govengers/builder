@@ -52,6 +52,21 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 	require.NoError(t, err)
 }
 
+// agentDispatch is the dispatcher's Agents of an application that dispatches to agents, nil for
+// M1's executor.
+func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions) service.Agents {
+	t.Helper()
+	if !options.OnAgents {
+		return nil
+	}
+	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
+		AgentHub: a.Agents, RunService: a.Runs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
+		AfterFunc: options.AgentAfterFunc,
+	})
+	require.NoError(t, err)
+	return dispatch
+}
+
 // IssueAgentKey issues a key of the role agent and answers its id and secret.
 func (a *Application) IssueAgentKey(t *testing.T, name string) (uuid.UUID, string) {
 	t.Helper()
@@ -154,4 +169,25 @@ func (f *FakeAgent) AwaitClose() int {
 		}
 		f.t.Fatalf("the connection ended without a close frame: %v", err)
 	}
+}
+
+// Read reads text frames until one of frameType and decodes it into frame; other frames on the way
+// are skipped.
+func (f *FakeAgent) Read(frameType string, frame any) {
+	f.t.Helper()
+	for {
+		data := f.ReadText()
+		got, err := protocol.TypeOf(data)
+		require.NoError(f.t, err, string(data))
+		if got == frameType {
+			require.NoError(f.t, json.Unmarshal(data, frame), string(data))
+			return
+		}
+	}
+}
+
+// Capacity sends a count of the agent's slots.
+func (f *FakeAgent) Capacity(runs, free int, seenSeq int64) {
+	f.t.Helper()
+	f.Send(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: runs, Free: free, SeenSeq: seenSeq, Occupied: []uuid.UUID{}})
 }

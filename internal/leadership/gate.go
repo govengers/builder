@@ -173,9 +173,13 @@ func (l *Leader) State() (State, <-chan struct{}) {
 	return l.state, l.changed
 }
 
-// Await waits until the server leads, or answers ctx's error.
+// Await waits until the server leads, or answers ctx's error: an ended ctx first, also while the
+// server leads.
 func (l *Leader) Await(ctx context.Context) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		state, changed := l.State()
 		if state == StateLeading {
 			return nil
@@ -210,9 +214,9 @@ func (l *Leader) Ready(context.Context) error {
 // ctx ends (nil) or work returns on its own (its error).
 func (l *Leader) WhileLeading(ctx context.Context, work func(ctx context.Context) error) error {
 	for {
-		// Await answers at once while the server leads, whether or not ctx ended: an ended ctx
-		// would make every fenced context an ended one, and the loop would spin.
-		if err := l.Await(ctx); err != nil || ctx.Err() != nil {
+		// An ended ctx would make every fenced context an ended one, and the loop would spin:
+		// Await answers its error first.
+		if err := l.Await(ctx); err != nil {
 			return nil //nolint:nilerr // ctx ended: the server stops
 		}
 		leading, release, isLeading := l.leadingContext(ctx)

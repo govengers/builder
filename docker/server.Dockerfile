@@ -35,7 +35,11 @@ RUN --mount=type=bind,target=/src \
 FROM public.ecr.aws/docker/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
 # breaks the build at its next security fix; the base digest pins the rest.
-RUN apk add --no-cache git=~2.49 docker-cli=~28.3
+# tini is PID 1 and starts the server as its child: it reaps the orphans of the git calls the server runs in a
+# process group of their own, whose descendants go to PID 1 when the group's leader ends; the server, run as
+# PID 1 itself, never reaped them, so they stayed zombies for its life. It forwards SIGTERM and passes the
+# server's exit status through, so the server's drain is unchanged.
+RUN apk add --no-cache git=~2.49 docker-cli=~28.3 tini=~0.19
 COPY --from=build /out/server /server
 # uid 1000 has no home in the image and the root file system may be read-only (deploy/compose): git and the
 # Docker client keep what they write under /tmp, a tmpfs there. git reads no global configuration anyway: the
@@ -44,4 +48,4 @@ ENV HOME=/tmp DOCKER_CONFIG=/tmp/.docker
 USER 1000:1000
 # 8080 serves the API, 9090 the internal listener for /metrics (MET-001).
 EXPOSE 8080 9090
-ENTRYPOINT ["/server"]
+ENTRYPOINT ["/sbin/tini", "--", "/server"]

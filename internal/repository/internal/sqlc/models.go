@@ -113,6 +113,10 @@ type Run struct {
 	SandboxRemovedAt   *time.Time
 	LogBytes           *int64
 	ServerVersion      *string
+	AgentID            *uuid.UUID
+	AgentSession       *uuid.UUID
+	AssignmentFence    int64
+	MaintenanceUntil   *time.Time
 }
 
 type RunFact struct {

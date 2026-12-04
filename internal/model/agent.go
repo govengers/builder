@@ -38,10 +38,22 @@ type AgentConnection struct {
 	Version  string
 	Limits   AgentLimits
 	Capacity int
+	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
+	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
+	Holding   []HeldRun
+	Abandoned []HeldRun
 }
 
 // AgentGeneration is one connection of an agent in the record: its key and generation.
 type AgentGeneration struct {
 	Key        uuid.UUID
 	Generation int64
+}
+
+// HeldRun is a run an agent holds, with the fence of its assignment (B86) and, when it kept the
+// run's outcome, its report of the run's end.
+type HeldRun struct {
+	Run     uuid.UUID
+	Fence   int64
+	Verdict *AgentVerdict
 }

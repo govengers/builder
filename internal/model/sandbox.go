@@ -12,9 +12,34 @@ import (
 // the run is errored.
 var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
 
+// HoldKind is the git work a hold of a repository's objects covers (B117), a closed set for its
+// metrics: a count is an intake's (B92). The fetch's, the index's and the agent's kinds come with
+// their holds (W16, B114).
+type HoldKind string
+
+const (
+	HoldPush     HoldKind = "push"
+	HoldIntake   HoldKind = "intake"
+	HoldCheckout HoldKind = "checkout"
+)
+
+// HoldKinds are every kind, in the order the metrics list them.
+func HoldKinds() []HoldKind { return []HoldKind{HoldPush, HoldIntake, HoldCheckout} }
+
 // ErrObjectsCollected is a hold of a repository's objects that would wait: a collection's window
 // holds them (B117).
 var ErrObjectsCollected = errors.New("the project's repository is being collected")
+
+// MaintenanceError is a push refused because a collection's window holds the project's
+// repository (B117): Until is that window's end at the latest, when a push may land again.
+type MaintenanceError struct{ Until time.Time }
+
+func (e *MaintenanceError) Error() string {
+	return "the project's repository is under maintenance until " + e.Until.UTC().Format(time.RFC3339) + " at the latest"
+}
+
+// Unwrap makes the refusal an ErrObjectsCollected.
+func (e *MaintenanceError) Unwrap() error { return ErrObjectsCollected }
 
 // ErrWorkspaceTooLarge is a commit whose files exceed the server's bound for a workspace; the
 // run is errored.

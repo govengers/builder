@@ -71,6 +71,8 @@ type Options struct {
 	// MaximumBaseRefs bounds the advertised base refs, 50 when zero (B68); a test retires bases
 	// sooner with fewer.
 	MaximumBaseRefs int
+	// HoldMetrics measure the holds of the repositories' objects (B117); nil for none.
+	HoldMetrics *HoldMetrics
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -85,6 +87,9 @@ type Repositories struct {
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
+	// windows are the ends of the collection windows this server runs, by project (B117).
+	windows     sync.Map // uuid.UUID -> time.Time
+	holdMetrics *HoldMetrics
 }
 
 // New checks the options; Prepare creates the directories.
@@ -94,7 +99,7 @@ func New(options *Options) (*Repositories, error) {
 	}
 	return &Repositories{
 		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes,
-		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs),
+		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs), holdMetrics: options.HoldMetrics,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 	}, nil
 }
@@ -173,7 +178,7 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldPush)
 	if err != nil {
 		return err
 	}
@@ -218,7 +223,7 @@ func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (mo
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.Snapshot{}, err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return model.Snapshot{}, err
 	}
@@ -282,7 +287,7 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		return fmt.Errorf("accept the push of run %s: %w", run, err)
 	}
 	defer unlock()
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return err
 	}
@@ -390,7 +395,7 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 	}
 	commands.WriteString("prepare\ncommit\n")
 	// The hold covers the ref transaction alone, never the record's answer (B117: git work only).
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return err
 	}
@@ -428,7 +433,7 @@ func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit str
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return "", err
 	}
@@ -453,7 +458,7 @@ func (r *Repositories) SnapshotCommit(ctx context.Context, project uuid.UUID, tr
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldCheckout)
 	if err != nil {
 		return "", err
 	}
@@ -485,7 +490,7 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldCheckout)
 	if err != nil {
 		return "", err
 	}

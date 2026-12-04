@@ -36,13 +36,16 @@ type AnswerService struct {
 	emitter    wideevent.Emitter
 	maximumAge time.Duration
 	now        func() time.Time
+	disabled   bool
 	answered   prometheus.Counter
 	saved      prometheus.Counter
 }
 
 // AnswerServiceOptions are the dependencies of an AnswerService; all are required but Now (nil:
 // time.Now). MaximumAge is how old a source may be, so an answer never outlives its evidence;
-// ExecutionPolicy is the fingerprint the runs execute under now, the ExecutionService's.
+// ExecutionPolicy is the fingerprint the runs execute under now, the ExecutionService's. Disabled
+// answers nothing: under EXECUTION=agent the image digest and the limits a run executes under are
+// the agent's, unknown to the server until the agents report them (B74, B83).
 type AnswerServiceOptions struct {
 	RunService      *RunService
 	RunRepository   *repository.RunRepository
@@ -52,6 +55,7 @@ type AnswerServiceOptions struct {
 	ExecutionPolicy string
 	Emitter         wideevent.Emitter
 	MaximumAge      time.Duration
+	Disabled        bool
 	Now             func() time.Time
 	Registerer      prometheus.Registerer
 	Namespace       string
@@ -66,7 +70,7 @@ func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
 	service := &AnswerService{
 		runs: options.RunService, records: options.RunRepository, remote: options.Remote, images: options.Images, logs: options.Logs,
 		policy:  options.ExecutionPolicy,
-		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now,
+		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now, disabled: options.Disabled,
 		answered: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: options.Namespace, Subsystem: "runs", Name: "answered_total",
 			Help: "Runs answered from the record (design B74), against runs_finished_total of the runs executed.",
@@ -116,6 +120,9 @@ func (s *AnswerService) Answer(ctx context.Context, run model.Run, claim func() 
 }
 
 func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() bool) (*model.Run, error) {
+	if s.disabled {
+		return nil, fmt.Errorf("%w: the agents execute the runs, under a digest and limits not known yet", errNoAnswer)
+	}
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
