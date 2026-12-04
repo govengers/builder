@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -79,7 +81,9 @@ func New(options *Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	engineClient, err := client.New(client.WithHost("unix://" + options.Socket)) // the API version negotiated, the client's default
+	// The API version negotiated, the client's default; the hook tells the event stream that its
+	// response's header came, so an opening is told apart from the stream's end.
+	engineClient, err := client.New(client.WithHost("unix://"+options.Socket), client.WithHTTPResponseHook(noticeHeader))
 	if err != nil {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
@@ -158,26 +162,35 @@ func (e *Engine) Watch(ctx context.Context) error {
 }
 
 // stream opens the event stream once, within callTimeout to its response's header, and reads it
-// until it ends; it answers whether it opened and whether it ran for steadyAfter.
+// until it ends; it answers whether it opened (its header came with 200, even if the stream ended
+// right after) and whether it ran for steadyAfter from its opening.
 func (e *Engine) stream(ctx context.Context, reopened bool) (bool, bool) {
 	streaming, cancel := context.WithCancel(ctx)
 	defer cancel()
+	header := make(chan struct{}, 1)
+	streaming = context.WithValue(streaming, headerKey{}, func() {
+		select {
+		case header <- struct{}{}:
+		default:
+		}
+	})
 	since := time.Now()
-	began := since
 	filters := client.Filters{}.Add("type", string(events.ContainerEventType)).Add("label", AgentLabel+"="+e.instance)
 	opening := time.AfterFunc(callTimeout, cancel) // Events returns once the response's header came
 	result := e.client.Events(streaming, client.EventsListOptions{Since: timestamp(since), Filters: filters})
-	if !opening.Stop() {
-		e.metrics.observe(callEvents, began, context.DeadlineExceeded)
-		return false, false
-	}
+	opening.Stop()
 	select {
-	case err := <-result.Err:
-		e.metrics.observe(callEvents, began, err)
-		return false, false
+	case <-header: // the hook ran before Events returned
 	default:
+		err := <-result.Err
+		if streaming.Err() != nil && ctx.Err() == nil {
+			err = fmt.Errorf("the event stream did not open within %s: %w", callTimeout, err)
+		}
+		e.metrics.observe(callEvents, since, err)
+		return false, false
 	}
-	e.metrics.observe(callEvents, began, nil)
+	e.metrics.observe(callEvents, since, nil)
+	openedAt := time.Now()
 	e.opened(reopened)
 	for {
 		select {
@@ -186,8 +199,22 @@ func (e *Engine) stream(ctx context.Context, reopened bool) (bool, bool) {
 				e.containerEvent(message)
 			}
 		case <-result.Err: //nolint:errcheck // any end (EOF, a daemon restart, a decode error) is a reopening, counted by restarts
-			return true, time.Since(began) >= steadyAfter
+			return true, time.Since(openedAt) >= steadyAfter
 		}
+	}
+}
+
+// headerKey carries, in an event stream's request, what tells the stream its header came.
+type headerKey struct{}
+
+// noticeHeader is the client's response hook: a response with 200 to the event stream's request
+// tells it (not the version negotiation's ping, which may run in the same context).
+func noticeHeader(response *http.Response) {
+	if response.StatusCode != http.StatusOK || response.Request == nil || !strings.HasSuffix(response.Request.URL.Path, "/events") {
+		return
+	}
+	if notice, found := response.Request.Context().Value(headerKey{}).(func()); found {
+		notice()
 	}
 }
 

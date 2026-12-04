@@ -39,6 +39,7 @@ type fakeEngine struct {
 	failing   atomic.Int32 // the next openings that fail
 	endAtOnce atomic.Bool  // every stream ends right after it opened
 	queries   []url.Values
+	received  []time.Time // when each event stream's request came
 	events    chan events.Message
 }
 
@@ -89,6 +90,7 @@ func (f *fakeEngine) stream(writer http.ResponseWriter, request *http.Request) {
 	f.opens.Add(1)
 	f.mutex.Lock()
 	f.queries = append(f.queries, request.URL.Query())
+	f.received = append(f.received, time.Now())
 	f.mutex.Unlock()
 	if f.failing.Load() > 0 {
 		f.failing.Add(-1)
@@ -192,14 +194,15 @@ func TestTheStreamCarriesTheAgentsOwnContainerEvents(t *testing.T) {
 	watching := watch(t, fake)
 	require.False(t, <-watching.opened, "the first opening")
 	fake.mutex.Lock()
-	query := fake.queries[0]
+	query, received := fake.queries[0], fake.received[0]
 	fake.mutex.Unlock()
 	var filters map[string]map[string]bool
 	require.NoError(t, json.Unmarshal([]byte(query.Get("filters")), &filters))
 	require.Equal(t, map[string]map[string]bool{"type": {"container": true}, "label": {"builder.agent=instance-1": true}}, filters)
 	since, err := strconv.ParseFloat(query.Get("since"), 64)
 	require.NoError(t, err)
-	require.InDelta(t, float64(before.UnixNano())/1e9, since, 2, "from a time taken before the opening")
+	require.LessOrEqual(t, float64(before.Add(-time.Second).UnixNano())/1e9, since)
+	require.LessOrEqual(t, since, float64(received.UnixNano())/1e9, "from a time taken before the request came")
 
 	other := events.Message{Type: events.ContainerEventType, Action: events.ActionDie, Actor: events.Actor{ID: "c0", Attributes: map[string]string{"builder.agent": "instance-2"}}}
 	fake.events <- other
