@@ -17,14 +17,16 @@ WHERE runs.id = @id;
 -- name: MoveRun :execrows
 -- One guarded statement per transition (design B62): it writes only while the run is still in
 -- the state its move was decided on, so of a cancel and a start that race exactly one wins and a
--- terminal state never changes. The time of the state it enters is the database's.
+-- terminal state never changes. The time of the state it enters is the database's clock at the
+-- statement, so two moves in one transaction keep their order (a refusal at intake, B92).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
+    tree_files = sqlc.narg(tree_files), tree_bytes = sqlc.narg(tree_bytes), tree_submodules = sqlc.narg(tree_submodules),
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
-    queued_at = CASE WHEN @state::text = 'queued' THEN now() ELSE queued_at END,
-    started_at = CASE WHEN @state::text = 'running' THEN now() ELSE started_at END,
+    queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
+    started_at = CASE WHEN @state::text = 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
@@ -32,7 +34,7 @@ UPDATE runs SET
     -- an executed run the recipe judged takes its place in the key's order while it holds the
     -- key's lock (design B74)
     judged_order = CASE WHEN @judged::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
-    cancelled_at = CASE WHEN @state::text = 'cancelled' THEN now() ELSE cancelled_at END
+    cancelled_at = CASE WHEN @state::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
 WHERE id = @id AND state = @expected_state;
 
 -- name: GetRunPushTokenHash :one
@@ -46,6 +48,14 @@ FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON 
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
+
+-- name: GetTreeTotals :one
+-- The totals of a tree of the project, from any run that counted it (design B92): equal trees
+-- have equal totals, so the run of a base that is pruned or forgotten is not needed.
+SELECT tree_files::bigint AS files, tree_bytes::bigint AS bytes, tree_submodules::bigint AS submodules
+FROM runs
+WHERE project_id = @project_id AND tree_hash = @tree_hash AND tree_files IS NOT NULL
+LIMIT 1;
 
 -- name: NewestJudgedRun :one
 -- The newest executed run of the key of design B74 that the recipe judged (green or red; errored

@@ -740,9 +740,9 @@ type lateAccept struct {
 	late *atomic.Bool
 }
 
-func (r lateAccept) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
+func (r lateAccept) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
 	r.late.Store(true)
-	return r.Repositories.Accept(ctx, project, run, snapshot)
+	return r.Repositories.Accept(ctx, project, run, snapshot, base)
 }
 
 func TestAPushWhoseAcceptRanPastItsDurationIsNotQueued(t *testing.T) {

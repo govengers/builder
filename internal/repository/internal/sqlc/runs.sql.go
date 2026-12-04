@@ -77,7 +77,7 @@ func (q *Queries) AnswerRun(ctx context.Context, arg AnswerRunParams) (int64, er
 }
 
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = $1
 `
@@ -120,6 +120,9 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.WorkspaceCommit,
 		&i.Run.ExecutionPolicy,
 		&i.Run.JudgedOrder,
+		&i.Run.TreeFiles,
+		&i.Run.TreeBytes,
+		&i.Run.TreeSubmodules,
 		&i.Project,
 		&i.FilesPrunedAt,
 	)
@@ -135,6 +138,33 @@ func (q *Queries) GetRunPushTokenHash(ctx context.Context, id uuid.UUID) ([]byte
 	var push_token_hash []byte
 	err := row.Scan(&push_token_hash)
 	return push_token_hash, err
+}
+
+const getTreeTotals = `-- name: GetTreeTotals :one
+SELECT tree_files::bigint AS files, tree_bytes::bigint AS bytes, tree_submodules::bigint AS submodules
+FROM runs
+WHERE project_id = $1 AND tree_hash = $2 AND tree_files IS NOT NULL
+LIMIT 1
+`
+
+type GetTreeTotalsParams struct {
+	ProjectID uuid.UUID
+	TreeHash  *string
+}
+
+type GetTreeTotalsRow struct {
+	Files      int64
+	Bytes      int64
+	Submodules int64
+}
+
+// The totals of a tree of the project, from any run that counted it (design B92): equal trees
+// have equal totals, so the run of a base that is pruned or forgotten is not needed.
+func (q *Queries) GetTreeTotals(ctx context.Context, arg GetTreeTotalsParams) (GetTreeTotalsRow, error) {
+	row := q.db.QueryRow(ctx, getTreeTotals, arg.ProjectID, arg.TreeHash)
+	var i GetTreeTotalsRow
+	err := row.Scan(&i.Files, &i.Bytes, &i.Submodules)
+	return i, err
 }
 
 const insertRun = `-- name: InsertRun :one
@@ -195,7 +225,7 @@ func (q *Queries) KeepSourceFiles(ctx context.Context, id uuid.UUID) (bool, erro
 }
 
 const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY($1::uuid[])
 `
@@ -244,6 +274,9 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.WorkspaceCommit,
 			&i.Run.ExecutionPolicy,
 			&i.Run.JudgedOrder,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
 			&i.Project,
 			&i.FilesPrunedAt,
 		); err != nil {
@@ -258,7 +291,7 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 }
 
 const listRunsInStates = `-- name: ListRunsInStates :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
@@ -323,6 +356,9 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.Run.WorkspaceCommit,
 			&i.Run.ExecutionPolicy,
 			&i.Run.JudgedOrder,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
 			&i.Project,
 			&i.FilesPrunedAt,
 		); err != nil {
@@ -364,19 +400,20 @@ const moveRun = `-- name: MoveRun :execrows
 UPDATE runs SET
     state = $1, verdict = $2, commit_hash = $3, tree_hash = $4,
     exit_code = $5, summary = $6, cancelled_by = $7, image_digest = $8,
-    answered_from = $9, saved_seconds = $10,
-    workspace_commit = $11, execution_policy = $12,
-    queued_at = CASE WHEN $1::text = 'queued' THEN now() ELSE queued_at END,
-    started_at = CASE WHEN $1::text = 'running' THEN now() ELSE started_at END,
+    tree_files = $9, tree_bytes = $10, tree_submodules = $11,
+    answered_from = $12, saved_seconds = $13,
+    workspace_commit = $14, execution_policy = $15,
+    queued_at = CASE WHEN $1::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
+    started_at = CASE WHEN $1::text = 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
     finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
     -- an executed run the recipe judged takes its place in the key's order while it holds the
     -- key's lock (design B74)
-    judged_order = CASE WHEN $13::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
-    cancelled_at = CASE WHEN $1::text = 'cancelled' THEN now() ELSE cancelled_at END
-WHERE id = $14 AND state = $15
+    judged_order = CASE WHEN $16::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
+    cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
+WHERE id = $17 AND state = $18
 `
 
 type MoveRunParams struct {
@@ -388,6 +425,9 @@ type MoveRunParams struct {
 	Summary         string
 	CancelledBy     *uuid.UUID
 	ImageDigest     *string
+	TreeFiles       *int64
+	TreeBytes       *int64
+	TreeSubmodules  *int64
 	AnsweredFrom    *uuid.UUID
 	SavedSeconds    *int32
 	WorkspaceCommit *string
@@ -399,7 +439,8 @@ type MoveRunParams struct {
 
 // One guarded statement per transition (design B62): it writes only while the run is still in
 // the state its move was decided on, so of a cancel and a start that race exactly one wins and a
-// terminal state never changes. The time of the state it enters is the database's.
+// terminal state never changes. The time of the state it enters is the database's clock at the
+// statement, so two moves in one transaction keep their order (a refusal at intake, B92).
 func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, moveRun,
 		arg.State,
@@ -410,6 +451,9 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.Summary,
 		arg.CancelledBy,
 		arg.ImageDigest,
+		arg.TreeFiles,
+		arg.TreeBytes,
+		arg.TreeSubmodules,
 		arg.AnsweredFrom,
 		arg.SavedSeconds,
 		arg.WorkspaceCommit,
@@ -425,7 +469,7 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 }
 
 const newestJudgedRun = `-- name: NewestJudgedRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, projects.name AS project,
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, projects.name AS project,
     (runs.finished_at >= now() - make_interval(secs => $1::double precision))::boolean AS within_age
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = $2 AND runs.tree_hash = $3 AND runs.image_digest = $4
@@ -502,6 +546,9 @@ func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams
 		&i.Run.WorkspaceCommit,
 		&i.Run.ExecutionPolicy,
 		&i.Run.JudgedOrder,
+		&i.Run.TreeFiles,
+		&i.Run.TreeBytes,
+		&i.Run.TreeSubmodules,
 		&i.Project,
 		&i.WithinAge,
 	)

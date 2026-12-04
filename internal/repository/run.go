@@ -10,6 +10,7 @@ import (
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/model"
@@ -187,6 +188,57 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// MoveThrough moves a run through several states in one transaction, each step one guarded
+// statement (B62): a waiting run whose tree is over B71's bounds is queued, so its intake has its
+// time, and finished errored before anyone can offer it (B92). A step that finds the run in
+// another state than it decided on is model.ErrConflict and nothing is written.
+func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation string, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	var moved *model.Run
+	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		for _, move := range moves {
+			var err error
+			if moved, err = moveWithin(ctx, queries, id, move); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
+	}
+	return moved, nil
+}
+
+// moveWithin is one guarded move inside a transaction; losing its guard is model.ErrConflict.
+func moveWithin(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	current, next, err := decideMove(ctx, queries, id, move)
+	if err != nil {
+		return nil, err
+	}
+	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+	if err != nil {
+		return nil, err
+	}
+	if written == 0 {
+		return nil, fmt.Errorf("run %s moved meanwhile: %w", id, model.ErrConflict)
+	}
+	return getRun(ctx, queries, id)
+}
+
+// TreeTotals answers the totals of a tree of the project that a run counted (B92), and false
+// when no run counted it.
+func (r *RunRepository) TreeTotals(ctx context.Context, project uuid.UUID, tree string) (model.TreeTotals, bool, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetTreeTotals(ctx, sqlc.GetTreeTotalsParams{ProjectID: project, TreeHash: &tree})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.TreeTotals{}, false, nil
+	}
+	if err != nil {
+		return model.TreeTotals{}, false, fmt.Errorf("totals of tree %s: %w", tree, mapError(err))
+	}
+	return model.TreeTotals{Files: row.Files, Bytes: row.Bytes, Submodules: row.Submodules}, true, nil
 }
 
 // judgesItsKey says whether the move finishes an executed run with a verdict of the recipe, the
@@ -390,6 +442,9 @@ func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunPar
 	if run.SavedSeconds != nil {
 		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
 	}
+	if totals := run.TreeTotals; totals != nil {
+		parameters.TreeFiles, parameters.TreeBytes, parameters.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
+	}
 	if run.ExitCode != nil {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
 	}
@@ -442,6 +497,9 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	}
 	if row.ExitCode != nil {
 		run.ExitCode = new(int(*row.ExitCode))
+	}
+	if row.TreeFiles != nil && row.TreeBytes != nil && row.TreeSubmodules != nil {
+		run.TreeTotals = &model.TreeTotals{Files: *row.TreeFiles, Bytes: *row.TreeBytes, Submodules: *row.TreeSubmodules}
 	}
 	return run
 }

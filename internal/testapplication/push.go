@@ -2,6 +2,7 @@ package testapplication
 
 import (
 	"encoding/base64"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,13 +35,26 @@ func (c *Checkout) Git(arguments ...string) string {
 	return strings.TrimSpace(output)
 }
 
+// GitInput runs git in the checkout with input on its standard input and answers its output.
+func (c *Checkout) GitInput(input string, arguments ...string) string {
+	c.t.Helper()
+	output, err := c.run(strings.NewReader(input), nil, arguments...)
+	require.NoError(c.t, err, output)
+	return strings.TrimSpace(output)
+}
+
 // Run runs git in the checkout with extra configuration (key=value) and answers its output.
 func (c *Checkout) Run(configuration []string, arguments ...string) (string, error) {
+	return c.run(nil, configuration, arguments...)
+}
+
+func (c *Checkout) run(input io.Reader, configuration []string, arguments ...string) (string, error) {
 	full := []string{"-C", c.Directory}
 	for _, entry := range configuration {
 		full = append(full, "-c", entry)
 	}
 	command := exec.CommandContext(c.t.Context(), "git", append(full, arguments...)...) //nolint:gosec // G204: the test's own git
+	command.Stdin = input
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=builder@example.com")
 	output, err := command.CombinedOutput()

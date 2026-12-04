@@ -30,6 +30,9 @@ func (d *Dispatcher) TurnAway(ctx context.Context, run uuid.UUID) {
 	d.turnAway(ctx, run)
 }
 
+// CountsAtOnce is the bound of the counts of trees at once (B92).
+const CountsAtOnce = countsAtOnce
+
 // Counts answers how many runs execute and how many wait for a slot.
 func (d *Dispatcher) Counts() (executing, waiting int) {
 	return d.scheduler.Counts()
@@ -62,4 +65,26 @@ func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome
 // Stop stops what the dispatcher started and waits for it, as the end of Run does.
 func (d *Dispatcher) Stop() {
 	d.stop()
+}
+
+// CountWaiters is how many callers wait for the count of tree under way.
+func (s *RunService) CountWaiters(project uuid.UUID, tree string) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.flights[flightKey{project: project, tree: tree}]; found {
+		return current.waiters
+	}
+	return 0
+}
+
+// KeepForCount keeps a landed push whose count found no free count, as its push's answer does.
+func (s *IntakeService) KeepForCount(ctx context.Context, push Push) error {
+	return s.keepForCount(ctx, push)
+}
+
+// WaitingCounts is how many landed pushes wait for a free count.
+func (s *IntakeService) WaitingCounts() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return len(s.waitingCounts)
 }

@@ -124,3 +124,24 @@ func TestGoMigrationsSetTheirLockTimeout(t *testing.T) {
 	require.NoError(t, transaction.QueryRow(t.Context(), "SHOW lock_timeout").Scan(&timeout))
 	require.Equal(t, "5s", timeout)
 }
+
+// The checks of a run's tree totals are added NOT VALID and validated by a later migration
+// (DAT-006): after the migrations every one is valid.
+func TestTheTreeTotalsChecksAreValidated(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	rows, err := pool.Query(t.Context(), `SELECT conname, convalidated FROM pg_constraint
+		WHERE conrelid = 'runs'::regclass AND conname LIKE 'runs_tree_%_nonnegative'`)
+	require.NoError(t, err)
+	validated := map[string]bool{}
+	for rows.Next() {
+		var name string
+		var valid bool
+		require.NoError(t, rows.Scan(&name, &valid))
+		validated[name] = valid
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, map[string]bool{
+		"runs_tree_files_nonnegative": true, "runs_tree_bytes_nonnegative": true, "runs_tree_submodules_nonnegative": true,
+	}, validated)
+}

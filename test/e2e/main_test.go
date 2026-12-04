@@ -112,7 +112,8 @@ type listenEvent struct {
 // start runs the server binary on the test's own database with free ports and answers once it
 // reported its address: no sleep, no polling. SIGTERM stops it after the test, so a coverage
 // build writes its profile.
-func start(t *testing.T) *builder {
+// start starts the server; environment adds variables (KEY=value) to the suite's own.
+func start(t *testing.T, environment ...string) *builder {
 	t.Helper()
 	binary := os.Getenv("E2E_BINARY")
 	require.NotEmpty(t, binary, "E2E_BINARY names the server binary: just test-e2e")
@@ -126,6 +127,7 @@ func start(t *testing.T) *builder {
 		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker).
 		"DATA_DIRECTORY="+data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
 	)
+	command.Env = append(command.Env, environment...)
 	events, err := command.StderrPipe()
 	require.NoError(t, err)
 	require.NoError(t, command.Start())
