@@ -359,7 +359,7 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 	holdCommits(t, test, "AFTER UPDATE ON runs", "NEW.state = 'running'")
 
 	var mutex sync.Mutex
-	moves := 0
+	created, moves := false, 0
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, WrapDial: dropCancelRequests,
 		BeforeStatement: func(_ *pgx.Conn, statement string) {
@@ -368,6 +368,9 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 			}
 			mutex.Lock()
 			defer mutex.Unlock()
+			if !created {
+				return // the intake's move to queued
+			}
 			moves++
 			if moves == 2 {
 				// The retry moves the run again, after the drain: whatever the first attempt's
@@ -380,6 +383,11 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
+	application.Execution.Sandboxes.OnCreate(func(model.Job) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		created = true // the moves from here on are the start's
+	})
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 

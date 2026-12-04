@@ -174,7 +174,9 @@ func TestAWaitingRunWithARefIsTakenAtTheNextStart(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
-	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String()})
+	// The reconciliation and the first resync may both start its intake; one decides, the other
+	// finds it under way.
+	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String(), "run.intake": "decided"})
 	stop()
 	require.NoError(t, <-stopped)
 
