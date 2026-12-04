@@ -102,7 +102,14 @@ sandbox, and the summary names the run that answered it and the time it saved. A
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
-up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
+up to three times with backoff; a transfer whose rate stays below 1 byte per second for 60 s in a
+row is given up (libcurl's low-speed rule, git's `http.lowSpeedLimit=1` and `http.lowSpeedTime=60`:
+the rate is averaged over the last 5 s, sent and received bytes together; git has no idle deadline
+of its own). The server sends a keepalive every second while it checks the pack and runs its hook;
+after its report it stays silent while it counts, accepts and queues the push, at most 30 s plus
+milliseconds (one recovery window, B66), so a busy server is no stall. A retried push that waits
+behind the same run's earlier push before the server reads it is bounded only by the push
+duration (30 min) and is given up after about 60 s of silence. If the
 snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
 the server's references (the pre-flight); if that fails (the server cannot be reached or refuses
 the push token), git push is not started, and the CLI cancels the run and exits 4. Once git push
@@ -179,6 +186,9 @@ to start as any other pid and on any system but Linux.
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else
 is written to standard output. A command line the CLI cannot parse is an `error` event when
 `--json` stands before the fault, and text on standard error otherwise (exit 4 either way).
+Whatever ends the CLI with exit 4 also gives one line of text on standard error, as without
+`--json`: the `error` event's message, the `detached` event's re-attach command, or the summary of
+an `end` event whose `exit` is 4.
 
 | `event` | Fields | When |
 |---------|--------|------|

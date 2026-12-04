@@ -1160,7 +1160,7 @@ func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
 		d.deadlines[run.ID] = stop
 		return
 	}
-	stop() // disarmed while it was armed
+	stop() // disarmed, or expired, while it was armed: a fired timer's stop does nothing
 }
 
 func (d *Dispatcher) disarm(run uuid.UUID) {
