@@ -52,6 +52,8 @@ type AgentDispatch struct {
 	endedMeanwhile map[uuid.UUID]bool
 	// verdicts are the agents' verdicts not written yet, by run and agent (agentverdict.go).
 	verdicts map[verdictKey]*pendingVerdict
+	// forgetting are the agents whose forgotten session's hello is being reconciled (B85).
+	forgetting map[uuid.UUID]*forgottenHello
 	// settling are the assignments that left running in a pause and still wait for their
 	// settled: the read of their state failed so far (settleEnded).
 	settling      map[uuid.UUID]assignment
@@ -106,7 +108,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout),
 		agents:         map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
-		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
+		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
 		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent,
 		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
@@ -398,6 +400,9 @@ func (d *AgentDispatch) assign() {
 func (d *AgentDispatch) mostFree() *dispatchedAgent {
 	var best *dispatchedAgent
 	for _, agent := range d.agents {
+		if _, forgetting := d.forgetting[agent.key]; forgetting {
+			continue // a forgotten session takes nothing until its hello is reconciled (B85)
+		}
 		if free := agent.freeSlots(); free > 0 && (best == nil || free > best.freeSlots()) {
 			best = agent
 		}

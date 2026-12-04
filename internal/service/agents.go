@@ -23,6 +23,7 @@ import (
 type AgentRecords interface {
 	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten bool, err error)
 	Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error)
+	Reconciled(ctx context.Context, key, session uuid.UUID) error
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
@@ -813,6 +814,16 @@ func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, err
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
 	defer cancel()
 	return h.records.Forget(bounded, key)
+}
+
+// Reconciled ends the forgotten treatment of the agent's session once its forgotten hello's runs
+// were given up (B85): one fenced, bounded write.
+func (h *AgentHub) Reconciled(ctx context.Context, key, session uuid.UUID) error {
+	writing, release := h.fence(ctx)
+	defer release()
+	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+	defer cancel()
+	return h.records.Reconciled(bounded, key, session)
 }
 
 // List answers the agents as the record knows them, the live resource agents' read.
