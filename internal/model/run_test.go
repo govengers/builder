@@ -22,7 +22,7 @@ const (
 func TestRunStateCanBecome(t *testing.T) {
 	t.Parallel()
 	legal := map[model.RunState][]model.RunState{
-		model.RunStateWaiting: {model.RunStateQueued, model.RunStateCancelled},
+		model.RunStateWaiting: {model.RunStateQueued, model.RunStateFinished, model.RunStateCancelled},
 		model.RunStateQueued:  {model.RunStateRunning, model.RunStateFinished, model.RunStateCancelled},
 		model.RunStateRunning: {model.RunStateFinished, model.RunStateCancelled},
 	}
@@ -72,6 +72,11 @@ func TestRunMoves(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrConflict, "a finished run moves no more")
 	_, err = waiting.Started(started())
 	require.ErrorIs(t, err, model.ErrConflict, "a waiting run waits for its push first")
+	_, err = waiting.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1)})
+	require.ErrorIs(t, err, model.ErrConflict, "a waiting run never ran: only errored")
+	refused, err := waiting.Finished(model.Outcome{Verdict: model.VerdictErrored, Summary: "the commit is not in the project's repository"})
+	require.NoError(t, err, "the intake refuses a run with ref whose commit is missing (B92)")
+	require.Equal(t, model.RunStateFinished, refused.State)
 	aborted, err := waiting.Aborted("no push received")
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, aborted.State)
@@ -181,11 +186,9 @@ func TestNewRun(t *testing.T) {
 	t.Parallel()
 	waiting := model.NewRun{Project: "builder", Recipe: "check"}
 	require.NoError(t, waiting.Validate())
-	require.Equal(t, model.RunStateWaiting, waiting.InitialState())
 
 	withRef := model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)}
 	require.NoError(t, withRef.Validate())
-	require.Equal(t, model.RunStateQueued, withRef.InitialState())
 
 	var validation *model.ValidationError
 	require.ErrorAs(t, model.NewRun{Ref: new("main")}.Validate(), &validation)

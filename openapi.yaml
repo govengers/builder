@@ -1088,6 +1088,96 @@
         ],
         "type": "string"
       },
+      "RunFiguresItem": {
+        "properties": {
+          "day": {
+            "type": "string"
+          },
+          "errored": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "green": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "queueWaitMedianMs": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "queued": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rebuilding": {
+            "type": "boolean"
+          },
+          "red": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "running": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "savedSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slotsInUse": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slotsTotal": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "timeToVerdictMedianMs": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "timeToVerdictPercentile90Ms": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "waiting": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "waiting",
+          "queued",
+          "running",
+          "green",
+          "red",
+          "errored",
+          "timeToVerdictMedianMs",
+          "timeToVerdictPercentile90Ms",
+          "queueWaitMedianMs",
+          "savedSeconds",
+          "slotsInUse",
+          "slotsTotal",
+          "day",
+          "timeZone",
+          "rebuilding",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "RunItem": {
         "properties": {
           "cancelledAt": {
@@ -1173,10 +1263,24 @@
             "nullable": true,
             "type": "integer"
           },
+          "serverVersion": {
+            "nullable": true,
+            "type": "string"
+          },
           "sourceRun": {
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "stageDurations": {
+            "items": {
+              "$ref": "#/components/schemas/StageDuration"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "stages": {
+            "$ref": "#/components/schemas/RunStages"
           },
           "startedAt": {
             "format": "date-time",
@@ -1230,6 +1334,9 @@
           "startedAt",
           "finishedAt",
           "cancelledAt",
+          "serverVersion",
+          "stages",
+          "stageDurations",
           "fresh",
           "replayed",
           "sourceRun",
@@ -1268,6 +1375,121 @@
           "offset",
           "total",
           "items"
+        ],
+        "type": "object"
+      },
+      "RunStages": {
+        "properties": {
+          "checkoutBeganAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "checkoutBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "checkoutEndedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "checkoutFiles": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "commandEndedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "commandStartedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "containerCreatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "imageReadyAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "logBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "networkCreatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "packBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "packObjects": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "pushBeganAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "pushReceivedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "sandboxCreatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "sandboxPreparedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "sandboxRemovedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "slotGrantedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pushBeganAt",
+          "pushReceivedAt",
+          "packBytes",
+          "packObjects",
+          "slotGrantedAt",
+          "checkoutBeganAt",
+          "checkoutEndedAt",
+          "checkoutFiles",
+          "checkoutBytes",
+          "sandboxPreparedAt",
+          "imageReadyAt",
+          "networkCreatedAt",
+          "containerCreatedAt",
+          "sandboxCreatedAt",
+          "commandStartedAt",
+          "commandEndedAt",
+          "sandboxRemovedAt",
+          "logBytes"
         ],
         "type": "object"
       },
@@ -2498,6 +2720,44 @@
           }
         ]
       },
+      "Stage": {
+        "enum": [
+          "request",
+          "push",
+          "intake",
+          "queue",
+          "slot",
+          "checkout",
+          "prepare",
+          "image",
+          "network",
+          "container",
+          "events",
+          "start",
+          "launch",
+          "command",
+          "remove",
+          "record",
+          "verdict"
+        ],
+        "type": "string"
+      },
+      "StageDuration": {
+        "properties": {
+          "milliseconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/Stage"
+          }
+        },
+        "required": [
+          "stage",
+          "milliseconds"
+        ],
+        "type": "object"
+      },
       "UpdateProjectRequest": {
         "properties": {
           "clearOriginUrl": {
@@ -3256,6 +3516,59 @@
         }
       }
     },
+    "/api/v1/run-figures": {
+      "get": {
+        "description": "The figures of the Live page (design B43), of one project or of every project: open runs, today's finished runs by verdict, their time to verdict, the last hour's queue wait, the slots. Live: pushed after every change of the runs.",
+        "operationId": "getRunFigures",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunFiguresItem"
+                }
+              }
+            },
+            "description": "The object."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "runFigures"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "runFigures"
+        }
+      }
+    },
     "/api/v1/runs": {
       "get": {
         "description": "The runs, newest first; filter by project and state.",
@@ -3360,7 +3673,7 @@
         }
       },
       "post": {
-        "description": "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it is queued at once.",
+        "description": "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
         "operationId": "requestRun",
         "parameters": [
           {

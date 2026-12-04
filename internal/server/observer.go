@@ -28,10 +28,14 @@ type unitEvent struct {
 // queries count on it, and the event is emitted when the unit finishes. A unit that ended
 // without an outcome states success with livewire.unanswered (LOG-011). A unit inside a request
 // stays on the request's event.
-func NewUnitStarter(emitter wideevent.Emitter) livewire.UnitStarter {
+func NewUnitStarter(emitter wideevent.Emitter, fence func(ctx context.Context) (context.Context, context.CancelFunc)) livewire.UnitStarter {
 	return func(ctx context.Context, unit livewire.Unit) (context.Context, func()) {
 		if wideevent.FromContext(ctx) != nil {
 			return ctx, nil
+		}
+		release := func() {}
+		if fence != nil {
+			ctx, release = fence(ctx) // a pause ends the unit's database work (B81); the socket stays
 		}
 		event := &unitEvent{we: wideevent.Begin(emitter, "livewire."+string(unit.Kind))}
 		event.we.String("livewire.kind", string(unit.Kind)).
@@ -40,6 +44,7 @@ func NewUnitStarter(emitter wideevent.Emitter) livewire.UnitStarter {
 			String("livewire.subscription", unit.Subscription)
 		ctx, queries := database.CountQueries(wideevent.NewContext(ctx, event.we))
 		return context.WithValue(ctx, unitEventKey{}, event), func() {
+			defer release()
 			queries.Record(event.we)
 			if !event.observed.Load() {
 				event.we.Bool("livewire.unanswered", true).Success()

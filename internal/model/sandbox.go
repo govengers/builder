@@ -19,6 +19,9 @@ var ErrWorkspaceTooLarge = errors.New("the tree is larger than a workspace may b
 // ErrSubmodules is a commit whose tree holds a submodule (B67, B69); the run is errored.
 var ErrSubmodules = errors.New("the tree holds a submodule, which a workspace does not take")
 
+// ErrNotCounted is a tree whose count at intake ran into its deadline (B92); the run is errored.
+var ErrNotCounted = errors.New("the tree could not be counted in time")
+
 // The failures of a sandbox before its command ran; both make a run `errored` (B63).
 var (
 	ErrImageMissing      = errors.New("the image is missing")
@@ -58,6 +61,10 @@ type Sandbox struct {
 	Job         Job
 	Container   string
 	ImageDigest string
+	// The times of the steps of its creation (B8), zero for a step a runtime does not report.
+	ImageReady       time.Time
+	NetworkCreated   time.Time
+	ContainerCreated time.Time
 }
 
 // Leftover is what an earlier server left of a run's sandbox: the containers and networks by

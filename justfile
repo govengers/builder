@@ -11,7 +11,7 @@ gotestsum := "go tool gotestsum"
 # One PostgreSQL for the whole run, at an address stable per checkout (TST-016, TST-019)
 postgrestest := "go tool postgrestest"
 coverage_threshold := "80"
-coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/test/|/pkg/"
+coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/runner/runnertest/|/test/|/pkg/"
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
 e2e_inputs := "test/e2e"
@@ -45,6 +45,7 @@ lint: sandbox-versions
     go vet ./...
     go vet -tags e2e ./test/e2e/...
     go vet -tags docker ./test/docker/...
+    go vet -tags outage ./internal/service/...
     golangci-lint run ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
@@ -138,8 +139,13 @@ test-budget report:
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
 
-# The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel and the restart reconciliation; CI has no
-# Docker for it, run it on a Linux host with one before a change of internal/client/docker is merged
+# The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
+# long, so not in `test`; run it before a change of internal/leadership or the pause is merged
+test-outage *flags:
+    {{postgrestest}} go test -tags outage -race -count=1 -run SixtySecondOutage {{flags}} ./internal/service/...
+
+# The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel, the restart reconciliation and the runner as
+# PID 1 (B87); CI's Docker workflow runs it, or a Linux host with Docker before a change of internal/client/docker is merged
 test-docker *flags:
     {{postgrestest}} go test -tags docker -race -count=1 {{flags}} ./test/docker/...
 

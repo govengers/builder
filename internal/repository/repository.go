@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
@@ -79,7 +80,7 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 		return work(ctx, sqlc.New(transaction))
 	}
 	started := time.Now()
-	return pgx.BeginFunc(ctx, t.pool, func(transaction pgx.Tx) error {
+	return database.InTransaction(ctx, t.pool, func(transaction pgx.Tx) error {
 		transactionContext := livewire.WithTransaction(ctx, transaction)
 		if err := work(transactionContext, sqlc.New(transaction)); err != nil {
 			return err

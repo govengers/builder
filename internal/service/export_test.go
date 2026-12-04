@@ -30,6 +30,84 @@ func (d *Dispatcher) TurnAway(ctx context.Context, run uuid.UUID) {
 	d.turnAway(ctx, run)
 }
 
+// OfferQueued offers a queued run as its change does: its lookup of an answer first.
+func (d *Dispatcher) OfferQueued(ctx context.Context, run model.Run) {
+	d.offer(ctx, run)
+}
+
+// LookupOf says whether the run's lookup waits in the order and whether it began.
+func (d *Dispatcher) LookupOf(run uuid.UUID) (waiting, started bool) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	pending, waiting := d.lookups[run]
+	return waiting, waiting && pending.started
+}
+
+// HoldRebuilds makes every rebuild's read wait: started gets a value as a read begins, and the
+// read ends, with no runs, at a value sent to release. Set it before Run.
+func (s *FiguresService) HoldRebuilds() (started <-chan struct{}, release chan<- struct{}) {
+	begun, ended := make(chan struct{}, 4), make(chan struct{})
+	s.read = func(ctx context.Context, _, _ time.Time, _ func([]model.Run) error) error {
+		begun <- struct{}{}
+		select {
+		case <-ended:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return begun, ended
+}
+
+// OnArm calls hook with every wait Run arms. Set it before Run.
+func (s *FiguresService) OnArm(hook func(wait time.Duration)) {
+	s.armed = hook
+}
+
+// RecordCancelledStages writes a cancelled run's stages as an execution that saw the cancel does.
+func (s *ExecutionService) RecordCancelledStages(server context.Context, run uuid.UUID, stages model.Stages) {
+	s.recordCancelledStages(server, run, stages)
+}
+
+// KeepVerdict leaves the outcome file an execution writes before the record has its verdict.
+func (s *ExecutionService) KeepVerdict(run uuid.UUID, outcome model.Outcome, stages model.Stages) error {
+	return saveOutcome(s.logs.Directory(run), keptOutcome{Outcome: outcome, Stages: &stages})
+}
+
+// KeepStages leaves the stages-only outcome file an execution of a cancelled run writes before the
+// record has its stages.
+func (s *ExecutionService) KeepStages(run uuid.UUID, stages model.Stages) error {
+	return saveOutcome(s.logs.Directory(run), keptOutcome{Stages: &stages, Cancelled: true})
+}
+
+// KeepPendingStages leaves a cancelled run's stages-only outcome file pending, as a write the record
+// refused for longer than the execution's budget does.
+func (s *ExecutionService) KeepPendingStages(run uuid.UUID, stages model.Stages) error {
+	if err := s.KeepStages(run, stages); err != nil {
+		return err
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.pendingStages[run] = struct{}{}
+	return nil
+}
+
+// SettleCancelled writes the pending stages as the change feed's return does.
+func (s *ExecutionService) SettleCancelled(ctx context.Context) { s.settleCancelled(ctx) }
+
+// CountsAtOnce is the bound of the counts of trees at once (B92).
+const CountsAtOnce = countsAtOnce
+
+// Counts answers how many runs execute and how many wait for a slot.
+func (d *Dispatcher) Counts() (executing, waiting int) {
+	return d.scheduler.Counts()
+}
+
+// KeepUnread bounds the runs kept for another read; set it before Run.
+func (d *Dispatcher) KeepUnread(runs int) {
+	d.maximumUnread = runs
+}
+
 // OnSync calls hook with the run directory of every saved outcome the service syncs, before it
 // syncs it. Set it before the service executes.
 func (s *ExecutionService) OnSync(hook func(directory string)) {
@@ -41,15 +119,50 @@ func (s *ExecutionService) OnSync(hook func(directory string)) {
 
 // Finish records the outcome of a run as an execution that decided it does.
 func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, outcome model.Outcome) string {
-	return s.finish(ctx, server, run, nil, ending{outcome: outcome, started: true})
+	return s.finish(ctx, server, run, nil, ending{outcome: outcome, started: true, stages: &model.Stages{}})
 }
 
 // FinishRecovered writes a verdict a stopped server left to the record, as the startup does.
 func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
-	return d.finishRecovered(ctx, run, outcome)
+	return d.finishRecovered(ctx, ctx, run, keptOutcome{Outcome: outcome})
 }
 
 // Stop stops what the dispatcher started and waits for it, as the end of Run does.
 func (d *Dispatcher) Stop() {
 	d.stop()
+}
+
+// OnSettledIdle calls hook each time a settling of kept stages went idle. Set it before Run.
+func (d *Dispatcher) OnSettledIdle(hook func()) {
+	d.settledIdle = hook
+}
+
+// SettleStages asks for a settling of kept stages, as a run's end in the record does.
+func (d *Dispatcher) SettleStages(ctx context.Context) { d.settleStages(ctx) }
+
+// FailSyncs makes every sync of a saved outcome fail with err. Set it before the service executes.
+func (s *ExecutionService) FailSyncs(err error) {
+	s.syncOutcome = func(string) error { return err }
+}
+
+// CountWaiters is how many callers wait for the count of tree under way.
+func (s *RunService) CountWaiters(project uuid.UUID, tree string) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.flights[flightKey{project: project, tree: tree}]; found {
+		return current.waiters
+	}
+	return 0
+}
+
+// KeepForCount keeps a landed push whose count found no free count, as its push's answer does.
+func (s *IntakeService) KeepForCount(ctx context.Context, push Push) error {
+	return s.keepForCount(ctx, push)
+}
+
+// WaitingCounts is how many landed pushes wait for a free count.
+func (s *IntakeService) WaitingCounts() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return len(s.waitingCounts)
 }

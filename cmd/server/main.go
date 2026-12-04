@@ -19,8 +19,10 @@ import (
 	"runtime/debug"
 	"syscall"
 	"time"
+	_ "time/tzdata" // TIME_ZONE in the Alpine runtime image, which has no zone files (the compose job runs Europe/Berlin)
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/jobs"
@@ -40,8 +42,10 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
@@ -80,8 +84,19 @@ type configuration struct {
 	readinessDelaySeconds int
 	insecureSessionCookie bool
 	execution             executionConfiguration
+	figures               figuresConfiguration
 	housekeeping          housekeepingConfiguration
 }
+
+// figuresConfiguration is what the live figures and the fact records read (docs/deployment.md).
+type figuresConfiguration struct {
+	timeZoneName      string
+	timeZone          *time.Location
+	factRetentionDays int
+}
+
+// maximumFactRetentionDays bounds FACT_RETENTION_DAYS: ten years of daily partitions.
+const maximumFactRetentionDays = 3650
 
 // executionConfiguration is what the git remote and the executor read (docs/deployment.md).
 type executionConfiguration struct {
@@ -134,7 +149,10 @@ func parseArguments(arguments []string) (bool, error) {
 	}
 }
 
-// run bootstraps every layer in order (LAY-002) and serves until SIGTERM.
+// run bootstraps every layer in order (LAY-002) and serves until SIGTERM, or until the server's
+// leadership ends (B81). The listeners serve first, as a standby: liveness answers, readiness and
+// every other route 503, while the server waits for the data directory's lock and the database's,
+// migrates and drains; then the server leads and the router takes over.
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -144,37 +162,20 @@ func run() error {
 	}
 	config.Print()
 	gin.SetMode(gin.ReleaseMode) // gin's route listing is not the service's log
-	// One server per data directory: a second one fails here, before it touches anything.
-	dataLock, err := lockDataDirectory(values.execution.dataDirectory)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dataLock.Close() }() // the process ends; closing releases the lock
 	emitter, err := newEmitter(values.developmentLogs)
 	if err != nil {
 		return err
 	}
 	metrics := telemetry.NewRegistry() // the service's own registry with the runtime collectors (MET-002)
-	pool, err := openDatabase(ctx, values, metrics)
+	front, err := newFront(values, emitter, metrics)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
-	application, err := newApplication(&applicationOptions{
-		Pool: pool, Emitter: emitter, Metrics: metrics, AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution,
-		InsecureSessionCookie: values.insecureSessionCookie,
-		Housekeeping:          values.housekeeping,
-	})
+	apiListener, metricsListener, err := bind(ctx, emitter, front.api, front.metrics)
 	if err != nil {
 		return err
 	}
-	if err := bootstrapAdmin(ctx, emitter, application.keys, values.bootstrapAdminKey); err != nil {
-		return err
-	}
-	if err := requestHousekeeping(ctx, emitter, application.housekeeping); err != nil {
-		return err
-	}
-	return serve(ctx, application, values)
+	return serve(ctx, front, values, apiListener, metricsListener)
 }
 
 // loadConfiguration reads and checks the configuration; options nil reads a .env in the
@@ -202,6 +203,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
+		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
+		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
@@ -215,6 +218,12 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	// the seconds against the bound before they become a duration, which a large value overflows
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
+	}
+	if values.figures.factRetentionDays < 1 || values.figures.factRetentionDays > maximumFactRetentionDays {
+		return nil, fmt.Errorf("FACT_RETENTION_DAYS must be 1 to %d", maximumFactRetentionDays)
+	}
+	if values.figures.timeZone, err = time.LoadLocation(values.figures.timeZoneName); err != nil {
+		return nil, fmt.Errorf("TIME_ZONE %q: %w", values.figures.timeZoneName, err)
 	}
 	if err := values.housekeeping.validate(); err != nil {
 		return nil, err
@@ -230,15 +239,17 @@ func newEmitter(development bool) (wideevent.Emitter, error) {
 	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr}), nil
 }
 
-// openDatabase opens the pool, migrates it before anything serves (DAT-005) and exports its
+// openDatabase opens the pool of the leader's sessions (B81: named by installation and process,
+// admitted only while the server leads), after the leader migrated and drained, and exports its
 // gauges.
-func openDatabase(ctx context.Context, values *configuration, metrics prometheus.Registerer) (*pgxpool.Pool, error) {
-	pool, err := database.NewPool(ctx, values.databaseURL, int32(values.maximumConnections)) //nolint:gosec // G115: a pool size fits 32 bits
+func openDatabase(ctx context.Context, values *configuration, metrics prometheus.Registerer, leader *leadership.Leader) (*pgxpool.Pool, error) {
+	configuration, err := database.PoolConfig(values.databaseURL, int32(values.maximumConnections), leader) //nolint:gosec // G115: a pool size fits 32 bits
 	if err != nil {
 		return nil, err
 	}
-	if err := database.Migrate(ctx, pool); err != nil {
-		pool.Close()
+	leader.ConfigurePool(configuration)
+	pool, err := database.Open(ctx, configuration)
+	if err != nil {
 		return nil, err
 	}
 	if err := database.RegisterPoolMetrics(metrics, server.Namespace, pool); err != nil {
@@ -262,6 +273,21 @@ func bootstrapAdmin(ctx context.Context, emitter wideevent.Emitter, keys *servic
 	return nil
 }
 
+// maintainFacts creates today's fact partitions and the days ahead before the first fact, a
+// startup task with its own wide event (LOG-001). It never stops the start: another replica may
+// hold the maintenance, the default partition takes the facts meanwhile, and the daily schedule
+// runs it again.
+func maintainFacts(ctx context.Context, emitter wideevent.Emitter, facts *service.FactService) {
+	we := wideevent.Begin(emitter, "startup.facts_maintain")
+	defer we.Emit()
+	maintained, err := facts.Maintain(ctx)
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	we.Bool("facts.maintained", maintained).Success()
+}
+
 // requestHousekeeping enqueues the pass after the start (B75), a startup task with its own wide
 // event (LOG-001). The pass waits for the dispatcher's reconciliation and never holds up
 // dispatching: it runs on the housekeeping worker.
@@ -280,6 +306,9 @@ func requestHousekeeping(ctx context.Context, emitter wideevent.Emitter, houseke
 // applicationOptions is what the application is built from.
 type applicationOptions struct {
 	Pool           *pgxpool.Pool
+	Leader         *leadership.Leader
+	Installation   uuid.UUID
+	Health         *health.Health
 	Emitter        wideevent.Emitter
 	Metrics        *prometheus.Registry
 	AllowedOrigins []string
@@ -287,11 +316,14 @@ type applicationOptions struct {
 	Execution      executionConfiguration
 	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
 	InsecureSessionCookie bool
+	Figures               figuresConfiguration
 	Housekeeping          housekeepingConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
 type application struct {
+	pool         *pgxpool.Pool
+	leader       *leadership.Leader
 	registry     *livewire.Registry
 	engine       *livewire.Engine
 	worker       *jobs.Worker
@@ -304,15 +336,18 @@ type application struct {
 	dispatcher   *service.Dispatcher
 	logStreams   *controller.LogController
 	housekeeping *service.HousekeepingService
+	figures      *service.FiguresService
+	facts        *service.FactService
 }
 
 // stores are livewire's Postgres adapters.
 type stores struct {
-	transactor  *postgresadapter.Transactor
+	transactor  livewire.Transactor
 	filters     *postgresadapter.FilterStore
 	idempotency *postgresadapter.IdempotencyStore
 	audit       *postgresadapter.AuditStore
 	listener    *postgresadapter.Listener
+	feed        livewire.ChangeFeed
 }
 
 // services are the business layer (ARC-001) and the repositories the execution's services add
@@ -324,6 +359,24 @@ type services struct {
 	runRecords          *repository.RunRepository
 	projectRecords      *repository.ProjectRepository
 	housekeepingRecords *repository.HousekeepingRepository
+	facts               *service.FactService
+	figures             *service.FiguresService
+	// slots is the dispatcher's, which the figures read; newExecution sets it (dispatcherSlots).
+	slots *dispatcherSlots
+}
+
+// dispatcherSlots answers the dispatcher's slots to the figures: the figures are an observer of
+// the dispatcher and read its slots, so main builds the figures first and hands them the
+// dispatcher once it exists, before anything runs.
+type dispatcherSlots struct {
+	dispatcher *service.Dispatcher
+}
+
+func (d *dispatcherSlots) slots() (inUse, total int) {
+	if d.dispatcher == nil {
+		return 0, 0
+	}
+	return d.dispatcher.Slots()
 }
 
 // newApplication wires stores, repositories, services, the registry and the engine, the job
@@ -333,7 +386,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	livewireStores, err := newStores(options.Pool, feedErrors)
+	livewireStores, err := newStores(options.Pool, options.Leader, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -342,11 +395,13 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	reached, err := newClients(options.Execution, options.Emitter)
+	// The clients before the services that use them (LAY-002): the run service pins commits and
+	// counts trees in the git repositories (B75, B92).
+	reached, err := newClients(options.Execution, options.Installation)
 	if err != nil {
 		return nil, err
 	}
-	businessServices, err := newServices(options.Pool, livewireStores.audit, jobStore, reached.remote)
+	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
 	if err != nil {
 		return nil, err
 	}
@@ -365,11 +420,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	worker, err := newWorker(options, livewireStores, jobStore, executing.housekeeping)
-	if err != nil {
-		return nil, err
-	}
-	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": options.Pool.Ping, "sandboxes": executing.dispatcher.Ready}, OnCheckFailure: recordUnready(options.Emitter)})
+	worker, err := newWorker(options, livewireStores, jobStore, executing.housekeeping, businessServices.facts)
 	if err != nil {
 		return nil, err
 	}
@@ -379,22 +430,27 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}
 	router, err := server.NewRouter(&server.Options{
 		Engine: engine, Public: executing.git.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
-		Health: probes, Version: options.Version, UI: ui, TrustedOrigins: options.AllowedOrigins,
+		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
+		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &application{
-		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: probes,
+		pool: options.Pool, leader: options.Leader,
+		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: options.Health,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
+		figures: businessServices.figures, facts: businessServices.facts,
 		housekeeping: executing.housekeeping,
 	}, nil
 }
 
-func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) {
+func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(err error)) (*stores, error) {
 	var created stores
 	var failures [5]error
-	created.transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	var transactor *postgresadapter.Transactor
+	transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	created.transactor = database.NewTransactor(transactor) // commits on database.CommitContext (B81)
 	created.filters, failures[1] = postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
 	created.idempotency, failures[2] = postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	created.audit, failures[3] = postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: pool})
@@ -405,22 +461,35 @@ func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) 
 		},
 		OnError: feedErrors, // LOG-002: a retried connection or a dropped notification is recorded and counted
 	})
+	created.feed = leader.Feed(created.listener) // listens while the server leads (B81)
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobspostgres.Store, pins service.Pins) (*services, error) {
-	var failures [3]error
+// newServices builds the business services; the run service pins commits and counts trees in
+// remote (B75, B92).
+func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
+	pool := options.Pool
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
 	runRepository, runFailure := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: auditor})
 	housekeepingRepository, housekeepingFailure := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: auditor, JobStore: jobStore})
-	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure); err != nil {
+	factRepository, factFailure := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure); err != nil {
 		return nil, err
 	}
-	created := services{runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository}
+	created := services{runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, slots: &dispatcherSlots{}}
+	var failures [5]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, Pins: pins})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
+		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
+	})
+	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
+		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
+	})
+	created.figures, failures[4] = service.NewFiguresService(&service.FiguresServiceOptions{
+		RunRepository: runRepository, Slots: created.slots.slots, TimeZone: options.Figures.timeZone, Emitter: options.Emitter,
+	})
 	return &created, errors.Join(failures[:]...)
 }
 
@@ -435,21 +504,28 @@ func newEngine(
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
-		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter),
+		FiguresService: businessServices.figures,
+		Observer:       server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
 	})
 	if err != nil {
 		return nil, err
 	}
 	return livewire.NewEngine(&livewire.EngineOptions{
-		Registry: registry, ChangeFeed: livewireStores.listener, IdentitySource: identities, Transactor: livewireStores.transactor,
-		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
+		// The record's changes, while the server leads (B81), and the figures' own (B43), so a live
+		// read of the figures re-runs after the figures applied a change.
+		Registry: registry, ChangeFeed: businessServices.figures.Feed(livewireStores.feed), IdentitySource: identities, Transactor: livewireStores.transactor,
+		// Saves of filters commit on database.CommitContext (B81); the job controller's sweeps
+		// take the store itself.
+		FilterStore: database.NewFilterStore(livewireStores.filters), IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
 		AllowedOrigins: options.AllowedOrigins, SameHostOnly: len(options.AllowedOrigins) == 0,
 	})
 }
 
 // newWorker builds the job worker of the maintenance schedules and the housekeeping passes, with
 // one wide event per attempt and the queue metrics (JOB-010).
-func newWorker(options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store, housekeeping *service.HousekeepingService) (*jobs.Worker, error) {
+func newWorker(
+	options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store, housekeeping *service.HousekeepingService, facts *service.FactService,
+) (*jobs.Worker, error) {
 	wideEvents, err := wideeventadapter.NewMiddleware(&wideeventadapter.Options{Emitter: options.Emitter})
 	if err != nil {
 		return nil, err
@@ -467,21 +543,35 @@ func newWorker(options *applicationOptions, livewireStores *stores, jobStore *jo
 			// one pass at a time per process (B75)
 			model.QueueHousekeeping: {Concurrency: 1, PollInterval: maintenancePoll},
 		},
-		Middleware:  []jobs.Middleware{wideEvents},
+		Middleware:  []jobs.Middleware{fenced(options.Leader), wideEvents},
 		Observer:    jobMetrics,
 		Propagators: []jobs.Propagator{jobsauth.Identity()},
-		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next()}),
+		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next(), FactsAt: options.Housekeeping.next()}),
 	})
 	if err != nil {
 		return nil, err
 	}
 	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
 		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit, HousekeepingService: housekeeping,
+		FactService: facts,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return worker, jobController.Register(worker)
+}
+
+// fenced is the job worker's middleware that bounds a job's database work by the leadership
+// (B81): a pause ends it, as it ends the worker's run (WhileLeading), whose draining jobs would
+// otherwise go on writing.
+func fenced(leader *leadership.Leader) jobs.Middleware {
+	return func(next jobs.Handler) jobs.Handler {
+		return func(ctx context.Context, claim *jobs.Claim) error {
+			ctx, release := leader.FenceContext(ctx)
+			defer release()
+			return next(ctx, claim)
+		}
+	}
 }
 
 // recordUnready records a failed readiness check on a wide event of its own, never blocking.
@@ -493,43 +583,58 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 	}
 }
 
-// serve runs the engine, the job worker, the API and the metrics listener until ctx ends, then
-// drains (LAY-003): the API within shutdownLimit, readiness delay included, the worker within its
-// DrainTimeout, side by side, so both fit a 30 s termination grace period; the engine stops once
-// the API drained.
-func serve(ctx context.Context, application *application, values *configuration) error {
-	apiServer := newServer(values.listenAddress, application.router)
-	metricsServer, err := telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: application.metrics, Address: values.metricsAddress})
-	if err != nil {
-		return err
-	}
-	apiListener, metricsListener, err := bind(ctx, application.emitter, apiServer, metricsServer)
-	if err != nil {
-		return err
-	}
+// serve serves the front at once and leads the installation beside it, then runs the engine, the
+// job worker, the dispatcher and the leadership until ctx ends or the leadership does (fail-stop,
+// B81), then drains (LAY-003): the API within shutdownLimit, readiness delay included, the worker
+// within its DrainTimeout, side by side, so both fit a 30 s termination grace period; the engine
+// stops once the API drained. The router serves, and readiness may pass, only once the start's
+// reconciliation completed (B66); the leader's lock is released last.
+func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
 	group, groupContext := errgroup.WithContext(ctx)
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
-	group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
-	group.Go(recovering(func() error { return application.worker.Run(groupContext) }))
-	group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
+	defer stopEngine()
 	group.Go(recovering(func() error {
 		defer stopEngine()
-		if err := listen(groupContext, apiServer, apiListener); err != nil {
+		if err := listen(groupContext, front.api, apiListener); err != nil {
 			return err
 		}
-		api := drainer{health: application.health, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
-		return api.drain(context.WithoutCancel(groupContext), apiServer, socketClosers{application.engine, application.logStreams})
+		api := drainer{health: front.health, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
+		return api.drain(context.WithoutCancel(groupContext), front.api, front)
 	}))
 	group.Go(recovering(func() error {
-		if err := listen(groupContext, metricsServer, metricsListener); err != nil {
+		if err := listen(groupContext, front.metrics, metricsListener); err != nil {
 			return err
 		}
 		metrics := drainer{budget: shutdownLimit, wait: wait}
-		return metrics.drain(context.WithoutCancel(groupContext), metricsServer, nil)
+		return metrics.drain(context.WithoutCancel(groupContext), front.metrics, nil)
 	}))
-	return group.Wait()
+	group.Go(recovering(func() error {
+		application, err := lead(groupContext, front, values)
+		if err != nil || application == nil {
+			return err
+		}
+		group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
+		group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
+		// The figures read and the facts write only while the server leads (B81); a resume runs
+		// them again, and the feed's resynchronisation brings them up to date.
+		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.figures.Run) }))
+		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.facts.Run) }))
+		group.Go(recovering(func() error {
+			// The startup's writes come first, so the worker's first poll finds the pass they
+			// requested (B75), instead of the next one a minute later.
+			if err := front.publish(groupContext, application, values.bootstrapAdminKey); err != nil {
+				return err
+			}
+			return application.leader.WhileLeading(groupContext, application.worker.Run)
+		}))
+		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume})
+	}))
+	err := group.Wait()
+	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).
+	front.close()
+	return err
 }
 
 // httpServer is what drain stops: an *http.Server.

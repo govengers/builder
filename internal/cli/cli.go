@@ -216,7 +216,7 @@ func (c *CLI) versionCommand() *cli.Command {
 
 func (c *CLI) reporterFor(command *cli.Command) reporter {
 	if command.Bool(flagJSON) {
-		return newJSONReporter(c.options.Stdout, c.failures)
+		return newJSONReporter(c.options.Stdout, c.options.Stderr, c.failures)
 	}
 	return &humanReporter{stdout: c.options.Stdout, stderr: c.options.Stderr}
 }

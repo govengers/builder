@@ -109,7 +109,7 @@ func TestUpdateProject(t *testing.T) {
 
 func TestRequestAndCancelRuns(t *testing.T) {
 	t.Parallel()
-	// Idle: the queued run of a commit the repository lacks stays queued for the cancel.
+	// Idle: the run of a commit the repository lacks waits for its intake, for the cancel.
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	admin := application.Client(t, testapplication.AdminKey)
 	_, requesterKey := application.IssueKey(t, "requester", model.RoleMember)
@@ -131,12 +131,12 @@ func TestRequestAndCancelRuns(t *testing.T) {
 	require.Equal(t, "ghcr.io/example/sandbox:1", waiting.Run.Image)
 	require.Nil(t, waiting.Run.ImageDigest)
 
-	queued, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: new(commitHash)}, nil)
+	withRef, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: new(commitHash)}, nil)
 	require.NoError(t, err)
-	require.Equal(t, api.RunStateQueued, queued.Run.State)
-	require.Equal(t, commitHash, *queued.Run.Commit)
-	require.Nil(t, queued.PushToken, "nothing is pushed for a commit on the origin")
-	require.NotNil(t, queued.Run.QueuedAt)
+	require.Equal(t, api.RunStateWaiting, withRef.Run.State, "it waits for its intake, which counts its tree after the request (B92)")
+	require.Equal(t, commitHash, *withRef.Run.Commit)
+	require.Nil(t, withRef.PushToken, "nothing is pushed for a commit on the origin")
+	require.Nil(t, withRef.Run.QueuedAt)
 
 	refusal := requireRefusal(t, func() error {
 		_, err := requester.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "full"}, nil)
@@ -152,14 +152,14 @@ func TestRequestAndCancelRuns(t *testing.T) {
 	require.NotNil(t, cancelled.CancelledAt)
 	_, err = requester.CancelRun(ctx, apiclient.CancelRunParameters{ID: waiting.ID}, nil)
 	requireRefusal(t, err, http.StatusConflict)
-	adminCancelled, err := admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: queued.ID}, nil)
+	adminCancelled, err := admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: withRef.ID}, nil)
 	require.NoError(t, err)
 	require.Equal(t, api.RunStateCancelled, adminCancelled.State)
 
 	page, err := other.GetRuns(ctx, apiclient.RunsListQuery{})
 	require.NoError(t, err)
 	require.Equal(t, 2, page.Total)
-	require.Equal(t, queued.ID, page.Items[0].ID, "newest first")
+	require.Equal(t, withRef.ID, page.Items[0].ID, "newest first")
 }
 
 func TestRunsFilterAndSortByTheirEnd(t *testing.T) {
@@ -207,7 +207,7 @@ func TestRunsAreLive(t *testing.T) {
 	require.NoError(t, snapshot.Err)
 	require.Equal(t, api.RunStateWaiting, snapshot.Data.State)
 
-	_, err = application.Runs.Queue(ctx, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash})
+	_, err = application.Runs.Queue(ctx, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{}, model.Stages{})
 	require.NoError(t, err)
 	queued := <-pushes
 	require.NoError(t, queued.Err)

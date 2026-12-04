@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,7 +178,7 @@ func TestLogLinesCutsAtACharacterBoundary(t *testing.T) {
 func TestJSONReporterRecordsAnEventItCannotEncode(t *testing.T) {
 	failures := &outputFailures{}
 	var stdout strings.Builder
-	reporter := newJSONReporter(&stdout, failures)
+	reporter := newJSONReporter(&stdout, io.Discard, failures)
 
 	reporter.emit(unencodable{})
 	log := reporter.log("run-1")
@@ -190,3 +192,28 @@ func TestJSONReporterRecordsAnEventItCannotEncode(t *testing.T) {
 type unencodable struct{}
 
 func (unencodable) MarshalJSON() ([]byte, error) { return nil, errors.New("cannot be encoded") }
+
+func TestTheEndShowsTheServersStageTable(t *testing.T) {
+	stages := []StageDuration{{Stage: "queue", Milliseconds: 12}, {Stage: "sandbox_create", Milliseconds: 1500}, {Stage: "verdict", Milliseconds: 61234}}
+	outcome := runOutcome{Run: Run{ID: "run-1", State: RunStateFinished, Verdict: VerdictGreen, ExitCode: new(0), StageDurations: stages}}
+
+	var stderr strings.Builder
+	(&humanReporter{stdout: io.Discard, stderr: &stderr}).ended(outcome)
+	require.Equal(t, "green  exit 0  run run-1  total 0s\n"+
+		"  stage                 time\n"+
+		"  queue                 12ms\n"+
+		"  sandbox_create        1.5s\n"+
+		"  verdict            1m1.23s\n", stderr.String())
+
+	var stdout strings.Builder
+	newJSONReporter(&stdout, io.Discard, &outputFailures{}).ended(outcome)
+	var event struct {
+		Stages []StageDuration `json:"stages"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout.String()), &event))
+	require.Equal(t, stages, event.Stages, "the JSON end event carries the same stages (docs/cli.md)")
+
+	stdout.Reset()
+	newJSONReporter(&stdout, io.Discard, &outputFailures{}).ended(runOutcome{Run: Run{ID: "run-2", State: RunStateCancelled}})
+	require.Contains(t, stdout.String(), `"stages":[]`, "no stages is an empty list, never null")
+}

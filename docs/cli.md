@@ -26,6 +26,7 @@ Every verb exits with one of these (design B63):
 | 2 | errored: the infrastructure failed (image, sandbox, memory, a lost host, a server restart); never a statement about the tree, run it again |
 | 3 | cancelled: the run was cancelled, by `builder cancel`, `--cancel-on-interrupt`, an interrupt before the push ended, or the server ("no push received") |
 | 4 | the CLI could not do its work: usage (also no verb), configuration, network, authentication, a failed snapshot or push, output it could not write (a full disk, a closed pipe), or an interrupt that left the run going |
+| 5 | try again later: from W17b, the project's repository is under maintenance (its object collection, design B117) until a time the CLI prints, later than its push could wait; the run ends `errored` with that time |
 
 The verdict is read only from the server's end frame, never guessed from a closed connection.
 
@@ -102,7 +103,14 @@ sandbox, and the summary names the run that answered it and the time it saved. A
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
-up to three times with backoff; a transfer slower than 1 KiB/s for 30 s is given up. If the
+up to three times with backoff; a transfer whose rate stays below 1 byte per second for 60 s in a
+row is given up (libcurl's low-speed rule, git's `http.lowSpeedLimit=1` and `http.lowSpeedTime=60`:
+the rate is averaged over the last 5 s, sent and received bytes together; git has no idle deadline
+of its own). The server sends a keepalive every second while it checks the pack and runs its hook;
+after its report it stays silent while it counts, accepts and queues the push, at most 30 s plus
+milliseconds (one recovery window, B66), so a busy server is no stall. A retried push that waits
+behind the same run's earlier push before the server reads it is bounded only by the push
+duration (30 min) and is given up after about 60 s of silence. If the
 snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
 the server's references (the pre-flight); if that fails (the server cannot be reached or refuses
 the push token), git push is not started, and the CLI cancels the run and exits 4. Once git push
@@ -116,10 +124,29 @@ on. Ctrl-C before the push ended asks the server to cancel the run (exit 3); if 
 already taken the push, that cancels a run that is queued or running.
 
 Text output: progress lines and the summary go to standard error, the log to standard output, so
-`builder run check > log.txt` keeps the log alone. The summary line:
+`builder run check > log.txt` keeps the log alone. The summary line, with the CLI's own times, and under
+it the server's stage table (design B8: where the time between the request and the verdict went):
 
 ```
 red  exit 1  run 0195f2a4-...  snapshot 41ms  push 180ms  queue 220ms  run 1m12.4s  total 1m13s  exit status 1
+  stage           time
+  request        1.21s
+  push           160ms
+  intake          12ms
+  queue            4ms
+  slot             3ms
+  checkout       180ms
+  prepare          2ms
+  image           38ms
+  network         95ms
+  container      140ms
+  events          31ms
+  start            5ms
+  launch           1ms
+  command     1m10.08s
+  remove         230ms
+  record           6ms
+  verdict     1m12.22s
 ```
 
 A run answered from the record:
@@ -150,11 +177,19 @@ Cancels a run that is `waiting`, `queued` or `running`. A finished run cannot be
 
 Prints the CLI's version.
 
+### `builder runner`
+
+Not for people: the entry point of every sandbox, PID 1 under the agent (design B87). It refuses
+to start as any other pid and on any system but Linux.
+
 ## JSON events
 
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else
 is written to standard output. A command line the CLI cannot parse is an `error` event when
 `--json` stands before the fault, and text on standard error otherwise (exit 4 either way).
+Whatever ends the CLI with exit 4 also gives one line of text on standard error, as without
+`--json`: the `error` event's message, the `detached` event's re-attach command, or the summary of
+an `end` event whose `exit` is 4.
 
 | `event` | Fields | When |
 |---------|--------|------|
@@ -162,10 +197,10 @@ is written to standard output. A command line the CLI cannot parse is an `error`
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null) | the run ended |
+| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt` (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4) | the CLI could not do its work |
 
@@ -176,7 +211,7 @@ A run, as an agent reads it:
 {"event":"requested","run":"0195f2a4-...","project":"builder","recipe":"check","state":"waiting"}
 {"event":"pushed","run":"0195f2a4-...","ref":"refs/runs/0195f2a4-...","durationMs":170}
 {"event":"log","run":"0195f2a4-...","text":"ok  github.com/govengers/builder/internal/cli  1.5s"}
-{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null}
+{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null,"stages":[{"stage":"request","milliseconds":1210},{"stage":"push","milliseconds":160},{"stage":"record","milliseconds":6},{"stage":"verdict","milliseconds":72220}]}
 ```
 
 Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke

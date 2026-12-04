@@ -344,9 +344,19 @@ func pushEnvironment(scratch string, target Target) []string {
 		{"http.extraHeader", "Authorization: Basic " + basicCredential(target)},
 		// A redirect could carry the header to another host.
 		{"http.followRedirects", "false"},
-		// A connection that moves less than 1 KiB/s for 30 s is given up instead of hanging.
-		{"http.lowSpeedLimit", "1024"},
-		{"http.lowSpeedTime", "30"},
+		// A stalled connection is given up instead of hanging: libcurl ends the transfer once its
+		// rate, sent and received bytes together averaged over its last 5 s, stays below 1 B/s for
+		// 60 s in a row; git has no idle deadline of its own. The server's silent work counts as no
+		// stall: receive-pack sends a keepalive every second while it checks the pack and runs the
+		// hook (5 B/s); after its report the server cannot send one, and what follows (the count of
+		// the tree, its accept or the keep of a push that found no free count, the queuing) shares
+		// one recovery window of 30 s, so that silence lasts at most 30 s plus milliseconds, well
+		// within the rule (B66, B68, B92). Not covered: a retried push that waits behind the same
+		// run's earlier push before receive-pack starts is bounded only by the push duration
+		// (30 min), so such a retry is given up after about 60 s of silence. A rate in KiB/s would
+		// end a push a busy server is still working on.
+		{"http.lowSpeedLimit", "1"},
+		{"http.lowSpeedTime", "60"},
 	}
 	environment := append(isolatedEnvironment(), "GIT_DIR="+scratch, "GIT_CONFIG_COUNT="+strconv.Itoa(len(configuration)))
 	for index, entry := range configuration {

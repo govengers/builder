@@ -72,6 +72,9 @@ func (h *humanReporter) log(string) io.WriteCloser {
 
 func (h *humanReporter) ended(outcome runOutcome) {
 	h.line("%s", humanSummary(outcome))
+	for _, line := range stageTable(outcome.Run.StageDurations) {
+		h.line("%s", line)
+	}
 }
 
 func (h *humanReporter) detached(runID string) {
@@ -138,6 +141,23 @@ func humanSummary(outcome runOutcome) string {
 	return line
 }
 
+// stageTable is the server's stage times of a run (design B8), one aligned line per stage, under a
+// heading; none without stages.
+func stageTable(stages []StageDuration) []string {
+	if len(stages) == 0 {
+		return nil
+	}
+	width := len("stage")
+	for _, stage := range stages {
+		width = max(width, len(stage.Stage))
+	}
+	lines := []string{fmt.Sprintf("  %-*s  %10s", width, "stage", "time")}
+	for _, stage := range stages {
+		lines = append(lines, fmt.Sprintf("  %-*s  %10s", width, stage.Stage, roundDuration(time.Duration(stage.Milliseconds)*time.Millisecond)))
+	}
+	return lines
+}
+
 func roundDuration(duration time.Duration) time.Duration {
 	if duration < time.Second {
 		return duration.Round(time.Millisecond)
@@ -158,15 +178,19 @@ type nopCloser struct{ io.Writer }
 func (nopCloser) Close() error { return nil }
 
 // jsonReporter writes one JSON object per line, each with its kind in "event" (docs/cli.md).
+// Whatever ends the CLI with exit 4 (an error, a detach, a run whose end gives no verdict) is
+// also said in one line of text on standard error, so a caller that reads only the exit code
+// and standard error learns why.
 type jsonReporter struct {
 	encoder  *json.Encoder
 	failures *outputFailures
+	stderr   *humanReporter
 }
 
-func newJSONReporter(stdout io.Writer, failures *outputFailures) *jsonReporter {
+func newJSONReporter(stdout, stderr io.Writer, failures *outputFailures) *jsonReporter {
 	encoder := json.NewEncoder(stdout)
 	encoder.SetEscapeHTML(false)
-	return &jsonReporter{encoder: encoder, failures: failures}
+	return &jsonReporter{encoder: encoder, failures: failures, stderr: &humanReporter{stdout: io.Discard, stderr: stderr}}
 }
 
 func (j *jsonReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
@@ -193,13 +217,18 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"event": "end", "run": run.ID, "state": run.State, "verdict": nullable(string(run.Verdict)),
 		"exitCode": run.ExitCode, "summary": run.Summary, "exit": outcome.Exit,
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
+		"stages":      stagesOrEmpty(run.StageDurations),
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	j.emit(event)
+	if outcome.Exit == ExitFailure {
+		j.stderr.ended(outcome)
+	}
 }
 
 func (j *jsonReporter) detached(runID string) {
 	j.emit(map[string]any{"event": "detached", "run": runID, "reattach": reattachCommand(runID)})
+	j.stderr.detached(runID)
 }
 
 func (j *jsonReporter) cancelled(run Run) {
@@ -219,6 +248,7 @@ func (j *jsonReporter) version(version string) {
 
 func (j *jsonReporter) failed(err error) {
 	j.emit(map[string]any{"event": "error", "message": err.Error(), "exit": ExitFailure})
+	j.stderr.failed(err)
 }
 
 // emit writes one event. A failure, of the encoding or of the write, is recorded for CLI.Run,
@@ -240,6 +270,14 @@ func nullable(value string) any {
 		return nil
 	}
 	return value
+}
+
+// stagesOrEmpty is the stage times of the end event, an empty list rather than null.
+func stagesOrEmpty(stages []StageDuration) []StageDuration {
+	if stages == nil {
+		return []StageDuration{}
+	}
+	return stages
 }
 
 func durationsInMilliseconds(measured durations) map[string]any {

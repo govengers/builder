@@ -43,12 +43,13 @@ func project(t *testing.T, application *testapplication.Application) (uuid.UUID,
 	return created.ID, commit
 }
 
-// requestRef requests a run of a commit the repository has: it is queued at once.
+// requestRef requests a run of a commit and answers it once its intake decided it (B92): queued
+// for a commit the repository has.
 func requestRef(t *testing.T, application *testapplication.Application, commit string) uuid.UUID {
 	t.Helper()
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 	require.NoError(t, err)
-	return requested.ID
+	return application.AwaitIntake(t, requested.ID).ID
 }
 
 func awaitExecution(t *testing.T, application *testapplication.Application, run uuid.UUID) *model.Run {
@@ -99,9 +100,12 @@ func TestARunOfACommitTheRepositoryLacksIsErrored(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
 	project(t, application)
-	run := awaitExecution(t, application, requestRef(t, application, strings.Repeat("c", 40)))
+	run, err := application.Runs.ByID(t.Context(), requestRef(t, application, strings.Repeat("c", 40)))
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, run.State, "errored at its intake, never queued (B69, B92)")
 	require.Equal(t, model.VerdictErrored, run.Verdict)
 	require.Equal(t, "the commit is not in the project's repository", run.Summary)
+	require.Nil(t, run.QueuedAt)
 	require.Empty(t, application.Execution.Sandboxes.Jobs(), "no sandbox for a commit that is not there")
 }
 
@@ -163,12 +167,15 @@ func TestAnExecutionOfARunCancelledBeforeItStartedDoesNothing(t *testing.T) {
 	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": blocking.String(), "run.verdict": "cancelled"})
 }
 
-// clock arms the dispatcher's deadlines for the test to fire.
+// clock arms the dispatcher's deadlines for the test to fire. Like time.AfterFunc's, a stop
+// after the work fired does not undo it and answers false: the dispatcher's arm may stop a
+// deadline whose work already ran (its expire took the claim), and that work fires again.
 type clock struct {
-	mutex  sync.Mutex
-	armed  chan time.Duration
-	work   []func()
-	cancel []bool
+	mutex   sync.Mutex
+	armed   chan time.Duration
+	work    []func()
+	stopped []bool
+	fired   []bool
 }
 
 func newClock() *clock { return &clock{armed: make(chan time.Duration, 16)} }
@@ -178,21 +185,27 @@ func (c *clock) AfterFunc(delay time.Duration, work func()) func() bool {
 	defer c.mutex.Unlock()
 	index := len(c.work)
 	c.work = append(c.work, work)
-	c.cancel = append(c.cancel, false)
+	c.stopped = append(c.stopped, false)
+	c.fired = append(c.fired, false)
 	c.armed <- delay
 	return func() bool {
 		c.mutex.Lock()
 		defer c.mutex.Unlock()
-		c.cancel[index] = true
+		if c.fired[index] {
+			return false
+		}
+		c.stopped[index] = true
 		return true
 	}
 }
 
+// fireAll runs the work of every deadline not stopped before it fired, again for one that fired.
 func (c *clock) fireAll() {
 	c.mutex.Lock()
 	var due []func()
 	for index, work := range c.work {
-		if !c.cancel[index] {
+		if !c.stopped[index] {
+			c.fired[index] = true
 			due = append(due, work)
 		}
 	}
@@ -623,7 +636,9 @@ func TestAFailedReconciliationEndsRunWhileARetryIsPending(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every read fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: broken.Runs, Pins: pinsNothing{}, Trees: application.Execution.Remote, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	leftover := uuid.New()
 	application.Execution.Sandboxes.LeaveBehind(leftover, errors.New("the runtime refused"))
@@ -680,7 +695,9 @@ func TestAVerdictTheRecordRefusesIsSyncedBeforeTheNextAttempt(t *testing.T) {
 	require.NoError(t, err)
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: broken.Runs, Pins: pinsNothing{}, Trees: application.Execution.Remote, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: runs, Remote: application.Execution.Remote, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
@@ -714,7 +731,9 @@ func TestARecoveredVerdictTheRecordRefusesIsSynced(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	broken, pool := testapplication.NewRepositories(t, postgres)
 	pool.Close() // the record is down: every write fails
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: broken.Runs, Pins: pinsNothing{}})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: broken.Runs, Pins: pinsNothing{}, Trees: application.Execution.Remote, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
@@ -771,6 +790,9 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 	require.NoError(t, <-stopped)
 
 	for _, run := range []uuid.UUID{empty, cutOff} {
+		// The first dispatcher sees the run end and stops its execution, which keeps the stages it
+		// passed in the outcome file until the record refuses them (B8): it has to be done first.
+		application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
 		errored, err := application.Runs.ByID(t.Context(), run)
 		require.NoError(t, err)
 		require.Equal(t, model.RunStateFinished, errored.State)

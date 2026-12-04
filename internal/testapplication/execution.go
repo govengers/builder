@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -39,6 +40,7 @@ type Sandboxes struct {
 	mutex       sync.Mutex
 	script      Script
 	createError error
+	measured    model.Sandbox // what a failing Create answers it measured
 	onCreate    func(job model.Job)
 	jobs        []model.Job
 	removed     []uuid.UUID
@@ -93,6 +95,13 @@ func (s *Sandboxes) FailCreate(err error) {
 	s.createError = err
 }
 
+// FailCreateAfter makes every Create fail with err, answering the steps measured before.
+func (s *Sandboxes) FailCreateAfter(err error, measured model.Sandbox) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.createError, s.measured = err, measured
+}
+
 // OnCreate calls hook with every job before its sandbox is created.
 func (s *Sandboxes) OnCreate(hook func(job model.Job)) {
 	s.mutex.Lock()
@@ -125,7 +134,7 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if s.createError != nil {
-		return model.Sandbox{}, s.createError
+		return s.measured, s.createError
 	}
 	s.jobs = append(s.jobs, job)
 	if s.live == nil {
@@ -262,7 +271,6 @@ type Execution struct {
 	Executions    *service.ExecutionService
 	Answers       *service.AnswerService
 	Policy        string // the execution policy's fingerprint
-	Metrics       *prometheus.Registry
 	LogService    *service.LogService
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
@@ -270,6 +278,8 @@ type Execution struct {
 	// Housekeeping runs a pass when a test calls its Pass; nothing schedules it.
 	Housekeeping        *service.HousekeepingService
 	HousekeepingRecords *repository.HousekeepingRepository
+	// Metrics is the registry the execution's services register on.
+	Metrics *prometheus.Registry
 }
 
 // ExecutionOptions configure a test application's execution: the clock of the dispatcher's
@@ -286,6 +296,11 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+	// Registerer, when set, takes the execution's metrics in place of Metrics, which stays empty.
+	Registerer prometheus.Registerer
+	// SlotsChanged, when set, is told every change of the slots or of the runs waiting for one,
+	// after the figures; it must not block.
+	SlotsChanged func()
 	// Retention is housekeeping's (B75), 30 days when zero;
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
@@ -299,16 +314,53 @@ type ExecutionOptions struct {
 	IntakeRemote func(remote *git.Repositories) service.Remote
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
 	BeforeOpen func(name string)
+	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
+	RecordAttemptTimeout time.Duration
+	// DataDirectory is the data directory of a test that starts a second server on the first
+	// one's (a restart); empty for one of the test's own.
+	DataDirectory string
+	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
+	TreeBounds model.TreeBounds
+	// Trees replaces the git remote the run service counts trees in, for a test that holds or
+	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
+	Trees        func(remote *git.Repositories) service.Trees
+	CountTimeout time.Duration
+}
+
+// trees are the trees the run service counts in: the options' replacement, or the remote.
+func trees(options ExecutionOptions, remote *git.Repositories) service.Trees {
+	if options.Trees != nil {
+		return options.Trees(remote)
+	}
+	return remote
+}
+
+// treeBounds are the options' bounds of a workspace, or the default's.
+func treeBounds(options ExecutionOptions) model.TreeBounds {
+	if options.TreeBounds == (model.TreeBounds{}) {
+		return model.TreeBounds{MaximumFiles: 10000, MaximumBytes: MaximumPackBytes}
+	}
+	return options.TreeBounds
+}
+
+// registerer is what the execution's metrics register on: options' Registerer, else Metrics.
+func (e *Execution) registerer(options ExecutionOptions) prometheus.Registerer {
+	if options.Registerer != nil {
+		return options.Registerer
+	}
+	return e.Metrics
 }
 
 // newRemote is the execution of a test application with its data directory and its git remote,
-// which the run service pins with before the rest exists.
+// which the run service pins with and counts in before the rest exists.
 func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	t.Helper()
-	data := t.TempDir()
+	data := options.DataDirectory
+	if data == "" {
+		data = t.TempDir()
+	}
 	remote, err := git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes,
-		MaximumWorkspaceFiles: 10000, MaximumBaseRefs: options.MaximumBaseRefs,
+		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
 	})
 	require.NoError(t, err)
 	require.NoError(t, remote.Prepare())
@@ -319,14 +371,17 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 // execution policy.
 func (e *Execution) newExecutors(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) {
 	t.Helper()
-	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: MaximumPackBytes, WorkspaceFiles: 10000}.Fingerprint()
+	metrics := e.registerer(options)
+	bounds := treeBounds(options)
+	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: bounds.MaximumBytes, WorkspaceFiles: bounds.MaximumFiles}.Fingerprint()
 	if options.ExecutionPolicy != "" {
 		e.Policy = options.ExecutionPolicy
 	}
 	var err error
 	e.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.Sandboxes, Logs: e.Logs, DataDirectory: e.DataDirectory,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, Registerer: e.Metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Leadership: application.leadership(), RecordAttemptTimeout: options.RecordAttemptTimeout,
+		Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	maximumAge := options.AnswerMaximumAge
@@ -335,25 +390,30 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: e.Metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 }
 
+// newExecution wires the execution on its data directory and git remote, which execution holds
+// already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	metrics := telemetry.NewRegistry()
-	execution.Metrics = metrics
+	execution.Metrics = telemetry.NewRegistry()
+	metrics := execution.registerer(options)
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
+	execution.newExecutors(t, application, repositories, options)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote), Consolidations: repositories.Housekeeping,
-		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now, RecoveryTimeout: options.RecoveryTimeout,
+		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
+		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
+		RecoveryTimeout: options.RecoveryTimeout, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
-	execution.newExecutors(t, application, repositories, options)
-	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
+	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
+		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace,
+	})
 	require.NoError(t, err)
 	pool := application.Pool
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -371,9 +431,15 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	}
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
-		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
+		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
-		LookupDeadline: options.LookupDeadline,
+		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
+			application.Figures.SlotsChanged()
+			if options.SlotsChanged != nil {
+				options.SlotsChanged()
+			}
+		},
+		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})
@@ -390,6 +456,30 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
 	})
 	require.NoError(t, err)
-	execution.Metrics, execution.HousekeepingRecords = metrics, repositories.Housekeeping
+	execution.HousekeepingRecords = repositories.Housekeeping
 	return execution
+}
+
+// AwaitIntake answers a run with ref once its intake decided it (B92): queued, or finished
+// errored. It takes the intake itself when the dispatcher is idle or has not begun it, else
+// awaits the dispatcher's.
+func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
+	t.Helper()
+	current, err := a.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	if current.State != model.RunStateWaiting {
+		return current
+	}
+	_, err = a.Execution.Intake.Reconcile(t.Context(), *current)
+	switch {
+	case errors.Is(err, service.ErrPushInFlight):
+		a.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.String()})
+	case errors.Is(err, model.ErrConflict): // the dispatcher's intake decided it first
+	default:
+		require.NoError(t, err)
+	}
+	decided, err := a.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, decided.State, "its intake decided it")
+	return decided
 }

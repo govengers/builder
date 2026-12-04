@@ -10,6 +10,7 @@ import (
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/model"
@@ -191,6 +192,57 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 	return moved, nil
 }
 
+// MoveThrough moves a run through several states in one transaction, each step one guarded
+// statement (B62): a waiting run whose tree is over B71's bounds is queued, so its intake has its
+// time, and finished errored before anyone can offer it (B92). A step that finds the run in
+// another state than it decided on is model.ErrConflict and nothing is written.
+func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation string, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	var moved *model.Run
+	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		for _, move := range moves {
+			var err error
+			if moved, err = moveWithin(ctx, queries, id, move); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
+	}
+	return moved, nil
+}
+
+// moveWithin is one guarded move inside a transaction; losing its guard is model.ErrConflict.
+func moveWithin(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	current, next, err := decideMove(ctx, queries, id, move)
+	if err != nil {
+		return nil, err
+	}
+	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+	if err != nil {
+		return nil, err
+	}
+	if written == 0 {
+		return nil, fmt.Errorf("run %s moved meanwhile: %w", id, model.ErrConflict)
+	}
+	return getRun(ctx, queries, id)
+}
+
+// TreeTotals answers the totals of a tree of the project that a run counted (B92), and false
+// when no run counted it.
+func (r *RunRepository) TreeTotals(ctx context.Context, project uuid.UUID, tree string) (model.TreeTotals, bool, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetTreeTotals(ctx, sqlc.GetTreeTotalsParams{ProjectID: project, TreeHash: &tree})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.TreeTotals{}, false, nil
+	}
+	if err != nil {
+		return model.TreeTotals{}, false, fmt.Errorf("totals of tree %s: %w", tree, mapError(err))
+	}
+	return model.TreeTotals{Files: row.Files, Bytes: row.Bytes, Submodules: row.Submodules}, true, nil
+}
+
 // judgesItsKey says whether the move finishes an executed run with a verdict of the recipe, the
 // verdict an answer from the record of its key reads (B74).
 func judgesItsKey(current, next model.Run) bool {
@@ -246,11 +298,23 @@ const openRunsPage = 500
 
 // InStates reads every run in the states, oldest first, a page at a time.
 func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
+	return r.inStates(ctx, 0, states)
+}
+
+// InStatesEachPageWithin reads every run in the states like InStates, each page within perPage:
+// a bound on one statement, so a long list on a slow database still completes page by page.
+func (r *RunRepository) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
+	return r.inStates(ctx, perPage, states)
+}
+
+// inStates reads the runs in the states a page at a time, each page within perPage when it is
+// positive.
+func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, states []model.RunState) ([]model.Run, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var runs []model.Run
 	parameters := sqlc.ListRunsInStatesParams{States: enumValues(states), Maximum: openRunsPage}
 	for {
-		rows, err := queries.ListRunsInStates(ctx, parameters)
+		rows, err := r.listPage(ctx, queries, perPage, parameters)
 		if err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
@@ -263,6 +327,16 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 		last := rows[len(rows)-1].Run
 		parameters.AfterCreatedAt, parameters.AfterID = last.CreatedAt, last.ID
 	}
+}
+
+// listPage reads one page of runs in their states, within perPage when it is positive.
+func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, perPage time.Duration, parameters sqlc.ListRunsInStatesParams) ([]sqlc.ListRunsInStatesRow, error) {
+	if perPage > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, perPage)
+		defer cancel()
+	}
+	return queries.ListRunsInStates(ctx, parameters)
 }
 
 // NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red,
@@ -316,7 +390,7 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		}
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
-			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom,
+			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom, ServerVersion: optionalText(next.ServerVersion),
 			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
 			ProjectID:    key.Project, Command: key.Command, Kind: string(key.Kind),
 			TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
@@ -362,14 +436,25 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 }
 
 func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
+	stages := run.Stages
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
 		CommitHash: optionalText(run.Commit), TreeHash: optionalText(run.Tree), Verdict: optionalText(string(run.Verdict)),
-		ImageDigest: optionalText(run.ImageDigest), AnsweredFrom: run.AnsweredFrom,
+		ImageDigest: optionalText(run.ImageDigest), ServerVersion: optionalText(run.ServerVersion),
+		PushBeganAt: stages.PushBegan, PushReceivedAt: stages.PushReceived, PackBytes: stages.PackBytes, PackObjects: stages.PackObjects,
+		SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
+		LogBytes:        stages.LogBytes,
+		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 	}
 	if run.SavedSeconds != nil {
 		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
+	}
+	if totals := run.TreeTotals; totals != nil {
+		parameters.TreeFiles, parameters.TreeBytes, parameters.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
 	}
 	if run.ExitCode != nil {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -399,6 +484,15 @@ func toRun(row sqlc.Run, project, requestedByName string, filesPrunedAt *time.Ti
 		Summary: row.Summary, RequestedBy: row.RequestedBy, RequestedByName: requestedByName, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
+		Stages: model.Stages{
+			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
+			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
+			CheckoutFiles: row.CheckoutFiles, CheckoutBytes: row.CheckoutBytes, SandboxPrepared: row.SandboxPreparedAt,
+			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
+			SandboxCreated: row.SandboxCreatedAt,
+			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
+			LogBytes: row.LogBytes,
+		},
 	}
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit
@@ -408,6 +502,9 @@ func toRun(row sqlc.Run, project, requestedByName string, filesPrunedAt *time.Ti
 	}
 	if row.SavedSeconds != nil {
 		run.SavedSeconds = new(int(*row.SavedSeconds))
+	}
+	if row.ServerVersion != nil {
+		run.ServerVersion = *row.ServerVersion
 	}
 	if row.Verdict != nil {
 		run.Verdict = model.Verdict(*row.Verdict)
@@ -423,6 +520,9 @@ func toRun(row sqlc.Run, project, requestedByName string, filesPrunedAt *time.Ti
 	}
 	if row.ExitCode != nil {
 		run.ExitCode = new(int(*row.ExitCode))
+	}
+	if row.TreeFiles != nil && row.TreeBytes != nil && row.TreeSubmodules != nil {
+		run.TreeTotals = &model.TreeTotals{Files: *row.TreeFiles, Bytes: *row.TreeBytes, Submodules: *row.TreeSubmodules}
 	}
 	return run
 }
@@ -440,4 +540,73 @@ func enumValues[T ~string](values []T) []string {
 		texts = append(texts, string(value))
 	}
 	return texts
+}
+
+// figuresPage bounds one page of the figures' rebuild.
+const figuresPage = 1000
+
+// ForFigures hands each page of what the live figures are rebuilt from to each, in id order: the
+// open runs, the runs that ended since endedSince and those that got their slot since slotSince.
+// Every page is read in one REPEATABLE READ snapshot, so the pages fit together and nothing is
+// cut off.
+func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince time.Time, each func(runs []model.Run) error) error {
+	err := pgx.BeginTxFunc(ctx, r.transactions.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(transaction pgx.Tx) error {
+		queries := sqlc.New(transaction)
+		after := uuid.Nil
+		for {
+			rows, err := queries.ListRunsForFigures(ctx, sqlc.ListRunsForFiguresParams{
+				AfterID: after, EndedSince: endedSince, SlotSince: slotSince, Maximum: figuresPage,
+			})
+			if err != nil {
+				return err
+			}
+			runs := make([]model.Run, 0, len(rows))
+			for _, row := range rows {
+				runs = append(runs, *toRun(row.Run, row.Project, "", nil)) // the requester's name and the files' state matter to neither facts nor figures
+			}
+			if len(runs) > 0 {
+				if err := each(runs); err != nil {
+					return err
+				}
+			}
+			if len(rows) < figuresPage {
+				return nil
+			}
+			after = rows[len(rows)-1].Run.ID
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("runs for the figures: %w", err)
+	}
+	return nil
+}
+
+// RecordCancelledStages writes the stages a cancelled run's execution passed (B8), guarded on the
+// run being cancelled: no state changes (B62), and a stage the record holds stays. Outside the
+// engine it writes its own audit row (INT-001); a run that is not cancelled, or whose stages were
+// all known, is no change and writes none. It answers whether it wrote.
+func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID, stages model.Stages) (bool, error) {
+	written := false
+	change := Change{Operation: "recordCancelledStages", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		rows, err := queries.RecordCancelledRunStages(ctx, sqlc.RecordCancelledRunStagesParams{
+			ID: id, SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+			CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+			ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+			SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded,
+			SandboxRemovedAt: stages.SandboxRemoved, LogBytes: stages.LogBytes,
+		})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return errNoChange
+		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
+	}
+	return written, nil
 }

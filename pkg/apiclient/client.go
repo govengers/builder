@@ -236,6 +236,41 @@ func (c *Client) SubscribeRunsItem(ctx context.Context, parameters RunsItemParam
 	return client.Subscribe[api.RunItem](ctx, c.runtime, "runs.item", wire)
 }
 
+// RunFiguresParameters are the parameters of GetRunFigures and SubscribeRunFigures.
+type RunFiguresParameters struct {
+	// Project: query parameter.
+	Project *string
+}
+
+func (parameters RunFiguresParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.Set("project", parameters.Project)
+	return wire, nil
+}
+
+// GetRunFigures reads GET /api/v1/run-figures, the socket target "runFigures".
+func (c *Client) GetRunFigures(ctx context.Context, parameters RunFiguresParameters) (*api.RunFiguresItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.RunFiguresItem
+	if err := c.runtime.Read(ctx, "/run-figures", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeRunFigures subscribes to the socket target "runFigures" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeRunFigures(ctx context.Context, parameters RunFiguresParameters) (<-chan client.Push[api.RunFiguresItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[api.RunFiguresItem](ctx, c.runtime, "runFigures", wire)
+}
+
 // GetKeys reads GET /api/v1/keys, the socket target "keys".
 func (c *Client) GetKeys(ctx context.Context) (*livewire.ListResponse[api.KeyItem], error) {
 	var wire client.Parameters

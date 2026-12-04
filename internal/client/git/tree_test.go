@@ -1,0 +1,464 @@
+package git_test
+
+import (
+	"context"
+	"crypto/sha1" //nolint:gosec // G505: git names its objects by SHA-1
+	"encoding/hex"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
+)
+
+// TestTheDifferenceCountsAsTheWalkDoes is B92's property: for random pairs of trees, the totals of
+// the parent's tree plus the difference equal the walk of the child's tree, exactly as B71's bound
+// counts. The changes cover adds, deletions, content changes, kind changes between a file, a
+// symlink, a directory and a submodule entry, the executable bit, and a submodule entry that stays
+// as it is (which the difference never shows). Seeds are fixed, so a run is the same every time.
+func TestTheDifferenceCountsAsTheWalkDoes(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	gitlinkTarget := caller.commit(caller.tree())
+
+	// 16 seeds in every run of the suite, serial git processes all: the arithmetic held over 1 500
+	// seeds once; the sample guards it against a change.
+	for seed := range uint64(16) {
+		random := rand.New(rand.NewPCG(seed, 92)) //nolint:gosec // G404: a test's reproducible trees
+		names := randomNames(random)
+		emptyWorkingTree(t, caller)
+		parentEntries := randomEntries(random, names)
+		parentTree := writeEntries(t, caller, parentEntries, gitlinkTarget)
+		childEntries := changeEntries(random, parentEntries, names)
+		childTree := writeEntries(t, caller, childEntries, gitlinkTarget)
+		parent, child := caller.commit(parentTree), caller.commit(childTree)
+		caller.git("push", "--quiet", "--force", repositories.Path(project), parent+":refs/bases/parent", child+":refs/bases/child")
+
+		parentTotals, err := repositories.WalkUncut(t.Context(), project, parentTree)
+		require.NoError(t, err)
+		childTotals, err := repositories.WalkUncut(t.Context(), project, childTree)
+		require.NoError(t, err)
+		difference, err := repositories.DifferenceUncut(t.Context(), project, parentTree, childTree)
+		require.NoError(t, err)
+		require.Equal(t, childTotals, parentTotals.Plus(difference), "seed %d", seed)
+		require.Equal(t, expectedTotals(childEntries), childTotals, "seed %d: the walk counts as B71 says", seed)
+	}
+}
+
+func TestParentTreeNamesTheFirstParentsTree(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("a.txt", "a")
+	baseTree := caller.tree()
+	base := caller.commit(baseTree)
+	caller.write("b.txt", "b")
+	child := strings.TrimSpace(caller.git("commit-tree", "-p", base, "-m", "child", caller.tree()))
+	caller.git("push", "--quiet", repositories.Path(project), child+":refs/bases/child")
+
+	parent, err := repositories.ParentTree(t.Context(), project, child)
+	require.NoError(t, err)
+	require.Equal(t, baseTree, parent)
+	none, err := repositories.ParentTree(t.Context(), project, base)
+	require.NoError(t, err)
+	require.Empty(t, none, "a parentless snapshot")
+}
+
+// kind is what an entry of a tree is.
+type kind int
+
+const (
+	regular kind = iota
+	executable
+	symlink
+	submodule
+)
+
+// entry is one entry of a random tree: its kind and, for a file or symlink, its content.
+type entry struct {
+	kind    kind
+	content string
+}
+
+// randomNames are paths of random depth, some nested below others' names (a file in one tree, a
+// directory in the other).
+func randomNames(random *rand.Rand) []string {
+	names := []string{"a", "a/b", "a/b/c", "d/e", "d/f", "g", "h/i/j", "h/i", "k.txt", "l/m.txt"}
+	for index := range 6 {
+		names = append(names, fmt.Sprintf("n%d/o%d", random.IntN(3), index))
+	}
+	return names
+}
+
+func randomEntries(random *rand.Rand, names []string) map[string]entry {
+	entries := map[string]entry{}
+	for _, name := range names {
+		if random.IntN(2) == 0 {
+			entries[name] = randomEntry(random)
+		}
+	}
+	return withoutConflicts(entries)
+}
+
+func randomEntry(random *rand.Rand) entry {
+	content := strings.Repeat("x", random.IntN(40))
+	return entry{kind: kind(random.IntN(4)), content: content}
+}
+
+// changeEntries adds, deletes and changes about half the entries; the rest stay as they are, a
+// submodule entry among them.
+func changeEntries(random *rand.Rand, parent map[string]entry, names []string) map[string]entry {
+	child := map[string]entry{}
+	for name, current := range parent {
+		child[name] = current
+	}
+	for _, name := range names {
+		switch random.IntN(4) {
+		case 0:
+			delete(child, name)
+		case 1:
+			child[name] = randomEntry(random)
+		}
+	}
+	return withoutConflicts(child)
+}
+
+// withoutConflicts drops an entry whose path is a directory of another entry: a tree cannot hold
+// both.
+func withoutConflicts(entries map[string]entry) map[string]entry {
+	for name := range entries {
+		for other := range entries {
+			if strings.HasPrefix(other, name+"/") {
+				delete(entries, name)
+				break
+			}
+		}
+	}
+	return entries
+}
+
+func emptyWorkingTree(t *testing.T, caller *checkout) {
+	t.Helper()
+	caller.git("rm", "-r", "-q", "--cached", "--ignore-unmatch", ".")
+	files, err := os.ReadDir(caller.directory)
+	require.NoError(t, err)
+	for _, file := range files {
+		if file.Name() != ".git" {
+			require.NoError(t, os.RemoveAll(filepath.Join(caller.directory, file.Name())))
+		}
+	}
+}
+
+// writeEntries makes the working tree and the index hold exactly entries and answers the tree.
+func writeEntries(t *testing.T, caller *checkout, entries map[string]entry, gitlinkTarget string) string {
+	t.Helper()
+	emptyWorkingTree(t, caller)
+	var gitlinks []string
+	for name, current := range entries {
+		path := filepath.Join(caller.directory, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		switch current.kind {
+		case regular:
+			require.NoError(t, os.WriteFile(path, []byte(current.content), 0o600))
+		case executable:
+			require.NoError(t, os.WriteFile(path, []byte(current.content), 0o700)) //nolint:gosec // G306: an executable entry
+		case symlink:
+			require.NoError(t, os.Symlink("target"+current.content, path))
+		case submodule:
+			gitlinks = append(gitlinks, name)
+		}
+	}
+	caller.git("add", "-A")
+	if len(gitlinks) > 0 {
+		arguments := []string{"update-index", "--add"}
+		for _, name := range gitlinks {
+			arguments = append(arguments, "--cacheinfo", "160000,"+gitlinkTarget+","+name)
+		}
+		caller.git(arguments...)
+	}
+	return caller.git("write-tree")
+}
+
+// expectedTotals count entries as B71's bound does: every entry a file, a symlink of its target's
+// name's length, a submodule entry without bytes.
+func expectedTotals(entries map[string]entry) model.TreeTotals {
+	var totals model.TreeTotals
+	for _, current := range entries {
+		totals.Files++
+		switch current.kind {
+		case regular, executable:
+			totals.Bytes += int64(len(current.content))
+		case symlink:
+			totals.Bytes += int64(len("target" + current.content))
+		case submodule:
+			totals.Submodules++
+		}
+	}
+	return totals
+}
+
+// repeatedTree writes a tree of levels levels whose every level names the one below 1 000 times:
+// a few kilobytes of objects for 1 000^levels files (Codex's review of W8c).
+func repeatedTree(t *testing.T, caller *checkout, levels int) string {
+	t.Helper()
+	below, err := caller.runInput("x", "hash-object", "-w", "--stdin")
+	require.NoError(t, err, below)
+	mode, kind := "100644", "blob"
+	for range levels {
+		var entries strings.Builder
+		for index := range 1000 {
+			fmt.Fprintf(&entries, "%s %s %s\t%04d\n", mode, kind, strings.TrimSpace(below), index)
+		}
+		below, err = caller.runInput(entries.String(), "mktree")
+		require.NoError(t, err, below)
+		mode, kind = "040000", "tree"
+	}
+	return strings.TrimSpace(below)
+}
+
+// A tree that expands to 10^12 files is refused at the bound by both counts, after reading at most
+// the bound plus one entry: in well under a second (B92).
+func TestACountStopsAtTheBound(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	huge := repeatedTree(t, caller, 4)
+	caller.write("a.txt", "a")
+	small := caller.tree()
+	caller.git("push", "--quiet", repositories.Path(project), caller.commit(huge)+":refs/bases/huge", caller.commit(small)+":refs/bases/small")
+	bounds := model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
+
+	began := time.Now()
+	_, err := repositories.Walk(t.Context(), project, huge, bounds)
+	require.EqualError(t, err, model.ErrWorkspaceTooLarge.Error()+": more than 10000 files, at most 10000 files of 1073741824 bytes")
+	_, err = repositories.Difference(t.Context(), project, small, huge, bounds)
+	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "the new sides alone pass the bound")
+	require.Less(t, time.Since(began), time.Second, "neither count reads the tree beyond the bound")
+}
+
+// rawTree writes a tree object of entries ("<mode> <name>" and an object id each, in git's order)
+// into repository as it is, and answers its id: a tree git's own commands would not write.
+func rawTree(t *testing.T, caller *checkout, repository string, entries func(add func(mode, name, id string))) string {
+	t.Helper()
+	var content strings.Builder
+	entries(func(mode, name, id string) {
+		binary, err := hex.DecodeString(id)
+		require.NoError(t, err)
+		content.WriteString(mode + " " + name + "\x00")
+		content.Write(binary)
+	})
+	id, err := caller.runInput(content.String(), "-C", repository, "hash-object", "-w", "-t", "tree", "--literally", "--stdin")
+	require.NoError(t, err, id)
+	return strings.TrimSpace(id)
+}
+
+// allocatedDuring answers the bytes the process allocated while count ran.
+func allocatedDuring(count func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	count()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// One flat tree of a million entries is a pack of a few megabytes: the counts stream it and stop
+// at the bound, in memory that does not grow with the tree (review of W8c: the difference
+// allocated 877 MiB for 3 million entries). A listing larger than the bounds allow is refused from
+// its header, and a tree of more entries than the bounds allow while it is read.
+func TestAWideTreeIsRefusedInBoundedMemory(t *testing.T) { //nolint:paralleltest // the process's allocations measure this test alone only while no other test runs
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	repository := repositories.Path(project)
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repository, "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	blob = strings.TrimSpace(blob)
+	small := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("100644", "a", blob) })
+	wide := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		for index := range 1_000_000 {
+			add("100644", fmt.Sprintf("%07d", index), blob)
+		}
+	})
+	emptyDirectories := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		for index := range 3000 {
+			add("40000", fmt.Sprintf("%04d", index), "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+		}
+	})
+	production := model.TreeBounds{MaximumFiles: 200_000, MaximumBytes: 2 << 30}
+
+	for name, count := range map[string]func() error{
+		"difference": func() error {
+			_, err := repositories.Difference(t.Context(), project, small, wide, production)
+			return err
+		},
+		"walk": func() error {
+			_, err := repositories.Walk(t.Context(), project, wide, production)
+			return err
+		},
+	} {
+		allocated := allocatedDuring(func() { err = count() })
+		require.EqualError(t, err, production.Cut(model.TreeTotals{Files: 200_001}).Error(), name)
+		t.Logf("%s allocated %d bytes", name, allocated)
+		require.Less(t, allocated, uint64(4<<20), "%s: a million entries cost no more memory than a few", name)
+	}
+
+	// 3 000 empty directories are no files but more entries than 1 000 files allow
+	thousand := model.TreeBounds{MaximumFiles: 1000, MaximumBytes: 2 << 30}
+	_, err = repositories.Difference(t.Context(), project, small, emptyDirectories, thousand)
+	require.EqualError(t, err, thousand.CutEntries().Error())
+	_, err = repositories.Walk(t.Context(), project, emptyDirectories, thousand)
+	require.EqualError(t, err, thousand.CutEntries().Error())
+	// and their listing is larger than 10 files' entries of the largest valid entry can be
+	ten := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 2 << 30}
+	_, err = repositories.Walk(t.Context(), project, emptyDirectories, ten)
+	require.ErrorContains(t, err, "a directory of ", "refused from the listing's header")
+}
+
+// The structural bounds refuse no tree within B71's bounds: 100 000 files with names of 255
+// bytes (a 28 MB listing) are counted (review of W8c).
+func TestAWideTreeWithinTheBoundsIsCounted(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	repository := repositories.Path(project)
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repository, "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	wide := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		for index := range 100_000 {
+			add("100644", fmt.Sprintf("%06d", index)+strings.Repeat("n", 249), strings.TrimSpace(blob))
+		}
+	})
+	bounds := model.TreeBounds{MaximumFiles: 100_000, MaximumBytes: 100_000}
+	totals, err := repositories.Walk(t.Context(), project, wide, bounds)
+	require.NoError(t, err)
+	require.Equal(t, model.TreeTotals{Files: 100_000, Bytes: 100_000}, totals)
+}
+
+// A name no file system takes is refused, read no further than the bound of a name.
+func TestALongNameIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repositories.Path(project), "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	long := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+		add("100644", strings.Repeat("n", model.MaximumNameBytes+1), strings.TrimSpace(blob))
+	})
+	_, err = repositories.Walk(t.Context(), project, long, model.TreeBounds{MaximumFiles: 10, MaximumBytes: 1 << 20})
+	require.EqualError(t, err, model.CutName().Error())
+}
+
+// A count whose context ends while git answers ends at once, with every git process and every
+// goroutine of it gone (review of W8c: the batch reader deadlocked on cancellation).
+func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests not running
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	repository := repositories.Path(project)
+	caller := newCheckout(t)
+	// 100 000 distinct blobs, so the count asks for 100 000 sizes
+	var stream strings.Builder
+	ids := make([]string, 100_000)
+	for index := range ids {
+		content := strconv.Itoa(index)
+		fmt.Fprintf(&stream, "blob\ndata %d\n%s\n", len(content), content)
+		sum := sha1.Sum(fmt.Appendf(nil, "blob %d\x00%s", len(content), content)) //nolint:gosec // G401: git's object id
+		ids[index] = hex.EncodeToString(sum[:])
+	}
+	output, err := caller.runInput(stream.String(), "-C", repository, "fast-import", "--quiet")
+	require.NoError(t, err, output)
+	flat := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		for index, id := range ids {
+			add("100644", fmt.Sprintf("%06d", index), id)
+		}
+	})
+	small := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("100644", "a", ids[0]) })
+	unbounded := model.TreeBounds{MaximumFiles: 1 << 40, MaximumBytes: 1 << 40}
+
+	for name, count := range map[string]func(ctx context.Context) error{
+		"walk": func(ctx context.Context) error {
+			_, err := repositories.Walk(ctx, project, flat, unbounded)
+			return err
+		},
+		"difference": func(ctx context.Context) error {
+			_, err := repositories.Difference(ctx, project, small, flat, unbounded)
+			return err
+		},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		began := time.Now()
+		err := count(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded, name)
+		require.Less(t, time.Since(began), 2*time.Second, "%s ends with its context", name)
+	}
+
+	// a tree entry that names a blob leaves that blob's answer unread: closing the reader
+	// still ends git and every goroutine
+	misnamed := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", "a", ids[1]) })
+	_, err = repositories.Difference(t.Context(), project, small, misnamed, unbounded)
+	require.ErrorContains(t, err, "is a blob where a tree is named")
+}
+
+// A tree object larger than the bounds allow is refused from its size, before git is ever asked
+// for its contents: `contents` inflates the whole object in git's memory before it writes a byte
+// (review of W8c: 180 MB of git for a 170 MB listing).
+func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
+	t.Parallel()
+	requests := filepath.Join(t.TempDir(), "requests")
+	program := filepath.Join(t.TempDir(), "git")
+	// a git that records each line it reads on standard input (cat-file's requests) before git
+	// reads it: the record is complete once git answered, whenever the reader then kills the
+	// process group. (A tee may forward a line first and be killed before it writes its file.)
+	script := "#!/bin/sh\nwhile IFS= read -r request; do\n    printf '%s\\n' \"$request\" >> " + requests + "\n" +
+		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
+	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repositories.Path(project), "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	small := model.TreeBounds{MaximumFiles: 2, MaximumBytes: 1 << 20} // 4 entries: at most 1 180 bytes
+	oversized := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+		for index := range 10 {
+			add("100644", fmt.Sprintf("%02d", index)+strings.Repeat("n", 200), strings.TrimSpace(blob))
+		}
+	})
+
+	_, err = repositories.Walk(t.Context(), project, oversized, small)
+
+	require.ErrorContains(t, err, "a directory of ")
+	asked, err := os.ReadFile(requests) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(t, err)
+	require.Contains(t, string(asked), "info "+oversized)
+	require.NotContains(t, string(asked), "contents "+oversized, "git never inflates it")
+}

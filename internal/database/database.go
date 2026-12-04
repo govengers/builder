@@ -12,6 +12,7 @@ import (
 
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	livewirepostgres "github.com/govengers/livewire/postgresadapter"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -37,12 +38,38 @@ var LiveTables = []string{"projects", "recipes", "runs", "api_keys"}
 // NewPool opens the pool with an explicit size (DAT-020); every query counts on the wide event
 // of its context (CountQueries).
 func NewPool(ctx context.Context, url string, maximumConnections int32) (*pgxpool.Pool, error) {
+	configuration, err := PoolConfig(url, maximumConnections, nil)
+	if err != nil {
+		return nil, err
+	}
+	return Open(ctx, configuration)
+}
+
+// Watcher hears of what the pool's statements leave unknown (B81): Lost of a statement whose
+// connection broke under it while its context still ran (the database or the network went),
+// Unsettled of a commit that was sent and failed without the database's answer (a timeout, a
+// cancel, a lost connection), so it may still have committed. Both run before the failed
+// statement returns to its caller.
+type Watcher interface {
+	Lost(connection *pgx.Conn)
+	Unsettled(connection *pgx.Conn, err error)
+}
+
+// PoolConfig is the configuration of a pool of maximumConnections whose queries count on the wide
+// event of their context (CountQueries). watcher, when not nil, hears of every statement the
+// Watcher names.
+func PoolConfig(url string, maximumConnections int32, watcher Watcher) (*pgxpool.Config, error) {
 	configuration, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse the database URL: %w", err)
 	}
 	configuration.MaxConns = maximumConnections
-	configuration.ConnConfig.Tracer = queryTracer{}
+	configuration.ConnConfig.Tracer = queryTracer{watcher: watcher}
+	return configuration, nil
+}
+
+// Open opens a pool of configuration; it connects nothing yet.
+func Open(ctx context.Context, configuration *pgxpool.Config) (*pgxpool.Pool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, configuration)
 	if err != nil {
 		return nil, fmt.Errorf("open the database: %w", err)
@@ -51,22 +78,34 @@ func NewPool(ctx context.Context, url string, maximumConnections int32) (*pgxpoo
 }
 
 // Migrate applies every migration that has not run yet, under goose's session lock, so two
-// replicas starting at once migrate one after the other.
+// processes migrating at once migrate one after the other.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	database := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = database.Close() }() // the pool stays open; closing the wrapper only releases it
-	files, err := fs.Sub(migrations, "migrations")
-	if err != nil {
-		return fmt.Errorf("migrations: %w", err)
-	}
 	locker, err := lock.NewPostgresSessionLocker()
 	if err != nil {
 		return fmt.Errorf("migrations: %w", err)
 	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, goose.WithSessionLocker(locker), goose.WithGoMigrations(
+	return migrate(ctx, database, goose.WithSessionLocker(locker))
+}
+
+// MigrateSession applies every migration that has not run yet on database, a handle of the
+// leader's one lock session (design B81): the leader's lock serialises the migrations, and goose's
+// own lock would take a second session.
+func MigrateSession(ctx context.Context, database *sql.DB) error {
+	return migrate(ctx, database)
+}
+
+func migrate(ctx context.Context, database *sql.DB, options ...goose.ProviderOption) error {
+	files, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		return fmt.Errorf("migrations: %w", err)
+	}
+	options = append(options, goose.WithGoMigrations(
 		goose.NewGoMigration(livewireSchemaVersion, &goose.GoFunc{RunTx: livewireSchema}, nil),
 		goose.NewGoMigration(jobsSchemaVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, jobspostgres.MigrationV1)}, nil),
 	))
+	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, options...)
 	if err != nil {
 		return fmt.Errorf("migrations: %w", err)
 	}

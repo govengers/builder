@@ -66,7 +66,7 @@ func (p *answerProject) commit(content string) string {
 	return commit
 }
 
-// request requests a run of recipe for commit: it is queued at once.
+// request requests a run of recipe for commit and answers it once its intake queued it (B92).
 func (p *answerProject) request(recipe, commit string, fresh bool) uuid.UUID {
 	p.t.Helper()
 	request := api.RequestRunRequest{Project: p.name, Recipe: recipe, Ref: &commit}
@@ -75,7 +75,7 @@ func (p *answerProject) request(recipe, commit string, fresh bool) uuid.UUID {
 	}
 	requested, err := p.application.Client(p.t, testapplication.AdminKey).RequestRun(p.t.Context(), request, nil)
 	require.NoError(p.t, err)
-	return requested.ID
+	return p.application.AwaitIntake(p.t, requested.ID).ID
 }
 
 // executed runs recipe on commit and answers the finished run, which a sandbox judged.
@@ -303,9 +303,9 @@ func TestAnAnswerAndACancelRaceCleanly(t *testing.T) {
 	require.NoError(t, err)
 	_, err = application.Runs.Start(admin, source, model.Start{
 		ImageDigest: testapplication.DigestOf(sandboxImage), Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: application.Execution.Policy,
-	})
+	}, model.Stages{})
 	require.NoError(t, err)
-	_, err = application.Runs.Finish(admin, source, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	_, err = application.Runs.Finish(admin, source, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, model.Stages{})
 	require.NoError(t, err)
 	log, err := application.Execution.Logs.Create(source)
 	require.NoError(t, err)
@@ -434,11 +434,15 @@ func TestACommitTheRecordCannotCheckOutIsNeverAnswered(t *testing.T) {
 	commit := project.commit("package main\n")
 	source := project.executed("check", commit)
 
-	// a ref that names the commit's tree, not a commit: a checkout refuses it (B69)
-	run := awaitAnswer(t, application, project.request("check", source.Tree, false))
+	// a ref that names the commit's tree, not a commit: its intake refuses it (B69, B92), so no
+	// lookup ever sees it
+	run, err := application.Runs.ByID(t.Context(), project.request("check", source.Tree, false))
+	require.NoError(t, err)
 
 	require.Nil(t, run.AnsweredFrom)
+	require.Equal(t, model.RunStateFinished, run.State)
 	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.Empty(t, run.Tree, "a tree is no commit, so the run has no tree to be answered by")
 }
 
 func TestAnotherExecutionPolicyIsNoSource(t *testing.T) {
@@ -660,4 +664,53 @@ func readLogFrom(t *testing.T, application *testapplication.Application, run uui
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reader.Close()) }()
 	return readFrom(t, reader, offset)
+}
+
+// An answered run executed nothing: its stages end at its queue, the time to the answer is its
+// record stage, and its fact and the Live figures say whose verdict it took and what it saved
+// (B8, B41, B43, B74).
+func TestAnAnsweredRunsStagesFactAndFigures(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	source := project.executed("check", commit)
+	figures, err := application.Client(t, testapplication.AdminKey).SubscribeRunFigures(t.Context(), apiclient.RunFiguresParameters{})
+	require.NoError(t, err)
+
+	answered := awaitAnswer(t, application, project.request("check", commit, false))
+	require.Equal(t, &source.ID, answered.AnsweredFrom)
+	require.Nil(t, answered.Stages.SlotGranted, "no slot")
+	require.Nil(t, answered.Stages.CheckoutBegan, "no checkout")
+	require.Nil(t, answered.Stages.CommandStarted, "no command")
+	require.Nil(t, answered.Stages.LogBytes, "no log file")
+	require.NotEmpty(t, answered.ServerVersion, "the answering server's")
+	var stages []model.Stage
+	for _, duration := range answered.StageDurations() {
+		stages = append(stages, duration.Stage)
+	}
+	require.Equal(t, []model.Stage{model.StageIntake, model.StageRecord, model.StageTimeToVerdict}, stages,
+		"a run with a ref, so no push: intake from its request to its queue, record from its queue to the answer")
+
+	require.NoError(t, application.Facts.CatchUp(t.Context()))
+	var replayed bool
+	var answeredFrom uuid.UUID
+	var savedSeconds int64
+	var slot, command *int64
+	require.NoError(t, application.Pool.QueryRow(t.Context(),
+		"SELECT replayed, answered_from, saved_seconds, slot_milliseconds, command_milliseconds FROM run_facts WHERE run_id = $1", answered.ID).
+		Scan(&replayed, &answeredFrom, &savedSeconds, &slot, &command))
+	require.True(t, replayed)
+	require.Equal(t, source.ID, answeredFrom)
+	require.Equal(t, int64(*answered.SavedSeconds), savedSeconds)
+	require.Nil(t, slot)
+	require.Nil(t, command)
+
+	for pushed := range figures {
+		require.NoError(t, pushed.Err)
+		if pushed.Data.Green == 2 {
+			require.Equal(t, int64(*answered.SavedSeconds), pushed.Data.SavedSeconds, "today's saved seconds are the answered runs'")
+			break
+		}
+	}
 }

@@ -85,6 +85,27 @@ export interface RequestedRunItem {
 /** github.com/govengers/builder/pkg/api.Role */
 export type Role = 'admin' | 'member'
 
+/** github.com/govengers/builder/pkg/api.RunFiguresItem */
+export interface RunFiguresItem {
+  id: string
+  waiting: number
+  queued: number
+  running: number
+  green: number
+  red: number
+  errored: number
+  timeToVerdictMedianMs: number | null
+  timeToVerdictPercentile90Ms: number | null
+  queueWaitMedianMs: number | null
+  savedSeconds: number
+  slotsInUse: number
+  slotsTotal: number
+  day: string
+  timeZone: string
+  rebuilding: boolean
+  truncated: boolean
+}
+
 /** github.com/govengers/builder/pkg/api.RunItem */
 export interface RunItem {
   id: string
@@ -109,6 +130,9 @@ export interface RunItem {
   startedAt: string | null
   finishedAt: string | null
   cancelledAt: string | null
+  serverVersion: string | null
+  stages: RunStages
+  stageDurations: StageDuration[] | null
   fresh: boolean
   replayed: boolean
   sourceRun: string | null
@@ -116,8 +140,39 @@ export interface RunItem {
   filesPrunedAt: string | null
 }
 
+/** github.com/govengers/builder/pkg/api.RunStages */
+export interface RunStages {
+  pushBeganAt: string | null
+  pushReceivedAt: string | null
+  packBytes: number | null
+  packObjects: number | null
+  slotGrantedAt: string | null
+  checkoutBeganAt: string | null
+  checkoutEndedAt: string | null
+  checkoutFiles: number | null
+  checkoutBytes: number | null
+  sandboxPreparedAt: string | null
+  imageReadyAt: string | null
+  networkCreatedAt: string | null
+  containerCreatedAt: string | null
+  sandboxCreatedAt: string | null
+  commandStartedAt: string | null
+  commandEndedAt: string | null
+  sandboxRemovedAt: string | null
+  logBytes: number | null
+}
+
 /** github.com/govengers/builder/pkg/api.RunState */
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
+
+/** github.com/govengers/builder/pkg/api.Stage */
+export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'record' | 'verdict'
+
+/** github.com/govengers/builder/pkg/api.StageDuration */
+export interface StageDuration {
+  stage: Stage
+  milliseconds: number
+}
 
 /** github.com/govengers/builder/pkg/api.UpdateProjectRequest */
 export interface UpdateProjectRequest {

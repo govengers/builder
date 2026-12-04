@@ -4,7 +4,9 @@
 with git and the Docker client, running as uid 1000, configured only through the environment. The image is published
 for linux/amd64 only, the one host of version 1 (design B50): on an arm64 host `docker compose pull` fails with "no
 matching manifest". It needs PostgreSQL 18
-and migrates the schema itself at start, under goose's lock; `cmd/migrate` does the same without serving.
+and migrates the schema itself at start, on its leadership's lock session (below); `cmd/migrate` does the same
+without serving, holding the same lock: it refuses with "a builder server leads this database" while a server
+runs, and a server that starts meanwhile waits for it.
 `server probe` asks the running server's `/api/ready` from inside its container and exits 0 when it is ready: the
 health check of the compose deployment.
 
@@ -27,12 +29,14 @@ health check of the compose deployment.
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
 | `PACK_MAXIMUM_MEBIBYTES` | `500` | Largest pack one push may send (`receive.maxInputSize`, design B65). |
-| `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is `errored` before anything is written: a small pack of compressible blobs or deltas unpacks huge. |
+| `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
+| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
+| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that are older. |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
-| `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75). A pass also runs after every start, once the reconciliation is done. |
+| `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
 | `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |
 
 ## Endpoints
@@ -45,6 +49,42 @@ health check of the compose deployment.
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
+
+## Metrics
+
+`/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to
+start from (MET-008). The series that say how builder is doing, all prefixed `builder_`:
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
+| `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `record`), and `verdict`: from its request to its verdict |
+| `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
+| `runs_log_bytes` | | a finished run's log size |
+| `runs_executing`, `runs_waiting_for_slot`, `runs_slots` | | slots in use, queued runs without a slot (the queue depth), and `RUNS_AT_ONCE` |
+| `git_pushes_total` | `outcome` | pushes by outcome: `accepted`, `refused`, `late`, `failed` |
+| `git_push_bytes` | | the bytes of an accepted push |
+| `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
+| `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
+
+## Fact records
+
+Every finished run gets one row in `run_facts` (design B41) after its verdict is out: its project, recipe, kind,
+caller key, verdict, whether it was answered from the record, image digest and server version, and the
+milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
+finished; the server creates today's partition and the next seven days' at its start and daily at `HOUSEKEEPING_AT`, and drops the days
+past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
+It works in steps of at most 10 000 rows, each a transaction of its own: the default partition's expired rows go
+first; then each day whose rows the default partition caught is staged in its own table, not attached yet (a new
+row of that day goes straight into it), its rows move there in batches, the default partition gets a CHECK that
+excludes the day and has it validated under a lock writers pass, and the day is attached under a short lock that
+scans nothing; then the expired days are dropped. A maintenance that stops keeps what it finished, and the next one
+resumes there; a day that fails leaves the other days to go on. The facts are written by a writer of their own,
+never on the dispatcher's way; a fact it could not write (a failed batch, a stopped server, a lost change) is written
+by the catch-up, which looks for every finished run within the retention without one, at the start, after every
+reconnect to the database's change feed and daily; a staged day counts as holding its facts until it is attached.
+A run whose fact still fails is skipped and logged (`facts.skipped` on the `facts.catch_up` event); the catch-up goes
+on with the others, fails, and runs again after a backoff of ten seconds up to ten minutes. Read the view `run_facts_all` (`run_facts` and the days staged at that moment, each fact once) from a read-only role granted `SELECT ON run_facts_all` and `EXECUTE ON FUNCTION builder_run_facts_staged_rows()`, nothing else: the staged days are read as the view's owner, and no other role may call the function. A read concurrent with a day's maintenance can miss rows of that day, never count one twice: a statement planned before the day's attach commits and run after it, and a `REPEATABLE READ` transaction whose snapshot predates the day's drain and that reads it after its attach (PostgreSQL prunes the default partition, which that snapshot still sees the rows in, for a filter on `finished_on`); a statement or transaction that starts after the attach sees the whole day. Nothing in builder reads it back.
 
 ## What the server's container needs
 
@@ -62,16 +102,17 @@ health check of the compose deployment.
   git/<project id>.git         bare repository of a project's git remote
   hooks/pre-receive            the hook the server writes at every start (design B65)
   installation-id              this installation's id, written at the first start; containers carry it
-  lock                         held by the one server that uses the directory; a second one fails its start
+  lock                         held by the one server that uses the directory; a second one waits for it, a standby
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
-A restored or copied data directory carries the original's `installation-id`: before a copy is started beside
-the original on the same Docker daemon, delete its `installation-id`, so it gets an id of its own. Two servers with
-one id remove each other's sandboxes at their starts.
+A restored or copied data directory carries the original's `installation-id`. A copy must never run beside the
+original: delete the copy's `installation-id`, so it gets an id of its own, and give it a database of its own (the
+database refuses a server of another installation, design B81). Two servers with one id would remove each other's
+sandboxes and end each other's database sessions.
 
 - **Egress of the sandboxes is open** in M1 (design B70): do not publish PostgreSQL or another private service on
   a network the sandboxes reach.
@@ -99,12 +140,23 @@ An entry housekeeping moved into `trash/` that turned out not to be the one it d
 `<id>.replaced` and counted in `builder_housekeeping_quarantined_entries`: something replaced a directory of the
 server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
 
-Housekeeping prunes no git object yet: a pruned run's commit, trees and blobs stay in its project's repository until
-the object collection of W17b. A repository grows by what its runs change, as a snapshot on a base is sent as the
-difference to it; watch `builder_data_directory_bytes{kind="git"}`.
+From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
+(design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
+about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
+fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s with the window's end.
+The refused run's deadline moves past that end, so the CLI's retry with backoff lands once the window ended, when that
+end is within the CLI's 30-minute push budget; when it is later (a repository over about 6.5 GiB of packs, or a window
+that waits for work in flight), `builder run` stops at once with "the project's repository is under maintenance until
+<time>" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
+1.8 GiB) run only after the daily pass at `HOUSEKEEPING_AT`; choose that hour for the least pushing. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
+container's memory limit counts); without them the repository is skipped (`no_room`). A repository with git work in
+flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window runs in a job of
+its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its
+own after the pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the
+difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
+`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert over 3 days).
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the git objects of the
-projects' repositories (until W17b), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
@@ -112,6 +164,62 @@ meanwhile, so a runtime that cannot remove containers at all ends with every slo
 every container and network of this server (labels `builder.run` and `builder.instance`) before it dispatches
 anything; a leftover it cannot remove keeps a slot, is tried again on a timer, and `/api/ready` answers 503 with
 the check `sandboxes` failing until it is gone.
+
+## The database and the leadership (design B81)
+
+Prerequisites of version 1:
+
+- **A direct connection to PostgreSQL**, 14 or later (builder's schema needs 18). No connection pooler in between:
+  a pooler in transaction or statement mode shares sessions between processes, renames or drops their
+  `application_name` and breaks the session advisory lock the leader holds.
+- **A database that never loses an acknowledged commit**: one instance, or synchronous replication. A failover
+  to an asynchronous replica can lose the epoch's raise and a run's assignment.
+- The server's role may end its own sessions (`pg_terminate_backend`): every session of the server carries
+  `application_name = builder:<installation id>:<process id>`, and the leader ends those of a former process
+  before it reconciles.
+
+Leadership: one server per data directory leads one database. The data directory's flock admits one process;
+a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
+answers `/api/health` with 200 and `/api/ready` and every other route with 503 until the first one ended. Then it
+takes the session advisory lock on a connection of its own, refuses a database whose `leadership` row names
+another installation ("the database belongs to installation <id>": the start fails), migrates, raises the
+epoch, ends every session of its installation but its lock session, opens its pool and reconciles. Only once that
+reconciliation completed do readiness and the API serve; a database lost during it pauses the start like any
+loss (below) instead of ending the process.
+
+A lost database pauses the leader instead of stopping it: no run is dispatched, nothing is written, the API
+answers 503 with `Retry-After: 5`, readiness fails (check `leadership`) and liveness stays 200, so an
+orchestrator does not restart it. Running sandboxes, open WebSockets and log streams go on; a verdict waits for
+the database. When the database answers again the leader takes its lock on a fresh connection (waiting up to
+about 10 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends
+its own sessions of before the pause, reconciles and serves. A row with a raised epoch means another process led
+meanwhile: the server exits (fail-stop). A write's commit whose outcome the server cannot know (sent, then a
+timeout of 15 s or a lost connection; a client that goes does not cut a commit) pauses the server as well, so the drain settles it; such a pause keeps the lock
+session, so `cmd/migrate` stays refused while the server is paused. On SIGTERM the server keeps its leadership
+while it drains, and releases the lock last. The compose health check (`server probe`) reports a paused server
+unhealthy; compose does not restart it for that.
+
+Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
+`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`) and
+`builder_leadership_drained_sessions_total`. A server paused for minutes, or one that stays a standby, wants an
+operator.
+
+The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of
+`just check` and runs in no CI job yet.
+
+### Restoring the database from a backup
+
+A restore rolls the record back: runs it showed running or queued may have ended since, and the leadership row
+may hold an older epoch. In this order:
+
+1. Stop the agents (from W8g on; in M1 there are none), then the server.
+2. Restore the database. Keep the `leadership` row of the backup: it names this installation.
+3. Start the server on the same data directory. It raises the epoch and reconciles from the restored record; a
+   run the restored record shows running is finished as at every start (B66; from W8 at the agents' hellos, B86).
+4. Start the agents.
+
+A restored or copied data directory keeps the original's `installation-id` (see "What the server's container
+needs").
 
 ## Shutdown
 
