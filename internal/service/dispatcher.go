@@ -101,6 +101,7 @@ type Dispatcher struct {
 	unreadable     map[uuid.UUID]error
 	unreadableList error
 	readFailures   prometheus.Counter
+	expiryRetries  prometheus.Counter
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -155,6 +156,10 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 			Namespace: options.Namespace, Subsystem: "runs", Name: "dispatch_read_failures_total",
 			Help: "Reads of the record by the dispatcher that failed for good; their runs wait for the next resynchronisation.",
 		}),
+		expiryRetries: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "expiry_retries_total",
+			Help: "Takeovers of a waiting run at its deadline that failed for a moment and were tried again (B66).",
+		}),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -185,8 +190,10 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.agents = local
 	}
 	dispatcher.agents.Pause(dispatcher.led)
-	if err := options.Registerer.Register(dispatcher.readFailures); err != nil {
-		return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
+	for _, collector := range []prometheus.Collector{dispatcher.readFailures, dispatcher.expiryRetries} {
+		if err := options.Registerer.Register(collector); err != nil {
+			return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
+		}
 	}
 	return dispatcher, nil
 }
@@ -1301,10 +1308,10 @@ func (d *Dispatcher) disarm(run uuid.UUID) {
 // expire ends a run whose push did not arrive by its deadline due (a unit of work of its own): a
 // push whose ref landed but was never taken (its client went before the server read it) is taken
 // now instead (B66). A deadline that a collection's window moved meanwhile, or moves now, is
-// armed again; a run whose deadline a window moved ends errored, not cancelled (B117). A pushed
-// run whose takeover failed for a moment is tried again after a backoff, attempt counting the
-// tries, while the server lives: only a push that could not be accepted or counted ends it, never
-// as "no push received" (B66, B92).
+// armed again; a run whose deadline a window moved ends errored, not cancelled (B117). A run whose
+// takeover failed for a moment is tried again after a backoff, attempt counting the tries, for
+// up to expiryRetryBound past due (tryAgain); a pushed run is never ended "no push received" while
+// its push may have landed (B66, B92).
 func (d *Dispatcher) expire(server context.Context, run model.Run, due time.Time, attempt int) {
 	if !d.claim(run.ID, due) {
 		return
@@ -1348,15 +1355,28 @@ func (d *Dispatcher) expire(server context.Context, run model.Run, due time.Time
 		we.String("run.expire", "its push had arrived; queued").Success()
 		return
 	}
-	if run.Pushed && takenAgain(err) {
-		// The push may have landed and its taking failed for a moment (a gate's wait, a read):
-		// the run is not ended on that, its takeover is tried again (B66, B92). A pause or the
-		// server's stop arms nothing; the resume and the next start reconcile the run.
-		we.String("run.expire", "its push could not be read for a moment; tried again").Success()
-		d.schedule(server, run, due, retryBackoff(attempt), attempt+1)
-		return
+	if takenAgain(err) {
+		if d.tryAgain(server, we, run, due, attempt) {
+			return
+		}
+		err = fmt.Errorf("%w: %w", errTakeoverExhausted, err)
 	}
 	d.endExpired(wideevent.NewContext(server, we), run, err)
+}
+
+// tryAgain arms the next try of a takeover at the deadline due that failed for a moment (a gate's
+// wait, a read; takenAgain): the run is not ended on that (B66, B92). A pause or the server's stop
+// arms nothing; the resume and the next start reconcile the run. False once the failures outlast
+// expiryRetryBound past due: the run ends as not taken.
+func (d *Dispatcher) tryAgain(server context.Context, we *wideevent.Event, run model.Run, due time.Time, attempt int) bool {
+	if !d.now().Before(due.Add(expiryRetryBound)) {
+		we.Bool("run.expire_exhausted", true)
+		return false
+	}
+	d.expiryRetries.Inc()
+	we.String("run.expire", "its intake failed for a moment; tried again").Success()
+	d.schedule(server, run, due, retryBackoff(attempt), attempt+1)
+	return true
 }
 
 // claim takes the armed deadline due of run for its expiry; false when a later deadline replaced
@@ -1393,11 +1413,21 @@ func (d *Dispatcher) moved(ctx context.Context, run *model.Run, due time.Time) b
 	return waitingDeadline(*run, d.deadline).After(due)
 }
 
-// takenAgain says whether a pushed run's takeover that failed with err is tried again rather than
-// the run ended: every failure but a push that could not be accepted or counted within the
-// recovery's bound (ErrNotAccepted, ErrNoCount) and a run that moved on (model.ErrConflict).
+// expiryRetryBound is how long past its deadline a run's takeover that keeps failing for a moment
+// is tried again before the run ends as not taken (B66).
+const expiryRetryBound = time.Hour
+
+// errTakeoverExhausted is a takeover at the deadline that failed for a moment on every try within
+// expiryRetryBound.
+var errTakeoverExhausted = errors.New("the takeover kept failing past its bound")
+
+// takenAgain says whether a run's takeover at its deadline that failed with err is tried again
+// rather than the run ended: every failure but a decided one, a push that could not be accepted or
+// counted within the recovery's bound (ErrNotAccepted, ErrNoCount), a run that moved on
+// (model.ErrConflict) or is not there (model.ErrNotFound).
 func takenAgain(err error) bool {
-	return err != nil && !errors.Is(err, ErrNotAccepted) && !errors.Is(err, ErrNoCount) && !errors.Is(err, model.ErrConflict)
+	return err != nil && !errors.Is(err, ErrNotAccepted) && !errors.Is(err, ErrNoCount) &&
+		!errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound)
 }
 
 // endExpired ends a run whose deadline passed without its push or its intake taken, err being
@@ -1405,7 +1435,7 @@ func takenAgain(err error) bool {
 // deadline and nothing of its own landed (B117), else cancelled with the summary that says what
 // it missed (B66, B92).
 func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
-	landed := run.Pushed && (errors.Is(err, ErrNotAccepted) || errors.Is(err, ErrNoCount))
+	landed := run.Pushed && (errors.Is(err, ErrNotAccepted) || errors.Is(err, ErrNoCount) || errors.Is(err, errTakeoverExhausted))
 	switch {
 	case landed:
 		// its push landed: never "no push received" (B92)

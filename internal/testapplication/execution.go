@@ -290,6 +290,7 @@ type ExecutionOptions struct {
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
+	DispatcherNow    func() time.Time // the dispatcher's clock, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
 	LookupDeadline   time.Duration    // zero for the dispatcher's own
 	ExecutionPolicy  string           // a fingerprint other than the test application's own
@@ -448,7 +449,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
-		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options),
+		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options),
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
 			application.Figures.SlotsChanged()
 			if options.SlotsChanged != nil {

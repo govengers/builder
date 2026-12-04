@@ -901,17 +901,34 @@ func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
 	})
 }
 
-// flakySnapshots is the git remote whose next snapshot read fails, as a moment's trouble would.
-type flakySnapshots struct {
+// troubledRemote is the git remote whose snapshot reads and commit lookups fail while fail is set,
+// as a moment's trouble would: the next one only, unless lasting.
+type troubledRemote struct {
 	*git.Repositories
-	fail *atomic.Bool
+	fail    *atomic.Bool
+	lasting bool
 }
 
-func (f flakySnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
-	if f.fail.CompareAndSwap(true, false) {
+// failing answers whether this read fails, clearing fail unless the trouble lasts.
+func (r troubledRemote) failing() bool {
+	if r.lasting {
+		return r.fail.Load()
+	}
+	return r.fail.CompareAndSwap(true, false)
+}
+
+func (r troubledRemote) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if r.failing() {
 		return model.Snapshot{}, errors.New("git for-each-ref: a moment's trouble")
 	}
-	return f.Repositories.Snapshot(ctx, project, run)
+	return r.Repositories.Snapshot(ctx, project, run)
+}
+
+func (r troubledRemote) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	if r.failing() {
+		return "", errors.New("git rev-parse: a moment's trouble")
+	}
+	return r.Repositories.TreeOf(ctx, project, commit)
 }
 
 // A waiting run whose landed push the startup's intake fails to take (a transient failure) keeps
@@ -922,7 +939,7 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 	fail := &atomic.Bool{}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		Idle:         true,
-		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -968,7 +985,7 @@ func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 	timer := newClock()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc:    timer.AfterFunc,
-		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -979,7 +996,7 @@ func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 
 	timer.fireAll()
 	tried := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String()})
-	require.Equal(t, "its push could not be read for a moment; tried again", tried["run"].(map[string]any)["expire"])
+	require.Equal(t, "its intake failed for a moment; tried again", tried["run"].(map[string]any)["expire"])
 	require.Contains(t, fmt.Sprint(tried["run"].(map[string]any)["reconcile_error"]), "a moment's trouble")
 	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
@@ -998,6 +1015,60 @@ func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 	require.Empty(t, application.Events.Matching("run.expire", model.SummaryNoPush), "never no push received")
 }
 
+// A takeover at the deadline that keeps failing is tried again, each try counted, until an hour
+// past the deadline, and then ends the run as not taken: a pushed run "the push could not be
+// taken", never "no push received"; a run with ref "its commit could not be taken" (B66, B92).
+func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) {
+	t.Parallel()
+	for name, summary := range map[string]string{"pushed": model.SummaryNotAccepted, "with ref": model.SummaryNotTaken} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fail := &atomic.Bool{}
+			timer := newClock()
+			var offset atomic.Int64
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+				AfterFunc:     timer.AfterFunc,
+				DispatcherNow: func() time.Time { return time.Now().Add(time.Duration(offset.Load())) },
+				IntakeRemote: func(remote *git.Repositories) service.Remote {
+					return troubledRemote{Repositories: remote, fail: fail, lasting: true}
+				},
+			})
+			projectID, commit := project(t, application)
+			request := api.RequestRunRequest{Project: "builder", Recipe: "check"}
+			if summary == model.SummaryNotTaken {
+				fail.Store(true) // its intake fails from the request on
+				request.Ref = &commit
+			}
+			requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), request, nil)
+			require.NoError(t, err)
+			<-timer.armed
+			if summary == model.SummaryNotAccepted {
+				pushDirectly(t, application, projectID, requested.RefName) // landed, never taken
+				fail.Store(true)
+			}
+
+			timer.fireAll()
+			application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its intake failed for a moment; tried again"})
+			require.InDelta(t, 1, counterValue(t, application, "builder_runs_expiry_retries_total"), 0)
+			select {
+			case <-timer.armed:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the failed takeover armed no next try")
+			}
+			offset.Store(int64(10*time.Minute + time.Hour + time.Second)) // past the deadline's hour
+
+			timer.fireLast()
+			ended := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": summary})
+			require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
+			require.EqualValues(t, 2, ended["run"].(map[string]any)["expire_attempt"])
+			cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
+			require.NoError(t, err)
+			require.Equal(t, model.RunStateCancelled, cancelled.State)
+			require.Equal(t, summary, cancelled.Summary)
+		})
+	}
+}
+
 // A transient failure of the later intake of a kept push keeps the push's start: the next try
 // still holds the push to its duration (review of W8c, B66).
 func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
@@ -1007,7 +1078,7 @@ func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
 	fail := &atomic.Bool{}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		Idle: true, Now: clock,
-		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
