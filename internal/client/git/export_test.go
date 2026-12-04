@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/google/uuid"
 
@@ -28,8 +29,8 @@ func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, b
 }
 
 // IsolatedEnvironment exposes the environment of every git process.
-func IsolatedEnvironment() []string {
-	return isolatedEnvironment()
+func IsolatedEnvironment(home string) []string {
+	return isolatedEnvironment(home)
 }
 
 // CreateScratch and ValidateScratch expose the two halves of FetchMirror around the fetch, so a
@@ -45,4 +46,9 @@ func (r *Repositories) ValidateScratch(ctx context.Context, directory string, fe
 // MirrorPrerequisite exposes the judgement of `git version --build-options`.
 func MirrorPrerequisite(output string) error {
 	return mirrorPrerequisite(output)
+}
+
+// CollectionFiles are the gate and the lock of the project's object collection (B117).
+func (r *Repositories) CollectionFiles(project uuid.UUID) (gate, lock string) {
+	return filepath.Join(r.Path(project), collectionGate), filepath.Join(r.Path(project), collectionLock)
 }
