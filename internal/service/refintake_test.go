@@ -248,7 +248,7 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("pushed.go", "package pushed\n")
-	trees.releaseAfter(2500*time.Millisecond)
+	trees.releaseAfter(2500 * time.Millisecond)
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
@@ -286,7 +286,7 @@ func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("pushed.go", "package pushed\n")
-	trees.releaseAfter(6500*time.Millisecond)
+	trees.releaseAfter(6500 * time.Millisecond)
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
