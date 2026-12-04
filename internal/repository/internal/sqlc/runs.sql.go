@@ -254,9 +254,17 @@ SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.agent_id IS NOT NULL AND runs.state IN ('finished', 'cancelled')
   AND coalesce(runs.finished_at, runs.cancelled_at) >= $1::timestamptz
-ORDER BY coalesce(runs.finished_at, runs.cancelled_at) DESC, runs.id
-LIMIT 1000
+  AND (coalesce(runs.finished_at, runs.cancelled_at), runs.id) > ($2::timestamptz, $3::uuid)
+ORDER BY coalesce(runs.finished_at, runs.cancelled_at), runs.id
+LIMIT $4
 `
+
+type ListAgentRunsEndedSinceParams struct {
+	Since        time.Time
+	AfterEndedAt time.Time
+	AfterID      uuid.UUID
+	Maximum      int32
+}
 
 type ListAgentRunsEndedSinceRow struct {
 	Run           Run
@@ -265,9 +273,15 @@ type ListAgentRunsEndedSinceRow struct {
 }
 
 // The agents' runs that ended since a time (B89): their logs' copies may still take the last
-// fence's bytes. At most 1000, the newest ends first.
-func (q *Queries) ListAgentRunsEndedSince(ctx context.Context, since time.Time) ([]ListAgentRunsEndedSinceRow, error) {
-	rows, err := q.db.Query(ctx, listAgentRunsEndedSince, since)
+// fence's bytes. A page at a time, the oldest ends first, after the run (after_ended_at, after_id)
+// the previous page ended with.
+func (q *Queries) ListAgentRunsEndedSince(ctx context.Context, arg ListAgentRunsEndedSinceParams) ([]ListAgentRunsEndedSinceRow, error) {
+	rows, err := q.db.Query(ctx, listAgentRunsEndedSince,
+		arg.Since,
+		arg.AfterEndedAt,
+		arg.AfterID,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}

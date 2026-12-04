@@ -169,6 +169,7 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 		return Run{}, err
 	}
 	moved.ImageDigest = verdict.Digest
+	moved.Stages.LogBytes = new(verdict.LogBytes) // the agent's log's length (B89)
 	return moved, nil
 }
 

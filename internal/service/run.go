@@ -592,10 +592,13 @@ func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fen
 	})
 }
 
-// EndedOnAgentsSince answers the agents' runs that ended since a time, at most 1000 (B89).
+// EndedOnAgentsSince answers every agent's run that ended since a time (B89).
 func (s *RunService) EndedOnAgentsSince(ctx context.Context, since time.Time) ([]model.Run, error) {
-	return s.runs.EndedOnAgentsSince(ctx, since)
+	return s.runs.EndedOnAgentsSince(ctx, since, endedPage)
 }
+
+// endedPage is the page in which EndedOnAgentsSince reads.
+const endedPage = 1000
 
 // RunningOfAgent answers the running runs of an agent, oldest first (B83, B86).
 func (s *RunService) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {

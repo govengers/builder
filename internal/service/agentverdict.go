@@ -166,7 +166,7 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, key uuid.UUID, finishe
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
 	_, err := d.runs.FinishOnAgent(attempt, finished.Run, model.AgentVerdict{
-		Agent: key, Fence: finished.Fence, Digest: finished.Digest,
+		Agent: key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
 		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
 	})
 	return err

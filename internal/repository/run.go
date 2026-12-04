@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -673,18 +674,27 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 	return written, nil
 }
 
-// EndedOnAgentsSince answers the agents' runs that ended since a time, the newest ends first, at
-// most 1000 (B89).
-func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time) ([]model.Run, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, since)
-	if err != nil {
-		return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
+// EndedOnAgentsSince answers every agent's run that ended since a time, the oldest ends first
+// (B89), read perPage at a time.
+func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time, perPage int) ([]model.Run, error) {
+	var runs []model.Run
+	after, afterID := since, uuid.Nil
+	for {
+		rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, sqlc.ListAgentRunsEndedSinceParams{
+			Since: since, AfterEndedAt: after, AfterID: afterID, Maximum: int32(perPage), //nolint:gosec // G115: a page's size
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
+		}
+		for _, row := range rows {
+			run := toRun(row.Run, row.Project, row.FilesPrunedAt)
+			runs = append(runs, *run)
+			after, afterID = *cmp.Or(run.FinishedAt, run.CancelledAt), run.ID
+		}
+		if len(rows) < perPage {
+			return runs, nil
+		}
 	}
-	runs := make([]model.Run, 0, len(rows))
-	for _, row := range rows {
-		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
-	}
-	return runs, nil
 }
 
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).

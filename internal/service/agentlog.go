@@ -183,6 +183,20 @@ func (d *AgentDispatch) endCopy(run uuid.UUID, owner assignment) {
 	d.endCopyIn(run, owner, logCompletion)
 }
 
+// endCopyFrom is endCopy for a run that ended at endedAt, which the record says: the bound runs
+// from then, and a copy whose bound passed closes at once. The caller holds the mutex.
+func (d *AgentDispatch) endCopyFrom(run uuid.UUID, owner assignment, endedAt *time.Time) {
+	if endedAt == nil {
+		d.endCopy(run, owner)
+		return
+	}
+	if remaining := time.Until(endedAt.Add(logCompletion)); remaining > 0 {
+		d.endCopyIn(run, owner, remaining)
+		return
+	}
+	d.closeCopy(run)
+}
+
 // endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
 func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner assignment, delay time.Duration) {
 	current := d.copies[run]

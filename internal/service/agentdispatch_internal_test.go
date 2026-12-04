@@ -262,10 +262,12 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	}
 	recent, old := uuid.New(), uuid.New()
 	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
+	reported := uuid.New() // its verdict reported an empty log, which its copy holds
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
 		return []model.Run{
 			{ID: recent, AgentID: &agent.key, AssignmentFence: 3, CancelledAt: &endedRecently},
 			{ID: old, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedLongAgo},
+			{ID: reported, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
 		}, nil
 	}
 
@@ -273,8 +275,39 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 
 	require.Contains(t, dispatch.copies, recent)
 	require.NotContains(t, dispatch.copies, old)
+	require.NotContains(t, dispatch.copies, reported, "its copy holds what its verdict reported")
 	require.True(t, dispatch.copies[recent].ending)
 	require.Equal(t, int64(3), dispatch.copies[recent].fence)
 	require.Len(t, delays, 1)
 	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1, "its original bound: 60 s after its end")
+}
+
+// A run found ended at a resume has its copy's bound counted from its recorded end: one that ended
+// longer ago than the bound arms nothing, a recent one the rest of its bound (B89).
+func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.attemptTimeout = time.Second
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	old, recent := uuid.New(), uuid.New()
+	longAgo, lately := time.Now().Add(-2*time.Minute), time.Now().Add(-10*time.Second)
+	dispatch.settling[old] = assignment{agent: agent.key, fence: 1}
+	dispatch.settling[recent] = assignment{agent: agent.key, fence: 1}
+	dispatch.readRun = func(_ context.Context, id uuid.UUID) (*model.Run, error) {
+		if id == old {
+			return &model.Run{ID: id, State: model.RunStateCancelled, CancelledAt: &longAgo}, nil
+		}
+		return &model.Run{ID: id, State: model.RunStateCancelled, CancelledAt: &lately}, nil
+	}
+
+	require.Empty(t, dispatch.settleEnded(context.Background()))
+
+	require.NotContains(t, dispatch.copies, old, "its bound passed: complete at once")
+	require.Contains(t, dispatch.copies, recent)
+	require.Len(t, delays, 1)
+	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1)
 }
