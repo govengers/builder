@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/events/safehttp"
+	"github.com/govengers/livewire/postgresadapter"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/client/origin"
@@ -92,7 +94,7 @@ func newMirror(values *originConfiguration, remote *git.Repositories, projects *
 }
 
 // newOrigins builds the origin service on the relay (B111, B112).
-func newOrigins(options *applicationOptions, businessServices *services, reached *clients) (*service.OriginService, error) {
+func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*service.OriginService, error) {
 	upstream, err := newOriginUpstream(&options.Origin)
 	if err != nil {
 		return nil, err
@@ -109,6 +111,17 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 	if err != nil {
 		return nil, err
 	}
+	// The origins' own LISTEN connection (design B1): the projects' changes after their commits
+	// (B112 (4)); its failures are recorded and counted with the engine's (LOG-002).
+	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
+		Connect: func(ctx context.Context) (*pgx.Conn, error) {
+			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
+		},
+		OnError: feedErrors,
+	})
+	if err != nil {
+		return nil, err
+	}
 	dataDirectory := options.Execution.dataDirectory
 	origins, err := service.NewOriginService(&service.OriginServiceOptions{
 		Projects: businessServices.projectRecords, Repositories: reached.remote, Fetcher: businessServices.fetcher, Publisher: businessServices.publisher,
@@ -118,7 +131,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		Leadership: options.Leader, Limits: options.Origin.limits(),
 		Interval: time.Duration(options.Origin.fetchIntervalSeconds) * time.Second, AtOnce: options.Origin.fetchesAtOnce,
 		FreeBytes: func() (int64, error) { return freeBytes(dataDirectory) }, Unavailable: reached.mirror,
-		Metrics: originMetrics, Emitter: options.Emitter,
+		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed),
 	})
 	if err != nil {
 		return nil, err

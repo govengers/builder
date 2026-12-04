@@ -41,8 +41,9 @@ type ProjectServiceOptions struct {
 	// Mirror is the origin mirror's publisher; without it a change of the origin leaves the mirror
 	// to the next fetch's mark (B111).
 	Mirror originChanges
-	// Fetches are told of a project created with a mirrored origin and of a change of its origin
-	// generation (B112 (4)), and take the admin's fetchOrigin.
+	// Fetches take the admin's fetchOrigin (B112 (3)). A project created with a mirrored origin and
+	// a change of its origin generation reach the origin service through the change feed, after
+	// their commits (B112 (4)).
 	Fetches fetchRequests
 }
 
@@ -67,13 +68,6 @@ func (s *ProjectService) FetchOrigin(ctx context.Context, name string) (*model.P
 	}
 	s.fetches.Request(project.ID)
 	return project, nil
-}
-
-// requestFetch asks for a fetch of a project whose origin is mirrored.
-func (s *ProjectService) requestFetch(project *model.Project) {
-	if s.fetches != nil && project.Mirrored() && project.DefaultBranch != nil {
-		s.fetches.Request(project.ID)
-	}
 }
 
 // Fields are the fields a project read filters, sorts and searches by.
@@ -101,12 +95,7 @@ func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (
 	if err := project.Validate(); err != nil {
 		return nil, err
 	}
-	created, err := s.projects.Create(ctx, project)
-	if err != nil {
-		return nil, err
-	}
-	s.requestFetch(created)
-	return created, nil
+	return s.projects.Create(ctx, project)
 }
 
 // Update changes a project's settings; its name never changes. A change of the origin's URL
@@ -119,14 +108,7 @@ func (s *ProjectService) Update(ctx context.Context, name string, change model.P
 	if err != nil {
 		return nil, err
 	}
-	updated, err := s.update(ctx, current, name, change)
-	if err != nil {
-		return nil, err
-	}
-	if updated.OriginGeneration != current.OriginGeneration {
-		s.requestFetch(updated)
-	}
-	return updated, nil
+	return s.update(ctx, current, name, change)
 }
 
 // update writes the change, resetting the mirror when the origin's URL changes.

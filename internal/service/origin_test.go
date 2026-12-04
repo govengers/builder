@@ -2,12 +2,14 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/origin"
@@ -264,4 +266,110 @@ func TestAPauseEndsTheRunningFetch(t *testing.T) {
 func waitForLeading(t *testing.T, harness *originHarness) {
 	t.Helper()
 	require.Eventually(t, func() bool { return harness.repositories.cleaned.Load() > 0 }, 10*time.Second, time.Millisecond)
+}
+
+// projectsFeed delivers the changes the test sends.
+type projectsFeed struct {
+	changes chan livewire.Change
+}
+
+func (f *projectsFeed) Run(ctx context.Context, onChange func(livewire.Change), onResync func()) error {
+	onResync()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case change := <-f.changes:
+			onChange(change)
+		}
+	}
+}
+
+// generationsProjects answer mirrored projects with the generations the test sets.
+type generationsProjects struct {
+	mutex       sync.Mutex
+	generations map[uuid.UUID]int64
+}
+
+func (p *generationsProjects) ByID(_ context.Context, id uuid.UUID) (*model.Project, error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	generation, found := p.generations[id]
+	if !found {
+		return nil, model.ErrNotFound
+	}
+	return &model.Project{
+		ID: id, OriginURL: new("https://example.com/x.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+		OriginGeneration: generation,
+	}, nil
+}
+
+func (p *generationsProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	ids := make([]uuid.UUID, 0, len(p.generations))
+	for id := range p.generations {
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func (p *generationsProjects) set(id uuid.UUID, generation int64) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.generations[id] = generation
+}
+
+func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
+	existing, created := uuid.New(), uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{existing: 3}}
+	feed := &projectsFeed{changes: make(chan livewire.Change)}
+	requested := make(chan uuid.UUID, 16)
+	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: &fetches{}})
+	require.NoError(t, err)
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, RepositoryMaximumBytes: 1 << 30})
+	require.NoError(t, err)
+	origins, err := service.NewOriginService(&service.OriginServiceOptions{
+		Projects: projects, Repositories: &cleaningRepositories{}, Fetcher: fetcher, Publisher: publisher,
+		Relay: func(context.Context, origin.Target) (service.RelaySession, error) {
+			return nil, errors.New("no origin in this test")
+		},
+		Leadership: &leadingOnce{}, Limits: model.NewFetchLimits(1), Interval: time.Millisecond, AtOnce: 4,
+		FreeBytes: func() (int64, error) { return 1 << 40, nil }, Emitter: &testapplication.Events{}, ChangeFeed: feed,
+		RetryLadder: []time.Duration{time.Hour},
+		Ended:       func(project uuid.UUID, _ service.OriginFetch) { requested <- project },
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = origins.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	require.Equal(t, existing, awaitFetch(t, requested), "the first resync fetches every mirrored project")
+
+	projects.set(created, 0)
+	feed.changes <- livewire.Change{Table: "projects", ID: created.String()}
+	require.Equal(t, created, awaitFetch(t, requested))
+
+	feed.changes <- livewire.Change{Table: "projects", ID: existing.String()}
+	feed.changes <- livewire.Change{Table: "recipes", ID: existing.String()}
+	projects.set(existing, 4)
+	feed.changes <- livewire.Change{Table: "projects", ID: existing.String()}
+	require.Equal(t, existing, awaitFetch(t, requested), "only the moved generation fetches again")
+	select {
+	case project := <-requested:
+		t.Fatalf("an unchanged generation fetched %s", project)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func awaitFetch(t *testing.T, ended <-chan uuid.UUID) uuid.UUID {
+	t.Helper()
+	select {
+	case project := <-ended:
+		return project
+	case <-time.After(10 * time.Second):
+		t.Fatal("no fetch")
+		return uuid.Nil
+	}
 }

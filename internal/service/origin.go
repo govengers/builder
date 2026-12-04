@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/client/origin"
@@ -70,6 +71,7 @@ type OriginService struct {
 	emitter      wideevent.Emitter
 	ended        func(project uuid.UUID, fetch OriginFetch)
 	ladder       []time.Duration
+	feed         livewire.ChangeFeed
 
 	mutex   sync.Mutex
 	run     context.Context //nolint:containedctx // the current leading period's, which every fetch derives from
@@ -82,6 +84,8 @@ type OriginService struct {
 type originState struct {
 	running    bool
 	pending    bool
+	seen       bool  // compared with the record in this leading period
+	generation int64 // the origin generation compared
 	pendingAt  time.Time
 	lastStart  time.Time
 	timer      *time.Timer
@@ -111,6 +115,9 @@ type OriginServiceOptions struct {
 	Emitter     wideevent.Emitter // required
 	// Ended, when set, is told every fetch's end: the intake's waiting runs and the trust index.
 	Ended func(project uuid.UUID, fetch OriginFetch)
+	// ChangeFeed brings the projects' changes after their commits (B112 (4)); without it a leading
+	// period's start fetches every mirrored project, and only fetchOrigin asks later.
+	ChangeFeed livewire.ChangeFeed
 }
 
 // NewOriginService checks its options.
@@ -125,7 +132,7 @@ func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 		publisher: options.Publisher, leadership: options.Leadership, limits: options.Limits, interval: options.Interval,
 		atOnce: options.AtOnce, freeBytes: options.FreeBytes, unavailable: options.Unavailable, metrics: options.Metrics,
 		emitter: options.Emitter, ended: options.Ended, states: map[uuid.UUID]*originState{},
-		ladder: orLadder(options.RetryLadder),
+		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed,
 	}, nil
 }
 
@@ -148,6 +155,10 @@ func (s *OriginService) Run(ctx context.Context) error {
 		defer s.end()
 		if err := s.repositories.CleanStaging(); err != nil {
 			s.record(leadingContext, "origin.clean_staging", uuid.Nil, err)
+		}
+		if s.feed != nil {
+			s.follow(leadingContext) // its first resync fetches every mirrored project
+			return nil
 		}
 		ids, err := s.projects.MirroredIDs(leadingContext)
 		if err != nil {

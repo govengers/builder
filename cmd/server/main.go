@@ -441,7 +441,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	origins, err := newOrigins(options, businessServices, reached)
+	origins, err := newOrigins(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
