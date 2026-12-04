@@ -69,7 +69,7 @@ jobs:
       - name: Docker
         run: docker version
       - name: just test-docker
-        run: just test-docker -count=12 -v  # TEMPORARY stress, reverted before review
+        run: for i in 1 2 3 4; do (while :; do :; done) & done; just test-docker -run 'TestTheRunnerAsPIDOneOfASandbox' -count=25 -parallel 16 -v  # TEMPORARY stress under CPU load, reverted before review
       # also after failed tests, which must not hide a lock that drifted from the launcher
       - name: The launcher used the pinned PostgreSQL
         if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
