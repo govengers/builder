@@ -164,7 +164,12 @@ func startWith(t *testing.T, options launch) *builder {
 	reached := make(chan string, 1)
 	started := &builder{events: &serverEvents{}, data: options.data, exited: exited, exit: new(error), process: command}
 	go started.readEvents(events, options.until, reached, exited)
-	t.Cleanup(func() { started.stop(t) })
+	t.Cleanup(func() {
+		started.stop(t)
+		if t.Failed() { // the server's side of a failure: its events, the leadership's among them
+			t.Logf("the server's events:\n%s", started.events.text())
+		}
+	})
 	select {
 	case api := <-reached:
 		started.serverURL = "http://" + api
