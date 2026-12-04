@@ -173,7 +173,9 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
-	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys, InsecureCookie: true})
+	identities, err := authentication.New(&authentication.Options{
+		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
+	})
 	require.NoError(t, err)
 	application.Identities = identities
 	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub

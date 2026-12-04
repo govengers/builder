@@ -61,6 +61,8 @@ type Authentication struct {
 	streams     heldStreams
 	// cookie is the session cookie's name as the store sets it.
 	cookie string
+	// revalidateInterval is how often a held stream's identity is checked again (streams.go).
+	revalidateInterval time.Duration
 	// beforeHold runs inside Hold before the stream registers; tests put a sign-out there.
 	beforeHold func()
 }
@@ -73,9 +75,11 @@ type Options struct {
 	KeyService     *service.KeyService
 	Observer       auth.Observer
 	InsecureCookie bool
-	// RefreshInterval is how often a session re-checks that its key is still active; a minute
-	// when zero.
+	// RefreshInterval is how often a session re-checks that its key is still active, and how
+	// often a held stream's identity is checked again; a minute when zero.
 	RefreshInterval time.Duration
+	// MaximumSessionAge is a session's absolute lifetime; 12 hours when zero (tests shorten it).
+	MaximumSessionAge time.Duration
 }
 
 // New wires the API key authenticator and the session store; it fails without the KeyService.
@@ -85,13 +89,13 @@ func New(options *Options) (*Authentication, error) {
 	if options == nil || options.KeyService == nil {
 		return nil, errors.New("authentication: Options.KeyService is required")
 	}
-	authentication := &Authentication{keys: options.KeyService, observer: options.Observer}
+	authentication := &Authentication{keys: options.KeyService, observer: options.Observer, revalidateInterval: cmp.Or(options.RefreshInterval, refreshInterval)}
 	resolver, err := apikey.New(&apikey.Options{Resolver: authentication.resolve, HeaderName: headerName, Observer: options.Observer})
 	if err != nil {
 		return nil, err
 	}
 	authentication.resolver = resolver
-	authentication.sessions, err = newStore(options.InsecureCookie)
+	authentication.sessions, err = newStore(options.InsecureCookie, cmp.Or(options.MaximumSessionAge, maximumSessionAge))
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +106,7 @@ func New(options *Options) (*Authentication, error) {
 	}
 	authentication.guard, err = session.NewGuard(&session.GuardOptions{
 		Store: authentication.sessions, Refreshers: []session.Refresher{keyRefresher{keys: options.KeyService}},
-		RefreshInterval: cmp.Or(options.RefreshInterval, refreshInterval), Observer: options.Observer,
+		RefreshInterval: authentication.revalidateInterval, Observer: options.Observer,
 	})
 	if err != nil {
 		return nil, err
@@ -110,7 +114,7 @@ func New(options *Options) (*Authentication, error) {
 	return authentication, nil
 }
 
-func newStore(insecureCookie bool) (*session.Store, error) {
+func newStore(insecureCookie bool, maximumAge time.Duration) (*session.Store, error) {
 	backend, err := session.NewMemoryBackend(nil)
 	if err != nil {
 		return nil, err
@@ -119,7 +123,7 @@ func newStore(insecureCookie bool) (*session.Store, error) {
 	_, _ = rand.Read(encryptionKey) // crypto/rand.Read never fails (Go 1.24)
 	return session.NewStore(&session.StoreOptions{
 		Backend: backend, EncryptionKey: encryptionKey, CookieName: cookieName, SameSite: http.SameSiteStrictMode,
-		InsecureCookie: insecureCookie, MaximumAge: maximumSessionAge,
+		InsecureCookie: insecureCookie, MaximumAge: maximumAge,
 	})
 }
 
@@ -208,6 +212,10 @@ func (a *Authentication) startSession(writer http.ResponseWriter, request *http.
 	started, err := a.sessions.Start(request.Context(), writer, request)
 	if err != nil {
 		return err
+	}
+	// Start revoked the request's former session: its log streams end with it, at once.
+	if former := a.sessionCookie(request); former != "" {
+		a.endStreams(func(stream *heldStream) bool { return stream.session == former })
 	}
 	if err := started.SaveIdentity(request.Context(), identity); err != nil {
 		return err

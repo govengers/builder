@@ -286,6 +286,10 @@ type Execution struct {
 // deadlines and the log stream's write timeout, zero for the real ones. Idle keeps the dispatcher
 // from running, so a requested run stays as the test left it.
 type ExecutionOptions struct {
+	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
+	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
+	SessionRefresh   time.Duration
+	SessionAge       time.Duration
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool

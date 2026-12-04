@@ -464,3 +464,66 @@ func TestAnAgentKeySignsNoBrowserIn(t *testing.T) {
 	})
 	require.Equal(t, http.StatusUnauthorized, status, "an agent key dials only the agents' socket (B82)")
 }
+
+// A held log stream ends with its session in every way a session ends without a sign-out in this
+// process: a new sign-in in the same browser replaces it (at once), it expires, or its refresh
+// finds the key revoked by another process (at the next re-check, as the live socket).
+func TestAnOpenLogStreamEndsWithItsReplacedExpiredOrRefusedSession(t *testing.T) {
+	t.Parallel()
+	open := func(t *testing.T, options testapplication.ExecutionOptions) (*testapplication.Application, uuid.UUID, func(cookie *http.Cookie) http.Header) {
+		application := testapplication.NewWithExecution(t, postgres, options)
+		admin := application.Client(t, testapplication.AdminKey)
+		_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "held", Image: "sandbox:1", Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}}}, nil)
+		require.NoError(t, err)
+		requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "held", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		return application, requested.ID, func(cookie *http.Cookie) http.Header {
+			return http.Header{"Cookie": {cookie.String()}, "Origin": {application.Server.URL}}
+		}
+	}
+
+	t.Run("replaced by a new sign-in", func(t *testing.T) {
+		t.Parallel()
+		application, run, browser := open(t, testapplication.ExecutionOptions{})
+		_, key := application.IssueKey(t, "reader", model.RoleMember)
+		former := signIn(t, application, key)
+		stream := openLog(t, application, run, browser(former))
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, application.Server.URL+"/auth/login", strings.NewReader(`{"key":"`+key+`"}`))
+		require.NoError(t, err)
+		request.Header.Set("Content-Type", "application/json")
+		request.AddCookie(former)
+		response, err := application.Server.Client().Do(request)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		closesGone(t, stream)
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		t.Parallel()
+		application, run, browser := open(t, testapplication.ExecutionOptions{SessionRefresh: 100 * time.Millisecond, SessionAge: 2 * time.Second})
+		_, key := application.IssueKey(t, "reader", model.RoleMember)
+		stream := openLog(t, application, run, browser(signIn(t, application, key)))
+		staysOpen(t, stream)
+		select {
+		case got := <-stream:
+			require.Equal(t, websocket.CloseError{Code: 4401, Text: "the identity is gone"}, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream outlived its session's expiry")
+		}
+	})
+
+	t.Run("refused at its refresh", func(t *testing.T) {
+		t.Parallel()
+		application, run, browser := open(t, testapplication.ExecutionOptions{SessionRefresh: 100 * time.Millisecond})
+		keyID, key := application.IssueKey(t, "reader", model.RoleMember)
+		stream := openLog(t, application, run, browser(signIn(t, application, key)))
+		bearer := openLog(t, application, run, http.Header{"Authorization": {"Bearer " + key}})
+		staysOpen(t, stream)
+		// revoked by another process: no revocation of this one hears of it
+		_, err := application.Pool.Exec(t.Context(), "UPDATE api_keys SET revoked_at = now(), revoked_by = id WHERE id = $1", keyID)
+		require.NoError(t, err)
+		closesGone(t, stream)
+		closesGone(t, bearer)
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
@@ -29,7 +30,10 @@ type heldStreams struct {
 
 // Hold registers the stream of an authenticated request until release: gone closes when the
 // stream's key is revoked or, for a stream opened with the session cookie, when that session
-// signs out. The stream then closes with 4401, as the live socket does.
+// signs out or is replaced by a new sign-in in the same browser, all at once; and when a
+// re-check of the request's identity every revalidateInterval refuses it (a session that expired
+// or whose minute refresh found its key inactive, a key revoked by another process), as the
+// engine re-validates the live socket. The stream then closes with 4401, as the live socket does.
 //
 // A sign-out may complete between the request's authentication and this registration, where its
 // own sweep found nothing to end: so after registering, the session is looked up once more, and a
@@ -56,11 +60,58 @@ func (a *Authentication) Hold(request *http.Request) (gone <-chan struct{}, rele
 	if a.isRevoked(identity) || stream.session != "" && !a.sessionLives(request) {
 		stream.end()
 	}
+	stopRevalidating := a.recheckHeld(request, stream)
 	return stream.gone, func() {
+		stopRevalidating()
 		a.streams.mutex.Lock()
 		delete(a.streams.open, stream)
 		a.streams.mutex.Unlock()
 	}
+}
+
+// revalidateBudget bounds one re-check of a held stream's identity.
+const revalidateBudget = 10 * time.Second
+
+// recheckHeld checks the identity of the stream's request again every revalidateInterval and
+// ends the stream once it is refused (401). Any other failure (a store or a database that does
+// not answer, a paused server, B81) keeps the stream: the next check decides. The returned
+// function stops it.
+func (a *Authentication) recheckHeld(request *http.Request, stream *heldStream) func() {
+	ticker := time.NewTicker(a.revalidateInterval)
+	done := make(chan struct{})
+	go func() {
+		defer func() { _ = recover() }() // a panic only ends the re-checks (CON-001)
+		for {
+			select {
+			case <-done:
+				return
+			case <-stream.gone:
+				return
+			case <-ticker.C:
+				if a.identityRefused(request) {
+					stream.end()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		ticker.Stop()
+		close(done)
+	}
+}
+
+// identityRefused says whether the request's key or session is refused now: unknown, revoked,
+// expired, or a session whose refresh failed.
+func (a *Authentication) identityRefused(request *http.Request) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), revalidateBudget)
+	defer cancel()
+	_, err := a.Identify(ctx, request)
+	if err == nil {
+		return false
+	}
+	status, _ := auth.ResponseFor(err)
+	return status == http.StatusUnauthorized
 }
 
 // endStreams ends every held stream that matches.

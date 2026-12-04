@@ -72,8 +72,12 @@ is two requests, create, then revoke).
 
 A revocation is pushed (B1): once `revokeKey` committed, the key and every session it signed in
 are refused at once and their open sockets close with 4401, the live socket and the log streams alike. A sign-out closes the sockets and log streams of its
-session at once; the key's other sessions stay. As a backstop a session also re-checks its key
-every minute. It lives 12 hours at most. `POST /auth/logout` ends it, `GET /auth/me` names it.
+session at once; the key's other sessions stay; a new sign-in in the same browser replaces the
+session and ends its log streams at once. As a backstop a session also re-checks its key every
+minute, and every open socket and log stream re-checks its key or session every minute too: an
+expired session, a refresh that finds the key inactive and a key revoked by another process end
+them with 4401 within that minute; a re-check that cannot reach the store or the database keeps them
+(a paused server, B81). A session lives 12 hours at most. `POST /auth/logout` ends it, `GET /auth/me` names it.
 
 The sessions are in memory under a key drawn at start (docs/dependencies.md): a restart signs every
 browser out. Behind plain HTTP on a host other than `localhost`, set `SESSION_INSECURE_COOKIE=true`
