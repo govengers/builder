@@ -70,7 +70,7 @@ func newClients(values executionConfiguration, installation uuid.UUID) (*clients
 		return nil, err
 	}
 	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, Instance: installation.String(), CPUs: values.sandboxCPUs,
+		Runner: process.Exec{}, Program: values.dockerProgram, Socket: values.dockerSocket, Instance: installation.String(), CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	})
 	if err != nil {

@@ -24,6 +24,7 @@ health check of the compose deployment.
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
+| `DOCKER_SOCKET` | empty | The runtime's Engine API, a unix socket's path (the compose file sets `/var/run/docker.sock`): the image digest of a queued run's answer lookup (design B74) is one request there instead of a process of the command line, about 60 ms less on a run's way to its slot (B99). Empty: the command line only. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |

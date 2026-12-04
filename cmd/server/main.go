@@ -100,6 +100,7 @@ const maximumFactRetentionDays = 3650
 type executionConfiguration struct {
 	dataDirectory             string
 	dockerProgram             string
+	dockerSocket              string
 	runsAtOnce                int
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
@@ -191,6 +192,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.execution.dataDirectory),
 		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
+		config.String("DOCKER_SOCKET").Default("").Into(&values.execution.dockerSocket), // empty: the command line only
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),

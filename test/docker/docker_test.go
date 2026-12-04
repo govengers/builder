@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,4 +296,50 @@ func runningRun(t *testing.T, application *testapplication.Application) uuid.UUI
 	require.NoError(t, err)
 	require.Equal(t, requested.ID, <-started)
 	return requested.ID
+}
+
+// engineSocket is the daemon's Engine API socket: DOCKER_HOST's unix path, else the default.
+func engineSocket() string {
+	if host, found := strings.CutPrefix(os.Getenv("DOCKER_HOST"), "unix://"); found {
+		return host
+	}
+	return "/var/run/docker.sock"
+}
+
+// The Engine API names the image the command line names, and holds or lacks the same images
+// (B74). The log line compares the time of both ways on this daemon (B99).
+func TestTheEngineAPIAnswersTheDigestTheCommandLineDoes(t *testing.T) {
+	t.Parallel()
+	commandLine := newSandboxes(t, 64<<20)
+	engine, err := docker.New(&docker.Options{
+		Runner: process.Exec{}, Program: "docker", Socket: engineSocket(), Instance: "docker-suite-" + uuid.NewString(), CPUs: 1, MemoryBytes: 64 << 20, Processes: 128,
+	})
+	require.NoError(t, err)
+	held := job(t, time.Minute, "true")
+	t.Cleanup(func() { require.NoError(t, commandLine.Remove(context.WithoutCancel(t.Context()), held.Run)) })
+	_, err = commandLine.Create(t.Context(), held, &bytes.Buffer{}) // pulls the image
+	require.NoError(t, err)
+
+	timed := func(sandboxes *docker.Sandboxes) (string, time.Duration) {
+		var digest string
+		var spent []time.Duration
+		for range 20 {
+			began := time.Now()
+			read, present, err := sandboxes.LocalImageDigest(t.Context(), image)
+			spent = append(spent, time.Since(began))
+			require.NoError(t, err)
+			require.True(t, present)
+			digest = read
+		}
+		slices.Sort(spent)
+		return digest, spent[len(spent)/2]
+	}
+	byCommandLine, commandLineTime := timed(commandLine)
+	byEngine, engineTime := timed(engine)
+	require.Equal(t, byCommandLine, byEngine, "one image, either way")
+	t.Logf("image digest, median of 20: command line %s, Engine API %s", commandLineTime, engineTime)
+
+	_, present, err := engine.LocalImageDigest(t.Context(), "ghcr.io/govengers/builder-test-image-that-does-not-exist:1")
+	require.NoError(t, err)
+	require.False(t, present, "never pulled")
 }
