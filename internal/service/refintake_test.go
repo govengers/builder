@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -295,6 +296,112 @@ func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
 	require.NotEqual(t, model.RunStateWaiting, taken.State)
 	require.Empty(t, taken.Summary, "counted later, never errored for the server's load")
 	require.NotNil(t, taken.TreeTotals)
+}
+
+// cutTrees scripts the counts of one tree: the first walk says it began and answers what cut
+// says; every later walk walks.
+type cutTrees struct {
+	*git.Repositories
+	walks atomic.Int32
+	began chan struct{}
+	cut   chan error
+}
+
+func (c *cutTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
+	if c.walks.Add(1) == 1 {
+		c.began <- struct{}{}
+		return model.TreeTotals{}, <-c.cut
+	}
+	return c.Repositories.Walk(ctx, project, revision, bounds)
+}
+
+func newCutTrees() *cutTrees {
+	return &cutTrees{began: make(chan struct{}, 1), cut: make(chan error, 1)}
+}
+
+func cutting(trees *cutTrees, options testapplication.ExecutionOptions) testapplication.ExecutionOptions {
+	options.Trees = func(remote *git.Repositories) service.Trees {
+		trees.Repositories = remote
+		return trees
+	}
+	return options
+}
+
+// A count its caller's deadline cut (ErrCountCut) is that caller's time, never another run's
+// answer: the run that led it ends errored, but a run waiting for the same tree's count counts
+// again and is taken (B92; review of PR #22, Codex: a rounded deadline cut a count while its
+// caller still lived, and the cut was shared). The leader's count here answers such a cut while
+// its caller lives.
+func TestACountItsCallersDeadlineCutIsNotAnotherRunsAnswer(t *testing.T) {
+	t.Parallel()
+	trees := newCutTrees()
+	application := testapplication.NewWithExecution(t, postgres, cutting(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: heldCountTimeout}))
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	leading, waiting := requestWaiting(t, application, commit), requestWaiting(t, application, commit)
+	led := make(chan error, 1)
+	go func() {
+		_, err := application.Execution.Intake.Reconcile(t.Context(), leading)
+		led <- err
+	}()
+	<-trees.began
+	waited := make(chan error, 1)
+	go func() {
+		_, err := application.Execution.Intake.Reconcile(t.Context(), waiting)
+		waited <- err
+	}()
+	require.Eventually(t, func() bool { return application.Runs.CountWaiters(projectID, tree) == 1 }, 10*time.Second, time.Millisecond,
+		"the second run waits for the leader's count")
+
+	trees.cut <- fmt.Errorf("%w: %w: not within 1s", model.ErrNotCounted, service.ErrCountCut)
+	require.NoError(t, <-led)
+	require.NoError(t, <-waited)
+	cut, err := application.Runs.ByID(t.Context(), leading.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, cut.Verdict, "the leader's count was cut")
+	taken, err := application.Runs.ByID(t.Context(), waiting.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, taken.State, "the waiter counted again, never errored by the leader's cut")
+	require.NotNil(t, taken.TreeTotals)
+}
+
+// deadlineTrees answers every walk at once, with no files, and hands over its context's deadline.
+type deadlineTrees struct {
+	*git.Repositories
+	deadlines chan time.Time
+}
+
+func (d *deadlineTrees) Walk(ctx context.Context, _ uuid.UUID, _ string, _ model.TreeBounds) (model.TreeTotals, error) {
+	deadline, _ := ctx.Deadline()
+	d.deadlines <- deadline
+	return model.TreeTotals{}, nil
+}
+
+// A count ends exactly at its caller's deadline when that comes before its own timeout: its
+// context's deadline is the caller's, never a rounded one that could end it while the caller
+// still lives (review of PR #22, Codex). Ten counts with deadlines spread over a millisecond, so
+// rounding to milliseconds would move most of them.
+func TestACountEndsExactlyAtItsCallersDeadline(t *testing.T) {
+	t.Parallel()
+	trees := &deadlineTrees{deadlines: make(chan time.Time, 1)}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: heldCountTimeout,
+		Trees: func(remote *git.Repositories) service.Trees {
+			trees.Repositories = remote
+			return trees
+		},
+	})
+	projectID, _ := project(t, application)
+	for index := range 10 {
+		waiting := requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+		deadline := time.Now().Add(time.Minute + time.Duration(index)*100*time.Microsecond)
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		_, err := application.Execution.Intake.Reconcile(ctx, waiting)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, deadline, <-trees.deadlines, "count %d", index)
+	}
 }
 
 // The intake at a run's deadline or the next start keeps nothing for later: a count that its
