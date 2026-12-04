@@ -426,6 +426,17 @@ func TestLogDetachesOnInterrupt(t *testing.T) {
 	require.Equal(t, cli.ExitFailure, harness.run("log", runID, "--json"))
 	events := decodeEvents(t, harness.stdout.String())
 	require.Equal(t, map[string]any{"event": "detached", "run": runID, "reattach": "builder log " + runID}, events[len(events)-1])
+	require.Contains(t, harness.stderr.String(), "Follow it again with: builder log "+runID, "an exit 4 says why on standard error, --json too")
+}
+
+func TestAnEndWithoutAVerdictSaysWhyOnStandardErrorWithJSON(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.end = follow.End{State: "finished"}
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", runID, "--json"))
+	events := decodeEvents(t, harness.stdout.String())
+	require.Equal(t, "end", events[len(events)-1]["event"])
+	require.Contains(t, harness.stderr.String(), "finished", "the summary of the end that gave no verdict")
 }
 
 func TestLogOfAPrunedRunSaysSoAndExitsFour(t *testing.T) {
@@ -489,6 +500,7 @@ func TestCancelReportsARefusal(t *testing.T) {
 	events := decodeEvents(t, harness.stdout.String())
 	require.Equal(t, "error", events[0]["event"])
 	require.Contains(t, events[0]["message"], "the run is finished")
+	require.Contains(t, harness.stderr.String(), "the run is finished", "an exit 4 says why on standard error, --json too")
 }
 
 func TestVersionPrintsTheVersion(t *testing.T) {

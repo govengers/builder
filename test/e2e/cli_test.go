@@ -38,6 +38,9 @@ func (b *builder) cli(t *testing.T, checkout string, arguments ...string) (int, 
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
 	err := command.Run()
+	// Shown with a failed test only: with --json the reason of an exit 4 is the error event on
+	// standard output (docs/cli.md), which an assertion's message on standard error would miss.
+	t.Logf("builder %s: %v\nstandard output:\n%s\nstandard error:\n%s", strings.Join(arguments, " "), err, stdout.String(), stderr.String())
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
 		return exitError.ExitCode(), stdout.String(), stderr.String()
