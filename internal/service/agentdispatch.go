@@ -56,6 +56,9 @@ type AgentDispatch struct {
 	// settled: the read of their state failed so far (settleEnded).
 	settling      map[uuid.UUID]assignment
 	settlingTries int
+	settleArmed   bool // one retry of settleEnded is armed, at most
+	// afterFunc arms the retries (time.AfterFunc; a test's to drive).
+	afterFunc func(delay time.Duration, work func()) func() bool
 	// readRun reads a run of the record (the RunService's ByID; a test's to fail).
 	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	paused  bool
@@ -92,6 +95,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
+		afterFunc: func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop },
 	}
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
@@ -254,6 +258,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 // settleEnded sends `settled` for each assignment that left running while the server was paused,
 // with the run's state from the record. One whose read fails stays in settling and is read again
 // with backoff, and at every later resume: its agent's ownership is never forgotten unsettled.
+// One retry is armed at most, whatever number of resumes failed, and none after the server's stop.
 func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 	d.mutex.Lock()
 	pending := maps.Clone(d.settling)
@@ -286,9 +291,19 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		return failures
 	}
 	d.settlingTries++
-	if serving := d.ctx; serving != nil {
-		time.AfterFunc(retryBackoff(d.settlingTries), func() { d.settleEnded(serving) })
+	serving := d.ctx
+	if serving == nil || serving.Err() != nil || d.settleArmed {
+		return failures
 	}
+	d.settleArmed = true
+	d.afterFunc(retryBackoff(d.settlingTries), func() {
+		d.mutex.Lock()
+		d.settleArmed = false
+		d.mutex.Unlock()
+		if serving.Err() == nil {
+			d.settleEnded(serving)
+		}
+	})
 	return failures
 }
 
