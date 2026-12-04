@@ -1171,14 +1171,14 @@ type collectedTrees struct {
 	failure error
 }
 
-func (c *collectedTrees) TryHold(ctx context.Context, project uuid.UUID) (context.Context, func(), error) {
+func (c *collectedTrees) TryHold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error) {
 	if c.failure != nil {
 		return nil, nil, c.failure
 	}
 	if c.closed.Add(-1) >= 0 {
 		return nil, nil, model.ErrObjectsCollected
 	}
-	return c.Repositories.TryHold(ctx, project)
+	return c.Repositories.TryHold(ctx, project, model.HoldIntake)
 }
 
 // A gate closed again by the time a count takes its slot back sends it round once more; it counts
