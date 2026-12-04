@@ -807,8 +807,9 @@ func TestAStoppingServerPausesForNoCommitOfUnknownOutcome(t *testing.T) {
 	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
 	leader.stop()
 
-	next := lead(t, newCandidate(t, url, installation, ""), nil) // the next start
-	acquired := next.events.AwaitFields(t, map[string]string{"name": "leadership.acquire", "outcome": "success"})
-	require.GreaterOrEqual(t, acquired["leadership"].(map[string]any)["drain_ended"], 1, "its drain ended the commit's session")
-	require.Zero(t, marks(t, test), "the write never landed: settled before the new leader reads the record")
+	lead(t, newCandidate(t, url, installation, ""), nil) // the next start, which leads once it drained
+	var sessions int
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", leader.ApplicationName()).Scan(&sessions))
+	require.Zero(t, sessions, "no session of the stopped server is left: the commit's outcome is settled")
+	require.Zero(t, marks(t, test), "and the write never landed (its lock was never granted)")
 }
