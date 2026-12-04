@@ -17,6 +17,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/client/origin"
+	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
@@ -137,23 +138,23 @@ func newMirror(values *originConfiguration, remote *git.Repositories, projects *
 	return fetcher, publisher, err
 }
 
-// newOrigins builds the origin service on the relay (B111, B112).
-func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*service.OriginService, error) {
+// newOrigins builds the origin service on the relay (B111, B112) and the webhook's controller.
+func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*service.OriginService, *controller.WebhookController, error) {
 	upstream, err := newOriginUpstream(&options.Origin)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	metrics, err := origin.NewMetrics(options.Metrics, server.Namespace)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	relay, err := origin.NewRelay(&origin.Options{Upstream: upstream, Metrics: metrics})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	originMetrics, err := service.NewOriginMetrics(options.Metrics, server.Namespace)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// The origins' own LISTEN connection (design B1): the projects' changes after their commits
 	// (B112 (4)); its failures are recorded and counted with the engine's (LOG-002).
@@ -164,7 +165,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		OnError: feedErrors,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dataDirectory := options.Execution.dataDirectory
 	origins, err := service.NewOriginService(&service.OriginServiceOptions{
@@ -178,8 +179,16 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed), Secrets: businessServices.secrets,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	businessServices.origins.origins.Store(origins)
-	return origins, nil
+	webhooks, err := service.NewWebhookService(&service.WebhookServiceOptions{
+		Targets: origins, Fetches: origins, SpoolDirectory: service.SpoolDirectory(dataDirectory),
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	webhookController, err := controller.NewWebhookController(&controller.WebhookControllerOptions{WebhookService: webhooks})
+	return origins, webhookController, err
 }

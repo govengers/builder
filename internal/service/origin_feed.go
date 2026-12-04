@@ -6,6 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // projectsTable is the table whose changes tell the origin service of a project created with a
@@ -81,17 +83,25 @@ func (s *OriginService) follow(ctx context.Context) {
 		case <-changes.signal:
 		}
 		changed, resync := changes.take()
+		listed := false
 		if resync {
 			ids, err := s.projects.MirroredIDs(ctx)
 			if err != nil {
-				s.record(ctx, "origin.resync", uuid.Nil, err)
+				s.record(ctx, "origin.resync", uuid.Nil, err) // the feed's next connect resyncs
 			}
 			for _, id := range ids {
 				changed[id] = true
 			}
+			listed = err == nil
+		}
+		if listed {
+			s.keepTargets(changed)
 		}
 		for project := range changed {
 			s.compare(ctx, project)
+		}
+		if listed {
+			s.targetsLoaded()
 		}
 	}
 }
@@ -101,8 +111,10 @@ func (s *OriginService) follow(ctx context.Context) {
 func (s *OriginService) compare(ctx context.Context, id uuid.UUID) {
 	project, err := s.projects.ByID(ctx, id)
 	if err != nil || !project.Mirrored() || project.DefaultBranch == nil {
-		return // gone, or not mirrored (anymore): nothing to fetch
+		s.forgetTarget(id) // gone, or not mirrored (anymore): nothing to fetch, no webhook
+		return
 	}
+	s.rememberTarget(ctx, project)
 	s.mutex.Lock()
 	state := s.state(id)
 	seen := state.seen && state.generation == project.OriginGeneration
@@ -111,4 +123,79 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) {
 	if !seen {
 		s.Request(id)
 	}
+}
+
+// targetRegistry is the mirrored projects by name as the webhook route verifies against them,
+// their secrets opened once and kept current by the change feed, so an unauthenticated delivery
+// costs no query and no unsealing (B112).
+type targetRegistry struct {
+	mutex  sync.Mutex
+	byName map[string]WebhookTarget
+	names  map[uuid.UUID]string
+	// loaded is set once the leading period's first resync compared every mirrored project.
+	loaded bool
+}
+
+// WebhookTarget answers the mirrored project of a webhook path, while the server leads;
+// ErrTargetsLoading until the leading period's first resync loaded the targets.
+func (s *OriginService) WebhookTarget(name string) (WebhookTarget, bool, error) {
+	s.targets.mutex.Lock()
+	defer s.targets.mutex.Unlock()
+	if !s.targets.loaded {
+		return WebhookTarget{}, false, ErrTargetsLoading
+	}
+	target, found := s.targets.byName[name]
+	return target, found, nil
+}
+
+func (s *OriginService) targetsLoaded() {
+	s.targets.mutex.Lock()
+	defer s.targets.mutex.Unlock()
+	s.targets.loaded = true
+}
+
+// keepTargets forgets every target a resync did not list: a project that stopped being mirrored
+// while the feed was disconnected.
+func (s *OriginService) keepTargets(mirrored map[uuid.UUID]bool) {
+	s.targets.mutex.Lock()
+	defer s.targets.mutex.Unlock()
+	for id, name := range s.targets.names {
+		if !mirrored[id] {
+			delete(s.targets.byName, name)
+			delete(s.targets.names, id)
+		}
+	}
+}
+
+// rememberTarget opens the project's webhook secrets; a project whose secrets do not open has no
+// target, so its deliveries are unauthenticated.
+func (s *OriginService) rememberTarget(ctx context.Context, project *model.Project) {
+	keys, err := s.secrets.OpenWebhookKeys(*project)
+	if err != nil {
+		s.record(ctx, "origin.webhook_secret", project.ID, err)
+		s.forgetTarget(project.ID)
+		return
+	}
+	s.targets.mutex.Lock()
+	defer s.targets.mutex.Unlock()
+	s.targets.byName[project.Name] = WebhookTarget{
+		Project: project.ID, Keys: keys, Selection: MirrorSelection{DefaultBranch: *project.DefaultBranch, Patterns: project.Protected()},
+	}
+	s.targets.names[project.ID] = project.Name
+}
+
+func (s *OriginService) forgetTarget(id uuid.UUID) {
+	s.targets.mutex.Lock()
+	defer s.targets.mutex.Unlock()
+	if name, found := s.targets.names[id]; found {
+		delete(s.targets.byName, name)
+		delete(s.targets.names, id)
+	}
+}
+
+// forgetTargets empties the targets at the end of a leading period: a standby takes no delivery.
+func (s *OriginService) forgetTargets() {
+	s.targets.mutex.Lock()
+	defer s.targets.mutex.Unlock()
+	s.targets.byName, s.targets.names, s.targets.loaded = map[string]WebhookTarget{}, map[uuid.UUID]string{}, false
 }

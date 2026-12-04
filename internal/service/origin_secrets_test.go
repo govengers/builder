@@ -74,12 +74,12 @@ func TestARotatedWebhookSecretKeepsTheFormerOneForADay(t *testing.T) {
 	project.Secrets = second.Secrets
 	require.Equal(t, now.Add(24*time.Hour), *second.FormerUntil)
 
-	current, former, err := secrets.OpenWebhookSecrets(project, now.Add(time.Hour))
+	keys, err := secrets.OpenWebhookKeys(project)
 	require.NoError(t, err)
+	current, former := keys.Valid(now.Add(time.Hour))
 	require.Equal(t, second.Secret, current)
 	require.Equal(t, first.Secret, former)
-	_, former, err = secrets.OpenWebhookSecrets(project, now.Add(25*time.Hour))
-	require.NoError(t, err)
+	_, former = keys.Valid(now.Add(25 * time.Hour))
 	require.Empty(t, former, "the former secret is valid 24 hours more")
 	require.NotEqual(t, first.Secret, second.Secret)
 }

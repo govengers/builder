@@ -5,13 +5,18 @@ package e2e
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/cgi" //nolint:gosec // G504 is about Go before 1.6.3; the test serves git's http-backend with it
 	"net/http/httptest"
 	"os"
@@ -69,8 +74,12 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	origin.StartTLS()
 	defer origin.Close()
 	// A small pack limit: its scratch quota, which a fetch reserves on the data volume, fits a runner.
+	sealKey := make([]byte, 32)
+	_, err = rand.Read(sealKey)
+	require.NoError(t, err)
 	server := start(t, "ORIGIN_ALLOWED_NETWORKS="+host+"/32", "SSL_CERT_FILE="+certificates,
-		"ORIGIN_PACK_MAXIMUM_MEBIBYTES=16", "ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES=64")
+		"ORIGIN_PACK_MAXIMUM_MEBIBYTES=16", "ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES=64", "ORIGIN_FETCH_INTERVAL_SECONDS=1",
+		"SEAL_KEYS=e2e:"+base64.StdEncoding.EncodeToString(sealKey))
 	check := server.events.await(t, time.Minute, func(event map[string]any) bool { return event["name"] == "startup.mirror" })
 	if mirror := check["mirror"].(map[string]any); mirror["available"] != true {
 		t.Skipf("the server's git cannot mirror here (B111's start check): %v", mirror["error"])
@@ -89,11 +98,39 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	steps, _ := fetched["fetch"].(map[string]any)
 	protected, _ := steps["protected"].(map[string]any)
 	require.Equal(t, "published", protected["outcome"], "the fetch's event: %v", fetched)
-	mirrored := runCommand(t, filepath.Join(server.data, "git", project.ID.String()+".git"), "git", "rev-parse", "refs/origin/heads/main")
-	require.Equal(t, head, mirrored)
+	repository := filepath.Join(server.data, "git", project.ID.String()+".git")
+	require.Equal(t, head, runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main"))
+
+	// A signed push delivery is the one thing that moves the mirror to the origin's next commit.
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "second")
+	next := runCommand(t, work, "git", "rev-parse", "HEAD")
+	rotated, err := admin.RotateOriginWebhookSecret(t.Context(), apiclient.RotateOriginWebhookSecretParameters{Name: "mirrored"}, nil)
+	require.NoError(t, err)
+	delivery := `{"ref":"refs/heads/main","before":"` + head + `","after":"` + next + `","forced":false}`
+	require.Equal(t, http.StatusUnauthorized, deliver(t, server, "mirrored", "whsec_wrong", delivery))
+	require.Eventually(t, func() bool { // the leader takes the rotated secret from the change feed
+		return deliver(t, server, "mirrored", rotated.Secret, delivery) == http.StatusAccepted
+	}, time.Minute, 100*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main") == next
+	}, time.Minute, 100*time.Millisecond, "the delivery's fetch publishes the second commit")
 
 	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
 	require.NoError(t, err)
+}
+
+// deliver posts a push delivery signed as GitHub signs it and answers the status.
+func deliver(t *testing.T, server *builder, project, secret, body string) int {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.baseURL+"/hooks/projects/"+project+"/origin", strings.NewReader(body))
+	require.NoError(t, err)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(body))
+	request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	return response.StatusCode
 }
 
 // selfSigned makes a certificate for address and answers it with the path of its PEM file, which
