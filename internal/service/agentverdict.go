@@ -25,38 +25,62 @@ type pendingVerdict struct {
 	stop       chan struct{}
 }
 
-// report registers the agent's `finished` and writes it; a report of a run already registered for
-// this connection only wakes its attempts, with the newer report.
+// verdictKey is a pending verdict's run and the agent that reported it: one agent's report never
+// touches another's.
+type verdictKey struct {
+	run, agent uuid.UUID
+}
+
+// report registers the agent's `finished` and writes it. A report of a run the agent registered on
+// the same connection only wakes its attempts, with the newer report; one of a newer connection of
+// the agent supersedes it; one of an older connection is dropped (the newer one reports again).
+// Another agent's report is a registration of its own, which the record refuses (B83).
 func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protocol.Finished) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.ctx == nil {
 		return // not dispatching yet: the agent reports again after its next reconnect
 	}
-	if current := d.verdicts[finished.Run]; current != nil && current.key == key && current.generation == generation {
-		current.finished = finished
-		current.reports++
-		signal(current.wake)
-		return
+	registered := verdictKey{run: finished.Run, agent: key}
+	if current := d.verdicts[registered]; current != nil {
+		switch {
+		case generation < current.generation:
+			return
+		case generation == current.generation:
+			current.finished = finished
+			current.reports++
+			signal(current.wake)
+			return
+		}
+		d.dropVerdict(registered)
 	}
-	d.dropVerdict(finished.Run)
 	verdict := &pendingVerdict{key: key, generation: generation, finished: finished, wake: make(chan struct{}, 1), stop: make(chan struct{})}
-	d.verdicts[finished.Run] = verdict
-	go d.finish(d.ctx, finished.Run, verdict)
+	d.verdicts[registered] = verdict
+	go d.finish(d.ctx, registered, verdict)
 }
 
-// dropVerdict ends the run's pending verdict; the caller holds the mutex.
-func (d *AgentDispatch) dropVerdict(run uuid.UUID) {
-	if verdict := d.verdicts[run]; verdict != nil {
+// dropVerdict ends a pending verdict; the caller holds the mutex.
+func (d *AgentDispatch) dropVerdict(registered verdictKey) {
+	if verdict := d.verdicts[registered]; verdict != nil {
 		close(verdict.stop)
-		delete(d.verdicts, run)
+		delete(d.verdicts, registered)
+	}
+}
+
+// dropVerdicts ends every pending verdict of the run: it ended. The caller holds the mutex.
+func (d *AgentDispatch) dropVerdicts(run uuid.UUID) {
+	for registered := range d.verdicts {
+		if registered.run == run {
+			d.dropVerdict(registered)
+		}
 	}
 }
 
 // finish writes a registered verdict guarded by its agent and fence (B83, B86), attempt after
 // attempt with backoff for as long as its connection is current; an attempt the record refuses
 // for an assignment it has moved past (a repeated `finished`) is answered `settled`.
-func (d *AgentDispatch) finish(ctx context.Context, run uuid.UUID, verdict *pendingVerdict) {
+func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdict *pendingVerdict) {
+	run := registered.run
 	we := wideevent.Begin(d.emitter, "run.agent_finish")
 	defer we.Emit()
 	we.UUID("run.id", run).UUID("agent.key", verdict.key)
@@ -67,7 +91,7 @@ func (d *AgentDispatch) finish(ctx context.Context, run uuid.UUID, verdict *pend
 		d.mutex.Unlock()
 		we.Int64("run.fence", finished.Fence).String("run.verdict", finished.Outcome.Verdict).Int("run.finish_attempts", attempt)
 		if !d.hub.Current(verdict.key, verdict.generation) {
-			d.forget(run, verdict)
+			d.forget(registered, verdict)
 			we.Failure(errAgentGone) // the agent reports again after its reconnect (B86)
 			return
 		}
@@ -77,16 +101,16 @@ func (d *AgentDispatch) finish(ctx context.Context, run uuid.UUID, verdict *pend
 		}
 		switch {
 		case err == nil:
-			d.forget(run, verdict)
+			d.forget(registered, verdict)
 			we.Success()
 			return
 		case errors.Is(err, model.ErrConflict):
-			d.forget(run, verdict)
+			d.forget(registered, verdict)
 			d.settleRepeated(ctx, verdict.key, verdict.generation, finished)
 			we.Bool("run.finish_repeated", true).Success()
 			return
 		case finalError(err):
-			d.forget(run, verdict)
+			d.forget(registered, verdict)
 			we.Failure(err)
 			return
 		}
@@ -128,12 +152,12 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, key uuid.UUID, finishe
 	return err
 }
 
-// forget removes the verdict from the register if it is still the run's.
-func (d *AgentDispatch) forget(run uuid.UUID, verdict *pendingVerdict) {
+// forget removes the verdict from the register if it is still the one there.
+func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.verdicts[run] == verdict {
-		delete(d.verdicts, run)
+	if d.verdicts[registered] == verdict {
+		delete(d.verdicts, registered)
 	}
 }
 

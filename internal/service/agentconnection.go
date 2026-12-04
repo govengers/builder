@@ -215,9 +215,9 @@ func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 	if agent, found := d.agents[key]; found && agent.generation == generation {
 		delete(d.agents, key)
 	}
-	for run, verdict := range d.verdicts {
+	for registered, verdict := range d.verdicts {
 		if verdict.key == key && verdict.generation == generation {
-			d.dropVerdict(run)
+			d.dropVerdict(registered)
 		}
 	}
 }

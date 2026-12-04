@@ -1,8 +1,10 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -18,7 +20,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[uuid.UUID]*pendingVerdict{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -72,7 +74,7 @@ func newDispatchOf(connection AgentConnection) (*AgentDispatch, *dispatchedAgent
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[uuid.UUID]*pendingVerdict{},
+		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{},
 	}, agent
 }
 
@@ -108,4 +110,50 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	require.Len(t, connection.frames, 2)
 	require.Equal(t, first, connection.frames[0].(protocol.Settled).Run)
 	require.Equal(t, second, connection.frames[1].(protocol.Settled).Run)
+}
+
+// A report of an older connection of the agent never touches the pending verdict of its newer
+// one (B82, B86).
+func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch.ctx = context.Background()
+	run := uuid.New()
+	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	dispatch.verdicts[verdictKey{run: run, agent: agent.key}] = pending
+
+	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 1})
+
+	require.Same(t, pending, dispatch.verdicts[verdictKey{run: run, agent: agent.key}])
+	select {
+	case <-pending.stop:
+		t.Fatal("the newer connection's verdict was stopped")
+	default:
+	}
+}
+
+// An assignment that ended in a pause whose state cannot be read yet stays to be settled, and is
+// settled once a read succeeds (B81, B86).
+func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
+	t.Parallel()
+	connection := &recordingConnection{}
+	dispatch, agent := newDispatchOf(connection)
+	dispatch.attemptTimeout = time.Second
+	run := uuid.New()
+	dispatch.settling[run] = assignment{agent: agent.key, fence: 1}
+	reads := 0
+	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
+		if reads++; reads == 1 {
+			return nil, errors.New("the database is away")
+		}
+		return &model.Run{ID: run, State: model.RunStateCancelled}, nil
+	}
+
+	require.Len(t, dispatch.settleEnded(context.Background()), 1)
+	require.Contains(t, dispatch.settling, run, "kept to be settled")
+	require.Empty(t, connection.frames)
+
+	require.Empty(t, dispatch.settleEnded(context.Background()))
+	require.Empty(t, dispatch.settling)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, connection.frames[0])
 }
