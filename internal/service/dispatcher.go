@@ -627,6 +627,7 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 // server executes: they ran on through the pause.
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
+	failures := d.agents.Resumed(ctx)
 	executing := d.agents.Executing()
 	elsewhere := func(runs []model.Run) []model.Run {
 		return slices.DeleteFunc(runs, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
@@ -635,8 +636,9 @@ func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	if err != nil {
 		return err
 	}
-	running = elsewhere(running)
-	failures := d.reconcileRunning(ctx, server, running)
+	// A run the Agents keep waits for its agent (B85, B86), as at the start.
+	running = slices.DeleteFunc(elsewhere(running), d.agents.Keeps)
+	failures = append(failures, d.reconcileRunning(ctx, server, running)...)
 	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
 	if err != nil {
 		return err

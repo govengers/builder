@@ -554,6 +554,31 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 	})
 }
 
+// Assign moves a queued run to running on the agent of key and session, with its fence raised
+// (B83): one guarded move.
+func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
+		assigned, err := current.Assigned(agent, session)
+		assigned.ServerVersion = s.version
+		return assigned, err
+	})
+}
+
+// FinishOnAgent records the verdict an agent reported for its assignment (B83, B86): the
+// run's own agent and fence only, the digest of the image the agent ran.
+func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+		finished, err := current.FinishedOn(verdict)
+		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return finished, err
+	})
+}
+
+// RunningOfAgent answers the running runs of an agent, oldest first (B83, B86).
+func (s *RunService) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+	return s.runs.RunningOfAgent(ctx, agent)
+}
+
 // Abort cancels a run for the server itself, with the reason as its summary: a run still waiting
 // for its push ten minutes after its request ("no push received", B66).
 func (s *RunService) Abort(ctx context.Context, id uuid.UUID, reason string) (*model.Run, error) {

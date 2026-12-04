@@ -1,0 +1,467 @@
+package service_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+)
+
+// The dispatch of runs to agents (EXECUTION=agent, B83, B84) is driven by a fake agent over a
+// real socket.
+
+func onAgents(t *testing.T) *testapplication.Application {
+	t.Helper()
+	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true})
+}
+
+func awaitRun(t *testing.T, application *testapplication.Application, id uuid.UUID, done func(model.Run) bool) model.Run {
+	t.Helper()
+	var current *model.Run
+	require.Eventually(t, func() bool {
+		var err error
+		current, err = application.Runs.ByID(t.Context(), id)
+		require.NoError(t, err)
+		return done(*current)
+	}, 20*time.Second, 10*time.Millisecond)
+	return *current
+}
+
+func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(2, 1, 0)
+	_, commit := project(t, application)
+
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, run, assign.Run)
+	require.Equal(t, int64(1), assign.Fence)
+	require.Equal(t, int64(1), assign.Seq, "the connection's first assignment")
+	require.Equal(t, commit, assign.Commit)
+	assigned := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateRunning })
+	require.Equal(t, keyID, *assigned.AgentID, "assigned to the agent in one guarded move")
+
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+	})
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "the report of its own fence, not the other")
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
+}
+
+// A capacity count that crosses an assignment counts nothing twice: the leader subtracts the
+// assignments above the count's seenSeq (B84).
+func TestACapacityThatCrossesAnAssignmentFreesNoSlotTwice(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(2, 1, 0)
+	_, commit := project(t, application)
+	first := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, first, assign.Run)
+
+	second := requestRef(t, application, commit)
+	agent.Capacity(2, 1, 0)            // counted before it processed seq 1: still one free in its eyes
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	waiting := awaitRun(t, application, second, func(model.Run) bool { return true })
+	require.Equal(t, model.RunStateQueued, waiting.State, "the one free slot is seq 1's")
+
+	agent.Capacity(2, 1, 1) // processed seq 1, one slot still free
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, second, assign.Run)
+	require.Equal(t, int64(2), assign.Seq)
+}
+
+// A run of the agent's session that it does not hold is delivered again in its welcome (B83,
+// B86); one it holds is not.
+func TestARunningRunIsDeliveredAgainInTheWelcomeOfItsSession(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello)
+	first.Capacity(2, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	first.Read(protocol.TypeAssign, &assign)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := again.Hello(hello) // the same session: the assign was lost with the socket
+	require.Len(t, welcome.Assignments, 1)
+	require.Equal(t, run, welcome.Assignments[0].Run)
+	require.Equal(t, assign.Fence, welcome.Assignments[0].Fence)
+
+	holding := hello
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, third.Hello(holding).Assignments, "a run it holds is not delivered again")
+}
+
+// A run cancelled while its agent runs it is settled on the agent (B83, B86).
+func TestACancelledRunIsSettledOnItsAgent(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, settled)
+}
+
+// An assignment whose commit lands while its agent reconnects is in the new connection's welcome:
+// the welcome waits for the agent's assignments in flight (B83).
+func TestAnAssignmentCommittedAcrossAReconnectIsInTheWelcome(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+	first.Capacity(2, 1, 0) // the assignment's write waits for the row lock
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcomes := make(chan protocol.Welcome, 1)
+	go func() { welcomes <- again.Hello(hello) }() // the same session reconnects meanwhile
+	time.Sleep(200 * time.Millisecond)             //nolint:forbidigo // the hello reaches the hub, which waits for the write
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	select {
+	case welcome := <-welcomes:
+		require.Len(t, welcome.Assignments, 1, "the commit is the new connection's")
+		require.Equal(t, run, welcome.Assignments[0].Run)
+	case <-time.After(20 * time.Second):
+		t.Fatal("no welcome")
+	}
+}
+
+// A verdict counts only from the run's own agent: another agent's report of the run and its fence
+// changes nothing (B83).
+func TestAnotherAgentCannotFinishARun(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, otherKey := application.IssueAgentKey(t, "agent-2")
+	owner := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	owner.Hello(testapplication.NewHello())
+	other := application.DialAgent(t, testapplication.AgentDial{Key: otherKey})
+	other.Hello(testapplication.NewHello())
+	owner.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	owner.Read(protocol.TypeAssign, &assign)
+
+	red, green := 1, 0
+	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, run, func(model.Run) bool { return true }).State)
+	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's report")
+}
+
+// A repeated finished of a run that ended is answered settled, and so is a run the agent holds at
+// its hello that ended meanwhile: a settled lost with a socket comes again (B86).
+func TestARepeatedFinishedAndAHeldEndedRunAreSettled(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	exit := 0
+	finished := protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}}
+	agent.Send(finished)
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+
+	agent.Send(finished) // its settled was lost: the agent sends it again
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "finished"}, settled)
+
+	holding := hello
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(holding)
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
+}
+
+// A capacity that does not decode closes the connection with 1007 (B82).
+func TestAMalformedCapacityCloses(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.SendRaw(`{"type":"capacity","runs":"two"}`)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())
+}
+
+// Under EXECUTION=agent the record answers nothing: the digest and the limits an agent runs under
+// are not known to the server yet (B74, B83).
+func TestTheRecordAnswersNothingUnderAgents(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	admin := asAdmin(t, application)
+	source := project.request("check", commit, false)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), project.id, commit)
+	require.NoError(t, err)
+	_, err = application.Runs.Start(admin, source, model.Start{
+		ImageDigest: testapplication.DigestOf(sandboxImage), Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: application.Execution.Policy,
+	}, model.Stages{})
+	require.NoError(t, err)
+	_, err = application.Runs.Finish(admin, source, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, model.Stages{})
+	require.NoError(t, err)
+
+	again := project.request("check", commit, false)
+	event := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": again.String()})
+	require.Equal(t, false, event["answer"].(map[string]any)["found"])
+	require.Contains(t, event["answer"].(map[string]any)["reason"], "agents")
+}
+
+// A run that went to running on the agent's session while the server was paused (an assignment
+// whose commit's answer was lost) is the agent's after the resume: never finished as a leftover,
+// delivered before anything is dispatched; a verdict sent during the pause is written after it
+// (B81, B86).
+func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	agent.Capacity(2, 1, 0)
+	_, commit := project(t, application)
+	delivered := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	agent.Capacity(2, 0, 1)
+	lost := requestRef(t, application, commit) // queued: no free slot
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	// The assignment's commit landed, its answer did not (the server's pool is paused).
+	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'running', agent_id = $2, agent_session = $3,
+		assignment_fence = assignment_fence + 1 WHERE id = $1`, lost, keyID, hello.Session)
+	require.NoError(t, err)
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // the verdict's first attempts fail on the pause
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, lost, assign.Run, "delivered at the resume")
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, lost, func(model.Run) bool { return true }).State, "not finished as a leftover")
+	finished := awaitRun(t, application, delivered, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+}
+
+// A verdict whose writes keep failing is tried again for as long as its agent stays connected:
+// a row lock held across many attempts delays it, never drops it (B66).
+func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	time.Sleep(3 * time.Second) //nolint:forbidigo // fifteen attempt bounds pass while the row is locked
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+}
+
+// A welcome that cannot wait for the agent's assignments in flight within the agent's dial window
+// closes the dial with 1013: the agent dials again (B82).
+func TestAWelcomeThatCannotWaitForTheAssignmentsClosesWith1013(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+	first.Capacity(2, 1, 0) // the assignment's write waits for the row lock
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Send(hello)
+	require.Equal(t, protocol.CloseTryAgain, again.AwaitClose())
+}
+
+// pausedLeading is a leading application with agents whose pause a test starts and ends.
+func pausedLeading(t *testing.T) (*testapplication.Application, *pgx.Conn, gate) {
+	t.Helper()
+	url := postgres.Database(t)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+	})
+	return application, connect(t, url), resumes
+}
+
+// A run cancelled while the server was paused is settled on its agent at the resume: the
+// resynchronisation reads only the open runs (B81, B86).
+func TestARunCancelledDuringAPauseIsSettledAtTheResume(t *testing.T) {
+	t.Parallel()
+	application, observer, resumes := pausedLeading(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, run)
+	require.NoError(t, err)
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "cancelled"}, settled)
+}
+
+// A verdict waiting in its backoff is tried at once at the resume (B81).
+func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
+	t.Parallel()
+	application, observer, resumes := pausedLeading(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	time.Sleep(3500 * time.Millisecond) //nolint:forbidigo // three attempts fail on the pause; the next waits about 4 s
+	resumes <- struct{}{}
+	resumed := time.Now()
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+
+	awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Less(t, time.Since(resumed), 2*time.Second, "not after the backoff")
+}
+
+// Another agent's report of a run never stops its owner's pending verdict: the owner's write,
+// held back by a row lock, is still written once the lock goes (B83, B86).
+func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, otherKey := application.IssueAgentKey(t, "agent-2")
+	_, commit := project(t, application)
+	owner := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	owner.Hello(testapplication.NewHello())
+	other := application.DialAgent(t, testapplication.AgentDial{Key: otherKey})
+	other.Hello(testapplication.NewHello())
+	owner.Capacity(1, 1, 0)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	owner.Read(protocol.TypeAssign, &assign)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+
+	green, red := 0, 1
+	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // the owner's first attempts fail on the lock
+	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
+	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // the other's report is registered meanwhile
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's verdict")
+}

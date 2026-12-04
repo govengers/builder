@@ -46,6 +46,8 @@ type Agents interface {
 	Ready() error
 	// Reconcile settles at the start what an earlier server left of the executions (B66).
 	Reconcile(ctx, server context.Context) []error
+	// Resumed reads the Agents' runs again after a pause, before anything is dispatched (B81).
+	Resumed(ctx context.Context) []error
 	// Run executes the started runs on ctx until it ends, or answers why it could not; Stop ends
 	// every start after it.
 	Run(ctx context.Context) error
@@ -160,6 +162,9 @@ func (a *localAgents) Ready() error {
 }
 
 // Reconcile implements Agents: reconcileSandboxes.
+// Resumed implements Agents: the executions of this server went on through the pause.
+func (*localAgents) Resumed(context.Context) []error { return nil }
+
 func (a *localAgents) Reconcile(ctx, server context.Context) []error {
 	return a.reconcileSandboxes(ctx, server)
 }

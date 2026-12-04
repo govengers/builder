@@ -47,6 +47,9 @@ func (s RunState) CanBecome(next RunState) bool {
 	return slices.Contains(runTransitions[s], next)
 }
 
+// Ended says whether a run in this state ended: finished or cancelled.
+func (s RunState) Ended() bool { return s == RunStateFinished || s == RunStateCancelled }
+
 // Verdict is the answer of a finished run (B14): `red` is a statement about the tree, `errored`
 // one about the infrastructure, never a red.
 type Verdict string
@@ -119,6 +122,59 @@ type Run struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (B75); nil while
 	// they are kept.
 	FilesPrunedAt *time.Time
+	// AgentID is the key of the agent the run is assigned to, AgentSession the session of the
+	// agent's process that took it, both nil for a run no agent took (B83); AssignmentFence counts
+	// the run's assignments, and every frame of an agent about the run carries it.
+	AgentID         *uuid.UUID
+	AgentSession    *uuid.UUID
+	AssignmentFence int64
+}
+
+// Assigned answers the queued run running on the agent of key and session (B83): one guarded move
+// with the fence raised.
+func (r Run) Assigned(agent, session uuid.UUID) (Run, error) {
+	if agent == uuid.Nil || session == uuid.Nil {
+		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
+	}
+	if r.State != RunStateQueued {
+		return Run{}, fmt.Errorf("assign run %s, which is %s: %w", r.ID, r.State, ErrConflict)
+	}
+	moved, err := r.moved(RunStateRunning)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.AgentID, moved.AgentSession, moved.AssignmentFence = &agent, &session, r.AssignmentFence+1
+	return moved, nil
+}
+
+// FinishedOn answers the run finished as agent reported it under fence (B83): a report of another
+// agent, of another assignment, or of a run that is not running, is model.ErrConflict. The fence
+// names one assignment and so its session; a restarted agent reports its earlier session's
+// outcome under that fence (B86). The digest is the image the agent ran (B91): an empty one
+// leaves the run's digest unknown, so the record answers nothing from it (B74).
+func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != verdict.Agent || r.AssignmentFence != verdict.Fence {
+		return Run{}, fmt.Errorf("finish run %s of fence %d for agent %s: it is %s with fence %d: %w",
+			r.ID, verdict.Fence, verdict.Agent, r.State, r.AssignmentFence, ErrConflict)
+	}
+	if verdict.Digest != "" && !imageDigestPattern.MatchString(verdict.Digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
+	}
+	moved, err := r.Finished(verdict.Outcome)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.ImageDigest = verdict.Digest
+	return moved, nil
+}
+
+// AgentVerdict is an agent's report of a run's end: the agent, the fence of its assignment, the
+// outcome and the digest of the image it ran (B83).
+type AgentVerdict struct {
+	Agent   uuid.UUID
+	Fence   int64
+	Outcome Outcome
+	Digest  string
 }
 
 // The summaries of a run the server ended on its own (B66).
