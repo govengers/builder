@@ -53,6 +53,8 @@ type AgentObserver interface {
 	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error)
 	Received(key uuid.UUID, generation int64, frameType string, frame []byte) error
 	Disconnected(key uuid.UUID, generation int64)
+	// Revoked is an agent whose key was revoked or deleted, connected or not.
+	Revoked(key uuid.UUID)
 }
 
 // AgentWelcome is what a connection's welcome carries beside its generation: the assignments
@@ -436,9 +438,10 @@ func (h *AgentHub) Run(ctx context.Context) error {
 			return
 		}
 		key, parseError := uuid.Parse(change.ID)
-		if parseError != nil || !h.connectedKey(key) {
+		if parseError != nil {
 			return
 		}
+		// A key without a connection is checked too: a revoked agent's runs end at once (B82).
 		select {
 		case checks <- key:
 		default: // a full queue: every connected key is checked instead
@@ -667,6 +670,9 @@ func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (closed, paused b
 	if err == nil && key.Active() && key.Role == model.RoleAgent {
 		return false, false, nil
 	}
+	if h.observer != nil && (err != nil || key.Role == model.RoleAgent) {
+		h.observer.Revoked(id) // an agent's key that was revoked or deleted: its runs end (B82)
+	}
 	return h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked"), false, nil
 }
 
@@ -680,13 +686,6 @@ func (h *AgentHub) closeCurrent(key uuid.UUID, code int, reason string) bool {
 	}
 	link.connection.Close(code, reason)
 	return true
-}
-
-func (h *AgentHub) connectedKey(key uuid.UUID) bool {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-	_, found := h.current[key]
-	return found
 }
 
 func (h *AgentHub) connectedKeys() []uuid.UUID {

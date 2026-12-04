@@ -165,7 +165,7 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		return uuid.Nil, 0, outcome
 	}
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: heldRuns(hello),
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
 	}, socket)
 	if err != nil {
@@ -207,13 +207,29 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 	}
 }
 
-// heldRuns are the runs a hello holds, with their fences (B86).
-func heldRuns(hello *protocol.Hello) []model.HeldRun {
+// heldRuns are the runs a hello holds, with their fences and the outcomes the agent kept (B86).
+func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
 	held := make([]model.HeldRun, 0, len(hello.Holding))
 	for _, run := range hello.HeldRuns() {
-		held = append(held, model.HeldRun{Run: run.Run, Fence: run.Fence})
+		entry := model.HeldRun{Run: run.Run, Fence: run.Fence}
+		if run.Outcome != nil {
+			entry.Verdict = &model.AgentVerdict{
+				Agent: key, Fence: run.Fence, Digest: run.Digest,
+				Outcome: model.Outcome{Verdict: model.Verdict(run.Outcome.Verdict), ExitCode: run.Outcome.ExitCode, Summary: run.Outcome.Summary},
+			}
+		}
+		held = append(held, entry)
 	}
 	return held
+}
+
+// abandonedRuns are the runs a hello stopped for a lost leader (B85).
+func abandonedRuns(hello *protocol.Hello) []model.HeldRun {
+	abandoned := make([]model.HeldRun, 0, len(hello.Abandoned))
+	for _, run := range hello.Abandoned {
+		abandoned = append(abandoned, model.HeldRun{Run: run.Run, Fence: run.Fence})
+	}
+	return abandoned
 }
 
 // agentKey is the active agent key of the dial's `Authorization: Bearer`.

@@ -51,8 +51,13 @@ type AgentDispatch struct {
 	endedMeanwhile map[uuid.UUID]bool
 	// verdicts are the agents' verdicts not written yet (agentverdict.go).
 	verdicts map[uuid.UUID]*pendingVerdict
-	paused   bool
-	retry    bool // a retry of the assignment is armed
+	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
+	// agentdeadline.go); afterFunc arms them.
+	graces    map[uuid.UUID]func() bool
+	backstops map[uuid.UUID]func() bool
+	afterFunc func(delay time.Duration, work func()) func() bool
+	paused    bool
+	retry     bool // a retry of the assignment is armed
 }
 
 // assignment is a run an agent owns: its agent and fence.
@@ -65,12 +70,14 @@ type assignment struct {
 const assignRetry = time.Second
 
 // AgentDispatchOptions configure an AgentDispatch. AgentHub, RunService and Emitter are required;
-// RecordAttemptTimeout bounds one write or read of the record, zero is 10 s.
+// RecordAttemptTimeout bounds one write or read of the record, zero is 10 s; AfterFunc arms the
+// graces and backstops, nil is time.AfterFunc.
 type AgentDispatchOptions struct {
 	AgentHub             *AgentHub
 	RunService           *RunService
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
+	AfterFunc            func(delay time.Duration, work func()) func() bool
 }
 
 // NewAgentDispatch checks the options and follows the hub's connections.
@@ -84,6 +91,10 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		agents:         map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[uuid.UUID]*pendingVerdict{},
+		graces: map[uuid.UUID]func() bool{}, backstops: map[uuid.UUID]func() bool{}, afterFunc: options.AfterFunc,
+	}
+	if dispatch.afterFunc == nil {
+		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
 	}
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
@@ -117,6 +128,7 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 		d.endedMeanwhile[run] = true
 	}
 	d.dropVerdict(run)
+	d.disarmBackstop(run)
 	held, found := d.running[run]
 	delete(d.running, run)
 	agent := d.agents[held.agent]
@@ -191,6 +203,7 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
 		}
 	}
+	d.armFromRecord(running)
 	return nil
 }
 
@@ -229,6 +242,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	for _, verdict := range d.verdicts {
 		signal(verdict.wake)
 	}
+	d.armFromRecord(running)
 	d.mutex.Unlock()
 	failures := d.settleEnded(ctx, ended)
 	for _, next := range deliveries {
@@ -381,6 +395,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		return assignEnded, 0
 	}
 	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.AssignmentFence}
+	d.armBackstop(*assigned)
 	if d.agents[agent.key] != agent || agent.delivered[assigned.ID] {
 		d.mutex.Unlock()
 		return assignWelcome, 0

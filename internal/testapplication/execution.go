@@ -323,8 +323,10 @@ type ExecutionOptions struct {
 	DataDirectory string
 	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
 	AgentRhythm controller.AgentRhythm
-	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor.
-	OnAgents bool
+	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
+	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
+	OnAgents       bool
+	AgentAfterFunc func(delay time.Duration, work func()) func() bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or

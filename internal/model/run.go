@@ -168,6 +168,16 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 	return moved, nil
 }
 
+// GivenUpOn answers the run of agent's assignment of fence finished errored with summary, as the
+// leader ends it without its agent's verdict (B85, B86): a run that is not running under that agent
+// and fence any more is model.ErrConflict, so the end is never written twice (B83).
+func (r Run) GivenUpOn(agent uuid.UUID, fence int64, summary string) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != agent || r.AssignmentFence != fence {
+		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.AssignmentFence, ErrConflict)
+	}
+	return r.Finished(Outcome{Verdict: VerdictErrored, Summary: summary})
+}
+
 // AgentVerdict is an agent's report of a run's end: the agent, the fence of its assignment, the
 // outcome and the digest of the image it ran (B83).
 type AgentVerdict struct {
@@ -186,6 +196,11 @@ const (
 	// SummaryNotTaken is a run with ref whose intake did not queue it by its deadline (B66, B92).
 	SummaryNotTaken        = "its commit could not be taken"
 	SummaryServerRestarted = "the server restarted"
+	// The ends of an agent's run that the leader decides (B82, B85, B86).
+	SummaryLostAgent         = "lost the agent"
+	SummaryAgentRestarted    = "the agent restarted"
+	SummaryAgentRevoked      = "the agent's key was revoked"
+	SummaryAgentDidNotReport = "the agent did not report"
 )
 
 // RefName is the ref a run's snapshot is pushed to (B10).

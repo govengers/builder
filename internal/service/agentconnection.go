@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -104,6 +105,7 @@ func (a *dispatchedAgent) open() {
 func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
 	d.mutex.Lock()
 	delete(d.agents, key) // the replaced connection takes no assignment while this one waits
+	d.disarmGrace(key)
 	d.connecting++
 	d.mutex.Unlock()
 	defer func() {
@@ -128,13 +130,13 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	settled, err := d.settledOfHeld(reading, key, hello.Holding, running)
+	settled, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), running)
 	if err != nil {
 		return AgentWelcome{}, err
 	}
+	actions := reconcileHello(hello, running)
 	welcome := AgentWelcome{Assignments: []protocol.Assign{}, Settled: settled, Sent: agent.open}
 	d.mutex.Lock()
-	defer d.mutex.Unlock()
 	for _, held := range hello.Holding {
 		agent.delivered[held.Run] = true
 	}
@@ -143,11 +145,14 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
 		d.running[run.ID] = assignment{agent: key, fence: run.AssignmentFence}
-		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] {
+		d.armBackstop(run)
+		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] && !actions.excluded[run.ID] {
 			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0))
 			agent.delivered[run.ID] = true
 		}
 	}
+	d.mutex.Unlock()
+	d.act(key, generation, actions)
 	return welcome, nil
 }
 
@@ -186,15 +191,30 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		run, err := d.runs.ByID(ctx, held.Run)
 		switch {
 		case errors.Is(err, model.ErrNotFound):
-			continue // slice C reports it (agent.unknown_run)
+			d.unknownRun(key, held, "the record has no such run")
+			settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: held.Run, Fence: held.Fence})
+			continue
 		case err != nil:
 			return nil, err
 		}
-		if frame, done := settledOf(*run, key, held.Fence); done {
-			settled = append(settled, frame)
+		frame, done := settledOf(*run, key, held.Fence)
+		if !done {
+			continue
+		}
+		settled = append(settled, frame)
+		if !run.State.Ended() {
+			d.unknownRun(key, held, "the record runs it under another agent or assignment")
 		}
 	}
 	return settled, nil
+}
+
+// unknownRun reports a run an agent holds that the record does not show running under that
+// assignment and does not show ended either (B86): a database that lost a commit shows.
+func (d *AgentDispatch) unknownRun(key uuid.UUID, held model.HeldRun, why string) {
+	we := wideevent.Begin(d.emitter, "agent.unknown_run")
+	we.UUID("agent.key", key).UUID("run.id", held.Run).Int64("run.fence", held.Fence).String("run.unknown_reason", why).Success()
+	we.Emit()
 }
 
 // settledOf is the `settled` of a report of the agent under fence about run, if the record has
@@ -212,8 +232,11 @@ func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, boo
 func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if agent, found := d.agents[key]; found && agent.generation == generation {
+	// B85: the grace runs from the end of the current connection; a connection whose welcome
+	// failed has no entry, and nothing newer replaced it.
+	if agent, found := d.agents[key]; !found || agent.generation == generation {
 		delete(d.agents, key)
+		d.armGrace(key)
 	}
 	for run, verdict := range d.verdicts {
 		if verdict.key == key && verdict.generation == generation {
