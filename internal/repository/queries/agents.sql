@@ -31,10 +31,17 @@ FROM agents a JOIN api_keys k ON k.id = a.key_id
 WHERE a.key_id = @key_id;
 
 -- name: ForgetAgent :execrows
--- An admin declares an agent gone (B85): the session it has now is the forgotten one. Only an
--- agent without a current connection; the hub holds the agent's lock, so none connects meanwhile.
-UPDATE agents SET forgotten_session = session, forgotten_at = now()
-WHERE key_id = @key_id AND disconnected_at IS NOT NULL;
+-- An admin declares an agent gone (B85): the session it has now is the forgotten one. The hub
+-- decides that the agent has no current connection, under the agent's lock, so none connects
+-- meanwhile; a disconnect whose write was lost is written here.
+UPDATE agents SET forgotten_session = session, forgotten_at = now(), disconnected_at = coalesce(disconnected_at, now())
+WHERE key_id = @key_id;
+
+-- name: ClearForgottenSession :execrows
+-- The forgotten session's hello was reconciled (B85): its runs were given up, and the session is
+-- an ordinary one from now on. A newer forget of another session stays.
+UPDATE agents SET forgotten_session = NULL
+WHERE key_id = @key_id AND forgotten_session = @session;
 
 -- name: ListStaleAgents :many
 -- Every agent marked connected but the connections a server holds, each by its key and

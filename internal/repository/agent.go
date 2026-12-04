@@ -55,23 +55,19 @@ func (r *AgentRepository) Connect(ctx context.Context, key uuid.UUID, connection
 	return generation, forgotten, nil
 }
 
-// Forget declares an agent gone (B85, forgetAgent): its session now is the forgotten one, with
-// its audit row. An agent with a current connection is model.ErrConflict, an unknown one
-// model.ErrNotFound.
+// Forget declares an agent gone (B85, forgetAgent): its session now is the forgotten one, and its
+// row disconnected if a lost write left it connected, with its audit row; the caller decided that
+// the agent has no current connection. An unknown agent is model.ErrNotFound.
 func (r *AgentRepository) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error) {
 	var forgotten *model.Agent
 	change := Change{Operation: "forgetAgent", Parameters: map[string]any{"agent": key}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		marked, err := queries.ForgetAgent(ctx, key)
-		if err != nil {
+		if _, err := queries.ForgetAgent(ctx, key); err != nil {
 			return err
 		}
 		row, err := queries.GetAgent(ctx, key)
 		if err != nil {
 			return err
-		}
-		if marked == 0 {
-			return fmt.Errorf("the agent is connected: %w", model.ErrConflict)
 		}
 		forgotten = new(agentOf(sqlc.ListAgentsRow(row)))
 		return nil
@@ -132,6 +128,23 @@ func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {
 		agents = append(agents, agentOf(row))
 	}
 	return agents, nil
+}
+
+// Reconciled ends the forgotten treatment of the agent's session (B85): its forgotten hello's runs
+// were given up, and its later hellos are ordinary ones. A newer forget of another session stays.
+func (r *AgentRepository) Reconciled(ctx context.Context, key, session uuid.UUID) error {
+	change := Change{Operation: "reconcileForgottenAgent", Parameters: map[string]any{"agent": key, "session": session}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		cleared, err := queries.ClearForgottenSession(ctx, sqlc.ClearForgottenSessionParams{KeyID: key, Session: &session})
+		if err == nil && cleared == 0 {
+			return errNoChange
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile the forgotten session of agent %s: %w", key, mapError(err))
+	}
+	return nil
 }
 
 // agentOf is an agent of the record.

@@ -12,6 +12,26 @@ import (
 	"github.com/google/uuid"
 )
 
+const clearForgottenSession = `-- name: ClearForgottenSession :execrows
+UPDATE agents SET forgotten_session = NULL
+WHERE key_id = $1 AND forgotten_session = $2
+`
+
+type ClearForgottenSessionParams struct {
+	KeyID   uuid.UUID
+	Session *uuid.UUID
+}
+
+// The forgotten session's hello was reconciled (B85): its runs were given up, and the session is
+// an ordinary one from now on. A newer forget of another session stays.
+func (q *Queries) ClearForgottenSession(ctx context.Context, arg ClearForgottenSessionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearForgottenSession, arg.KeyID, arg.Session)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const connectAgent = `-- name: ConnectAgent :one
 INSERT INTO agents (key_id, session, version, cpus, memory_bytes, processes, capacity, generation, connected_at)
 SELECT k.id, $1, $2, $3, $4, $5, $6, 1, now()
@@ -78,12 +98,13 @@ func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams
 }
 
 const forgetAgent = `-- name: ForgetAgent :execrows
-UPDATE agents SET forgotten_session = session, forgotten_at = now()
-WHERE key_id = $1 AND disconnected_at IS NOT NULL
+UPDATE agents SET forgotten_session = session, forgotten_at = now(), disconnected_at = coalesce(disconnected_at, now())
+WHERE key_id = $1
 `
 
-// An admin declares an agent gone (B85): the session it has now is the forgotten one. Only an
-// agent without a current connection; the hub holds the agent's lock, so none connects meanwhile.
+// An admin declares an agent gone (B85): the session it has now is the forgotten one. The hub
+// decides that the agent has no current connection, under the agent's lock, so none connects
+// meanwhile; a disconnect whose write was lost is written here.
 func (q *Queries) ForgetAgent(ctx context.Context, keyID uuid.UUID) (int64, error) {
 	result, err := q.db.Exec(ctx, forgetAgent, keyID)
 	if err != nil {

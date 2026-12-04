@@ -295,6 +295,9 @@ type helloActions struct {
 	verdicts []protocol.Finished
 	giveUps  []runEnd
 	excluded map[uuid.UUID]bool
+	// forgotten is the hello of a session an admin forgot (B85): its give-ups run once.
+	forgotten bool
+	session   uuid.UUID
 }
 
 // reconcileHello decides about the agent's running runs at its hello (B86): a held outcome of a
@@ -304,7 +307,7 @@ type helloActions struct {
 // admin forgot records nothing: every running run of the agent is `errored` "lost the agent", and
 // each run it holds is told to stop (B85).
 func reconcileHello(hello model.AgentConnection, running []model.Run) helloActions {
-	actions := helloActions{excluded: map[uuid.UUID]bool{}}
+	actions := helloActions{excluded: map[uuid.UUID]bool{}, forgotten: hello.Forgotten, session: hello.Session}
 	if hello.Forgotten {
 		for _, run := range running {
 			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.AssignmentFence, summary: model.SummaryLostAgent})
@@ -353,8 +356,52 @@ func (d *AgentDispatch) act(key uuid.UUID, generation int64, actions helloAction
 	if ctx == nil {
 		return
 	}
+	if actions.forgotten {
+		d.forgotten(ctx, key, generation, actions)
+		return
+	}
 	for _, next := range actions.giveUps {
 		next.agent = key
 		go d.giveUp(ctx, next)
 	}
+}
+
+// forgottenHello is a forgotten session's hello being reconciled (B85): until its give-ups and the
+// end of its forgotten treatment commit, the session takes no assignment and its reports of the
+// given-up runs are refused.
+type forgottenHello struct {
+	generation int64
+	runs       map[uuid.UUID]bool
+}
+
+// forgotten reconciles a forgotten session's hello once (B85): every running run of the agent is
+// given up, then the session's forgotten treatment ends in the record, and only then is the
+// session an ordinary one again, which takes assignments.
+func (d *AgentDispatch) forgotten(ctx context.Context, key uuid.UUID, generation int64, actions helloActions) {
+	pending := &forgottenHello{generation: generation, runs: map[uuid.UUID]bool{}}
+	for _, next := range actions.giveUps {
+		pending.runs[next.run] = true
+	}
+	d.mutex.Lock()
+	d.forgetting[key] = pending
+	d.mutex.Unlock()
+	go func() {
+		for _, next := range actions.giveUps {
+			next.agent = key
+			d.giveUp(ctx, next)
+		}
+		_, err := retry(ctx, func() error { return d.hub.Reconciled(ctx, key, actions.session) }, finalError)
+		d.mutex.Lock()
+		if d.forgetting[key] == pending && err == nil {
+			delete(d.forgetting, key)
+		}
+		d.mutex.Unlock()
+		if err != nil {
+			we := wideevent.Begin(d.emitter, "agent.forgotten_reconcile")
+			we.UUID("agent.key", key).Failure(err)
+			we.Emit()
+			return
+		}
+		d.assign()
+	}()
 }
