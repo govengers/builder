@@ -1355,16 +1355,14 @@ func (d *Dispatcher) expire(server context.Context, run model.Run, current expir
 	}
 	taken, err := d.intake.Reconcile(ctx, run)
 	cancel()
-	if fenced.Err() != nil {
-		we.String("run.expire", "ended by a pause or the server's stop").Success()
-		return
-	}
 	if err != nil {
 		we.Err("run.reconcile_error", err)
 	}
 	switch {
 	case taken:
 		we.String("run.expire", "its push had arrived; queued").Success()
+	case fenced.Err() != nil:
+		we.String("run.expire", "ended by a pause or the server's stop").Success()
 	case d.deferred(server, we, &run, current, err):
 	default:
 		if takenAgain(err) { // its tries outlasted their bound
