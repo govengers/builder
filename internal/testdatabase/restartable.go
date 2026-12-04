@@ -39,14 +39,28 @@ type Restartable struct {
 	data      string
 	serverLog string        // the server's own log (pg_ctl start -l) from the helper's restart on
 	output    *lockedBuffer // what embedded-postgres and every pg_ctl printed
+	// fastStop and immediateStop are the cleanup's two pg_ctl waits (stopForGood).
+	fastStop, immediateStop time.Duration
 }
 
 const (
 	// maximumOperation caps one stop or start: twice the 60 s embedded-postgres's stop waited.
 	maximumOperation = 120 * time.Second
-	// cleanupReserve is kept back from the test's deadline for the cleanup's stop, so a slow
-	// operation never runs into go test's -timeout, which panics without running any cleanup.
-	cleanupReserve = 40 * time.Second
+	// minimumOperation is the least a stop or start is given; with less time left before the
+	// test's deadline the helper refuses it rather than run into go test's -timeout.
+	minimumOperation = 5 * time.Second
+	// killGrace is how long after pg_ctl's own -t its process is killed, and waitGrace how long
+	// after that a child of it may hold its output open before the wait ends.
+	killGrace = 5 * time.Second
+	waitGrace = 2 * time.Second
+	// fastStop and immediateStop are the cleanup's waits: a fast stop, then an immediate one, then
+	// a kill of the postmaster.
+	fastStop      = 20 * time.Second
+	immediateStop = 10 * time.Second
+	// cleanupReserve is kept back from the test's deadline for the cleanup to run whole: both of
+	// its pg_ctl waits with their graces, the kill, and the operation's own graces before it, so go
+	// test's -timeout (which panics and runs no cleanup) never falls inside them.
+	cleanupReserve = (killGrace + waitGrace) + (fastStop + killGrace + waitGrace) + (immediateStop + killGrace + waitGrace) + 5*time.Second
 )
 
 // NewRestartable starts the server; it stops after the test.
@@ -61,6 +75,7 @@ func NewRestartable(t *testing.T) *Restartable {
 		data:      filepath.Join(directory, "data"),
 		serverLog: filepath.Join(directory, "postgres.log"),
 		output:    &lockedBuffer{},
+		fastStop:  fastStop, immediateStop: immediateStop,
 	}
 	// Registered before the first start: a start that gives up while the server still comes up
 	// leaves no server behind.
@@ -69,8 +84,8 @@ func NewRestartable(t *testing.T) *Restartable {
 		RuntimePath(filepath.Join(directory, "runtime")).BinariesPath(restartable.binaries).
 		DataPath(restartable.data).Logger(restartable.output)
 	require.NoError(t, embeddedpostgres.NewDatabase(configuration).Start(), "start PostgreSQL:\n%s", restartable.output.String())
-	// The first incarnation logs into embedded-postgres's own temporary file; restarted at once,
-	// every incarnation the test sees logs into serverLog.
+	// The first incarnation logs into embedded-postgres's own temporary file, and so does this
+	// stop of it; restarted at once, every incarnation the test sees logs into serverLog.
 	restartable.Stop(t)
 	restartable.Start(t)
 	return restartable
@@ -82,33 +97,50 @@ func (r *Restartable) URL() string { return r.url }
 // Stop stops the server: PostgreSQL ends every session (a fast shutdown) and writes its data.
 func (r *Restartable) Stop(t *testing.T) {
 	t.Helper()
-	require.NoError(t, r.pgctl(t.Context(), operationBound(t), "stop", "-m", "fast"))
+	require.NoError(t, r.pgctl(t.Context(), operationBound(t, "stop"), "stop", "-m", "fast"))
 }
 
 // Start starts the server on its data and answers once it accepts connections.
 func (r *Restartable) Start(t *testing.T) {
 	t.Helper()
-	require.NoError(t, r.pgctl(t.Context(), operationBound(t), "start", "-l", r.serverLog, "-o", "-p "+strconv.FormatUint(uint64(r.port), 10)))
+	require.NoError(t, r.pgctl(t.Context(), operationBound(t, "start"), "start", "-l", r.serverLog, "-o", "-p "+strconv.FormatUint(uint64(r.port), 10)))
 }
 
-// operationBound is how long one stop or start may wait: maximumOperation, or less when the
-// test's deadline (go test -timeout) leaves less than that beside the cleanup's reserve.
-func operationBound(t *testing.T) time.Duration {
-	bound := maximumOperation
-	if deadline, bounded := t.Deadline(); bounded {
-		bound = min(bound, time.Until(deadline)-cleanupReserve)
+// operationBound is how long one stop or start may wait (operationWithin); a test whose deadline
+// leaves too little fails at once with why.
+func operationBound(t *testing.T, action string) time.Duration {
+	t.Helper()
+	deadline, bounded := t.Deadline()
+	bound, err := operationWithin(time.Now(), deadline, bounded)
+	if err != nil {
+		t.Fatalf("PostgreSQL's %s: %v", action, err)
 	}
-	return max(bound, time.Second)
+	return bound
+}
+
+// operationWithin is maximumOperation, or what the deadline leaves beside the cleanup's reserve;
+// an error when that is less than minimumOperation.
+func operationWithin(now, deadline time.Time, bounded bool) (time.Duration, error) {
+	if !bounded {
+		return maximumOperation, nil
+	}
+	left := deadline.Sub(now) - cleanupReserve
+	if left < minimumOperation {
+		return 0, fmt.Errorf("the test's deadline leaves %s, and a stop or start needs %s beside the cleanup's %s",
+			deadline.Sub(now).Round(time.Second), minimumOperation, cleanupReserve)
+	}
+	return min(maximumOperation, left), nil
 }
 
 // pgctl runs pg_ctl's action and waits for it within bound; a failure says what pg_ctl and the
 // server said.
 func (r *Restartable) pgctl(ctx context.Context, bound time.Duration, action string, arguments ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, bound+5*time.Second) // pg_ctl's own -t gives up first
+	ctx, cancel := context.WithTimeout(ctx, bound+killGrace) // pg_ctl's own -t gives up first
 	defer cancel()
 	seconds := strconv.Itoa(max(1, int(bound.Seconds())))
 	command := exec.CommandContext(ctx, filepath.Join(r.binaries, "bin", "pg_ctl"), append([]string{action, "-w", "-t", seconds, "-D", r.data}, arguments...)...) //nolint:gosec // G204: the test's own pg_ctl
 	command.Stdout, command.Stderr = r.output, r.output
+	command.WaitDelay = waitGrace // a child of a killed pg_ctl that holds its output ends no wait
 	if err := command.Run(); err != nil {
 		serverLog, _ := os.ReadFile(r.serverLog) // absent before the helper's first start
 		return fmt.Errorf("pg_ctl %s within %s: %w\npg_ctl and embedded-postgres said:\n%s\nthe server's log:\n%s", action, bound, err, r.output.String(), serverLog)
@@ -117,14 +149,14 @@ func (r *Restartable) pgctl(ctx context.Context, bound time.Duration, action str
 }
 
 // stopForGood is the cleanup: a fast stop, then an immediate one, then a kill of the postmaster,
-// each bounded, so no server outlives the test and the cleanup never hangs. A server that does not
-// run answers errors that change nothing.
+// each bounded (cleanupReserve), so no server outlives the test and the cleanup never hangs. A
+// server that does not run answers errors that change nothing.
 func (r *Restartable) stopForGood() {
 	ctx := context.Background() // the test's context has ended
-	if r.pgctl(ctx, 20*time.Second, "stop", "-m", "fast") == nil {
+	if r.pgctl(ctx, r.fastStop, "stop", "-m", "fast") == nil {
 		return
 	}
-	if r.pgctl(ctx, 10*time.Second, "stop", "-m", "immediate") == nil {
+	if r.pgctl(ctx, r.immediateStop, "stop", "-m", "immediate") == nil {
 		return
 	}
 	if pid, err := r.postmaster(); err == nil {
@@ -132,7 +164,9 @@ func (r *Restartable) stopForGood() {
 	}
 }
 
-// postmaster answers the pid in the data directory's postmaster.pid.
+// postmaster answers the pid in the data directory's postmaster.pid when that process is still
+// this cluster's postmaster: its command line names this data directory (-D), so a pid the
+// system gave to another process since is never killed.
 func (r *Restartable) postmaster() (int, error) {
 	content, err := os.ReadFile(filepath.Join(r.data, "postmaster.pid"))
 	if err != nil {
@@ -142,6 +176,15 @@ func (r *Restartable) postmaster() (int, error) {
 	pid, err := strconv.Atoi(strings.TrimSpace(first))
 	if err != nil || pid <= 0 {
 		return 0, errors.Join(errors.New("postmaster.pid names no pid"), err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	arguments, err := exec.CommandContext(ctx, "ps", "-o", "args=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec // G204: ps of a pid read as a number
+	if err != nil {
+		return 0, fmt.Errorf("process %d: %w", pid, err)
+	}
+	if !strings.Contains(string(arguments), "-D "+r.data) {
+		return 0, fmt.Errorf("process %d is not this cluster's postmaster: %s", pid, strings.TrimSpace(string(arguments)))
 	}
 	return pid, nil
 }

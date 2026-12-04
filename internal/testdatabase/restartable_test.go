@@ -10,8 +10,9 @@ import (
 )
 
 // A restart ends every session and keeps the data, again and again: the helper's own stop and
-// start, which wait as long as a busy host needs (pg_ctl -t), not embedded-postgres's 60 s and
-// 15 s.
+// start, which wait as long as a busy host needs within the test's deadline (pg_ctl -t), not
+// pg_ctl's default 60 s that embedded-postgres's stop and start wait (its 15 s is the health
+// check after a start).
 func TestARestartEndsEverySessionAndKeepsTheData(t *testing.T) {
 	t.Parallel()
 	database := testdatabase.NewRestartable(t)
