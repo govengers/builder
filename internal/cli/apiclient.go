@@ -152,7 +152,7 @@ func toRun(item api.RunItem) Run {
 		ExitCode: item.ExitCode, Summary: item.Summary, CreatedAt: item.CreatedAt, QueuedAt: item.QueuedAt,
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
-		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds,
+		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
 	}
 	if item.SourceRun != nil {
 		run.SourceRun = item.SourceRun.String()
