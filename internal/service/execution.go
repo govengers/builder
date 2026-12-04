@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,13 @@ type Sandboxes interface {
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
 var errRunCancelled = errors.New("the run was cancelled")
 
+// runEndedError is the cause Cancel gives: the run ended in the record (cancelled, or finished by
+// another hand) in state. It is errRunCancelled for errors.Is.
+type runEndedError struct{ state model.RunState }
+
+func (e runEndedError) Error() string        { return fmt.Sprintf("%s: it is %s", errRunCancelled, e.state) }
+func (e runEndedError) Is(target error) bool { return target == errRunCancelled }
+
 // ExecutionService executes one queued run end to end: it moves it to running, checks out its
 // workspace, creates and runs its sandbox with the log written, records the verdict, and
 // removes the sandbox and the workspace (B20, B61 to B63, B69 to B71). The log stays.
@@ -52,8 +60,9 @@ type ExecutionService struct {
 	metrics   executionMetrics
 	mutex     sync.Mutex
 	cancels   map[uuid.UUID]context.CancelCauseFunc
-	// unreadable is the last read of a run to execute that failed for good (readiness).
-	unreadable error
+	// unreadable are the runs whose read to execute failed for good, each with its failure
+	// (readiness), until the run is read, offered again or ends (forgetUnreadable).
+	unreadable map[uuid.UUID]error
 	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
 	syncOutcome func(directory string) error
 }
@@ -109,17 +118,17 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, emitter: options.Emitter, metrics: metrics,
-		cancels: map[uuid.UUID]context.CancelCauseFunc{}, syncOutcome: syncOutcome,
+		cancels: map[uuid.UUID]context.CancelCauseFunc{}, unreadable: map[uuid.UUID]error{}, syncOutcome: syncOutcome,
 	}, nil
 }
 
-// Cancel ends the execution of a run that was cancelled; a run that does not execute here is
-// left alone.
-func (s *ExecutionService) Cancel(run uuid.UUID) {
+// Cancel ends the execution of a run that ended in the record, in state (cancelled or
+// finished); a run that does not execute here is left alone.
+func (s *ExecutionService) Cancel(run uuid.UUID, state model.RunState) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if cancel, found := s.cancels[run]; found {
-		cancel(errRunCancelled)
+		cancel(runEndedError{state: state})
 	}
 }
 
@@ -173,37 +182,46 @@ func (s *ExecutionService) read(ctx context.Context, id uuid.UUID) (*model.Run, 
 	if attempts > 1 {
 		we.Int("run.read_attempts", attempts)
 	}
+	var ended runEndedError
 	switch {
 	case err == nil:
-		s.setUnreadable(nil)
+		s.forgetUnreadable(id)
 		return run, true
-	case errors.Is(context.Cause(ctx), errRunCancelled):
-		// The cancel may end the read itself: either way the run is no longer queued.
-		we.String("run.skipped", "no longer queued").String("run.state", string(model.RunStateCancelled)).Success()
+	case errors.As(context.Cause(ctx), &ended):
+		// The end of the run may end the read itself: either way the run is no longer queued.
+		we.String("run.skipped", "no longer queued").String("run.state", string(ended.state)).Success()
 	case ctx.Err() != nil:
 		we.String("run.stopped", "the server stopped while its read failed").Success()
 	case !finalError(err):
 		we.Failure(err).Bool("read.permanent", true)
 		s.metrics.readFailures.Inc()
-		s.setUnreadable(err)
+		s.mutex.Lock()
+		s.unreadable[id] = err
+		s.mutex.Unlock()
 	default:
 		we.Failure(err)
 	}
 	return nil, false
 }
 
-func (s *ExecutionService) setUnreadable(err error) {
+// forgetUnreadable drops a run's failed read: the run was read, is offered again or ended.
+func (s *ExecutionService) forgetUnreadable(run uuid.UUID) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.unreadable = err
+	delete(s.unreadable, run)
 }
 
-// unreadableError is the last read of a run to execute that failed for good, until a read
-// succeeds (readiness).
+// unreadableError reports the runs whose read to execute failed for good and that were neither
+// read since, offered again nor ended (readiness); nil when there are none.
 func (s *ExecutionService) unreadableError() error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return s.unreadable
+	if len(s.unreadable) == 0 {
+		return nil
+	}
+	// One of them names the failure; which one does not matter.
+	runs := slices.SortedFunc(maps.Keys(s.unreadable), func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
+	return fmt.Errorf("%d runs, run %s among them: %w", len(runs), runs[0], s.unreadable[runs[0]])
 }
 
 // Executing answers the runs this server executes now.

@@ -595,15 +595,19 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
 	// A failed read is tried again with the next retry round (readFailed), never in place: change
-	// handling goes on meanwhile.
-	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
-	open, err := d.runs.InStates(read, model.RunStateWaiting, model.RunStateQueued)
-	cancel()
+	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
+	// slow database still completes.
+	open, err := d.runs.InStatesEachPageWithin(ctx, recordAttemptTimeout, model.RunStateWaiting, model.RunStateQueued)
 	if err != nil {
 		we.Failure(err)
 		d.readFailed(ctx, err, true)
 		return
 	}
+	// The open runs were read: a read that failed for good before is answered. A watched run
+	// whose read fails for good below reports it again.
+	d.mutex.Lock()
+	d.unreadable = nil
+	d.mutex.Unlock()
 	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range open {
 		d.dispatch(ctx, run)
@@ -611,7 +615,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	watched := append(d.executions.Executing(), d.logs.Followed()...)
 	answered := true
 	for _, id := range watched {
-		run, err := d.runs.ByID(ctx, id)
+		run, err := d.byID(ctx, id)
 		if err != nil {
 			we.Err("resync.error", err)
 			d.readFailed(ctx, err, false, id)
@@ -620,9 +624,6 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		}
 		d.dispatch(ctx, *run)
 	}
-	d.mutex.Lock()
-	d.unreadable = nil // the open runs were read
-	d.mutex.Unlock()
 	if answered {
 		d.readsAnswered()
 	}
@@ -657,9 +658,7 @@ func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, error) 
 	defer we.Emit()
 	we.UUID("run.id", id)
 	ctx = wideevent.NewContext(ctx, we)
-	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
-	defer cancel()
-	run, err := d.runs.ByID(read, id)
+	run, err := d.byID(ctx, id)
 	if err != nil {
 		we.Failure(err)
 		d.readFailed(ctx, err, false, id)
@@ -667,6 +666,14 @@ func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, error) 
 	}
 	we.String("run.state", string(run.State)).Success()
 	return *run, nil
+}
+
+// byID reads one run within recordAttemptTimeout: a hung statement must not hold the
+// dispatcher.
+func (d *Dispatcher) byID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	return d.runs.ByID(read, id)
 }
 
 // queuedAt is when a run was queued, or requested before that.
@@ -688,12 +695,14 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 			// Its old sandbox is still being removed: a new one would share its labels and name.
 			return
 		}
+		d.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 		d.offer(ctx, run)
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
 		d.forget(run.ID)
 		d.scheduler.Withdraw(run.ID)
-		d.executions.Cancel(run.ID)
+		d.executions.forgetUnreadable(run.ID)
+		d.executions.Cancel(run.ID, run.State)
 		d.logs.End(run.ID)
 	case model.RunStateRunning:
 	}
@@ -1030,9 +1039,7 @@ func (d *Dispatcher) turnAway(ctx context.Context, run uuid.UUID) {
 // retry round brings the run back, so a run whose offer it carries is not stranded by one failed
 // read and nothing waits on a retry loop of its own.
 func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
-	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
-	current, err := d.runs.ByID(read, id)
-	cancel()
+	current, err := d.byID(ctx, id)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.redispatch_error", err)
 		d.readFailed(ctx, err, false, id)

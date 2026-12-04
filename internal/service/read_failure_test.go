@@ -306,12 +306,12 @@ func TestACancelFreesTheSlotOfAnExecutionWhoseReadFails(t *testing.T) {
 }
 
 // An execution whose read fails for good frees its slot at once, reports it and leaves the run
-// queued for the next resynchronisation.
+// queued for the next resynchronisation; only a read of that run ends the report, not another's.
 func TestAnExecutionWhoseReadFailedForGoodLeavesTheRunQueued(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := project(t, application)
-	run := requestRef(t, application, commit)
+	run, other := requestRef(t, application, commit), requestRef(t, application, commit)
 	refusing := application.NewRefusingRuns(t)
 	executions := refusingExecutions(t, application, refusing.Service)
 	dispatcher, _ := newDispatcher(t, application, dispatching{runs: application.Runs, executions: executions, feed: scriptedFeed{}})
@@ -326,8 +326,57 @@ func TestAnExecutionWhoseReadFailedForGoodLeavesTheRunQueued(t *testing.T) {
 	require.Equal(t, model.RunStateQueued, queued.State)
 
 	refusing.Break.Store(false)
+	executions.Execute(t.Context(), other)
+	require.Error(t, dispatcher.Ready(t.Context()), "another run's read leaves the failed run unread")
 	executions.Execute(t.Context(), run)
-	require.NoError(t, dispatcher.Ready(t.Context()), "a read that succeeds ends the report")
+	require.NoError(t, dispatcher.Ready(t.Context()), "a read of the run that succeeds ends the report")
+}
+
+// A run whose execution read failed for good and that ends meanwhile is no longer reported.
+func TestAnExecutionsReadFailedForGoodIsForgottenWhenItsRunEnds(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	refusing := application.NewRefusingRuns(t)
+	refusing.Break.Store(true) // only the executor's reads: the dispatcher reads the record as it is
+	changes := make(chan livewire.Change)
+	dispatcher, _ := newDispatcher(t, application, dispatching{
+		runs: application.Runs, executions: refusingExecutions(t, application, refusing.Service), feed: scriptedFeed{changes: changes},
+	})
+	runDispatcher(t, dispatcher)
+
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "outcome": "failure", "read.permanent": "true"})
+	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	changes <- changed(run)
+	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
+		"the run ended: nothing waits for it")
+}
+
+// A watched run whose read fails for good in a resynchronisation is reported, though the same
+// resynchronisation read the open runs.
+func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	follower, err := application.Execution.Logs.Follow(run)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, follower.Close()) })
+	refusing := application.NewRefusingRuns(t)
+	dispatcher, registry := newDispatcher(t, application, dispatching{
+		runs: refusing.Service, feed: scriptedFeed{listening: func() {
+			refusing.Pass.Store(1) // the read of the open runs; the watched run's read fails
+			refusing.Break.Store(true)
+		}},
+	})
+	runDispatcher(t, dispatcher)
+
+	application.Events.AwaitFields(t, map[string]string{"name": "run.resync", "outcome": "success"})
+	require.InDelta(t, 1, counted(t, registry, "runs_dispatch_read_failures_total"), 0)
+	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports the watched run's failure")
 }
 
 func TestAnExecutionWhoseReadFailedReadsAgain(t *testing.T) {

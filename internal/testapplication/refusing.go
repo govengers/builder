@@ -31,6 +31,8 @@ type RefusingRuns struct {
 	Service *service.RunService
 	Refuse  atomic.Bool
 	Break   atomic.Bool
+	// Pass lets that many statements through while Refuse or Break is set, before the next fail.
+	Pass atomic.Int64
 	// Failures counts the statements refused or broken.
 	Failures atomic.Int64
 	// Refused receives one value per refused statement while a receiver waits or its buffer has
@@ -44,6 +46,9 @@ func (a *Application) NewRefusingRuns(t *testing.T) *RefusingRuns {
 	refusing := &RefusingRuns{Refused: make(chan struct{}, 1)}
 	configuration := a.Pool.Config().Copy()
 	configuration.PrepareConn = func(context.Context, *pgx.Conn) (bool, error) {
+		if (refusing.Break.Load() || refusing.Refuse.Load()) && refusing.passes() {
+			return true, nil
+		}
 		failure := error(nil)
 		switch {
 		case refusing.Break.Load():
@@ -68,4 +73,17 @@ func (a *Application) NewRefusingRuns(t *testing.T) *RefusingRuns {
 	refusing.Service, err = service.NewRunService(&service.RunServiceOptions{RunRepository: runs, Pins: a.Execution.Remote})
 	require.NoError(t, err)
 	return refusing
+}
+
+// passes takes one of the statements Pass lets through, if any is left.
+func (r *RefusingRuns) passes() bool {
+	for {
+		left := r.Pass.Load()
+		if left <= 0 {
+			return false
+		}
+		if r.Pass.CompareAndSwap(left, left-1) {
+			return true
+		}
+	}
 }
