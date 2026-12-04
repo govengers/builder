@@ -537,15 +537,41 @@ func blockAccept(t *testing.T, application *testapplication.Application, project
 	return func() { require.True(t, gitSucceeds(t, repository, "update-ref", "-d", blocker)) }
 }
 
+// watchedAccepts is a remote that says when an accept first failed.
+type watchedAccepts struct {
+	*git.Repositories
+	once   *sync.Once
+	failed chan struct{}
+}
+
+func (w watchedAccepts) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
+	err := w.Repositories.Accept(ctx, project, run, snapshot, base)
+	if err != nil {
+		w.once.Do(func() { close(w.failed) })
+	}
+	return err
+}
+
 func TestAnAcceptThatHealsQueuesTheRunWithinSeconds(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	failed := make(chan struct{})
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return watchedAccepts{Repositories: remote, once: &sync.Once{}, failed: failed}
+		},
+	})
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	unblock := blockAccept(t, application, projectID, requested.ID, seed)
-	healed := time.AfterFunc(1500*time.Millisecond, unblock)
-	defer healed.Stop()
+	go func() {
+		// The accept heals once it has failed at least once, however slow the runner.
+		select {
+		case <-failed:
+			unblock()
+		case <-t.Context().Done():
+		}
+	}()
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 
