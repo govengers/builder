@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 )
 
 // collection is a repository with a reachable commit, for windows to collect.
@@ -345,4 +348,96 @@ func TestAWindowNamesItsEndWhileItRuns(t *testing.T) {
 	release()
 	_, running = repo.repositories.WindowEnd(repo.project)
 	require.False(t, running, "an ended window names no end")
+}
+
+// invocationRecorder runs git and keeps the arguments of every invocation it ran with the files it
+// handed down, read while it ran.
+type invocationRecorder struct {
+	process.Exec
+	mutex       sync.Mutex
+	invocations []recordedInvocation
+}
+
+type recordedInvocation struct {
+	arguments []string
+	inherited []os.FileInfo
+}
+
+func (r *invocationRecorder) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	recorded := recordedInvocation{arguments: invocation.Arguments}
+	for _, file := range invocation.ExtraFiles {
+		if info, err := file.Stat(); err == nil {
+			recorded.inherited = append(recorded.inherited, info)
+		}
+	}
+	r.mutex.Lock()
+	r.invocations = append(r.invocations, recorded)
+	r.mutex.Unlock()
+	return r.Exec.Run(ctx, invocation)
+}
+
+// inherits says whether the invocation handed down the file at path.
+func (i recordedInvocation) inherits(t *testing.T, path string) bool {
+	t.Helper()
+	want, err := os.Stat(path)
+	require.NoError(t, err)
+	return slices.ContainsFunc(i.inherited, func(info os.FileInfo) bool { return os.SameFile(info, want) })
+}
+
+// The window's processes inherit the gate, the lock and B75's consolidation lock: a server that
+// dies mid-window leaves the repository exclusive and unconsolidated until its group ended, so
+// no consolidation runs beside the leftover repack (B75, B117).
+func TestTheWindowsProcessesHoldTheConsolidationLock(t *testing.T) {
+	t.Parallel()
+	runner := &invocationRecorder{}
+	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	require.Equal(t, model.CollectionCollected, collected.Result, collected.Reason)
+
+	path := repositories.Path(project)
+	gate, lock := repositories.CollectionFiles(project)
+	steps := 0
+	for _, invocation := range runner.invocations {
+		if !slices.Contains(invocation.arguments, "repack") && !slices.Contains(invocation.arguments, "prune") {
+			continue
+		}
+		steps++
+		for _, held := range []string{gate, lock, filepath.Join(path, "builder-consolidation.lock")} {
+			require.True(t, invocation.inherits(t, held), "%v inherits %s", invocation.arguments, filepath.Base(held))
+		}
+	}
+	require.Equal(t, 2, steps, "the repack and the prune")
+}
+
+// A window that, measured under its exclusive lock, no longer fits gives the repository back as
+// not reached, with nothing written (B117).
+func TestAWindowThatNoLongerFitsIsNotReached(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	old := repo.blob(t, "unreachable and old", true)
+	collected := repo.collect(t, model.CollectOptions{Admit: func(context.Context, int64, int64) (func(), error) {
+		return nil, fmt.Errorf("%w: grew past the pass's time", model.ErrNoTime)
+	}})
+	require.Equal(t, model.CollectionNotReached, collected.Result)
+	require.True(t, repo.has(t, old), "nothing collected")
+	_, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
+	require.NoError(t, err, "gate and lock open again")
+	release()
+}
+
+// A window whose context ended gives the repository back without the measure after it (B117).
+func TestAWindowWhoseContextEndedIsNotMeasured(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	collected := repo.repositories.Collect(ctx, repo.project, model.CollectOptions{
+		Drain: time.Second, Bound: generous,
+		Admit: func(context.Context, int64, int64) (func(), error) { cancel(); return func() {}, nil },
+	})
+	require.Equal(t, model.CollectionFailed, collected.Result, "its work ended with its context")
+	require.Zero(t, collected.After, "no measure after the end of its context")
 }

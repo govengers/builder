@@ -717,6 +717,7 @@ func hookedHousekeepingWaiting(t *testing.T, application *testapplication.Applic
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: record, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: 30 * 24 * time.Hour,
+		Room:       service.NewRoomLedger(execution.DataDirectory),
 		Registerer: prometheus.NewRegistry(), Namespace: "builder", SettleLockTimeout: settleLockTimeout,
 	})
 	require.NoError(t, err)
