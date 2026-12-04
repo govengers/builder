@@ -136,12 +136,21 @@ type InsertRecipesParams struct {
 }
 
 const listMirroredProjectIDs = `-- name: ListMirroredProjectIDs :many
-SELECT id FROM projects WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL ORDER BY id
+SELECT id FROM projects
+WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL AND id > $1
+ORDER BY id
+LIMIT $2
 `
 
-// The projects whose origin the server mirrors (B110): an https origin with its default branch.
-func (q *Queries) ListMirroredProjectIDs(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, listMirroredProjectIDs)
+type ListMirroredProjectIDsParams struct {
+	After    uuid.UUID
+	PageSize int32
+}
+
+// One page of the projects whose origin the server mirrors (B110): an https origin with its
+// default branch, after the id the former page ended at.
+func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredProjectIDsParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listMirroredProjectIDs, arg.After, arg.PageSize)
 	if err != nil {
 		return nil, err
 	}

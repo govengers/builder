@@ -298,13 +298,26 @@ func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Proj
 }
 
 // MirroredIDs answers the projects whose origin the server mirrors.
+// It reads them in pages of mirroredPage.
 func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
-	ids, err := sqlc.New(r.transactions.database(ctx)).ListMirroredProjectIDs(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
+	queries := sqlc.New(r.transactions.database(ctx))
+	var ids []uuid.UUID
+	after := uuid.Nil
+	for {
+		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: mirroredPage})
+		if err != nil {
+			return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
+		}
+		ids = append(ids, page...)
+		if len(page) < mirroredPage {
+			return ids, nil
+		}
+		after = page[len(page)-1]
 	}
-	return ids, nil
 }
+
+// mirroredPage is how many projects one read of the mirrored ones answers.
+const mirroredPage = 1000
 
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
 // publication.
