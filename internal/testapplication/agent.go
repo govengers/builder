@@ -61,6 +61,7 @@ func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions) serv
 	}
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: a.Agents, RunService: a.Runs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
+		AfterFunc: options.AgentAfterFunc,
 	})
 	require.NoError(t, err)
 	return dispatch

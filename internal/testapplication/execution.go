@@ -323,14 +323,19 @@ type ExecutionOptions struct {
 	DataDirectory string
 	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
 	AgentRhythm controller.AgentRhythm
-	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor.
-	OnAgents bool
+	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
+	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
+	OnAgents       bool
+	AgentAfterFunc func(delay time.Duration, work func()) func() bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
 	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
 	Trees        func(remote *git.Repositories) service.Trees
 	CountTimeout time.Duration
+	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when
+	// zero (B117).
+	PushHoldTimeout time.Duration
 }
 
 // trees are the trees the run service counts in: the options' replacement, or the remote.
@@ -365,12 +370,16 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	if data == "" {
 		data = t.TempDir()
 	}
-	remote, err := git.New(&git.Options{
+	execution := &Execution{DataDirectory: data, Sandboxes: &Sandboxes{}, Metrics: telemetry.NewRegistry()}
+	holds, err := git.NewHoldMetrics(execution.registerer(options), server.Namespace)
+	require.NoError(t, err)
+	execution.Remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
+		HoldMetrics: holds,
 	})
 	require.NoError(t, err)
-	require.NoError(t, remote.Prepare())
-	return &Execution{DataDirectory: data, Remote: remote, Sandboxes: &Sandboxes{}}
+	require.NoError(t, execution.Remote.Prepare())
+	return execution
 }
 
 // newExecutors builds the services that execute a run and answer one from the record, under one
@@ -406,7 +415,6 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 // already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	execution.Metrics = telemetry.NewRegistry()
 	metrics := execution.registerer(options)
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
@@ -416,6 +424,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
+		PushHoldTimeout: options.PushHoldTimeout,
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{

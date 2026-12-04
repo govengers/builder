@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -104,6 +105,7 @@ func (a *dispatchedAgent) open() {
 func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
 	d.mutex.Lock()
 	delete(d.agents, key) // the replaced connection takes no assignment while this one waits
+	d.disarmGrace(key)
 	d.connecting++
 	d.mutex.Unlock()
 	defer func() {
@@ -128,13 +130,23 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	settled, err := d.settledOfHeld(reading, key, hello.Holding, running)
+	settled, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), running)
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	welcome := AgentWelcome{Assignments: []protocol.Assign{}, Settled: settled, Sent: agent.open}
+	actions := reconcileHello(hello, running)
+	welcome := AgentWelcome{Assignments: d.redeliver(agent, hello, running, actions), Settled: settled, Sent: agent.open}
+	d.act(key, generation, actions)
+	return welcome, nil
+}
+
+// redeliver takes the agent's running runs as its own and answers the assignments its welcome
+// delivers again: the runs of its session it does not hold, none a hello decision ends (nor does
+// a resume deliver those, B85, B86), none the record ended meanwhile.
+func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConnection, running []model.Run, actions helloActions) []protocol.Assign {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	assignments := []protocol.Assign{}
 	for _, held := range hello.Holding {
 		agent.delivered[held.Run] = true
 	}
@@ -142,13 +154,17 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		if d.endedMeanwhile[run.ID] {
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
-		d.running[run.ID] = assignment{agent: key, fence: run.AssignmentFence}
+		d.running[run.ID] = assignment{agent: agent.key, fence: run.AssignmentFence}
+		d.armBackstop(run)
+		if actions.excluded[run.ID] {
+			agent.delivered[run.ID] = true
+		}
 		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] {
-			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0))
+			assignments = append(assignments, assignFrame(run, 0))
 			agent.delivered[run.ID] = true
 		}
 	}
-	return welcome, nil
+	return assignments
 }
 
 // awaitAssignments waits until no assignment of the agent is being written, at most
@@ -175,8 +191,10 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 	return nil
 }
 
-// settledOfHeld answers `settled` for each run the agent holds that the record shows ended, or
-// under another agent or assignment: its `settled` was lost with an earlier connection (B86).
+// settledOfHeld answers `settled` for each run the agent holds or abandoned that is no running
+// assignment of this agent with that fence (B86), with the record's state: one that ended (its
+// `settled` was lost), runs under another agent or fence, went back to queued, or is unknown. The
+// last three are also reported (agent.unknown_run): a database that lost a commit shows.
 func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, running []model.Run) ([]protocol.Settled, error) {
 	settled := []protocol.Settled{}
 	for _, held := range holding {
@@ -186,15 +204,26 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		run, err := d.runs.ByID(ctx, held.Run)
 		switch {
 		case errors.Is(err, model.ErrNotFound):
-			continue // slice C reports it (agent.unknown_run)
+			d.unknownRun(key, held, "the record has no such run")
+			settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: held.Run, Fence: held.Fence})
+			continue
 		case err != nil:
 			return nil, err
 		}
-		if frame, done := settledOf(*run, key, held.Fence); done {
-			settled = append(settled, frame)
+		settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: run.ID, Fence: held.Fence, State: string(run.State)})
+		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
+			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 		}
 	}
 	return settled, nil
+}
+
+// unknownRun reports a run an agent holds that the record does not show as its running assignment
+// (B86): a lost settled, or a database that lost a commit, shows.
+func (d *AgentDispatch) unknownRun(key uuid.UUID, held model.HeldRun, why string) {
+	we := wideevent.Begin(d.emitter, "agent.unknown_run")
+	we.UUID("agent.key", key).UUID("run.id", held.Run).Int64("run.fence", held.Fence).String("run.unknown_reason", why).Success()
+	we.Emit()
 }
 
 // settledOf is the `settled` of a report of the agent under fence about run, if the record has
@@ -212,8 +241,11 @@ func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, boo
 func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if agent, found := d.agents[key]; found && agent.generation == generation {
+	// B85: the grace runs from the end of the current connection; a connection whose welcome
+	// failed has no entry, and nothing newer replaced it.
+	if agent, found := d.agents[key]; !found || agent.generation == generation {
 		delete(d.agents, key)
+		d.armGrace(key)
 	}
 	for registered, verdict := range d.verdicts {
 		if verdict.key == key && verdict.generation == generation {

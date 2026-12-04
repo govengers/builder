@@ -59,12 +59,16 @@ func (c executionConfiguration) treeBounds() model.TreeBounds {
 const maximumAnswerAgeHours = 24 * 366
 
 // newClients builds the git repositories, with their hook directory written before anything
-// serves, the container runtime's client and the run logs.
-func newClients(values executionConfiguration, installation uuid.UUID) (*clients, error) {
+// serves and their holds measured, the container runtime's client and the run logs.
+func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer) (*clients, error) {
 	var created clients
-	var err error
+	holds, err := git.NewHoldMetrics(metrics, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
+		HoldMetrics: holds,
 	})
 	if err != nil {
 		return nil, err

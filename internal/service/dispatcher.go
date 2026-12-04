@@ -48,7 +48,7 @@ type Dispatcher struct {
 	observers []RunObserver
 
 	mutex     sync.Mutex
-	deadlines map[uuid.UUID]func() bool
+	deadlines map[uuid.UUID]armedDeadline
 	pending   map[uuid.UUID]bool
 	// lookups are the queued runs whose answer from the record (B74) is looked up, lookupOrder the
 	// same in queued order, lookingUp how many lookups run; offered are the runs that the record
@@ -143,7 +143,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		sandboxes: options.Sandboxes,
 		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
-		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
 		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread, unreadable: map[uuid.UUID]error{},
 		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
@@ -290,8 +290,8 @@ func (d *Dispatcher) stop() {
 	d.stopped = true
 	d.agents.Stop()
 	d.intake.Stop()
-	for run, stop := range d.deadlines {
-		stop()
+	for run, armed := range d.deadlines {
+		armed.stop()
 		delete(d.deadlines, run)
 	}
 	if d.retryStop != nil {
@@ -553,8 +553,8 @@ func (d *Dispatcher) Ready(context.Context) error {
 func (d *Dispatcher) Pause() {
 	d.mutex.Lock()
 	d.paused = true
-	for run, stop := range d.deadlines {
-		stop()
+	for run, armed := range d.deadlines {
+		armed.stop()
 		delete(d.deadlines, run)
 	}
 	d.mutex.Unlock()
@@ -1171,18 +1171,7 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 		we := wideevent.Begin(d.emitter, "run.intake")
 		defer we.Emit()
 		we.UUID("run.id", run.ID)
-		ctx, cancel := context.WithDeadline(wideevent.NewContext(server, we), run.CreatedAt.Add(d.deadline))
-		defer cancel()
-		attempts, err := retry(ctx, func() error {
-			// A paused server writes nothing (B81): each attempt waits for the leader, fenced.
-			if err := awaitLeader(ctx, d.leader); err != nil {
-				return err
-			}
-			fenced, release := fence(ctx, d.leader)
-			defer release()
-			_, err := d.intake.Reconcile(fenced, run)
-			return err
-		}, func(err error) bool { return errors.Is(err, ErrPushInFlight) || finalError(err) })
+		attempts, err := d.takeRefWithin(wideevent.NewContext(server, we), run)
 		if attempts > 1 {
 			we.Int("run.intake_attempts", attempts)
 		}
@@ -1199,41 +1188,95 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 	})
 }
 
-// arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).
+// takeRefWithin takes the intake of a run with ref until its waiting deadline. A collection's
+// window that moved the deadline (B117) takes it again until the moved one: its holds then wait
+// the window out.
+func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (int, error) {
+	total := 0
+	for {
+		ctx, cancel := context.WithDeadline(server, waitingDeadline(run, d.deadline))
+		attempts, err := retry(ctx, func() error {
+			// A paused server writes nothing (B81): each attempt waits for the leader, fenced.
+			if err := awaitLeader(ctx, d.leader); err != nil {
+				return err
+			}
+			fenced, release := fence(ctx, d.leader)
+			defer release()
+			_, err := d.intake.Reconcile(fenced, run)
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrPushInFlight) || isMaintenance(err) || finalError(err) })
+		cancel()
+		total += attempts
+		var maintenance *model.MaintenanceError
+		if !errors.As(err, &maintenance) {
+			return total, err
+		}
+		run.MaintenanceUntil = &maintenance.Until
+	}
+}
+
+// isMaintenance is an intake that a collection's window put off (B117).
+func isMaintenance(err error) bool {
+	var maintenance *model.MaintenanceError
+	return errors.As(err, &maintenance)
+}
+
+// armedDeadline is the waiting deadline of a run, armed at at; stop disarms it.
+type armedDeadline struct {
+	at   time.Time
+	stop func() bool
+}
+
+// arm sets the waiting deadline of a waiting run: its request time plus WaitingDeadline (B66), or
+// the end of the collection's window that moved it plus the drain's bound (B117). A deadline is
+// armed once; a later one replaces it.
 func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
+	due := waitingDeadline(run, d.deadline)
 	d.mutex.Lock()
-	if _, armed := d.deadlines[run.ID]; armed || d.stopped || d.paused {
+	armed, found := d.deadlines[run.ID]
+	if (found && !due.After(armed.at)) || d.stopped || d.paused {
 		d.mutex.Unlock()
 		return
 	}
-	d.deadlines[run.ID] = func() bool { return false } // claimed; the timer replaces it below
+	if found {
+		armed.stop()
+	}
+	d.deadlines[run.ID] = armedDeadline{at: due, stop: func() bool { return false }} // claimed; the timer replaces it below
 	d.mutex.Unlock()
-	delay := max(0, run.CreatedAt.Add(d.deadline).Sub(d.now()))
-	stop := d.afterFunc(delay, func() { d.goOwned(func() { d.expire(ctx, run) }) })
+	stop := d.afterFunc(max(0, due.Sub(d.now())), func() { d.goOwned(func() { d.expire(ctx, run, due) }) })
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if _, claimed := d.deadlines[run.ID]; claimed {
-		d.deadlines[run.ID] = stop
+	if claimed, found := d.deadlines[run.ID]; found && claimed.at.Equal(due) {
+		d.deadlines[run.ID] = armedDeadline{at: due, stop: stop}
 		return
 	}
-	stop() // disarmed, or expired, while it was armed: a fired timer's stop does nothing
+	stop() // disarmed, expired or replaced while it was armed: a fired timer's stop does nothing
 }
 
 func (d *Dispatcher) disarm(run uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if stop, armed := d.deadlines[run]; armed {
-		stop()
+	if armed, found := d.deadlines[run]; found {
+		armed.stop()
 		delete(d.deadlines, run)
 	}
 }
 
-// expire cancels a run whose push did not arrive in time (a unit of work of its own). A push
-// whose ref landed but was never taken (its client went before the server read it) is taken
-// now instead (B66).
-func (d *Dispatcher) expire(server context.Context, run model.Run) {
+// expire ends a run whose push did not arrive by its deadline due (a unit of work of its own): a
+// push whose ref landed but was never taken (its client went before the server read it) is taken
+// now instead (B66). A deadline that a collection's window moved meanwhile, or moves now, is
+// armed again; a run whose deadline a window moved ends errored, not cancelled (B117).
+func (d *Dispatcher) expire(server context.Context, run model.Run, due time.Time) {
 	d.mutex.Lock()
-	delete(d.deadlines, run.ID)
+	armed, found := d.deadlines[run.ID]
+	if found && armed.at.After(due) {
+		// A later deadline replaced this one after its timer fired: that one decides (B117).
+		d.mutex.Unlock()
+		return
+	}
+	if found && armed.at.Equal(due) {
+		delete(d.deadlines, run.ID)
+	}
 	d.mutex.Unlock()
 	we := wideevent.Begin(d.emitter, "run.expire")
 	defer we.Emit()
@@ -1242,13 +1285,26 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 	fenced, release := fence(wideevent.NewContext(server, we), d.leader) // a pause ends it; the resume arms the deadline again
 	defer release()
 	ctx, cancel := context.WithTimeout(fenced, d.intake.RecoveryTimeout())
+	if d.moved(ctx, &run, due) {
+		cancel()
+		we.String("run.expire", "a collection's window moved its deadline").Success()
+		d.arm(server, run)
+		return
+	}
 	taken, err := d.intake.Reconcile(ctx, run)
 	cancel()
 	if errors.Is(err, ErrPushInFlight) {
 		// A push of the run is being taken; it decides. Its end, not a timer, brings the deadline
 		// back to the run (B1).
 		we.String("run.expire", "a push is in flight; decided when it ends").Success()
-		d.intake.AfterPush(run.ID, func() { d.goOwned(func() { d.expire(server, run) }) })
+		d.intake.AfterPush(run.ID, func() { d.goOwned(func() { d.expire(server, run, due) }) })
+		return
+	}
+	var maintenance *model.MaintenanceError
+	if errors.As(err, &maintenance) {
+		run.MaintenanceUntil = &maintenance.Until
+		we.String("run.expire", "a collection's window moved its deadline").Success()
+		d.arm(server, run)
 		return
 	}
 	if err != nil {
@@ -1258,21 +1314,64 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 		we.String("run.expire", "its push had arrived; queued").Success()
 		return
 	}
-	summary := model.SummaryNoPush
-	switch {
-	case !run.Pushed:
-		summary = model.SummaryNotTaken
-	case errors.Is(err, ErrNotAccepted), errors.Is(err, ErrNoCount):
-		// its push landed: never "no push received" (B92)
-		summary = model.SummaryNotAccepted
-	}
-	d.cancelExpired(wideevent.NewContext(server, we), run, summary)
+	d.endExpired(wideevent.NewContext(server, we), run, err)
 }
 
-// cancelExpired cancels a run whose deadline passed without its push taken, with summary, and
-// drops what its push left. The deadline keeps the run until the record holds that end: every
-// attempt has a fresh bounded context, tried again with backoff while the server lives (B66).
+// moved reads the run again and moves its deadline past a window this server runs in its
+// repository (B117); it answers whether its deadline now lies past due, the one that expired. A
+// failed read keeps run as it was armed.
+func (d *Dispatcher) moved(ctx context.Context, run *model.Run, due time.Time) bool {
+	we := wideevent.FromContext(ctx)
+	if current, err := d.byID(ctx, run.ID); err != nil {
+		we.Err("run.read_error", err)
+	} else {
+		*run = *current
+	}
+	if run.State != model.RunStateWaiting {
+		return false // the end's guarded write finds it moved on
+	}
+	if _, err := d.intake.MoveDeadline(ctx, run); err != nil {
+		we.Err("run.maintenance_error", err)
+	}
+	return waitingDeadline(*run, d.deadline).After(due)
+}
+
+// endExpired ends a run whose deadline passed without its push or its intake taken, err being
+// why its last taking failed: errored under maintenance when a collection's window moved its
+// deadline and nothing of its own landed (B117), else cancelled with the summary that says what
+// it missed (B66, B92).
+func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
+	landed := run.Pushed && (errors.Is(err, ErrNotAccepted) || errors.Is(err, ErrNoCount))
+	switch {
+	case landed:
+		// its push landed: never "no push received" (B92)
+		d.cancelExpired(ctx, run, model.SummaryNotAccepted)
+	case run.MaintenanceUntil != nil:
+		d.endWaiting(ctx, run, model.SummaryMaintenance(*run.MaintenanceUntil), func(attempt context.Context) error {
+			_, err := d.runs.ExpireUnderMaintenance(attempt, run.ID, *run.MaintenanceUntil)
+			return err
+		})
+	case !run.Pushed:
+		d.cancelExpired(ctx, run, model.SummaryNotTaken)
+	default:
+		d.cancelExpired(ctx, run, model.SummaryNoPush)
+	}
+}
+
+// cancelExpired cancels a run whose deadline passed without its push taken, with summary (B66).
 func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, summary string) {
+	d.endWaiting(ctx, run, summary, func(attempt context.Context) error {
+		_, err := d.runs.ExpireWaiting(attempt, run.ID, summary, run.MaintenanceUntil)
+		return err
+	})
+}
+
+// endWaiting ends a waiting run whose deadline passed by end, summary saying why, and drops what
+// its push left. The deadline keeps the run until the record holds that end: every attempt has
+// a fresh bounded context, tried again with backoff while the server lives (B66). end is guarded
+// on the deadline it expired for: a collection's window that moved it meanwhile arms the moved
+// one instead (B117).
+func (d *Dispatcher) endWaiting(ctx context.Context, run model.Run, summary string, end func(attempt context.Context) error) {
 	we := wideevent.FromContext(ctx)
 	attempts, err := retry(ctx, func() error {
 		if err := awaitLeader(ctx, d.leader); err != nil { // a paused server writes nothing (B81)
@@ -1282,13 +1381,18 @@ func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, summary s
 		defer release()
 		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 		defer cancel()
-		_, err := d.runs.AbortWaiting(attempt, run.ID, summary)
-		return err
+		return end(attempt)
 	}, finalError)
 	if attempts > 1 {
 		we.Int("run.abort_attempts", attempts)
 	}
 	switch {
+	case errors.Is(err, ErrDeadlineMoved):
+		we.String("run.expire", "a collection's window moved its deadline").Success()
+		if current, readError := d.byID(ctx, run.ID); readError == nil {
+			d.arm(ctx, *current) // the change of the move arms it too; arming twice is harmless
+		}
+		return
 	case errors.Is(err, model.ErrConflict):
 		we.String("run.expire", "the run moved on").Success()
 		return

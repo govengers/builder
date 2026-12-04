@@ -59,6 +59,9 @@ type Run struct {
 	Replayed     bool   `json:"replayed"`
 	SourceRun    string `json:"sourceRun,omitempty"`
 	SavedSeconds *int   `json:"savedSeconds,omitempty"`
+	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
+	// a push of the run while it waited (design B117).
+	MaintenanceUntil *time.Time `json:"maintenanceUntil,omitempty"`
 }
 
 // StageDuration is how long a run spent in one stage on the server (design B8).

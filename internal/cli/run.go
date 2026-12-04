@@ -124,13 +124,9 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 	r.reporter.snapshotTaken(taken, *r.measured.Snapshot)
 	r.reporter.requested(requested)
 	pushStarted := time.Now()
-	pushed, err := r.cli.options.PushSnapshot(ctx, r.cli.options.WorkingDirectory, taken, push.Target{
-		ServerURL: r.settings.ServerURL, Project: r.settings.Project, RunID: requested.Run.ID, PushToken: requested.PushToken,
-	})
+	pushed, err := r.push(ctx, requested, taken, pushStarted)
 	if err != nil {
-		if err := r.recoverPush(ctx, requested, taken.Tree, err); err != nil {
-			return RequestedRun{}, err
-		}
+		return RequestedRun{}, err
 	}
 	r.measured.Push = new(time.Since(pushStarted))
 	r.reporter.pushed(requested, pushed, *r.measured.Push)
@@ -178,28 +174,88 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 // recoveryReadTimeout bounds the one read of a run whose push failed.
 const recoveryReadTimeout = 5 * time.Second
 
-// recoverPush decides what a failed push means (B66). It goes on (nil) when the run left
-// waiting with the snapshot's tree: only the push's answer was lost. It cancels the run only
+// pushBudget is how long the CLI tries to push one snapshot: the server's own bound of one push
+// (design B66), so a collection's window that ends within it is waited out (B117).
+const pushBudget = 30 * time.Minute
+
+// push pushes the snapshot and decides what a failed push means. A push the server's object
+// collection refused is tried again once its window ended, while that lies within the push's
+// budget from began; beyond it the CLI stops with ExitMaintenance and leaves the run, which the
+// server ends errored with that time (B117).
+func (r *runVerb) push(ctx context.Context, requested RequestedRun, taken snapshot.Snapshot, began time.Time) (string, error) {
+	for {
+		attempt := time.Now()
+		target := push.Target{
+			ServerURL: r.settings.ServerURL, Project: r.settings.Project, RunID: requested.Run.ID, PushToken: requested.PushToken,
+			Refused: func(ctx context.Context) bool {
+				run, read := r.readRun(ctx, requested.Run.ID)
+				return read && refusedSince(run, attempt)
+			},
+		}
+		pushed, err := r.cli.options.PushSnapshot(ctx, r.cli.options.WorkingDirectory, taken, target)
+		if err == nil {
+			return pushed, nil
+		}
+		until, err := r.recoverPush(ctx, requested, taken.Tree, attempt, err)
+		if err != nil || until.IsZero() {
+			return pushed, err
+		}
+		if until.After(began.Add(pushBudget)) {
+			return "", &maintenanceError{until: until}
+		}
+		r.reporter.maintenance(until)
+		if err := waitUntil(ctx, until); err != nil {
+			return "", r.abandon(ctx, requested, err)
+		}
+	}
+}
+
+// recoverPush decides what a push that failed at attempt means (B66). It goes on (nil) when the
+// run left waiting with the snapshot's tree: only the push's answer was lost. It answers the end
+// of the collection's window that refused the push since attempt (B117): git may report the
+// server's 503 only as a broken connection, so the run's record decides. It cancels the run only
 // when no pack can have reached the server, or on the caller's interrupt. Anything else is
 // ambiguous, and a cancel could throw away a run the server accepted: the run is left alone, the
 // server's own deadline ends one that never got its push, and the caller learns how to follow it.
-func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree string, failure error) error {
+func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree string, attempt time.Time, failure error) (time.Time, error) {
 	if ctx.Err() != nil || errors.Is(failure, push.ErrNotSent) {
-		return r.abandon(ctx, requested, failure)
+		return time.Time{}, r.abandon(ctx, requested, failure)
 	}
-	if r.pushArrived(ctx, requested.Run.ID, tree) {
-		return nil
+	run, read := r.readRun(ctx, requested.Run.ID)
+	switch {
+	case read && run.State != RunStateWaiting && run.Tree == tree:
+		return time.Time{}, nil
+	case read && refusedSince(run, attempt):
+		return *run.MaintenanceUntil, nil
 	}
-	return fmt.Errorf("%w; the server may have the snapshot, so run %s is left as it is: follow it with %s", failure, requested.Run.ID, reattachCommand(requested.Run.ID))
+	return time.Time{}, fmt.Errorf("%w; the server may have the snapshot, so run %s is left as it is: follow it with %s", failure, requested.Run.ID, reattachCommand(requested.Run.ID))
 }
 
-// pushArrived reads the run once: it arrived when the run left waiting with the snapshot's
-// tree. The tree decides, not the commit, which depends on the base (B68).
-func (r *runVerb) pushArrived(ctx context.Context, runID, tree string) bool {
+// refusedSince says whether the server's object collection refused a push of the waiting run
+// since the time: the window's end it recorded lies after it (B117).
+func refusedSince(run Run, since time.Time) bool {
+	return run.State == RunStateWaiting && run.MaintenanceUntil != nil && run.MaintenanceUntil.After(since)
+}
+
+// readRun reads the run of a failed push once. Its push arrived when the run left waiting with
+// the snapshot's tree; the tree decides, not the commit, which depends on the base (B68).
+func (r *runVerb) readRun(ctx context.Context, runID string) (Run, bool) {
 	readContext, stop := context.WithTimeout(ctx, recoveryReadTimeout)
 	defer stop()
 	run, err := r.api.Run(readContext, runID)
-	return err == nil && run.State != RunStateWaiting && run.Tree == tree
+	return run, err == nil
+}
+
+// waitUntil waits until the time, or until ctx ends.
+func waitUntil(ctx context.Context, until time.Time) error {
+	timer := time.NewTimer(time.Until(until))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // requestRun asks for the run on a context an interrupt does not end: a request that went out
