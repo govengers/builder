@@ -959,7 +959,9 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
-	<-trees.walking // the reconciliation counts, runs into the count's timeout and refuses the run
+	// The reconciliation counts, runs into the count's timeout and refuses the run, whose write
+	// waits for the row lock. The count's timeout may end it before the walk begins (in the git
+	// read of the parent before it, on a busy runner), so the test waits for the lock waiter alone.
 	awaitLockWaiter(t, holder)
 
 	stop()
