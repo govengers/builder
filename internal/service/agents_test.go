@@ -34,6 +34,8 @@ func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnect
 	return next, false, nil
 }
 
+func (*scriptedRecords) Reconciled(context.Context, uuid.UUID, uuid.UUID) error { return nil }
+
 func (*scriptedRecords) Forget(context.Context, uuid.UUID) (*model.Agent, error) {
 	return nil, model.ErrNotFound
 }

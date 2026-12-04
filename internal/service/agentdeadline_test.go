@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
@@ -460,4 +461,50 @@ func TestAHelloThatWaitsForAGiveUpClosesWith1013(t *testing.T) {
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Send(hello)
 	require.Equal(t, protocol.CloseTryAgain, again.AwaitClose())
+}
+
+// A forgotten session's hello is reconciled once (B85): while its give-up is not committed, the
+// session's report of the given-up run is refused and it takes no assignment; afterwards it is an
+// ordinary session: it takes a new run, keeps it across a reconnect, and its outcome is recorded.
+func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
+	t.Parallel()
+	afterFunc, _ := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 300 * time.Millisecond,
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+	_, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+
+	back := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up waits for the lock
+	green := 0
+	back.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	back.Capacity(2, 2, 0)
+	queued := requestRef(t, application, assign.Commit)
+	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // nothing is assigned or recorded is what the test shows
+	require.Equal(t, model.RunStateQueued, awaitRun(t, application, queued, func(model.Run) bool { return true }).State, "no assignment while pending")
+	require.NoError(t, locking.Rollback(t.Context()))
+	endedWith(t, application, assign.Run, model.SummaryLostAgent) // not the refused green
+
+	var next protocol.Assign
+	back.Read(protocol.TypeAssign, &next) // an ordinary session now
+	require.Equal(t, queued, next.Run)
+	require.NoError(t, back.Connection.Close())
+	holding := hello
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + next.Run.String() + `","fence":` + strconv.FormatInt(next.Fence, 10) + `}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(holding)
+	again.Send(protocol.Finished{Type: protocol.TypeFinished, Run: next.Run, Fence: next.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	recorded := awaitRun(t, application, next.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, recorded.Verdict, "kept across the reconnect")
 }

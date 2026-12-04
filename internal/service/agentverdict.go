@@ -42,6 +42,9 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	if d.ctx == nil {
 		return // not dispatching yet: the agent reports again after its next reconnect
 	}
+	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Run] {
+		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
+	}
 	registered := verdictKey{run: finished.Run, agent: key}
 	if current := d.verdicts[registered]; current != nil {
 		switch {
