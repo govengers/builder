@@ -257,9 +257,16 @@ func (h *AgentHub) Counted(outcome string) {
 // and the key is checked once more before the connection is answered: a revocation never leaves
 // a connection of its key behind.
 func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, AgentWelcome, error) {
-	unlockKey, err := h.lockKey(ctx, key)
+	// The agent's lock may be held by a give-up's attempt (agentdeadline.go): a hello waits for it
+	// within the agent's dial window, else the dial closes with 1013 and the agent dials again.
+	locking, cancelLocking := context.WithTimeout(ctx, agentWelcomeWait)
+	unlockKey, err := h.lockKey(locking, key)
+	cancelLocking()
 	if err != nil {
 		h.Counted(ConnectionFailed)
+		if ctx.Err() == nil {
+			connection.Close(protocol.CloseTryAgain, "the agent's runs are being decided; dial again")
+		}
 		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()

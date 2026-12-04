@@ -1,11 +1,13 @@
 package service_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -374,8 +376,7 @@ func TestAGraceWriteInFlightDoesNotOutliveAHello(t *testing.T) {
 	go func() { defer close(ended); first.work() }() // its write waits for the row lock
 	awaitLockWaiter(t, holder)
 
-	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	again.Hello(hello) // completes once the attempt in flight gave up
+	again := welcomedAfterRefusals(t, application, key, hello) // once no attempt holds the agent's lock
 	require.NoError(t, again.Connection.Close())
 	second := awaitTimer(t, armed, isGrace)
 	require.NoError(t, locking.Rollback(t.Context()))
@@ -409,4 +410,54 @@ func TestAHeldRunThatEndedIsSettledWithoutAReport(t *testing.T) {
 	again.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, "cancelled", settled.State)
 	require.Empty(t, application.Events.Matching("name", "agent.unknown_run"))
+}
+
+// welcomedAfterRefusals dials until a hello is welcomed; a dial whose hello waited too long for the
+// agent's lock is closed with 1013, as the agent's own dial is (B82).
+func welcomedAfterRefusals(t *testing.T, application *testapplication.Application, key string, hello protocol.Hello) *testapplication.FakeAgent {
+	t.Helper()
+	refused := 0
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+		agent.Send(hello)
+		_, data, err := agent.Connection.ReadMessage()
+		if err == nil {
+			if frameType, _ := protocol.TypeOf(data); frameType == protocol.TypeWelcome {
+				return agent
+			}
+		}
+		var closed *websocket.CloseError
+		require.ErrorAs(t, err, &closed)
+		require.Equal(t, protocol.CloseTryAgain, closed.Code)
+		refused++
+	}
+	t.Fatalf("no hello was welcomed after %d refusals", refused)
+	return nil
+}
+
+// A hello that cannot take the agent's lock within the dial window, while a give-up's attempt
+// holds it, is closed with 1013: the agent dials again (B82).
+func TestAHelloThatWaitsForAGiveUpClosesWith1013(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 5 * time.Second,
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	grace := awaitTimer(t, armed, isGrace)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+	go grace.work() // its attempt holds the agent's lock while its write waits
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Send(hello)
+	require.Equal(t, protocol.CloseTryAgain, again.AwaitClose())
 }
