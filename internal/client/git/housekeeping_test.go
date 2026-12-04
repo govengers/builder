@@ -110,7 +110,7 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	require.NoError(t, os.Rename(hook, hook+".real"))
 	wrapper := "#!/bin/sh\n\"$0.real\" || exit $?\nif [ \"$BUILDER_PUSH_REF\" = refs/runs/" + leaning.String() + " ]; then\n" +
 		"    echo held > " + held + "\n    read -r _ < " + release + "\nfi\n"
-	require.NoError(t, os.WriteFile(hook, []byte(wrapper), 0o700)) //nolint:gosec // G306: git executes the hook
+	writeExecutable(t, hook, wrapper)
 	caller.write("a.go", "package a\n// changed\n")
 	leaningTree := caller.tree()
 	leaningCommit := caller.commit(leaningTree, caller.commit(firstTree))
@@ -130,6 +130,7 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	output, err = other.push(urlOf(evicting), other.commit(otherTree)+":refs/runs/"+evicting.String())
 	require.NoError(t, err, output)
 	require.NoError(t, repositories.Accept(t.Context(), project, evicting, model.Snapshot{Commit: other.commit(otherTree), Tree: otherTree}, true))
+	require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns))
 	require.NotContains(t, advertised(t, repositories, project), "refs/bases/"+first.String(), "the base left the advertisement")
 	require.NoError(t, repositories.Consolidate(t.Context(), project))
 
@@ -170,6 +171,7 @@ func TestARetiredBaseIsKeptUntilItExpires(t *testing.T) {
 		output, err := caller.push(server.URL+"/git/"+run.String()+".git", caller.commit(tree)+":refs/runs/"+run.String())
 		require.NoError(t, err, output)
 		require.NoError(t, repositories.Accept(t.Context(), project, run, model.Snapshot{Commit: caller.commit(tree), Tree: tree}, true))
+		require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns))
 	}
 	refs := gitOutput(t, repositories.Path(project), "for-each-ref", "--format=%(refname)", "refs/retired/")
 	require.Contains(t, refs, "/"+runs[0].String(), "the evicted base is retired, not deleted")
@@ -199,7 +201,7 @@ func hangingGit(t *testing.T, started string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = repack ]; then\n        sleep 600 &\n        echo started > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	writeExecutable(t, program, script)
 	return program
 }
 
@@ -333,7 +335,7 @@ func pidGit(t *testing.T, started string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = repack ]; then\n        sleep 600 &\n        echo $$ > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	writeExecutable(t, program, script)
 	return program
 }
 

@@ -27,6 +27,15 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// The test binary stands in for `server limit-exec` when a test's Repositories run it so.
+	if len(os.Args) > 1 && os.Args[1] == process.LimitExecCommand {
+		limits, command, err := process.ParseLimitExec(os.Args[2:])
+		if err == nil {
+			err = process.LimitExec(limits, command)
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	goleak.VerifyTestMain(m)
 }
 
@@ -357,8 +366,12 @@ func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
 	}
 }
 
+// noOpenRuns is RetireBases's answer of a project without open runs.
+func noOpenRuns(context.Context, []uuid.UUID) (map[uuid.UUID]bool, error) { return nil, nil }
+
 // Bases are P(T) of the newest 50 accepted trees and never chain: after 60 runs whose snapshots
-// each sit on the newest base, the base refs reach at most 50 commits in all (B68).
+// each sit on the newest base, the base refs reach at most 50 commits in all (B68), and the base
+// of a run still open stays besides, its P(T) (B117).
 func TestBaseRefsKeepTheNewestFiftyTreesWithoutChains(t *testing.T) {
 	t.Parallel()
 	served := newRemote(t)
@@ -379,16 +392,23 @@ func TestBaseRefsKeepTheNewestFiftyTreesWithoutChains(t *testing.T) {
 		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
 		require.NoError(t, err, output)
 		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: pushed, Tree: tree}, true))
+		require.NoError(t, served.repositories.RetireBases(t.Context(), served.project, func(_ context.Context, asked []uuid.UUID) (map[uuid.UUID]bool, error) {
+			require.LessOrEqual(t, len(asked), 2, "asked only about the bases beyond the newest")
+			return map[uuid.UUID]bool{runs[0]: true}, nil // still queued
+		}))
 		parent = caller.commit(tree) // P(T), the base the server now advertises
 	}
 	advertised := served.advertisement(t)
-	require.Equal(t, 50, strings.Count(advertised, "refs/bases/"))
+	require.Equal(t, 51, strings.Count(advertised, "refs/bases/"), "the newest 50 and the open run's")
+	require.Contains(t, advertised, runs[0].String(), "an open run's P(T) is kept, however many accepts follow")
 	require.NotContains(t, advertised, runs[9].String())
 	require.Contains(t, advertised, runs[10].String())
 	require.Contains(t, advertised, runs[59].String())
 	listed, err := exec.CommandContext(t.Context(), "git", "-C", served.repositories.Path(served.project), "rev-list", "--count", "--glob=refs/bases/*").Output()
 	require.NoError(t, err)
-	require.Equal(t, "50", strings.TrimSpace(string(listed)), "the bases reach their own 50 commits, no chain behind them")
+	require.Equal(t, "51", strings.TrimSpace(string(listed)), "the bases reach their own commits, no chain behind them")
+	require.NoError(t, served.repositories.RetireBases(t.Context(), served.project, noOpenRuns))
+	require.NotContains(t, served.advertisement(t), runs[0].String(), "retired once its run ended")
 }
 
 // A snapshot whose parent is an advertised base, P(T) of an accepted tree, and that differs

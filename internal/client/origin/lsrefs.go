@@ -22,11 +22,12 @@ type Ref struct {
 }
 
 // ListRefs lists the origin's refs whose names begin with one of prefixes, through protocol
-// version 2's ls-refs with one ref-prefix line each (B111), and keeps only those, whatever the
-// origin sends. Its answers are bounded by the relay's listing allowance (64 MiB) besides the
-// session's bound, and more than maximumRefs matching refs end it: both as a `bytes` refusal,
-// before the server holds more than that. With no prefix it lists every ref.
-func (s *Session) ListRefs(ctx context.Context, prefixes []string, maximumRefs int) ([]Ref, error) {
+// version 2's ls-refs with one ref-prefix line each (B111), and keeps those keep selects (nil
+// keeps all), whatever else the origin sends. Its answers are bounded by the relay's listing
+// allowance (64 MiB) besides the session's bound, a `bytes` refusal; the refs it keeps by
+// maximumRefs, a *TooManyRefsError: the names keep does not select count against the bytes
+// alone, so they cannot stop a listing that selects few (B111). With no prefix it lists every ref.
+func (s *Session) ListRefs(ctx context.Context, prefixes []string, keep func(name string) bool, maximumRefs int) ([]Ref, error) {
 	if maximumRefs < 1 {
 		return nil, errors.New("origin: ListRefs needs a positive maximumRefs")
 	}
@@ -46,7 +47,7 @@ func (s *Session) ListRefs(ctx context.Context, prefixes []string, maximumRefs i
 		return nil, s.failed(err)
 	}
 	defer body.close()
-	refs, err := s.readRefs(body, prefixes, maximumRefs)
+	refs, err := s.readRefs(body, prefixes, keep, maximumRefs)
 	if err != nil {
 		return nil, s.failed(err)
 	}
@@ -130,7 +131,7 @@ func (s *Session) expectVersion2(ctx context.Context) error {
 
 // readRefs reads ls-refs' answer line by line, keeping the refs under the prefixes, at most
 // maximumRefs of them.
-func (s *Session) readRefs(body io.Reader, prefixes []string, maximumRefs int) ([]Ref, error) {
+func (s *Session) readRefs(body io.Reader, prefixes []string, keep func(name string) bool, maximumRefs int) ([]Ref, error) {
 	reader := newPacketReader(body)
 	var refs []Ref
 	for {
@@ -148,11 +149,11 @@ func (s *Session) readRefs(body io.Reader, prefixes []string, maximumRefs int) (
 		if !found || !isObjectID(id) || name == "" {
 			return nil, fmt.Errorf("%w: ls-refs line %q", ErrProtocol, printable(line.data))
 		}
-		if !underPrefix(name, prefixes) {
+		if !underPrefix(name, prefixes) || keep != nil && !keep(name) {
 			continue
 		}
 		if len(refs) == maximumRefs {
-			return nil, s.refusal(ReasonBytes, fmt.Sprintf("the listing holds more than %d refs", maximumRefs))
+			return nil, &TooManyRefsError{Maximum: maximumRefs}
 		}
 		refs = append(refs, Ref{Name: name, ID: id})
 	}

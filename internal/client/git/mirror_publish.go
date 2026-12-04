@@ -3,8 +3,10 @@ package git
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -201,23 +203,37 @@ func (r *Repositories) ImportMirror(ctx context.Context, project uuid.UUID, fetc
 	return true, nil
 }
 
-// holdsEveryObject says whether the project's repository already holds every object of the pack.
+// holdsEveryObject says whether the project's repository already holds every object of the pack,
+// read name by name from the pack's mapped index into one cat-file process.
 func (r *Repositories) holdsEveryObject(ctx context.Context, project uuid.UUID, fetched *MirrorFetched) (bool, error) {
-	objects, err := r.packObjects(ctx, fetched.Directory, fetched.Pack)
+	index, err := openPackIndex(indexOf(fetched.Pack))
 	if err != nil {
 		return false, err
 	}
-	var input strings.Builder
-	for id := range objects {
-		input.WriteString(id.String() + "\n")
-	}
-	output, err := r.git(ctx, r.Path(project), gitCall{
-		arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(input.String()),
-	})
+	defer index.close()
+	reader, writer := io.Pipe()
+	go func() {
+		var line [2*indexNameLength + 1]byte
+		for position := range index.count {
+			hex.Encode(line[:2*indexNameLength], index.name(position))
+			line[2*indexNameLength] = '\n'
+			if _, err := writer.Write(line[:]); err != nil {
+				return
+			}
+		}
+		_ = writer.Close()
+	}()
+	missing := false
+	lines := &lineWriter{line: func(line []byte) error {
+		missing = missing || bytes.HasSuffix(line, []byte(" missing"))
+		return nil
+	}}
+	_, err = r.git(ctx, r.Path(project), gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: reader, stdout: lines})
+	_ = reader.Close() // ends the writer when cat-file stopped early
 	if err != nil {
 		return false, err
 	}
-	return !bytes.Contains(output, []byte(" missing")), nil
+	return !missing, lines.close()
 }
 
 // RepositoryBytes is the size of a project's object files as they are now: packs with their

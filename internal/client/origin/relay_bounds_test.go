@@ -52,7 +52,7 @@ func TestSilenceBeforeTheHeadIsAStall(t *testing.T) {
 			return nil
 		},
 		"ListRefs": func(session *origin.Session) error {
-			_, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, 10)
+			_, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, nil, 10)
 			if err == nil {
 				return fmt.Errorf("no error")
 			}
@@ -88,7 +88,7 @@ func TestARedirectIsNeverFollowedAndTheCredentialStaysWithTheOrigin(t *testing.T
 			}))
 			session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address, Credential: &origin.Credential{User: "u", Token: "t"}})
 
-			_, err := session.ListRefs(t.Context(), nil, 10)
+			_, err := session.ListRefs(t.Context(), nil, nil, 10)
 
 			var refusal *origin.RefusalError
 			require.ErrorAs(t, err, &refusal)
@@ -114,7 +114,7 @@ func TestAnAnswerFromAnotherURLIsRefused(t *testing.T) {
 	relay := newRelay(t, &origin.Options{Upstream: redirectingUpstream{to: "https://elsewhere.example.com/x"}})
 	session := open(t, relay, origin.Target{URL: &url.URL{Scheme: "https", Host: "example.com", Path: "/project.git"}})
 
-	_, err := session.ListRefs(t.Context(), nil, 10)
+	_, err := session.ListRefs(t.Context(), nil, nil, 10)
 
 	var refusal *origin.RefusalError
 	require.ErrorAs(t, err, &refusal)
@@ -151,7 +151,7 @@ func TestAnEscapedPathOfTheOriginKeepsItsEscapes(t *testing.T) {
 	require.NoError(t, err)
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
 
-	_, _ = session.ListRefs(t.Context(), nil, 10)
+	_, _ = session.ListRefs(t.Context(), nil, nil, 10)
 
 	require.Equal(t, "/group%2Fproject.git/info/refs", <-seen)
 }
@@ -171,7 +171,7 @@ func TestAContentTypeWithParametersIsTheSmartType(t *testing.T) {
 	}))
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
 
-	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/main"}, 10)
+	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/main"}, nil, 10)
 
 	require.NoError(t, err)
 	require.Len(t, refs, 1)
@@ -199,18 +199,24 @@ func TestTheListingIsBoundedInBytesAndInRefs(t *testing.T) {
 	address := serve(t, listingOrigin(1000))
 
 	small := open(t, newRelay(t, &origin.Options{MaximumListingBytes: 4 << 10}), origin.Target{URL: address})
-	_, err := small.ListRefs(t.Context(), nil, 10000)
+	_, err := small.ListRefs(t.Context(), nil, nil, 10000)
 	var refusal *origin.RefusalError
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, origin.ReasonBytes, refusal.Reason)
 
 	few := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
-	_, err = few.ListRefs(t.Context(), nil, 999)
-	require.ErrorAs(t, err, &refusal)
-	require.Equal(t, origin.ReasonBytes, refusal.Reason)
+	_, err = few.ListRefs(t.Context(), nil, nil, 999)
+	var tooMany *origin.TooManyRefsError
+	require.ErrorAs(t, err, &tooMany)
+	require.Equal(t, 999, tooMany.Maximum)
+
+	selective := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
+	refs, err := selective.ListRefs(t.Context(), nil, func(name string) bool { return strings.HasSuffix(name, "-7") }, 1)
+	require.NoError(t, err, "names the selection does not keep count against the bytes alone")
+	require.Equal(t, []origin.Ref{{Name: "refs/heads/branch-7", ID: fmt.Sprintf("%040x", 7)}}, refs)
 
 	enough := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
-	refs, err := enough.ListRefs(t.Context(), nil, 1000)
+	refs, err = enough.ListRefs(t.Context(), nil, nil, 1000)
 	require.NoError(t, err)
 	require.Len(t, refs, 1000)
 }
@@ -218,7 +224,7 @@ func TestTheListingIsBoundedInBytesAndInRefs(t *testing.T) {
 func TestListRefsKeepsOnlyTheAskedPrefixesWhateverTheOriginSends(t *testing.T) {
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: serve(t, listingOrigin(20))})
 
-	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/branch-1"}, 11)
+	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/branch-1"}, nil, 11)
 
 	require.NoError(t, err)
 	names := make([]string, 0, len(refs))
@@ -230,7 +236,7 @@ func TestListRefsKeepsOnlyTheAskedPrefixesWhateverTheOriginSends(t *testing.T) {
 		"refs/heads/branch-13", "refs/heads/branch-14", "refs/heads/branch-15", "refs/heads/branch-16", "refs/heads/branch-17",
 		"refs/heads/branch-18", "refs/heads/branch-19",
 	}, names, "the matching ones only, the others not counted against maximumRefs")
-	_, err = session.ListRefs(t.Context(), nil, 0)
+	_, err = session.ListRefs(t.Context(), nil, nil, 0)
 	require.Error(t, err)
 }
 
@@ -306,4 +312,29 @@ func TestUploadPacksKeepalivesAreNoStallButItsSilenceIs(t *testing.T) {
 	var refusal *origin.RefusalError
 	require.ErrorAs(t, silent.Close(), &refusal)
 	require.Equal(t, origin.ReasonStall, refusal.Reason)
+}
+
+func TestASlowUploadOfGitsRequestIsNoStall(t *testing.T) {
+	address := serve(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		writer.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		_, _ = io.WriteString(writer, "0000")
+	}))
+	session := open(t, newRelay(t, &origin.Options{StallTimeout: 300 * time.Millisecond}), origin.Target{URL: address})
+	reader, writer := io.Pipe()
+	go func() {
+		for range 6 {
+			_, _ = writer.Write([]byte("0004"))
+			time.Sleep(100 * time.Millisecond)
+		}
+		_ = writer.Close()
+	}()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, session.URL()+"git-upload-pack", reader)
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+
+	response := send(t, request)
+
+	require.Equal(t, http.StatusOK, response.status, "relay: %v", session.Failure())
+	require.NoError(t, session.Close())
 }
