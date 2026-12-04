@@ -419,3 +419,44 @@ func TestOnlyATreesOwnAnswerIsShared(t *testing.T) {
 		})
 	}
 }
+
+// A landed push that waits for a free count is held to its push duration like any push (B66):
+// overdue by a hair once kept, it is refused, its run cancelled and its refs dropped; kept in
+// time, the later intake holds it to the same bound (review of W8c).
+func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
+	t.Parallel()
+	var offset atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Now: clock})
+	projectID, _ := project(t, application)
+	landed := func() (model.Run, service.Push) {
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		caller := testapplication.NewCheckout(t)
+		caller.Write("main.go", "package main\n")
+		caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":"+requested.RefName)
+		run, err := application.Runs.ByID(t.Context(), requested.ID)
+		require.NoError(t, err)
+		return *run, service.Push{Project: projectID, Run: run.ID, Deadline: clock().Add(time.Hour)}
+	}
+
+	overdue, push := landed()
+	push.Began = clock().Add(-service.PushDuration - time.Millisecond)
+	require.ErrorIs(t, application.Execution.Intake.KeepForCount(t.Context(), push), model.ErrConflict, "overdue by a hair")
+	cancelled, err := application.Runs.ByID(t.Context(), overdue.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, cancelled.State)
+	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, overdue.ID)
+	require.ErrorIs(t, err, model.ErrNotFound, "its refs are dropped")
+
+	kept, push := landed()
+	push.Began = clock()
+	require.NoError(t, application.Execution.Intake.KeepForCount(t.Context(), push), "in time")
+	offset.Store(int64(service.PushDuration + time.Millisecond)) // the count waits past the push's duration
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), kept)
+	require.ErrorIs(t, err, model.ErrConflict, "the later intake holds it to the same bound")
+	require.False(t, taken)
+	late, err := application.Runs.ByID(t.Context(), kept.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, late.State)
+}

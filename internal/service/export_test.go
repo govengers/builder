@@ -66,3 +66,8 @@ func (s *RunService) CountWaiters(project uuid.UUID, tree string) int {
 	}
 	return 0
 }
+
+// KeepForCount keeps a landed push whose count found no free count, as its push's answer does.
+func (s *IntakeService) KeepForCount(ctx context.Context, push Push) error {
+	return s.keepForCount(ctx, push)
+}

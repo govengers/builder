@@ -81,8 +81,10 @@ type IntakeService struct {
 	stopping chan struct{}
 	stopOnce sync.Once
 	// countLater takes the intake of a landed push whose count found no free count (B92): the
-	// dispatcher's, nil while none runs.
-	countLater func(run uuid.UUID)
+	// dispatcher's, nil while none runs. waitingCounts are those pushes, by run, so the later
+	// intake holds them to the same push duration (B66).
+	countLater    func(run uuid.UUID)
+	waitingCounts map[uuid.UUID]Push
 }
 
 // OnCountWaiting names who takes the intake of a landed push whose count found no free count
@@ -133,7 +135,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		return nil, fmt.Errorf("intake service: register metrics: %w", err)
 	}
 	return &IntakeService{
-		admissions: map[uuid.UUID]*admission{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
+		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: cmp.Or(options.RecoveryTimeout, defaultRecoveryTimeout),
 		runs:            options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes,
 	}, nil
@@ -294,7 +296,13 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 	case errors.Is(err, ErrNoCount):
 		// The push landed, but no count was free within its taking: the snapshot is kept, and the
 		// run's intake is taken again later, as a run with ref's is (B92).
-		if err := s.keepForCount(ctx, push); err != nil {
+		err := s.keepForCount(ctx, push)
+		if errors.Is(err, model.ErrConflict) {
+			s.pushes.WithLabelValues("late").Inc()
+			we.String("git.push", "late")
+			return nil
+		}
+		if err != nil {
 			s.pushes.WithLabelValues("failed").Inc()
 			return err
 		}
@@ -323,13 +331,31 @@ func (s *IntakeService) keepForCount(ctx context.Context, push Push) error {
 	if _, err := retry(keeping, func() error { return s.remote.Accept(keeping, push.Project, push.Run, snapshot, false) }, func(error) bool { return false }); err != nil {
 		return errors.Join(ErrNotAccepted, err)
 	}
+	// The same final check of the push's duration as on the direct path (B66): an overdue push is
+	// refused, its run cancelled and its refs dropped.
+	if s.overdue(push) {
+		return s.refuse(keeping, push)
+	}
 	s.mutex.Lock()
+	s.waitingCounts[push.Run] = push
 	later := s.countLater
 	s.mutex.Unlock()
 	if later != nil {
 		later(push.Run)
 	}
 	return nil
+}
+
+// waitingCount is the push a run's intake takes: the landed push that waits for a free count, with
+// its start and deadline, so the take holds it to its push duration (B66); else the run's ref as
+// a stopped server left it.
+func (s *IntakeService) waitingCount(run model.Run) Push {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if push, waits := s.waitingCounts[run.ID]; waits {
+		return push
+	}
+	return Push{Project: run.ProjectID, Run: run.ID}
 }
 
 // AfterPush calls then once no push of the run is held or waiting: at once when none is. It is
@@ -455,7 +481,12 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		_, err = s.takeRef(ctx, run)
 		return err == nil, err
 	}
-	_, err = s.take(ctx, Push{Project: run.ProjectID, Run: run.ID})
+	_, err = s.take(ctx, s.waitingCount(run))
+	if !errors.Is(err, ErrNoCount) {
+		s.mutex.Lock()
+		delete(s.waitingCounts, run.ID)
+		s.mutex.Unlock()
+	}
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil
 	}
