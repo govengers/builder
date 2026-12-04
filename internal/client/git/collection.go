@@ -343,12 +343,44 @@ func removeLeftovers(ctx context.Context, path string) error {
 	}
 	var failures []error
 	for _, entry := range append(quarantines, temporaries...) {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(append(failures, err)...)
+		if err := removeTree(ctx, entry); err != nil {
+			if ctx.Err() != nil {
+				return errors.Join(append(failures, err)...)
+			}
+			failures = append(failures, err)
 		}
-		failures = append(failures, os.RemoveAll(entry))
 	}
 	return errors.Join(failures...)
+}
+
+// removeTree removes path and everything below it, checking ctx before each entry: a quarantine
+// of many files stops at the end the window promised, what is left goes with the next window.
+func removeTree(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err := removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose

@@ -637,3 +637,25 @@ func TestTheChecksBeforeAWindowAreBoundedEachOnItsOwn(t *testing.T) {
 	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
 	require.Equal(t, model.CollectionCollected, collected.Result, "6 s + 6 s of checks, each within its 10 s: %v", collected.Reason)
 }
+
+// The cleanup checks its context per file, not per quarantine: a quarantine of many files stops
+// at the end the window promised, the rest left for the next window (B117).
+func TestTheCleanupOfALargeQuarantineStopsAtItsEnd(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	quarantine := filepath.Join(repo.path, "objects", "tmp_objdir-incoming-large")
+	require.NoError(t, os.MkdirAll(filepath.Join(quarantine, "pack"), 0o750))
+	for index := range 30000 {
+		require.NoError(t, os.WriteFile(filepath.Join(quarantine, fmt.Sprintf("%05d", index)), nil, 0o600))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	err := git.RemoveLeftovers(ctx, repo.path)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(began), 500*time.Millisecond, "stopped within moments of its end")
+	require.DirExists(t, quarantine, "the rest stays for the next window")
+
+	require.NoError(t, git.RemoveLeftovers(t.Context(), repo.path))
+	require.NoDirExists(t, quarantine, "the next window removes it")
+}
