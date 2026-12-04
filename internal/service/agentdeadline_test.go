@@ -57,10 +57,10 @@ func isBackstop(delay time.Duration) bool { return delay > 25*time.Minute && del
 // assigned is an agent with a run assigned on its first connection.
 func assigned(t *testing.T, application *testapplication.Application, key string, hello protocol.Hello) (*testapplication.FakeAgent, protocol.Assign) {
 	t.Helper()
+	_, commit := project(t, application) // before the dial: the fake agent answers pings only while it reads
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(hello)
 	agent.Capacity(2, 1, 0)
-	_, commit := project(t, application)
 	requestRef(t, application, commit)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
