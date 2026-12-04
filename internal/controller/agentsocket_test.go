@@ -207,8 +207,10 @@ func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
 	pending.Send(testapplication.NewHello())
 	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose())
 	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
-	require.False(t, application.Agents.Current(keyID, 1))
-	require.False(t, application.Agents.Current(keyID, 2))
+	// The server ends a closed connection right after its close frame, not before the agent reads it.
+	require.Eventually(t, func() bool {
+		return !application.Agents.Current(keyID, 1) && !application.Agents.Current(keyID, 2)
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestAFrameThatIsNotUTF8Closes(t *testing.T) {
