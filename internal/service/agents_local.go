@@ -22,24 +22,33 @@ import (
 // hub (agent, W8d).
 type Agents interface {
 	// Offer takes a queued run: it starts when a slot is free, else it waits, oldest first.
+	// An earlier failed read of the run to execute it is forgotten: it is read anew.
 	Offer(run uuid.UUID, queuedAt time.Time)
 	// Withdraw drops a run that ended in the record (state) from the slots and stops it.
 	Withdraw(run uuid.UUID, state model.RunState)
 	// Held says whether something of an earlier execution of the run still holds it back.
 	Held(run uuid.UUID) bool
-	// Executing answers the runs that execute now.
+	// Executing answers the runs that execute now; Unreadable the runs whose read to execute
+	// them failed for good, which wait for their next change or resynchronisation.
 	Executing() []uuid.UUID
+	Unreadable() []uuid.UUID
+	// Keeps says whether a run the record holds running at the start is Agents' own to settle
+	// (an agent's run waits for its agent's hello, B85, B86); the dispatcher finishes the others
+	// as B66 says.
+	Keeps(run model.Run) bool
 	// Slots answers the slots in use and their total; Counts the runs executing and waiting.
 	Slots() (inUse, total int)
 	Counts() (executing, waiting int)
 	// Pause holds every free slot while the server does not lead (B81).
 	Pause(paused bool)
-	// Ready says why Agents cannot run with all of its slots, nil when it can.
+	// Ready says why Agents cannot run with all of its slots or failed to read a run for good,
+	// nil when neither.
 	Ready() error
 	// Reconcile settles at the start what an earlier server left of the executions (B66).
 	Reconcile(ctx, server context.Context) []error
-	// Run executes the started runs on ctx until it ends; Stop ends every start after it.
-	Run(ctx context.Context)
+	// Run executes the started runs on ctx until it ends, or answers why it could not; Stop ends
+	// every start after it.
+	Run(ctx context.Context) error
 	Stop()
 }
 
@@ -96,7 +105,10 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 }
 
 // Offer implements Agents.
-func (a *localAgents) Offer(run uuid.UUID, queuedAt time.Time) { a.scheduler.Offer(run, queuedAt) }
+func (a *localAgents) Offer(run uuid.UUID, queuedAt time.Time) {
+	a.executions.forgetUnreadable(run) // offered again: an execution reads it anew
+	a.scheduler.Offer(run, queuedAt)
+}
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
 func (a *localAgents) Withdraw(run uuid.UUID, state model.RunState) {
@@ -109,6 +121,13 @@ func (a *localAgents) Held(run uuid.UUID) bool { return a.leftBehind(run) }
 
 // Executing implements Agents.
 func (a *localAgents) Executing() []uuid.UUID { return a.executions.Executing() }
+
+// Unreadable implements Agents.
+func (a *localAgents) Unreadable() []uuid.UUID { return a.executions.unreadableRuns() }
+
+// Keeps implements Agents: M1 keeps no run across a start; every running run is the
+// dispatcher's to finish from its kept verdict, or errored (B66).
+func (a *localAgents) Keeps(model.Run) bool { return false }
 
 // Slots implements Agents: the slots in use, by runs and by leftovers the runtime keeps, and
 // their total.
@@ -134,6 +153,9 @@ func (a *localAgents) Ready() error {
 	case len(a.stuck) > 0:
 		return fmt.Errorf("%d leftover sandboxes could not be removed; each holds a slot", len(a.stuck))
 	}
+	if err := a.executions.unreadableError(); err != nil {
+		return fmt.Errorf("an execution's read of the record failed for good; its run stays queued: %w", err)
+	}
 	return nil
 }
 
@@ -143,7 +165,10 @@ func (a *localAgents) Reconcile(ctx, server context.Context) []error {
 }
 
 // Run implements Agents: executeStarts.
-func (a *localAgents) Run(ctx context.Context) { a.executeStarts(ctx) }
+func (a *localAgents) Run(ctx context.Context) error {
+	a.executeStarts(ctx)
+	return nil
+}
 
 // Stop implements Agents: no start is taken any more.
 func (a *localAgents) Stop() { a.closeStarts() }

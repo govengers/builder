@@ -123,6 +123,9 @@ type DispatcherOptions struct {
 	SlotsChanged func()
 	// LookupDeadline bounds one lookup of an answer from the record; zero is 5 s (B74).
 	LookupDeadline time.Duration
+	// Agents, when set, execute the runs (the agents' hub, EXECUTION=agent); without them M1's
+	// executor does, on ExecutionService, Sandboxes and Slots (B80).
+	Agents Agents
 	// Leadership, when set, leads the dispatcher (B81): it starts paused, its first Resume is the
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
@@ -160,19 +163,22 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if dispatcher.afterFunc == nil {
 		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
 	}
-	local, err := newLocalAgents(localAgentsOptions{
-		executions: options.ExecutionService, sandboxes: options.Sandboxes, logs: options.Logs, emitter: options.Emitter,
-		afterFunc: dispatcher.afterFunc, slots: options.Slots, slotsChanged: options.SlotsChanged, goOwned: dispatcher.goOwned,
-		redispatch: dispatcher.redispatch,
-	})
-	if err != nil {
-		return nil, err
+	dispatcher.agents = options.Agents
+	if dispatcher.agents == nil {
+		local, err := newLocalAgents(localAgentsOptions{
+			executions: options.ExecutionService, sandboxes: options.Sandboxes, logs: options.Logs, emitter: options.Emitter,
+			afterFunc: dispatcher.afterFunc, slots: options.Slots, slotsChanged: options.SlotsChanged, goOwned: dispatcher.goOwned,
+			redispatch: dispatcher.redispatch,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := registerSchedulerGauges(options.Registerer, options.Namespace, local.scheduler); err != nil {
+			return nil, err
+		}
+		dispatcher.agents = local
 	}
-	dispatcher.agents = local
-	local.Pause(dispatcher.led)
-	if err := registerSchedulerGauges(options.Registerer, options.Namespace, local.scheduler); err != nil {
-		return nil, err
-	}
+	dispatcher.agents.Pause(dispatcher.led)
 	if err := options.Registerer.Register(dispatcher.readFailures); err != nil {
 		return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
 	}
@@ -231,18 +237,24 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
 	handled, executed := make(chan struct{}), make(chan struct{})
+	var executionError error
 	d.goOwned(func() {
 		defer close(handled)
 		d.handleChanges(handling)
 	})
 	d.goOwned(func() {
 		defer close(executed)
-		d.agents.Run(handling)
+		if executionError = d.agents.Run(handling); executionError != nil {
+			cancel() // the dispatcher ends with its execution: nothing would run its runs
+		}
 	})
 	err := d.feed.Run(ctx, d.onChange, d.onResync)
 	stopHandling()
 	<-handled
 	<-executed
+	if executionError != nil {
+		return fmt.Errorf("dispatcher: the execution ended: %w", executionError)
+	}
 	if errors.Is(err, context.Canceled) && parent.Err() != nil {
 		return nil
 	}
@@ -327,6 +339,8 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Failure(err)
 		return err
 	}
+	// A run the agents keep waits for its agent (B85, B86); the others are finished as B66 says.
+	running = slices.DeleteFunc(running, d.agents.Keeps)
 	failures = append(failures, d.reconcileRunning(ctx, server, running)...)
 	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
 	if err != nil {
@@ -529,9 +543,6 @@ func (d *Dispatcher) Ready(context.Context) error {
 	}
 	if err := unreadableReport(d.unreadable); err != nil {
 		return fmt.Errorf("a read of the record failed for good; its runs wait for their next change or resynchronisation: %w", err)
-	}
-	if err := d.executions.unreadableError(); err != nil {
-		return fmt.Errorf("an execution's read of the record failed for good; its run stays queued: %w", err)
 	}
 	return nil
 }
@@ -803,7 +814,7 @@ func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
 	failed := slices.Collect(maps.Keys(d.unreadable))
 	d.mutex.Unlock()
 	var watched []uuid.UUID
-	for _, ids := range [][]uuid.UUID{d.executions.Executing(), d.logs.Followed(), failed, d.executions.unreadableRuns()} {
+	for _, ids := range [][]uuid.UUID{d.agents.Executing(), d.logs.Followed(), failed, d.agents.Unreadable()} {
 		for _, id := range ids {
 			if !seen[id] {
 				seen[id] = true
@@ -892,7 +903,6 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 			// Its old sandbox is still being removed: a new one would share its labels and name.
 			return
 		}
-		d.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 		d.offer(ctx, run)
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)

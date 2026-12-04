@@ -28,7 +28,7 @@ func lookupDispatcher(t *testing.T, answers answerer, offered, handled chan uuid
 	}
 	scheduler, err := NewScheduler(&SchedulerOptions{Slots: 4, Start: func(run uuid.UUID) { offered <- run }})
 	require.NoError(t, err)
-	dispatcher.agents = &localAgents{scheduler: scheduler}
+	dispatcher.agents = &localAgents{scheduler: scheduler, executions: &ExecutionService{unreadable: map[uuid.UUID]error{}}}
 	return dispatcher
 }
 
@@ -109,7 +109,7 @@ func TestAPanicInAnOfferLeavesTheNextDrainToItsCaller(t *testing.T) {
 		offered <- run
 	}})
 	require.NoError(t, err)
-	dispatcher.agents = &localAgents{scheduler: scheduler}
+	dispatcher.agents = &localAgents{scheduler: scheduler, executions: &ExecutionService{unreadable: map[uuid.UUID]error{}}}
 	broken, next := queuedRun(), queuedRun()
 	dispatcher.toOffer = append(dispatcher.toOffer, broken)
 	func() {
