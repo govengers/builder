@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -113,6 +114,20 @@ func TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound(t *testing.T) { //
 		}
 		return &stallingConnection{Conn: connection, changed: make(chan struct{})}, nil
 	}
+	// The sessions the pool keeps, as the leadership's map does (AfterConnect, BeforeClose).
+	var mutex sync.Mutex
+	open := map[*pgx.Conn]bool{}
+	configuration.AfterConnect = func(_ context.Context, connection *pgx.Conn) error {
+		mutex.Lock()
+		defer mutex.Unlock()
+		open[connection] = true
+		return nil
+	}
+	configuration.BeforeClose = func(connection *pgx.Conn) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		delete(open, connection)
+	}
 	pool, err := pgxpool.NewWithConfig(t.Context(), configuration)
 	require.NoError(t, err)
 	defer pool.Close()
@@ -133,4 +148,10 @@ func TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound(t *testing.T) { //
 	var locked bool
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT pg_try_advisory_lock(hashtext('builder_run_facts_maintain'))").Scan(&locked))
 	require.True(t, locked, "the closed session took the lock with it")
+	// The pool destroys a closed connection on its own goroutine once it is released.
+	require.Eventually(t, func() bool {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return len(open) == int(pool.Stat().TotalConns())
+	}, 5*time.Second, 10*time.Millisecond, "the closed session went through the pool's BeforeClose: nothing keeps a dead entry")
 }

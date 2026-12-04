@@ -135,18 +135,18 @@ func (r *FactRepository) Maintain(ctx context.Context, policy MaintenancePolicy)
 var unlockTimeout = 5 * time.Second
 
 // unlockMaintenance releases the maintenance's session lock within unlockTimeout. An unlock that
-// fails or runs out of time closes the session instead, which ends the lock with it: the
-// connection is taken out of the pool and closed.
+// fails or runs out of time closes the session instead, which ends the lock with it; Maintain's
+// release then hands the closed connection back, and the pool destroys it, with its BeforeClose
+// (the leadership forgets the session).
 func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn) {
 	unlocking, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 	defer cancel()
 	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext('builder_run_facts_maintain'))"); err == nil {
 		return
 	}
-	// Taken out of the pool, so the pool neither hands it out again nor waits for its end.
 	closing, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 	defer cancelClose()
-	_ = connection.Hijack().Close(closing) // the lock ends with the session
+	_ = connection.Conn().Close(closing) // the lock ends with the session
 }
 
 func maintainSteps(ctx context.Context, connection *pgx.Conn, policy MaintenancePolicy) error {
