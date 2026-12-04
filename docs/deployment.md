@@ -155,7 +155,8 @@ flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 su
 its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its
 own after the pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the
 difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
-`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert over 3 days).
+`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert
+`BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.

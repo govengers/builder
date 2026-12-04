@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -127,13 +129,24 @@ func RefAction(run uuid.UUID, record *RunFiles, now time.Time) (bool, RemovedKin
 // pass never delays livewire's maintenance.
 const QueueHousekeeping = "housekeeping"
 
-// HousekeepingPassKind is one housekeeping pass (B75). It carries nothing: a pass reads the
-// record and the data directory as they are when it runs. A failed pass is tried again a few
-// times; the next day's pass takes over after that.
-var HousekeepingPassKind = jobs.NewKind[struct{}]("housekeeping.pass", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 3})
+// HousekeepingPass is one housekeeping pass (B75): Daily for the pass at HOUSEKEEPING_AT, the only
+// one after which a collection's window longer than 10 minutes runs (B117). Otherwise a pass reads
+// the record and the data directory as they are when it runs.
+type HousekeepingPass struct {
+	Daily bool `json:"daily,omitempty"`
+}
 
-// HousekeepingPassKey coalesces the requests of a pass while one waits to start.
-const HousekeepingPassKey = "housekeeping.pass"
+// HousekeepingPassKind is one housekeeping pass (B75). A failed pass is tried again a few times;
+// the next day's pass takes over after that.
+var HousekeepingPassKind = jobs.NewKind[HousekeepingPass]("housekeeping.pass", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 3})
+
+// HousekeepingPassKey coalesces the requests of a pass while one waits to start;
+// HousekeepingDailyPassKey the daily one's, apart, so a waiting pass that is not the daily one
+// never absorbs it and its long and eventual windows (B117).
+const (
+	HousekeepingPassKey      = "housekeeping.pass"
+	HousekeepingDailyPassKey = "housekeeping.pass.daily"
+)
 
 // ConsolidationPayload names the project whose repository's packs a consolidation merges.
 type ConsolidationPayload struct {
@@ -147,4 +160,92 @@ var ConsolidationKind = jobs.NewKind[ConsolidationPayload]("housekeeping.consoli
 // ConsolidationKey coalesces the requests of one repository's consolidation while one waits.
 func ConsolidationKey(project uuid.UUID) string {
 	return "housekeeping.consolidate:" + project.String()
+}
+
+// CollectionPayload names the project whose repository a collection's window of its own collects
+// (B117): one that never fits a pass, or Eventual, after 3 passes in a row in which it was busy.
+type CollectionPayload struct {
+	ProjectID uuid.UUID `json:"projectId"`
+	Eventual  bool      `json:"eventual,omitempty"`
+}
+
+// CollectionKind is a collection's window in a job of its own, which a pass requests and which
+// runs after it (B117). It is not tried again: the next pass decides anew.
+var CollectionKind = jobs.NewKind[CollectionPayload]("housekeeping.collect", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 1})
+
+// CollectionKey coalesces the requests of one repository's collection while one waits.
+func CollectionKey(project uuid.UUID) string {
+	return "housekeeping.collect:" + project.String()
+}
+
+// CollectionResult is how a repository's collection ended (B117), a closed set for its metrics.
+type CollectionResult string
+
+const (
+	// CollectionCollected: the window ran to its end.
+	CollectionCollected CollectionResult = "collected"
+	// CollectionBusy: B75's consolidation lock, or the holds in flight past the drain, or a lock
+	// of another process.
+	CollectionBusy CollectionResult = "busy"
+	// CollectionNoRoom: too little free space or memory for the window, nothing written.
+	CollectionNoRoom CollectionResult = "no_room"
+	// CollectionDangling: a ref names a missing object; nothing done.
+	CollectionDangling CollectionResult = "dangling"
+	// CollectionTimedOut: the window ran into its bound and was killed and drained.
+	CollectionTimedOut CollectionResult = "timed_out"
+	// CollectionFailed: anything else, a repository that borrows objects among it.
+	CollectionFailed CollectionResult = "failed"
+	// CollectionNotReached: the pass had no time left for the repository's window, or the
+	// window, measured under its exclusive lock, no longer fit (ErrNoTime): nothing written.
+	CollectionNotReached CollectionResult = "not_reached"
+)
+
+// CollectionResults are every result, in the order the metrics list them.
+func CollectionResults() []CollectionResult {
+	return []CollectionResult{
+		CollectionCollected, CollectionBusy, CollectionNoRoom, CollectionDangling, CollectionTimedOut, CollectionFailed, CollectionNotReached,
+	}
+}
+
+// Failing says whether a repository whose last attempt ended so needs an operator's look (B117's
+// alert): not one the pass merely did not reach, nor the zero result of no attempt.
+func (r CollectionResult) Failing() bool {
+	return r != "" && r != CollectionCollected && r != CollectionNotReached
+}
+
+// ErrNoRoom is a collection's window the data volume's space or the memory cannot hold (B117).
+var ErrNoRoom = errors.New("too little room for a collection's window")
+
+// ErrNoTime is a collection's window that, measured under its exclusive lock, no longer fits the
+// time left to it or runs longer than its pass may start (B117): it gives the repository back.
+var ErrNoTime = errors.New("the collection's window no longer fits")
+
+// CollectOptions configure one window (B117): Drain bounds the wait for the holds in flight, Bound
+// answers the window's own bound from the repository's pack bytes, and Admit, under the exclusive
+// lock with the final measure, checks that the window still fits (ErrNoTime) and reserves the
+// room it needs for the measured pack bytes and objects (ErrNoRoom), answering a release of its
+// reservation.
+type CollectOptions struct {
+	Drain time.Duration
+	Bound func(packBytes int64) time.Duration
+	Admit func(ctx context.Context, packBytes, objects int64) (func(), error)
+}
+
+// Collection is how one window went (B117).
+type Collection struct {
+	Result CollectionResult
+	// Reason is why a window did not collect, nil for one that did.
+	Reason        error
+	Before, After ObjectCounts
+	// AfterError is why After is unknown: the measure after the window failed, ran into its bound
+	// or was skipped once the window's context ended; nil when After was measured.
+	AfterError    error
+	Drain, Window time.Duration
+}
+
+// ObjectCounts are a repository's objects as `git count-objects -v` reads them.
+type ObjectCounts struct {
+	PackBytes int64
+	Packs     int64
+	Objects   int64
 }
