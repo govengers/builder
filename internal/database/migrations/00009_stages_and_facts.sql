@@ -161,7 +161,7 @@ BEGIN
     FOR staged IN EXECUTE format('SELECT day FROM %I.run_facts_staged ORDER BY day', home) LOOP
         partition := to_regclass(format('%I.%I', home, 'run_facts_' || to_char(staged, 'YYYYMMDD')));
         IF partition IS NOT NULL AND pg_partition_root(partition) IS NULL
-           AND EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = partition AND relkind = 'r' AND relnamespace = home::regnamespace) THEN
+           AND EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = partition AND relkind = 'r' AND relnamespace = quote_ident(home)::regnamespace) THEN
             RETURN QUERY EXECUTE format('SELECT * FROM %I.%I AS staged WHERE NOT EXISTS ('
                 'SELECT FROM %I.run_facts_default AS caught WHERE caught.finished_on = staged.finished_on AND caught.run_id = staged.run_id)',
                 home, 'run_facts_' || to_char(staged, 'YYYYMMDD'), home);

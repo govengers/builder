@@ -626,3 +626,27 @@ func TestAReadWhoseSnapshotPredatesTheAttachCountsTheDayOnce(t *testing.T) {
 	require.NoError(t, reader.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_all WHERE finished_on = $1::date", day).Scan(&read))
 	require.Equal(t, 3, read, "once, not from the partition and the mark both")
 }
+
+// The staged rows name the schema the function lives in as an identifier: a schema whose name
+// needs quoting (mixed case, a space) is read like any other.
+func TestTheStagedRowsReadASchemaWhoseNameNeedsQuoting(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
+	partition := "run_facts_" + strings.ReplaceAll(day, "-", "")
+	for _, statement := range []string{
+		`CREATE SCHEMA "Facts Home"`,
+		`CREATE TABLE "Facts Home".run_facts_staged (LIKE run_facts_staged)`,
+		`CREATE TABLE "Facts Home".run_facts_default (LIKE run_facts)`,
+		`CREATE TABLE "Facts Home".` + partition + ` (LIKE run_facts)`,
+		`INSERT INTO "Facts Home".run_facts_staged (day) VALUES ('` + day + `')`,
+		`INSERT INTO "Facts Home".` + partition + ` (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+			VALUES (uuidv7(), '` + day + `', '` + day + ` 12:00', uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1)`,
+		// the function as a migration in that schema would leave it: its search_path is the schema
+		`ALTER FUNCTION builder_run_facts_staged_rows() SET search_path = "Facts Home", pg_temp`,
+	} {
+		_, err := fixture.pool.Exec(t.Context(), statement)
+		require.NoError(t, err, statement)
+	}
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM builder_run_facts_staged_rows()"))
+}
