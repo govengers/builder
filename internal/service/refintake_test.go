@@ -959,6 +959,45 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 	require.Equal(t, model.RunStateQueued, queued.State)
 }
 
+// A landed push whose takeover at the deadline fails for a moment (under load, a wait for the
+// repository's gate that ran out) leaves its run waiting and is taken by the next try: a pushed
+// run is never cancelled "no push received" while its push may have landed (B66, B92).
+func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	fail := &atomic.Bool{}
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc:    timer.AfterFunc,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: no client's push
+	fail.Store(true)                                           // the deadline's takeover fails once
+
+	timer.fireAll()
+	tried := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String()})
+	require.Equal(t, "its push could not be read for a moment; tried again", tried["run"].(map[string]any)["expire"])
+	require.Contains(t, fmt.Sprint(tried["run"].(map[string]any)["reconcile_error"]), "a moment's trouble")
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "the failure ended nothing")
+	select {
+	case delay := <-timer.armed:
+		require.Positive(t, delay, "the next try waits a backoff")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the failed takeover armed no next try")
+	}
+
+	timer.fireLast()
+	taken := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
+	require.EqualValues(t, 2, taken["run"].(map[string]any)["expire_attempt"])
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
+	require.Empty(t, application.Events.Matching("run.expire", model.SummaryNoPush), "never no push received")
+}
+
 // A transient failure of the later intake of a kept push keeps the push's start: the next try
 // still holds the push to its duration (review of W8c, B66).
 func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
