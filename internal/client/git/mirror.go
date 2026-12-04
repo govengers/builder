@@ -589,10 +589,17 @@ func (m *missingObjects) verdict(fetched *MirrorFetched) error {
 	if !m.overflowed && m.count() == 0 {
 		return nil
 	}
+	if m.overflowed && fetched.Pack != "" {
+		// A bound passed, not a proof that the objects came from nowhere: the seeds' walk that
+		// might find them in the mirror was not run, so the status tells the admin to raise P.
+		return &model.FetchBoundedError{Limit: model.LimitObjects, Detail: fmt.Sprintf("more than %d objects the heads need are not in the pack", m.maximum)}
+	}
 	detail := fmt.Sprintf("%d objects the heads need came neither from the origin nor from the mirror", m.count())
 	if m.overflowed {
-		detail = fmt.Sprintf("more than %d objects the heads need are not in the pack", m.maximum)
+		detail = fmt.Sprintf("more than %d objects the heads need are not in the scratch repository", m.maximum)
 	}
+	// Without a pack, git's quick check found every object in the alternates; the step fetches
+	// once more with --refetch (B111).
 	return &model.FetchRejectedError{Check: model.RejectionMissing, WithoutPack: fetched.Pack == "", Detail: detail}
 }
 

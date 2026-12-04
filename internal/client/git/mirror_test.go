@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -436,6 +437,48 @@ func TestAPackWithMoreObjectsThanItsBoundIsBoundedBeforeAnyIsRead(t *testing.T) 
 	var bounded *model.FetchBoundedError
 	require.ErrorAs(t, err, &bounded)
 	require.Equal(t, model.LimitObjects, bounded.Limit)
+}
+
+func TestMoreMissingObjectsThanAPackMayCarryIsABoundNotAProof(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	var older string
+	for index := range 5 {
+		older = served.commitFile(fmt.Sprintf("FILE-%d", index), fmt.Sprintf("%d\n", index))
+	}
+	head := served.commitFile("README", "last\n")
+	repositories, project := newMirror(t)
+	// The history before is in the mirror, pushed by a caller, but no seed reaches it: only the
+	// seeds' walk, which an overflow skips, would find it there.
+	runGit(t, repositories.Path(project), "-c", "protocol.file.allow=always", "fetch", "--quiet", served.directory, older+":refs/accepted/run")
+	fetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
+	fetch.Limits.PackObjects = 4
+
+	_, err := scratchWith(t, repositories, fetch, func(directory string) {
+		packInto(t, served, directory, head+"\n^"+older+"\n") // three objects
+		runGit(t, directory, "update-ref", "refs/heads/main", head)
+	})
+
+	var bounded *model.FetchBoundedError
+	require.ErrorAs(t, err, &bounded, "the seeds' walk that might find them was not run: raise P")
+	require.Equal(t, model.LimitObjects, bounded.Limit)
+}
+
+func TestAPackIndexWhoseFanOutDecreasesIsRefused(t *testing.T) {
+	t.Parallel()
+	index := []byte("\xfftOc\x00\x00\x00\x02")
+	for entry := range 256 {
+		count := uint32(1)
+		if entry == 0 {
+			count = 9 // above the count, then lower: find would read past the names
+		}
+		index = binary.BigEndian.AppendUint32(index, count)
+	}
+	index = append(index, make([]byte, 20)...)
+	path := filepath.Join(t.TempDir(), "pack.idx")
+	require.NoError(t, os.WriteFile(path, index, 0o600))
+
+	require.ErrorContains(t, git.CheckPackIndex(path), "fan-out decreases")
 }
 
 func TestAPausedStepIsNoBudgetOfItsOwn(t *testing.T) {

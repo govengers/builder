@@ -60,7 +60,8 @@ const (
 	LimitCPU    FetchLimit = "cpu"
 	LimitMemory FetchLimit = "address_space"
 	LimitCount  FetchLimit = "branches"
-	// LimitObjects: a pack with more objects than PackObjects.
+	// LimitObjects: a pack with more objects than PackObjects, or more objects the heads need
+	// missing from the pack than that.
 	LimitObjects FetchLimit = "objects"
 )
 
