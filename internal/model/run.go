@@ -33,9 +33,11 @@ func RunStates() []RunState {
 // runTransitions are the legal moves of a run, the one place that decides them. A finished or
 // cancelled run moves no more.
 // A queued run finishes without running only as errored (Finished): its image or commit was
-// missing, its container did not start (B63, B69).
+// missing, its container did not start (B63, B69). So does a waiting run its intake refused
+// before it had a tree to queue: a commit the repository lacks, a count that ran out of time
+// (B69, B92).
 var runTransitions = map[RunState][]RunState{
-	RunStateWaiting: {RunStateQueued, RunStateCancelled},
+	RunStateWaiting: {RunStateQueued, RunStateFinished, RunStateCancelled},
 	RunStateQueued:  {RunStateRunning, RunStateFinished, RunStateCancelled},
 	RunStateRunning: {RunStateFinished, RunStateCancelled},
 }
@@ -96,13 +98,18 @@ type Run struct {
 	// version of the server that executed it or recorded its end.
 	Stages        Stages
 	ServerVersion string
+	// TreeTotals are the totals of the run's tree, counted once at intake (B92); nil for a run
+	// that waits for its push, a run with a ref whose commit the repository lacks at its request,
+	// and every run from before W8c.
+	TreeTotals *TreeTotals
 	// Fresh is a run its requester asked to execute whatever the record holds (B74).
 	Fresh bool
 	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
 	// execution time (B74); both nil for a run that executed.
 	AnsweredFrom *uuid.UUID
 	SavedSeconds *int
-	// Pushed is a run whose snapshot was pushed (B10), not one requested with a ref.
+	// Pushed is a run whose snapshot is pushed (B10), not one requested with a ref: it has a push
+	// token, and a run with ref waits for its intake only (B92).
 	Pushed bool
 	// WorkspaceCommit is the commit the run's workspace was checked out at, P(T) of a pushed
 	// snapshot (B67); ExecutionPolicy the fingerprint of the limits and fixed settings it executed
@@ -119,7 +126,9 @@ const (
 	SummaryNoPush = "no push received"
 	// SummaryNotAccepted is a push that landed but could not be taken by the run's deadline: its
 	// accept kept failing (B66, B68).
-	SummaryNotAccepted     = "the push could not be taken"
+	SummaryNotAccepted = "the push could not be taken"
+	// SummaryNotTaken is a run with ref whose intake did not queue it by its deadline (B66, B92).
+	SummaryNotTaken        = "its commit could not be taken"
 	SummaryServerRestarted = "the server restarted"
 )
 
@@ -204,12 +213,12 @@ var policyPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // Finished answers the run finished with its outcome (B63): green exited 0; red exited otherwise
 // or ran into its timeout; errored is the infrastructure's and may not have run at all, so only
-// an errored run finishes from queued.
+// an errored run finishes from waiting or queued.
 func (r Run) Finished(outcome Outcome) (Run, error) {
 	if err := outcome.validate(); err != nil {
 		return Run{}, err
 	}
-	if r.State == RunStateQueued && outcome.Verdict != VerdictErrored {
+	if (r.State == RunStateWaiting || r.State == RunStateQueued) && outcome.Verdict != VerdictErrored {
 		return Run{}, fmt.Errorf("run %s never ran, it can only be errored: %w", r.ID, ErrConflict)
 	}
 	moved, err := r.moved(RunStateFinished)
@@ -316,15 +325,6 @@ func (r NewRun) Validate() error {
 		broken.add("ref", "a commit hash: 40 or 64 lower-case hex digits")
 	}
 	return broken.err()
-}
-
-// InitialState is the state a requested run starts in: queued when its commit is given (B69),
-// else waiting for its push.
-func (r NewRun) InitialState() RunState {
-	if r.Ref != nil {
-		return RunStateQueued
-	}
-	return RunStateWaiting
 }
 
 // RequestedRun is a run just requested, with the push token that is shown this once; empty for

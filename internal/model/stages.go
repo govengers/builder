@@ -158,10 +158,3 @@ func later(left, right time.Time) time.Time {
 	}
 	return left
 }
-
-// Checkout is a workspace checked out: the commit's tree and the files and bytes written (B71).
-type Checkout struct {
-	Tree  string
-	Files int64
-	Bytes int64
-}

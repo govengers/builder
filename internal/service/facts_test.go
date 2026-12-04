@@ -40,7 +40,7 @@ func newFactFixture(t *testing.T) *factFixture {
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: pinsNothing{}, ServerVersion: "1.2.3"})
+	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: pinsNothing{}, Trees: unusedTrees{}, TreeBounds: testBounds, ServerVersion: "1.2.3"})
 	require.NoError(t, err)
 	events := &testapplication.Events{}
 	facts, err := service.NewFactService(&service.FactServiceOptions{
@@ -62,6 +62,8 @@ func newFactFixture(t *testing.T) *factFixture {
 func (f *factFixture) finished(t *testing.T) *model.Run {
 	t.Helper()
 	requested, err := f.runs.Request(f.admin(t), model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)})
+	require.NoError(t, err)
+	_, err = f.runs.Queue(t.Context(), requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{Files: 3}, model.Stages{}) // its intake (B92)
 	require.NoError(t, err)
 	granted := time.Now()
 	_, err = f.runs.Start(t.Context(), requested.ID, model.Start{

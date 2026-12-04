@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -313,6 +314,28 @@ type ExecutionOptions struct {
 	IntakeRemote func(remote *git.Repositories) service.Remote
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
 	BeforeOpen func(name string)
+	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
+	TreeBounds model.TreeBounds
+	// Trees replaces the git remote the run service counts trees in, for a test that holds or
+	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
+	Trees        func(remote *git.Repositories) service.Trees
+	CountTimeout time.Duration
+}
+
+// trees are the trees the run service counts in: the options' replacement, or the remote.
+func trees(options ExecutionOptions, remote *git.Repositories) service.Trees {
+	if options.Trees != nil {
+		return options.Trees(remote)
+	}
+	return remote
+}
+
+// treeBounds are the options' bounds of a workspace, or the default's.
+func treeBounds(options ExecutionOptions) model.TreeBounds {
+	if options.TreeBounds == (model.TreeBounds{}) {
+		return model.TreeBounds{MaximumFiles: 10000, MaximumBytes: MaximumPackBytes}
+	}
+	return options.TreeBounds
 }
 
 // registerer is what the execution's metrics register on: options' Registerer, else Metrics.
@@ -324,13 +347,12 @@ func (e *Execution) registerer(options ExecutionOptions) prometheus.Registerer {
 }
 
 // newRemote is the execution of a test application with its data directory and its git remote,
-// which the run service pins with before the rest exists.
+// which the run service pins with and counts in before the rest exists.
 func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	t.Helper()
 	data := t.TempDir()
 	remote, err := git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumWorkspaceBytes: MaximumPackBytes,
-		MaximumWorkspaceFiles: 10000, MaximumBaseRefs: options.MaximumBaseRefs,
+		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
 	})
 	require.NoError(t, err)
 	require.NoError(t, remote.Prepare())
@@ -342,7 +364,8 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 func (e *Execution) newExecutors(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) {
 	t.Helper()
 	metrics := e.registerer(options)
-	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: MaximumPackBytes, WorkspaceFiles: 10000}.Fingerprint()
+	bounds := treeBounds(options)
+	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: bounds.MaximumBytes, WorkspaceFiles: bounds.MaximumFiles}.Fingerprint()
 	if options.ExecutionPolicy != "" {
 		e.Policy = options.ExecutionPolicy
 	}
@@ -363,6 +386,8 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	require.NoError(t, err)
 }
 
+// newExecution wires the execution on its data directory and git remote, which execution holds
+// already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
 	execution.Metrics = telemetry.NewRegistry()
@@ -421,4 +446,28 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping
 	return execution
+}
+
+// AwaitIntake answers a run with ref once its intake decided it (B92): queued, or finished
+// errored. It takes the intake itself when the dispatcher is idle or has not begun it, else
+// awaits the dispatcher's.
+func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
+	t.Helper()
+	current, err := a.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	if current.State != model.RunStateWaiting {
+		return current
+	}
+	_, err = a.Execution.Intake.Reconcile(t.Context(), *current)
+	switch {
+	case errors.Is(err, service.ErrPushInFlight):
+		a.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.String()})
+	case errors.Is(err, model.ErrConflict): // the dispatcher's intake decided it first
+	default:
+		require.NoError(t, err)
+	}
+	decided, err := a.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.NotEqual(t, model.RunStateWaiting, decided.State, "its intake decided it")
+	return decided
 }

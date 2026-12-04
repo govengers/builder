@@ -41,6 +41,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
@@ -393,6 +394,8 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The clients before the services that use them (LAY-002): the run service pins commits and
+	// counts trees in the git repositories (B75, B92).
 	reached, err := newClients(options.Execution, options.Emitter)
 	if err != nil {
 		return nil, err
@@ -453,7 +456,9 @@ func newStores(pool *pgxpool.Pool, feedErrors func(err error)) (*stores, error) 
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, pins service.Pins) (*services, error) {
+// newServices builds the business services; the run service pins commits and counts trees in
+// remote (B75, B92).
+func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
 	pool := options.Pool
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
@@ -467,7 +472,9 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	var failures [5]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, Pins: pins, ServerVersion: options.Version})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
+		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
+	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
 	})

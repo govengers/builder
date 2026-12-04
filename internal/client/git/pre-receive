@@ -4,7 +4,8 @@
 # authenticated run may create in BUILDER_PUSH_REF. The whole push is refused unless it holds
 # exactly one command, and that command creates the run's ref: no update, no delete, no other ref.
 # The pushed object is a snapshot commit (B67, B68): no parent, or exactly one that is one of the
-# advertised base refs.
+# advertised base refs. The hook reads the commit alone, never its tree: the intake counts the
+# tree once (B92) and refuses a submodule or a tree over the bounds with the run errored.
 set -u
 expected="${BUILDER_PUSH_REF:-}"
 if [ -z "$expected" ]; then
@@ -43,11 +44,6 @@ if git rev-parse --quiet --verify "refs/accepted/${expected#refs/runs/}" > /dev/
 fi
 if [ "$(git cat-file -t "$pushed")" != commit ]; then
     echo "builder: $expected must name a commit" >&2
-    exit 1
-fi
-# A gitlink (a submodule's commit, mode 160000) anywhere in the tree is refused (B67, B69).
-if git ls-tree -r "$pushed" | grep -q '^160000 '; then
-    echo "builder: a snapshot holds no submodule" >&2
     exit 1
 fi
 # shellcheck disable=SC2046 # the words are object ids

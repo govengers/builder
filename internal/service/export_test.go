@@ -82,6 +82,19 @@ func (s *ExecutionService) KeepPendingStages(run uuid.UUID, stages model.Stages)
 // SettleCancelled writes the pending stages as the change feed's return does.
 func (s *ExecutionService) SettleCancelled(ctx context.Context) { s.settleCancelled(ctx) }
 
+// CountsAtOnce is the bound of the counts of trees at once (B92).
+const CountsAtOnce = countsAtOnce
+
+// Counts answers how many runs execute and how many wait for a slot.
+func (d *Dispatcher) Counts() (executing, waiting int) {
+	return d.scheduler.Counts()
+}
+
+// KeepUnread bounds the runs kept for another read; set it before Run.
+func (d *Dispatcher) KeepUnread(runs int) {
+	d.maximumUnread = runs
+}
+
 // OnSync calls hook with the run directory of every saved outcome the service syncs, before it
 // syncs it. Set it before the service executes.
 func (s *ExecutionService) OnSync(hook func(directory string)) {
@@ -117,4 +130,26 @@ func (d *Dispatcher) SettleStages(ctx context.Context) { d.settleStages(ctx) }
 // FailSyncs makes every sync of a saved outcome fail with err. Set it before the service executes.
 func (s *ExecutionService) FailSyncs(err error) {
 	s.syncOutcome = func(string) error { return err }
+}
+
+// CountWaiters is how many callers wait for the count of tree under way.
+func (s *RunService) CountWaiters(project uuid.UUID, tree string) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.flights[flightKey{project: project, tree: tree}]; found {
+		return current.waiters
+	}
+	return 0
+}
+
+// KeepForCount keeps a landed push whose count found no free count, as its push's answer does.
+func (s *IntakeService) KeepForCount(ctx context.Context, push Push) error {
+	return s.keepForCount(ctx, push)
+}
+
+// WaitingCounts is how many landed pushes wait for a free count.
+func (s *IntakeService) WaitingCounts() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return len(s.waitingCounts)
 }

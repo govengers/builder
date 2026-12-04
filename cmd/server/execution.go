@@ -47,6 +47,11 @@ func (c executionConfiguration) validate() error {
 	return nil
 }
 
+// treeBounds are B71's bounds of a workspace, which the run service applies at intake (B92).
+func (c executionConfiguration) treeBounds() model.TreeBounds {
+	return model.TreeBounds{MaximumFiles: int64(c.workspaceMaximumFiles), MaximumBytes: int64(c.workspaceMaximumMebibytes) * mebibyte}
+}
+
 // maximumAnswerAgeHours bounds ANSWER_MAXIMUM_AGE_HOURS: a year.
 const maximumAnswerAgeHours = 24 * 366
 
@@ -57,7 +62,6 @@ func newClients(values executionConfiguration, emitter wideevent.Emitter) (*clie
 	var err error
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
-		MaximumWorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, MaximumWorkspaceFiles: int64(values.workspaceMaximumFiles),
 	})
 	if err != nil {
 		return nil, err
@@ -221,7 +225,7 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	head, tail := reached.logs.Bounds()
 	policy := model.ExecutionPolicy{
 		Sandbox: reached.sandboxes.Policy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
-		WorkspaceBytes: int64(values.workspaceMaximumMebibytes) * mebibyte, WorkspaceFiles: int64(values.workspaceMaximumFiles),
+		WorkspaceBytes: values.treeBounds().MaximumBytes, WorkspaceFiles: values.treeBounds().MaximumFiles,
 	}.Fingerprint()
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: businessServices.runs, Remote: reached.remote, Sandboxes: reached.sandboxes, Logs: reached.logs,
@@ -238,7 +242,7 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	return executions, answers, err
 }
 
-// newExecution wires the services that take a push, execute a run and dispatch
+// newExecution wires, on the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
 func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
 	values := options.Execution

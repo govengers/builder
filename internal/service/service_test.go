@@ -45,7 +45,9 @@ func newServices(t *testing.T) *services {
 	require.NoError(t, err)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
-	runs, err := service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: pinsNothing{}})
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: repositories.Runs, Pins: pinsNothing{}, Trees: unusedTrees{}, TreeBounds: testBounds,
+	})
 	require.NoError(t, err)
 	return &services{keys: keys, projects: projects, runs: runs}
 }
@@ -126,13 +128,13 @@ func TestRunLifecycle(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrNotFound)
 	_, err = all.runs.AuthenticatePush(system, uuid.New(), requested.PushToken)
 	require.ErrorIs(t, err, model.ErrNotFound)
-	queued, err := all.runs.Queue(system, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.Stages{})
+	queued, err := all.runs.Queue(system, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{}, model.Stages{})
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
-	again, err := all.runs.Queue(system, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.Stages{})
+	again, err := all.runs.Queue(system, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{}, model.Stages{})
 	require.NoError(t, err, "a retried queue of the same snapshot is idempotent (B66)")
 	require.Equal(t, queued.QueuedAt, again.QueuedAt, "and writes nothing")
-	_, err = all.runs.Queue(system, requested.ID, model.Snapshot{Commit: strings.Repeat("a", 40), Tree: commitHash}, model.Stages{})
+	_, err = all.runs.Queue(system, requested.ID, model.Snapshot{Commit: strings.Repeat("a", 40), Tree: commitHash}, model.TreeTotals{}, model.Stages{})
 	require.ErrorIs(t, err, model.ErrConflict, "another snapshot is a conflict")
 	_, err = all.runs.AuthenticatePush(system, requested.ID, requested.PushToken)
 	require.ErrorIs(t, err, model.ErrConflict, "the token is valid while the run waits")
@@ -162,6 +164,9 @@ func TestARunKeepsWhatItCopied(t *testing.T) {
 	requested, err := all.runs.Request(admin, model.NewRun{Project: "builder", Recipe: "check", Ref: new(commitHash)})
 	require.NoError(t, err)
 	require.Empty(t, requested.PushToken, "a run with its commit waits for no push (B69)")
+	require.Equal(t, model.RunStateWaiting, requested.State, "it waits for its intake, which counts its tree (B92)")
+	_, err = all.runs.Queue(context.Background(), requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{Files: 1}, model.Stages{})
+	require.NoError(t, err, "its intake")
 
 	changed := check
 	changed.Command, changed.Timeout = []string{"go", "test", "./..."}, time.Hour
@@ -187,4 +192,24 @@ func TestARunKeepsWhatItCopied(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, aborted.State)
 	require.Equal(t, "no push received", aborted.Summary)
 	require.Nil(t, aborted.CancelledBy)
+}
+
+// testBounds are B71's bounds of the services' tests.
+var testBounds = model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
+
+// unusedTrees stands in for the git repositories where a test counts no tree.
+type unusedTrees struct{}
+
+func (unusedTrees) TreeOf(context.Context, uuid.UUID, string) (string, error) {
+	return "", model.ErrCommitNotFound
+}
+
+func (unusedTrees) Walk(context.Context, uuid.UUID, string, model.TreeBounds) (model.TreeTotals, error) {
+	return model.TreeTotals{}, model.ErrCommitNotFound
+}
+
+func (unusedTrees) ParentTree(context.Context, uuid.UUID, string) (string, error) { return "", nil }
+
+func (unusedTrees) Difference(context.Context, uuid.UUID, string, string, model.TreeBounds) (model.TreeTotals, error) {
+	return model.TreeTotals{}, nil
 }

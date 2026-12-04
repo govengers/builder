@@ -83,8 +83,7 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	t.Parallel()
 	data := t.TempDir()
 	repositories, err := git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20,
-		MaximumWorkspaceFiles: 10000, MaximumBaseRefs: 1,
+		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 64 << 20, MaximumBaseRefs: 1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
@@ -100,7 +99,7 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	first, leaning := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
 	output, err := caller.push(urlOf(first), caller.commit(firstTree)+":refs/runs/"+first.String())
 	require.NoError(t, err, output)
-	require.NoError(t, repositories.Accept(t.Context(), project, first, model.Snapshot{Commit: caller.commit(firstTree), Tree: firstTree}))
+	require.NoError(t, repositories.Accept(t.Context(), project, first, model.Snapshot{Commit: caller.commit(firstTree), Tree: firstTree}, true))
 	// The first run's files went with its retention: its base alone reaches its tree.
 	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{first}))
 
@@ -130,14 +129,14 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	otherTree := other.tree()
 	output, err = other.push(urlOf(evicting), other.commit(otherTree)+":refs/runs/"+evicting.String())
 	require.NoError(t, err, output)
-	require.NoError(t, repositories.Accept(t.Context(), project, evicting, model.Snapshot{Commit: other.commit(otherTree), Tree: otherTree}))
+	require.NoError(t, repositories.Accept(t.Context(), project, evicting, model.Snapshot{Commit: other.commit(otherTree), Tree: otherTree}, true))
 	require.NotContains(t, advertised(t, repositories, project), "refs/bases/"+first.String(), "the base left the advertisement")
 	require.NoError(t, repositories.Consolidate(t.Context(), project))
 
 	writeFIFO(t, release)
 	err = <-pushed
 	require.NotContains(t, err.Error(), "exit status", "the push lands")
-	require.NoError(t, repositories.Accept(t.Context(), project, leaning, model.Snapshot{Commit: leaningCommit, Tree: leaningTree}))
+	require.NoError(t, repositories.Accept(t.Context(), project, leaning, model.Snapshot{Commit: leaningCommit, Tree: leaningTree}, true))
 	fsck := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "fsck", "--connectivity-only", "--no-dangling")
 	fsck.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	report, err := fsck.CombinedOutput()
@@ -155,8 +154,7 @@ func TestARetiredBaseIsKeptUntilItExpires(t *testing.T) {
 	t.Parallel()
 	data := t.TempDir()
 	repositories, err := git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 64 << 20, MaximumWorkspaceBytes: 64 << 20,
-		MaximumWorkspaceFiles: 10000, MaximumBaseRefs: 1,
+		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 64 << 20, MaximumBaseRefs: 1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
@@ -171,7 +169,7 @@ func TestARetiredBaseIsKeptUntilItExpires(t *testing.T) {
 		runs = append(runs, run)
 		output, err := caller.push(server.URL+"/git/"+run.String()+".git", caller.commit(tree)+":refs/runs/"+run.String())
 		require.NoError(t, err, output)
-		require.NoError(t, repositories.Accept(t.Context(), project, run, model.Snapshot{Commit: caller.commit(tree), Tree: tree}))
+		require.NoError(t, repositories.Accept(t.Context(), project, run, model.Snapshot{Commit: caller.commit(tree), Tree: tree}, true))
 	}
 	refs := gitOutput(t, repositories.Path(project), "for-each-ref", "--format=%(refname)", "refs/retired/")
 	require.Contains(t, refs, "/"+runs[0].String(), "the evicted base is retired, not deleted")
@@ -209,7 +207,7 @@ func TestAConsolidationThatHangsIsKilledWithItsChildren(t *testing.T) {
 	t.Parallel()
 	started := fifo(t, "started")
 	repositories, err := git.New(&git.Options{
-		Runner: process.Exec{}, Program: hangingGit(t, started), DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 10,
+		Runner: process.Exec{}, Program: hangingGit(t, started), DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20,
 	})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
@@ -346,7 +344,7 @@ func TestHelperServerThatConsolidates(t *testing.T) {
 	if data == "" {
 		t.Skip("the helper of TestAConsolidationOutlivingItsServerKeepsTheLock")
 	}
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: data, MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 10})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: data, MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	_ = repositories.Consolidate(t.Context(), uuid.MustParse(project)) // it never returns: the test kills this process
 }
@@ -354,7 +352,7 @@ func TestHelperServerThatConsolidates(t *testing.T) {
 func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
 	t.Parallel()
 	data := t.TempDir()
-	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 1 << 20, MaximumWorkspaceBytes: 1 << 20, MaximumWorkspaceFiles: 10})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
 	project := uuid.Must(uuid.NewV7())

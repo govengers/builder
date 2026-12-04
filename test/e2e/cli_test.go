@@ -202,3 +202,43 @@ func (b *builder) cancelWhileRunning(t *testing.T, checkout string) int {
 	require.NoError(t, err)
 	return 0
 }
+
+// A run with --ref takes the same intake as a pushed run (B92): the request only inserts it
+// waiting, the intake counts the commit's tree after the request and queues it, or ends it
+// errored over the bounds; the CLI follows either to its verdict.
+func TestTheCLIRunsACommitWithRefEndToEnd(t *testing.T) {
+	t.Parallel()
+	server := start(t, "WORKSPACE_MAXIMUM_FILES=2")
+	admin := server.client(t, adminKey)
+	created, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+		recipe("check", 60, "sh", "-c", "test -f go.mod"),
+	}}, nil)
+	require.NoError(t, err)
+	checkout := testapplication.NewCheckout(t)
+	checkout.Write("go.mod", "module example.com/builder\n")
+	checkout.Git("add", "-A")
+	checkout.Git("commit", "--quiet", "-m", "within")
+	within := checkout.Git("rev-parse", "HEAD")
+	code, _, stderr := server.cli(t, checkout.Directory, "run", "check")
+	require.Equal(t, 0, code, "a pushed run creates the project's repository: %s", stderr)
+	checkout.Write("a.txt", "a")
+	checkout.Write("b.txt", "b")
+	checkout.Git("add", "-A")
+	checkout.Git("commit", "--quiet", "-m", "over")
+	over := checkout.Git("rev-parse", "HEAD")
+	// the commits on the project's origin, as a fetch of the origin would leave them (B69)
+	repository := filepath.Join(server.data, "git", created.ID.String()+".git")
+	checkout.Git("push", "--quiet", repository, within+":refs/bases/within", over+":refs/bases/over")
+
+	code, events, stderr := server.cli(t, checkout.Directory, "run", "check", "--ref", within, "--json")
+	require.Equal(t, 0, code, "green: %s", stderr)
+	require.Contains(t, events, `"state":"waiting"`, "the request only inserted the run")
+	run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: uuid.MustParse(runOf(t, events))})
+	require.NoError(t, err)
+	require.Equal(t, api.VerdictGreen, *run.Verdict)
+	require.NotNil(t, run.Tree, "its intake stored its tree")
+
+	code, stdout, stderr := server.cli(t, checkout.Directory, "run", "check", "--ref", over)
+	require.Equal(t, 2, code, "errored at its intake: %s %s", stdout, stderr)
+	require.Contains(t, stdout+stderr, "more than 2 files")
+}

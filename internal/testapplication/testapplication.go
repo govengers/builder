@@ -112,7 +112,10 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
 	prepared := newRemote(t, options)
-	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: prepared.Remote, ServerVersion: "test"})
+	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
+		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
+		CountTimeout: options.CountTimeout, ServerVersion: "test",
+	})
 	require.NoError(t, err)
 	application.Facts, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: application.Events, RetentionDays: 30})
 	require.NoError(t, err)
