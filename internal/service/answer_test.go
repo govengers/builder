@@ -714,3 +714,21 @@ func TestAnAnsweredRunsStagesFactAndFigures(t *testing.T) {
 		}
 	}
 }
+
+// The lookup's event splits its duration into its steps (B99): the run's files, the key's commit
+// and image digest, and the record's query; a lookup that found no source ends there.
+func TestTheLookupsEventSplitsItsDuration(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	looked := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": run.String()})
+	steps, ok := looked["answer"].(map[string]any)["time"].(map[string]any)
+	require.True(t, ok, "%v", looked)
+	for _, step := range []string{"files", "commit", "digest", "record"} {
+		spent, found := steps[step].(time.Duration)
+		require.True(t, found, "%s in %v", step, steps)
+		require.GreaterOrEqual(t, spent, time.Duration(0))
+	}
+	require.NotContains(t, steps, "finish", "no source, no answer written")
+}
