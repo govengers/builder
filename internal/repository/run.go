@@ -673,6 +673,20 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 	return written, nil
 }
 
+// EndedOnAgentsSince answers the agents' runs that ended since a time, the newest ends first, at
+// most 1000 (B89).
+func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time) ([]model.Run, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, since)
+	if err != nil {
+		return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
+	}
+	return runs, nil
+}
+
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
 func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
 	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunningOfAgent(ctx, &agent)

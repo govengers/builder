@@ -198,6 +198,16 @@ INSERT INTO run_files (run_id, ended_at)
 SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE id = @id AND state IN ('finished', 'cancelled')
 ON CONFLICT (run_id) DO NOTHING;
 
+-- name: ListAgentRunsEndedSince :many
+-- The agents' runs that ended since a time (B89): their logs' copies may still take the last
+-- fence's bytes. At most 1000, the newest ends first.
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.agent_id IS NOT NULL AND runs.state IN ('finished', 'cancelled')
+  AND coalesce(runs.finished_at, runs.cancelled_at) >= @since::timestamptz
+ORDER BY coalesce(runs.finished_at, runs.cancelled_at) DESC, runs.id
+LIMIT 1000;
+
 -- name: ListRunningOfAgent :many
 -- The running runs of an agent, oldest first (B83, B86): what its welcome delivers again.
 SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at

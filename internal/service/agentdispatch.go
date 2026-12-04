@@ -66,8 +66,9 @@ type AgentDispatch struct {
 	settleStop    func() bool // its timer's stop, for Stop
 	// readRun reads a run of the record, runningOf an agent's running runs, giveUpOn ends one (the
 	// RunService's ByID, RunningOfAgent and GiveUpOnAgent; a test's to drive).
-	readRun   func(ctx context.Context, id uuid.UUID) (*model.Run, error)
-	runningOf func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
+	readRun    func(ctx context.Context, id uuid.UUID) (*model.Run, error)
+	runningOf  func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
+	endedSince func(ctx context.Context, since time.Time) ([]model.Run, error)
 	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
 	reconciled func(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	giveUpOn   func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error)
@@ -141,6 +142,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
 		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent,
+		endedSince: options.RunService.EndedOnAgentsSince,
 		reconciled: options.AgentHub.Reconciled,
 		graces:     map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
 	}
@@ -266,6 +268,34 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	owners := d.ownersLocked()
 	d.mutex.Unlock()
 	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
+	return d.recoverCopies(ctx)
+}
+
+// recoverCopies takes up, at the start, the copies of the agents' runs that ended less than
+// logCompletion ago (B89): they take their last fence's bytes and logEnd until their original
+// bound, so a restart in the window leaves no log short. A run that ended before has its copy
+// complete already: its followers get their end.
+func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
+	now := time.Now()
+	ended, err := d.endedSince(ctx, now.Add(-logCompletion))
+	if err != nil {
+		return []error{err}
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	for _, run := range ended {
+		endedAt := run.FinishedAt
+		if endedAt == nil {
+			endedAt = run.CancelledAt
+		}
+		if endedAt == nil || run.AgentID == nil {
+			continue
+		}
+		if remaining := endedAt.Add(logCompletion).Sub(now); remaining > 0 {
+			d.endCopyIn(run.ID, assignment{agent: *run.AgentID, fence: run.AssignmentFence}, remaining)
+			d.logs.End(run.ID)
+		}
+	}
 	return nil
 }
 
@@ -342,6 +372,10 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		}
 		delete(d.settling, run)
 		agent := d.agents[held.agent]
+		if err == nil && current.State.Ended() {
+			d.endCopy(run, held) // its log completes as Withdraw's would (B89)
+			d.logs.End(run)      // no change of it comes: B72's followers end with the copy
+		}
 		d.mutex.Unlock()
 		if err == nil && agent != nil && current.State.Ended() {
 			agent.settle(run, held.fence, current.State)

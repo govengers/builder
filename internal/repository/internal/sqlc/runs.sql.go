@@ -251,6 +251,100 @@ func (q *Queries) KeepSourceFiles(ctx context.Context, id uuid.UUID) (bool, erro
 	return kept, err
 }
 
+const listAgentRunsEndedSince = `-- name: ListAgentRunsEndedSince :many
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.agent_id IS NOT NULL AND runs.state IN ('finished', 'cancelled')
+  AND coalesce(runs.finished_at, runs.cancelled_at) >= $1::timestamptz
+ORDER BY coalesce(runs.finished_at, runs.cancelled_at) DESC, runs.id
+LIMIT 1000
+`
+
+type ListAgentRunsEndedSinceRow struct {
+	Run           Run
+	Project       string
+	FilesPrunedAt *time.Time
+}
+
+// The agents' runs that ended since a time (B89): their logs' copies may still take the last
+// fence's bytes. At most 1000, the newest ends first.
+func (q *Queries) ListAgentRunsEndedSince(ctx context.Context, since time.Time) ([]ListAgentRunsEndedSinceRow, error) {
+	rows, err := q.db.Query(ctx, listAgentRunsEndedSince, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentRunsEndedSinceRow{}
+	for rows.Next() {
+		var i ListAgentRunsEndedSinceRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.ProjectID,
+			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
+			&i.Run.State,
+			&i.Run.Verdict,
+			&i.Run.CommitHash,
+			&i.Run.TreeHash,
+			&i.Run.ExitCode,
+			&i.Run.Summary,
+			&i.Run.PushTokenHash,
+			&i.Run.RequestedBy,
+			&i.Run.CancelledBy,
+			&i.Run.CreatedAt,
+			&i.Run.QueuedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CancelledAt,
+			&i.Run.Fresh,
+			&i.Run.AnsweredFrom,
+			&i.Run.SavedSeconds,
+			&i.Run.WorkspaceCommit,
+			&i.Run.ExecutionPolicy,
+			&i.Run.JudgedOrder,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
+			&i.Run.PushBeganAt,
+			&i.Run.PushReceivedAt,
+			&i.Run.PackBytes,
+			&i.Run.PackObjects,
+			&i.Run.SlotGrantedAt,
+			&i.Run.CheckoutBeganAt,
+			&i.Run.CheckoutEndedAt,
+			&i.Run.CheckoutFiles,
+			&i.Run.CheckoutBytes,
+			&i.Run.SandboxPreparedAt,
+			&i.Run.ImageReadyAt,
+			&i.Run.NetworkCreatedAt,
+			&i.Run.ContainerCreatedAt,
+			&i.Run.SandboxCreatedAt,
+			&i.Run.CommandStartedAt,
+			&i.Run.CommandEndedAt,
+			&i.Run.SandboxRemovedAt,
+			&i.Run.LogBytes,
+			&i.Run.ServerVersion,
+			&i.Run.AgentID,
+			&i.Run.AgentSession,
+			&i.Run.AssignmentFence,
+			&i.Run.MaintenanceUntil,
+			&i.Project,
+			&i.FilesPrunedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunningOfAgent = `-- name: ListRunningOfAgent :many
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id

@@ -193,6 +193,10 @@ type AgentVerdict struct {
 	Digest  string
 	// Stages are the run's stages the leader saw beside it (B99): its delivery, its report.
 	Stages Stages
+	// LogBytes is the length of the agent's log of the run (B89); AgentStages the stages it
+	// reports, as it sent them (B99, read with W8e).
+	LogBytes    int64
+	AgentStages []byte
 }
 
 // The summaries of a run the server ended on its own (B66).

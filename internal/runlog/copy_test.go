@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/runlog"
 )
 
@@ -39,4 +40,12 @@ func TestACopyTakesTheOriginalAtItsEnd(t *testing.T) {
 	logs.End(run)
 	require.NoError(t, copier.Close())
 	require.Len(t, readAll(t, follower, 0), 8+4+4096)
+}
+
+// The leader's copy holds what the agent's file holds at most: one bound for both (B71, B89).
+func TestTheCopysBoundIsTheAgentsBound(t *testing.T) {
+	t.Parallel()
+	logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir()})
+	require.NoError(t, err)
+	require.Equal(t, int64(protocol.MaximumLogBytes), logs.CopyBound())
 }

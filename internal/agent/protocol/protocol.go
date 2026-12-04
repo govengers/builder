@@ -120,10 +120,12 @@ type Hello struct {
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
 // its outcome, the outcome and the digest of the image it ran.
 type Held struct {
-	Run     uuid.UUID `json:"run"`
-	Fence   int64     `json:"fence"`
-	Outcome *Outcome  `json:"outcome"`
-	Digest  string    `json:"digest"`
+	Run      uuid.UUID       `json:"run"`
+	Fence    int64           `json:"fence"`
+	Outcome  *Outcome        `json:"outcome"`
+	Digest   string          `json:"digest"`
+	LogBytes int64           `json:"logBytes"`
+	Stages   json.RawMessage `json:"stages"`
 }
 
 // HeldRuns are the entries of the hello's holding list (B86).
@@ -152,6 +154,11 @@ func (h *Hello) validate() error {
 		return errors.New("capacity.runs below 0")
 	case h.Capacity.Free != 0:
 		return errors.New("capacity.free is 0 in a hello: the leader learns the free slots from capacity")
+	}
+	for _, held := range h.HeldRuns() {
+		if held.LogBytes < 0 || held.LogBytes > MaximumLogBytes {
+			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Run, MaximumLogBytes)
+		}
 	}
 	return nil
 }
@@ -268,11 +275,15 @@ type Finished struct {
 }
 
 func (f *Finished) validate() error {
-	if f.Type != TypeFinished || f.Run == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 {
-		return errors.New("finished: a run, its fence and its log's length")
+	if f.Type != TypeFinished || f.Run == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
+		return fmt.Errorf("finished: a run, its fence and its log's length, 0 to %d", MaximumLogBytes)
 	}
 	return nil
 }
+
+// MaximumLogBytes is the longest a run's log is (B71): its first 15 MiB, the line that says how
+// much was cut and its last mebibyte. The agent's file and the leader's copy share it.
+const MaximumLogBytes = 15<<20 + 1<<20 + 4096
 
 // Released says an agent removed the sandbox of an assignment (B84): its slot is free.
 type Released struct {
@@ -330,7 +341,7 @@ type LogEnd struct {
 }
 
 func (l *LogEnd) validate() error {
-	if l.Type != TypeLogEnd || l.Run == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 {
+	if l.Type != TypeLogEnd || l.Run == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 || l.Bytes > MaximumLogBytes {
 		return errors.New("logEnd: a run, its fence and the log's length")
 	}
 	return nil
