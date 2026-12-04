@@ -136,12 +136,16 @@ An entry housekeeping moved into `trash/` that turned out not to be the one it d
 `<id>.replaced` and counted in `builder_housekeeping_quarantined_entries`: something replaced a directory of the
 server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
 
-Housekeeping prunes no git object yet: a pruned run's commit, trees and blobs stay in its project's repository until
-the object collection of W17b. A repository grows by what its runs change, as a snapshot on a base is sent as the
-difference to it; watch `builder_data_directory_bytes{kind="git"}`.
+From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
+(design B117), one repository at a time in a window of at most `GIT_COLLECTION_WINDOW_SECONDS` (120) in which pushes,
+intakes, origin fetches and checkouts of that repository wait; a request of a run with `ref` gets 503 with
+`Retry-After`, which the CLI retries. A repository with work in flight for 30 s is skipped and taken first in the next
+pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the difference to
+it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total` and
+`builder_git_collection_oldest_seconds` (alert over 3 days). A repository whose window keeps timing out
+(`builder_git_collections_total{result="timed_out"}`) needs a longer window.
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the git objects of the
-projects' repositories (until W17b), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
