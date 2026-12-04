@@ -113,14 +113,14 @@ type Leader struct {
 	mutex      sync.Mutex
 	state      State
 	epoch      int64
-	generation uint64        // raised at every withdrawal: sessions and fences of an older one are the pre-pause ones
-	admitted   bool          // sessions may open and fences hold: from the drain to the next loss
-	live       atomic.Uint64 // the generation while admitted, else 0: what the pool's sockets check before they send
-	stopping   atomic.Bool   // Run's context ended: the server drains and stops, and pauses for nothing
-	changed    chan struct{} // closed and replaced at every change of state
-	owner      *ownership    // the lock session and its watch, while the process holds the lock and leads or establishes
-	kept       *lockSession  // the lock session a pause it did not cause kept, unwatched, for the resume to drain on
-	lost       chan string   // the cause of a loss the next watch takes; one at a time
+	generation uint64                          // raised at every withdrawal: sessions and fences of an older one are the pre-pause ones
+	admitted   bool                            // sessions may open and fences hold: from the drain to the next loss
+	live       atomic.Uint64                   // the generation while admitted, else 0: what the pool's sockets check before they send
+	running    atomic.Pointer[context.Context] // Run's context: once it ended the server drains and stops, and pauses for nothing
+	changed    chan struct{}                   // closed and replaced at every change of state
+	owner      *ownership                      // the lock session and its watch, while the process holds the lock and leads or establishes
+	kept       *lockSession                    // the lock session a pause it did not cause kept, unwatched, for the resume to drain on
+	lost       chan string                     // the cause of a loss the next watch takes; one at a time
 	sessions   map[*pgx.Conn]uint64
 	fences     map[*fence]struct{}
 }
@@ -396,8 +396,7 @@ func (l *Leader) withdrawLocked() {
 // the resume is tried with backoff, each attempt on the lock session the pause kept or else a
 // fresh one: it checks the epoch, drains, is watched and establishes. Acquire must have succeeded.
 func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
-	stopWatching := context.AfterFunc(ctx, func() { l.stopping.Store(true) })
-	defer stopWatching()
+	l.running.Store(&ctx)
 	err := l.establish(ctx, hooks, 0)
 	for {
 		if err == nil {
@@ -409,14 +408,14 @@ func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 			}
 		} else {
 			if ctx.Err() != nil {
-				return nil // the server stops; its establishment failed with it
+				return nil //nolint:nilerr // the server stops; its establishment failed with it
 			}
 			l.pause(causeEstablish, hooks)
 		}
 		err = l.resumeWithBackoff(ctx, hooks)
 		switch {
 		case ctx.Err() != nil:
-			return nil // the server stops while paused; Close releases what is left
+			return nil //nolint:nilerr // the server stops while paused; Close releases what is left
 		case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
 			return err
 		}
@@ -599,6 +598,12 @@ func backoff(ctx context.Context, attempt int) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// stopping says whether the server stops: Run's context ended.
+func (l *Leader) stopping() bool {
+	running := l.running.Load()
+	return running != nil && (*running).Err() != nil
 }
 
 // recovering turns a panic in work into an error (CON-001).

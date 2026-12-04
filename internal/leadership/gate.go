@@ -115,7 +115,7 @@ func (l *Leader) Lost(connection *pgx.Conn) {
 // stopping server keeps its leadership while it drains (B81, LAY-003) and pauses for no such
 // commit: the next start's drain settles it.
 func (l *Leader) Unsettled(connection *pgx.Conn, err error) {
-	if l.stopping.Load() {
+	if l.stopping() {
 		// A commit the stop cut (a job's own transaction): the next start's drain settles it,
 		// and nothing of this process reads it back.
 		return

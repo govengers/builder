@@ -74,6 +74,7 @@ type running struct {
 	resumed chan struct{}
 	ended   chan error
 	stop    func() // ends Run and releases the leadership, once
+	stopRun func() // ends Run's context only, as SIGTERM does before the drain
 }
 
 func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) error) *running {
@@ -92,6 +93,7 @@ func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) erro
 		},
 	}
 	go func() { started.ended <- leader.Run(ctx, hooks) }()
+	started.stopRun = stop
 	var stopping sync.Once
 	started.stop = func() {
 		stopping.Do(func() {
@@ -775,4 +777,38 @@ func awaitHeldCommit(t *testing.T, test *pgx.Conn) {
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
 	}
+}
+
+// A SIGTERM keeps the leadership while the server drains (B81, LAY-003): a commit of unknown
+// outcome that the stop leaves (the jobs library's own transactions commit on the worker's
+// context, which the stop ends) neither pauses nor counts as a loss; the next start's drain
+// settles it before that server reads the record.
+func TestAStoppingServerPausesForNoCommitOfUnknownOutcome(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := holdCommits(t, url)
+	installation := uuid.New()
+	leader := lead(t, newCandidate(t, url, installation, ""), nil)
+	pool := newPool(t, leader.candidate)
+	worker, cutWorker := context.WithCancel(t.Context()) // the jobs worker's context
+	transaction, err := pool.Begin(worker)
+	require.NoError(t, err)
+	_, err = transaction.Exec(worker, "INSERT INTO marks VALUES (1)")
+	require.NoError(t, err)
+	committed := make(chan error, 1)
+	go func() { committed <- transaction.Commit(worker) }() // as the library commits: on its own context
+	awaitHeldCommit(t, test)
+
+	leader.stopRun() // SIGTERM
+	cutWorker()      // the stop ends the worker's context, and the commit with it
+	require.Error(t, <-committed, "the commit's outcome is unknown")
+	require.NotEqual(t, leadership.StatePaused, state(leader.candidate), "a stopping server keeps its leadership while it drains")
+	require.Empty(t, leader.events.Matching("name", "leadership.lost"))
+	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
+	leader.stop()
+
+	next := lead(t, newCandidate(t, url, installation, ""), nil) // the next start
+	acquired := next.events.AwaitFields(t, map[string]string{"name": "leadership.acquire", "outcome": "success"})
+	require.GreaterOrEqual(t, acquired["leadership"].(map[string]any)["drain_ended"], 1, "its drain ended the commit's session")
+	require.Zero(t, marks(t, test), "the write never landed: settled before the new leader reads the record")
 }
