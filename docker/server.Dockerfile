@@ -32,7 +32,7 @@ RUN --mount=type=bind,target=/src \
 # of distroless: a DEP-003 exception in .govengers.yml. Still not root: the user is numeric, uid 1000, the
 # sandbox's own user (design B70), so the workspaces and caches the server creates are the sandbox's. The
 # Docker socket's group is added at run time (docker run --group-add <gid>), see docs/deployment.md.
-FROM public.ecr.aws/docker/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM public.ecr.aws/docker/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
 # breaks the build at its next security fix; the base digest pins the rest.
 # tini is PID 1 and starts the server as its child: it reaps the orphans of the git calls the server runs in a
