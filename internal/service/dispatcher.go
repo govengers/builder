@@ -638,7 +638,10 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 	}
 	d.scheduler.Pause(false)
 	d.startLookups(server)
-	d.onResync()
+	if !first {
+		// A resume reads the open runs again; at the start the feed's first resynchronisation does.
+		d.onResync()
+	}
 	we.Success()
 	return nil
 }
