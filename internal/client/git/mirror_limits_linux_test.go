@@ -3,9 +3,9 @@
 package git_test
 
 import (
-	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +33,15 @@ func newLimitedMirror(t *testing.T) (*git.Repositories, uuid.UUID) {
 }
 
 // zerosOrigin is an origin whose head holds one blob of size zero bytes: cheap to send, costly
-// to index. The blob is hashed from a stream, never held whole.
+// to index. The blob is hashed from a sparse file and streamed into a pack (core.bigFileThreshold),
+// so the test holds none of it in memory; `hash-object --stdin` would read it whole.
 func zerosOrigin(t *testing.T, size int64) *origin {
 	t.Helper()
 	served := newOrigin(t)
-	command := exec.CommandContext(t.Context(), "git", "-C", served.directory, "hash-object", "-w", "--stdin")
-	command.Stdin = io.LimitReader(zeros{}, size)
+	sparse := filepath.Join(t.TempDir(), "zeros")
+	require.NoError(t, os.WriteFile(sparse, nil, 0o600))
+	require.NoError(t, os.Truncate(sparse, size))
+	command := exec.CommandContext(t.Context(), "git", "-C", served.directory, "-c", "core.bigFileThreshold=1m", "hash-object", "-w", sparse)
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	blob, err := command.Output()
 	require.NoError(t, err)
@@ -46,14 +49,6 @@ func zerosOrigin(t *testing.T, size int64) *origin {
 	require.NoError(t, err, tree)
 	served.git("update-ref", "refs/heads/main", served.git("commit-tree", "-m", "zeros", strings.TrimSpace(tree)))
 	return served
-}
-
-// zeros reads as an endless stream of zero bytes.
-type zeros struct{}
-
-func (zeros) Read(buffer []byte) (int, error) {
-	clear(buffer)
-	return len(buffer), nil
 }
 
 func TestAStepWithinItsLimitsFetchesThroughLimitExec(t *testing.T) {
@@ -82,29 +77,50 @@ func TestAPackOverTheFileLimitIsBounded(t *testing.T) {
 	var bounded *model.FetchBoundedError
 	require.ErrorAs(t, err, &bounded, "%v", err)
 	require.Equal(t, model.LimitFile, bounded.Limit)
+
+	gone := mirrorFetch(project, served.url(), []string{"gone"}, nil)
+	gone.Limits = fetch.Limits
+	_, err = repositories.FetchMirror(t.Context(), gone)
+	require.ErrorIs(t, err, model.ErrOriginRefGone, "another failure under the same limit is not the limit's")
 }
 
-func TestAPackOverTheCPUOrAddressSpaceLimitIsBounded(t *testing.T) {
+// cpuLimit is a CPU limit no git process of a small fetch comes near, which indexing the zeros of
+// TestAPackOverTheCPULimitIsBounded passes: well above the second a busy runner may add.
+const cpuLimit = 3 * time.Second
+
+func TestAPackOverTheCPULimitIsBounded(t *testing.T) {
 	t.Parallel()
-	served := zerosOrigin(t, 512<<20)
-	for _, test := range []struct {
-		limit  model.FetchLimit
-		adjust func(limits *model.FetchLimits)
-	}{
-		{limit: model.LimitCPU, adjust: func(limits *model.FetchLimits) { limits.CPU = time.Second }},
-		{limit: model.LimitMemory, adjust: func(limits *model.FetchLimits) { limits.AddressBytes = 256 << 20 }},
-	} {
-		t.Run(string(test.limit), func(t *testing.T) {
-			repositories, project := newLimitedMirror(t)
-			fetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
-			fetch.Limits = model.NewFetchLimits(1024)
-			test.adjust(&fetch.Limits)
+	served := zerosOrigin(t, 2<<30)
+	repositories, project := newLimitedMirror(t)
+	fetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
+	fetch.Limits = model.NewFetchLimits(1024)
+	fetch.Limits.CPU = cpuLimit
 
-			_, err := repositories.FetchMirror(t.Context(), fetch)
+	began := time.Now()
+	_, err := repositories.FetchMirror(t.Context(), fetch)
+	t.Logf("after %s: %v", time.Since(began).Round(time.Millisecond), err)
 
-			var bounded *model.FetchBoundedError
-			require.ErrorAs(t, err, &bounded, "%v", err)
-			require.Equal(t, test.limit, bounded.Limit)
-		})
-	}
+	var bounded *model.FetchBoundedError
+	require.ErrorAs(t, err, &bounded, "%v", err)
+	require.Equal(t, model.LimitCPU, bounded.Limit)
+
+	gone := mirrorFetch(project, served.url(), []string{"gone"}, nil)
+	gone.Limits = fetch.Limits
+	_, err = repositories.FetchMirror(t.Context(), gone)
+	require.ErrorIs(t, err, model.ErrOriginRefGone, "another failure under the same limit is not the limit's")
+}
+
+func TestAPackOverTheAddressSpaceLimitIsBounded(t *testing.T) {
+	t.Parallel()
+	served := zerosOrigin(t, 512<<20) // at index-pack's core.bigFileThreshold: inflated in memory
+	repositories, project := newLimitedMirror(t)
+	fetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
+	fetch.Limits = model.NewFetchLimits(1024)
+	fetch.Limits.AddressBytes = 256 << 20
+
+	_, err := repositories.FetchMirror(t.Context(), fetch)
+
+	var bounded *model.FetchBoundedError
+	require.ErrorAs(t, err, &bounded, "%v", err)
+	require.Equal(t, model.LimitMemory, bounded.Limit)
 }
