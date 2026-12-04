@@ -589,7 +589,9 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
 		RecoveryTimeout: 2 * time.Second,
-		IntakeRemote:    func(remote *git.Repositories) service.Remote { return failingKeeps{Repositories: remote, deadlines: deadlines} },
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return failingKeeps{Repositories: remote, deadlines: deadlines}
+		},
 	}))
 	projectID, _ := project(t, application)
 	for index := range service.CountsAtOnce {
