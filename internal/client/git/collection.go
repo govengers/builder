@@ -55,18 +55,18 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	defer closeLock(closed.gate)
 	defer closeLock(closed.lock)
 	collection := model.Collection{Drain: drained}
-	// The checks before the window hold the repository exclusive: bounded on their own, the
-	// window's bound counts from the measure (B117).
-	checking, cancel := context.WithTimeout(ctx, checksTimeout)
-	defer cancel()
-	if err := r.checkRefs(checking, path); err != nil {
+	// The checks before the window hold the repository exclusive: each command bounded on its own
+	// (checkTimeout), the window's bound counts from the measure (B117).
+	if err := r.checkRefs(ctx, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionDangling, err
 		if !errors.Is(err, errDangling) {
 			collection.Result = model.CollectionFailed
 		}
 		return collection
 	}
-	if collection.Before, err = r.countObjects(checking, path); err != nil {
+	measuring, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	if collection.Before, err = r.countObjects(measuring, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionFailed, err
 		return collection
 	}
@@ -97,10 +97,11 @@ func admissionResult(err error) model.CollectionResult {
 	}
 }
 
-// checksTimeout bounds the check of the refs and the measure before a window, and
-// measureTimeout the measure after it: both hold the repository exclusive.
+// checkTimeout bounds each command of the checks before a window (the refs' listing, their
+// check, the measure), and measureTimeout the measure after it: all hold the repository
+// exclusive.
 const (
-	checksTimeout  = 10 * time.Second
+	checkTimeout   = 10 * time.Second
 	measureTimeout = 10 * time.Second
 )
 
@@ -171,9 +172,12 @@ func (r *Repositories) closeRepository(ctx context.Context, path string, drain t
 // on it forever (B117).
 var errDangling = errors.New("a ref names a missing object")
 
-// checkRefs checks that every ref names an object the repository holds.
+// checkRefs checks that every ref names an object the repository holds, each command within
+// checkTimeout.
 func (r *Repositories) checkRefs(ctx context.Context, path string) error {
-	refs, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}})
+	listing, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	refs, err := r.git(listing, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}})
 	if err != nil {
 		return err
 	}
@@ -189,7 +193,9 @@ func (r *Repositories) checkRefs(ctx context.Context, path string) error {
 	if objects.Len() == 0 {
 		return nil
 	}
-	answers, err := r.git(ctx, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())})
+	checking, cancelCheck := context.WithTimeout(ctx, checkTimeout)
+	defer cancelCheck()
+	answers, err := r.git(checking, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())})
 	if err != nil {
 		return err
 	}

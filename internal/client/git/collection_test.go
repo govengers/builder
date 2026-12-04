@@ -486,3 +486,38 @@ func TestAStalledCheckBeforeTheWindowGivesTheLocksBack(t *testing.T) {
 	require.True(t, lockedBy(t, gate, syscall.LOCK_EX), "the gate is open again")
 	require.True(t, lockedBy(t, lock, syscall.LOCK_EX), "the lock is free again")
 }
+
+// slowRunner runs git, each `for-each-ref` and `count-objects` after a delay that honours the
+// command's context.
+type slowRunner struct {
+	process.Exec
+	delay time.Duration
+}
+
+func (s slowRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if slices.Contains(invocation.Arguments, "for-each-ref") || slices.Contains(invocation.Arguments, "count-objects") {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return process.Result{}, ctx.Err()
+		}
+	}
+	return s.Exec.Run(ctx, invocation)
+}
+
+// Each check before a window has a bound of its own: checks that take longer together than one
+// bound still collect (B117).
+func TestTheChecksBeforeAWindowAreBoundedEachOnItsOwn(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: slowRunner{delay: 6 * time.Second}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("kept", "kept")
+	commit := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/"+uuid.Must(uuid.NewV7()).String())
+	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	require.Equal(t, model.CollectionCollected, collected.Result, "6 s + 6 s of checks, each within its 10 s: %v", collected.Reason)
+}
