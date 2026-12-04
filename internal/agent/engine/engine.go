@@ -1,8 +1,10 @@
 // Package engine is the agent's client of the container runtime's Engine API (design B80): the
-// official Go client with the API version negotiated, never a command-line process per call. It
-// keeps the digest of every image reference the agent uses, read once and then kept current by
-// the image events of its one event stream (B91), which also carries the events of the agent's
-// own containers. The server's M1 executor keeps internal/client/docker until W8g.
+// official Go client with the API version negotiated, never a command-line process per call. An
+// image's digest is read fresh at each lookup (B91): the daemon drops the events of a slow
+// subscriber without ending its stream, so a digest kept current by image events could never be
+// proven current. The one event stream carries the events of the agent's own containers, by its
+// label; since events can be dropped, every reopening is told, so the agent lists its containers
+// again (B88). The server's M1 executor keeps internal/client/docker until W8g.
 package engine
 
 import (
@@ -10,9 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"sync"
+	"strconv"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/client"
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,9 +23,9 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// InstanceLabel names the agent instance that made a container (B82, B90): the agent watches
-// only its own. Its key is the one M1's executor labels with.
-const InstanceLabel = "builder.instance"
+// AgentLabel names the agent instance that made a container (B90): the agent watches only its
+// own.
+const AgentLabel = "builder.agent"
 
 // The calls the metrics name.
 const (
@@ -31,16 +34,23 @@ const (
 	callEvents       = "events"
 )
 
-// The bounds of the event stream's reopening after it ended.
+// The bounds of the runtime's calls (RES-001) and of the event stream's reopening (RES-003).
 const (
+	// callTimeout bounds one call: a ping, an inspection, the opening of the event stream (to its
+	// response's header).
+	callTimeout = 10 * time.Second
+	// reopenFirst and reopenCap bound the wait before the event stream opens again; a stream that
+	// ran for steadyAfter resets it, a shorter one backs off like a failed opening.
 	reopenFirst = 100 * time.Millisecond
 	reopenCap   = 5 * time.Second
+	steadyAfter = 30 * time.Second
 )
 
-// Options are the client's dependencies; every field is required but ContainerEvent. Socket is
-// the runtime's unix socket (DOCKER_SOCKET); Instance the agent's instance, whose containers'
-// events go to ContainerEvent, which must return at once. Opened is told every time the event
-// stream (re)opens, the digests marked for reading again.
+// Options are the client's dependencies; every field is required. Socket is the runtime's unix
+// socket (DOCKER_SOCKET); Instance the agent's instance, whose containers' events go to
+// ContainerEvent, which must return at once. Opened is told every time the event stream opened:
+// reopened when a stream that had run ended before, so events of the gap may be lost and the agent
+// lists its containers again (B88).
 type Options struct {
 	Socket         string
 	Instance       string
@@ -57,26 +67,13 @@ type Engine struct {
 	containerEvent func(event events.Message)
 	opened         func(reopened bool)
 	metrics        *metrics
-
-	mutex   sync.Mutex
-	digests map[string]digest
-	// stale counts the markings for reading again: a reading that began before one is held as
-	// stale, since what it read may be what an event since changed.
-	stale uint64
-}
-
-// digest is the digest the agent holds for one image reference: the image's id, empty while the
-// runtime holds no image under the reference; current until the event stream reopened and it was
-// not read again since.
-type digest struct {
-	id      string
-	current bool
 }
 
 // New checks the options and builds the client; it dials nothing yet.
 func New(options *Options) (*Engine, error) {
-	if options == nil || options.Socket == "" || options.Instance == "" || options.Registerer == nil || options.Opened == nil {
-		return nil, errors.New("engine: the Socket, the Instance, the Registerer and Opened are required")
+	if options == nil || options.Socket == "" || options.Instance == "" || options.Registerer == nil || options.ContainerEvent == nil ||
+		options.Opened == nil {
+		return nil, errors.New("engine: the Socket, the Instance, the Registerer, ContainerEvent and Opened are required")
 	}
 	metrics, err := newMetrics(options.Registerer, options.Namespace)
 	if err != nil {
@@ -87,8 +84,7 @@ func New(options *Options) (*Engine, error) {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
 	return &Engine{
-		client: engineClient, instance: options.Instance, containerEvent: options.ContainerEvent, opened: options.Opened,
-		metrics: metrics, digests: map[string]digest{},
+		client: engineClient, instance: options.Instance, containerEvent: options.ContainerEvent, opened: options.Opened, metrics: metrics,
 	}, nil
 }
 
@@ -97,8 +93,10 @@ func (e *Engine) Close() error { return e.client.Close() }
 
 // Ping asks the runtime whether it answers: a readiness check of the agent (B101).
 func (e *Engine) Ping(ctx context.Context) error {
+	calling, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
 	began := time.Now()
-	_, err := e.client.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true})
+	_, err := e.client.Ping(calling, client.PingOptions{NegotiateAPIVersion: true})
 	e.metrics.observe(callPing, began, err)
 	if err != nil {
 		return fmt.Errorf("the container runtime does not answer: %w", err)
@@ -106,67 +104,45 @@ func (e *Engine) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Digest answers the digest the agent holds for reference, the image's id (as the runtime's
-// image inspection names it, B74's key), reading it from the runtime only the first time and
-// after the event stream reopened; model.ErrImageMissing when the runtime holds no image under
-// it. No inspection per run (B91).
+// Digest answers the digest of the image the runtime holds under reference now: the image's id
+// as its inspection names it (B74's key, the field the server's M1 executor reads too), read at
+// each lookup within callTimeout; model.ErrImageMissing when the runtime holds no image under it.
 func (e *Engine) Digest(ctx context.Context, reference string) (string, error) {
-	e.mutex.Lock()
-	held, found := e.digests[reference]
-	e.mutex.Unlock()
-	if !found || !held.current {
-		return e.read(ctx, reference)
-	}
-	return held.answer(reference)
-}
-
-// answer is the held digest of reference, or model.ErrImageMissing.
-func (d digest) answer(reference string) (string, error) {
-	if d.id == "" {
+	calling, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	began := time.Now()
+	inspected, err := e.client.ImageInspect(calling, reference)
+	missing := err != nil && cerrdefs.IsNotFound(err)
+	if missing {
+		e.metrics.observe(callImageInspect, began, nil) // a missing image is an answer, not a failed call
 		return "", fmt.Errorf("image %s: %w", reference, model.ErrImageMissing)
 	}
-	return d.id, nil
-}
-
-// read inspects reference and holds what the runtime answered, a missing image among it.
-func (e *Engine) read(ctx context.Context, reference string) (string, error) {
-	e.mutex.Lock()
-	marking := e.stale
-	e.mutex.Unlock()
-	began := time.Now()
-	inspected, err := e.client.ImageInspect(ctx, reference)
-	missing := errdefsNotFound(err)
-	e.metrics.observe(callImageInspect, began, notFoundIsAnAnswer(err, missing))
-	if err != nil && !missing {
+	e.metrics.observe(callImageInspect, began, err)
+	if err != nil {
 		return "", fmt.Errorf("inspect image %s: %w", reference, err)
 	}
-	held := digest{}
-	if !missing {
-		held.id = inspected.ID
-	}
-	e.mutex.Lock()
-	held.current = e.stale == marking
-	e.digests[reference] = held
-	e.mutex.Unlock()
-	return held.answer(reference)
+	return inspected.ID, nil
 }
 
-// Watch runs the one event stream until ctx ends: image events keep the digests current, the
-// events of the agent's own containers go to ContainerEvent. A stream that ends (a daemon
-// restart, lost events) is opened again at once, then with backoff while it keeps failing; every
-// (re)opening marks the held digests for reading again before Opened is told, since events may
-// have been lost meanwhile (B91).
+// Watch runs the one event stream until ctx ends, handing the events of the agent's own
+// containers to ContainerEvent. A stream is opened from a time taken before its opening, so the
+// daemon replays what came between (a duplicate is harmless). One that ends is opened again after
+// a wait that doubles from reopenFirst to reopenCap, reset only by a stream that ran for
+// steadyAfter (RES-003), so a daemon or proxy that ends every stream at once is no hot loop.
 func (e *Engine) Watch(ctx context.Context) error {
 	wait := reopenFirst
-	for opened := 0; ; opened++ {
-		err := e.stream(ctx, opened > 0)
+	ran := false // a stream opened before: the next opening is a reopening
+	for {
+		opened, steady := e.stream(ctx, ran)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e.metrics.restarts.Inc()
-		if !errors.Is(err, errFailedToOpen) {
-			wait = reopenFirst // it ran: open it again at once
-			continue
+		if opened {
+			ran = true
+			e.metrics.restarts.Inc()
+		}
+		if steady {
+			wait = reopenFirst
 		}
 		timer := time.NewTimer(wait + rand.N(wait/5+1)) //nolint:gosec // G404: jitter needs no cryptographic randomness
 		select {
@@ -175,72 +151,47 @@ func (e *Engine) Watch(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		wait = min(2*wait, reopenCap)
+		if !steady {
+			wait = min(2*wait, reopenCap)
+		}
 	}
 }
 
-// errFailedToOpen is a stream the runtime did not open.
-var errFailedToOpen = errors.New("the event stream did not open")
-
-// stream opens the event stream once and reads it until it ends.
-func (e *Engine) stream(ctx context.Context, reopened bool) error {
+// stream opens the event stream once, within callTimeout to its response's header, and reads it
+// until it ends; it answers whether it opened and whether it ran for steadyAfter.
+func (e *Engine) stream(ctx context.Context, reopened bool) (bool, bool) {
 	streaming, cancel := context.WithCancel(ctx)
 	defer cancel()
-	began := time.Now()
-	filters := client.Filters{}.Add("type", string(events.ImageEventType), string(events.ContainerEventType))
-	result := e.client.Events(streaming, client.EventsListOptions{Filters: filters})
-	// Events answers once the runtime's response began, or with its error waiting: the stream is
-	// open before any digest is read again, so no event of a reading is lost.
+	since := time.Now()
+	began := since
+	filters := client.Filters{}.Add("type", string(events.ContainerEventType)).Add("label", AgentLabel+"="+e.instance)
+	opening := time.AfterFunc(callTimeout, cancel) // Events returns once the response's header came
+	result := e.client.Events(streaming, client.EventsListOptions{Since: timestamp(since), Filters: filters})
+	if !opening.Stop() {
+		e.metrics.observe(callEvents, began, context.DeadlineExceeded)
+		return false, false
+	}
 	select {
 	case err := <-result.Err:
 		e.metrics.observe(callEvents, began, err)
-		return errors.Join(errFailedToOpen, err)
+		return false, false
 	default:
 	}
 	e.metrics.observe(callEvents, began, nil)
-	e.markStale()
 	e.opened(reopened)
 	for {
 		select {
 		case message := <-result.Messages:
-			e.handle(streaming, message)
-		case err := <-result.Err:
-			return err
+			if message.Type == events.ContainerEventType && message.Actor.Attributes[AgentLabel] == e.instance {
+				e.containerEvent(message)
+			}
+		case <-result.Err: //nolint:errcheck // any end (EOF, a daemon restart, a decode error) is a reopening, counted by restarts
+			return true, time.Since(began) >= steadyAfter
 		}
 	}
 }
 
-// markStale marks every held digest for reading again.
-func (e *Engine) markStale() {
-	e.mutex.Lock()
-	defer e.mutex.Unlock()
-	e.stale++
-	for reference, held := range e.digests {
-		held.current = false
-		e.digests[reference] = held
-	}
-}
-
-// handle is one event: an image event reads every held digest again (they are few, image events
-// rare, and an event does not always name the reference it changes); a container event of the
-// agent's own goes to ContainerEvent.
-func (e *Engine) handle(ctx context.Context, message events.Message) {
-	switch message.Type {
-	case events.ImageEventType:
-		e.markStale()
-		e.mutex.Lock()
-		references := make([]string, 0, len(e.digests))
-		for reference := range e.digests {
-			references = append(references, reference)
-		}
-		e.mutex.Unlock()
-		for _, reference := range references {
-			_, _ = e.read(ctx, reference) // a failed read stays stale: the next Digest reads it
-		}
-	case events.ContainerEventType:
-		if e.containerEvent != nil && message.Actor.Attributes[InstanceLabel] == e.instance {
-			e.containerEvent(message)
-		}
-	default: // the stream asks for image and container events only
-	}
+// timestamp is t as the Engine API's since and until read it: seconds and nanoseconds.
+func timestamp(t time.Time) string {
+	return strconv.FormatInt(t.Unix(), 10) + "." + fmt.Sprintf("%09d", t.Nanosecond())
 }

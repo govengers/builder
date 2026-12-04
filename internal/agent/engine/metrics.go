@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"time"
 
-	cerrdefs "github.com/containerd/errdefs"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -29,7 +28,7 @@ func newMetrics(registerer prometheus.Registerer, namespace string) (*metrics, e
 		}, []string{"call"}),
 		restarts: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "agent", Name: "event_stream_restarts_total",
-			Help: "Times the agent's Engine API event stream ended and was opened again (design B91: the digests are read again).",
+			Help: "Times the agent's Engine API event stream ended after it had opened; each is opened again and the agent lists its containers again (design B88).",
 		}),
 	}
 	for _, call := range []string{callPing, callImageInspect, callEvents} {
@@ -60,15 +59,4 @@ func (m *metrics) observe(call string, began time.Time, err error) {
 	}
 	m.calls.WithLabelValues(call, outcome).Inc()
 	m.duration.WithLabelValues(call).Observe(time.Since(began).Seconds())
-}
-
-// errdefsNotFound says whether the runtime answered that the object does not exist.
-func errdefsNotFound(err error) bool { return err != nil && cerrdefs.IsNotFound(err) }
-
-// notFoundIsAnAnswer is err for the metrics: a missing object is an answer, not a failed call.
-func notFoundIsAnAnswer(err error, missing bool) error {
-	if missing {
-		return nil
-	}
-	return err
 }
