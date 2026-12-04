@@ -343,7 +343,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
-	termination, started, err := s.sandbox(ctx, server, run, workspace, log, stages)
+	termination, started, err := s.sandbox(ctx, server, run, sandboxOutputs{workspace: workspace, log: log, stages: stages})
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
@@ -434,10 +434,20 @@ func (s *ExecutionService) checkout(ctx context.Context, run *model.Run, workspa
 	return commit, tree, nil
 }
 
+// sandboxOutputs are where an execution's sandbox puts what it makes: the workspace's directory,
+// the log and the stages it measures (B8).
+type sandboxOutputs struct {
+	workspace string
+	log       io.Writer
+	stages    *model.Stages
+}
+
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
 // and runs the sandbox. A sandbox an earlier server left for the run is removed first. started
-// says whether the record holds the run as running.
-func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, workspace string, log io.Writer, stages *model.Stages) (termination model.Termination, started bool, err error) {
+// says whether the record holds the run as running. ctx is the execution's, which a cancel of the
+// run ends; server ends only with the server, so a cancel does not stop the start's write.
+func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, out sandboxOutputs) (termination model.Termination, started bool, err error) {
+	workspace, log, stages := out.workspace, out.log, out.stages
 	commit, tree, err := s.checkout(ctx, run, workspace, stages)
 	if err != nil {
 		return model.Termination{}, false, err
