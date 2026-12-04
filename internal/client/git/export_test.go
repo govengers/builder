@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/google/uuid"
 
@@ -45,4 +46,9 @@ func (r *Repositories) ValidateScratch(ctx context.Context, directory string, fe
 // MirrorPrerequisite exposes the judgement of `git version --build-options`.
 func MirrorPrerequisite(output string) error {
 	return mirrorPrerequisite(output)
+}
+
+// CollectionFiles are the gate and the lock of the project's object collection (B117).
+func (r *Repositories) CollectionFiles(project uuid.UUID) (gate, lock string) {
+	return filepath.Join(r.Path(project), collectionGate), filepath.Join(r.Path(project), collectionLock)
 }

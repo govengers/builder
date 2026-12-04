@@ -228,6 +228,23 @@ func moveWithin(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move f
 	return getRun(ctx, queries, id)
 }
 
+// OpenRunsAmong answers which of the project's runs ids are still open (`waiting`, `queued` or
+// `running`), the runs whose bases are their workspace commits (B68, B117).
+func (r *RunRepository) OpenRunsAmong(ctx context.Context, project uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	open := map[uuid.UUID]bool{}
+	if len(ids) == 0 {
+		return open, nil
+	}
+	rows, err := sqlc.New(r.transactions.database(ctx)).OpenRunsAmong(ctx, sqlc.OpenRunsAmongParams{ProjectID: project, Ids: ids})
+	if err != nil {
+		return nil, fmt.Errorf("open runs of project %s: %w", project, mapError(err))
+	}
+	for _, id := range rows {
+		open[id] = true
+	}
+	return open, nil
+}
+
 // TreeTotals answers the totals of a tree of the project that a run counted (B92), and false
 // when no run counted it.
 func (r *RunRepository) TreeTotals(ctx context.Context, project uuid.UUID, tree string) (model.TreeTotals, bool, error) {
