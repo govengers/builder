@@ -21,7 +21,8 @@ func faultSignals() []syscall.Signal {
 
 // Harden keeps every descriptor the runner inherited away from the command, makes the process
 // non-dumpable, so a process of the job (same uid, no capability) can neither trace it nor read
-// its memory, and has the kernel drop the fault signals (B87). A real fault of the runner then
+// its memory, has the kernel drop the fault signals and gives every signal Go leaves at its
+// default a handler that does nothing (B87). A real fault of the runner then
 // kills it instead of panicking, which B88 already reads as `errored`. The command does not
 // inherit the ignored dispositions: Go's runtime resets every signal it handled to the default in
 // the child before execve.
@@ -37,7 +38,49 @@ func Harden() error {
 			return fmt.Errorf("ignore %s: %w", faultSignal, err)
 		}
 	}
+	return catchTheDefaults()
+}
+
+// highestSignal is the kernel's last signal, SIGRTMAX.
+const highestSignal = 64
+
+// catchTheDefaults gives every signal still at its default, whose default would end the process,
+// a handler that does nothing: Go's runtime leaves 32 and 34 (and any it does not handle) at
+// SIG_DFL. As PID 1 the runner should not die of them, and the kernel drops a SIG_DFL signal to
+// a namespace's init only when it is sent, and only when the thread it looks at (the thread group's
+// leader) does not block the signal at that moment; Go blocks every signal on a thread while
+// that thread forks the command or creates a thread, so a sibling's signal 32 sent then kills
+// PID 1 (measured: exits 160 and 162 under load, B87). A handler, unlike SIG_IGN, does not reach
+// the command: execve resets every handled signal to its default.
+func catchTheDefaults() error {
+	for number := 1; number <= highestSignal; number++ {
+		signal := syscall.Signal(number)
+		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP || ignoredByDefault(signal) {
+			continue
+		}
+		atDefault, err := isDefault(signal)
+		if err != nil {
+			return fmt.Errorf("read the disposition of signal %d: %w", number, err)
+		}
+		if !atDefault {
+			continue
+		}
+		if err := catchInKernel(signal); err != nil {
+			return fmt.Errorf("catch signal %d: %w", number, err)
+		}
+	}
 	return nil
+}
+
+// ignoredByDefault says whether the kernel's default for the signal is to ignore it, so it can
+// end no process: SIGCHLD, SIGCONT, SIGURG and SIGWINCH.
+func ignoredByDefault(signal syscall.Signal) bool {
+	switch signal {
+	case syscall.SIGCHLD, syscall.SIGCONT, syscall.SIGURG, syscall.SIGWINCH:
+		return true
+	default:
+		return false
+	}
 }
 
 const (
