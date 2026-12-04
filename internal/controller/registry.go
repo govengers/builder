@@ -91,8 +91,12 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Check:       isAdmin, Status: http.StatusCreated, Handle: declarations.createProject,
 		}),
 		livewire.NewMutation("updateProject", http.MethodPatch, "/projects/{name}", &livewire.MutationOptions[api.ProjectParameters, api.UpdateProjectRequest, api.ProjectItem]{
-			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
+			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110). originCredential is sealed and never answered; a change of the origin's scheme, host or port clears it.",
 			Check:       isAdmin, Handle: declarations.updateProject,
+		}),
+		livewire.NewMutation("rotateOriginWebhookSecret", http.MethodPost, "/projects/{name}/origin-webhook-secret", &livewire.MutationOptions[api.ProjectParameters, livewire.NoBody, api.OriginWebhookSecretItem]{
+			Description: "Makes a new webhook secret for a project's https origin, shown once; the former one stays valid for 24 hours (design B110). Needs SEAL_KEYS.",
+			Check:       isAdmin, SecretResponse: true, Handle: declarations.rotateOriginWebhookSecret,
 		}),
 		livewire.NewMutation("fetchOrigin", http.MethodPost, "/projects/{name}/fetch-origin", &livewire.MutationOptions[api.ProjectParameters, livewire.NoBody, api.ProjectItem]{
 			Description: "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused.",
@@ -196,6 +200,14 @@ func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameter
 	return new(toProjectItem(*project)), nil
 }
 
+func (c *controllers) rotateOriginWebhookSecret(ctx context.Context, parameters *api.ProjectParameters, _ *livewire.NoBody) (*api.OriginWebhookSecretItem, error) {
+	rotated, err := c.projects.RotateWebhookSecret(ctx, parameters.Name)
+	if err != nil {
+		return nil, err
+	}
+	return &api.OriginWebhookSecretItem{Project: rotated.Project.Name, Secret: rotated.Secret, FormerUntil: rotated.FormerUntil}, nil
+}
+
 func (c *controllers) fetchOrigin(ctx context.Context, parameters *api.ProjectParameters, _ *livewire.NoBody) (*api.ProjectItem, error) {
 	project, err := c.projects.FetchOrigin(ctx, parameters.Name)
 	if err != nil {
@@ -208,6 +220,10 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 	change := model.ProjectChange{
 		Image: body.Image, OriginURL: body.OriginURL, ClearOriginURL: body.ClearOriginURL,
 		DefaultBranch: body.DefaultBranch, ProtectedBranches: body.ProtectedBranches, WarmRecipes: body.WarmRecipes,
+		ClearCredential: body.ClearOriginCredential,
+	}
+	if body.OriginCredential != nil {
+		change.Credential = &model.OriginCredential{User: body.OriginCredential.User, Token: body.OriginCredential.Token}
 	}
 	if body.Recipes != nil {
 		change.Recipes = toRecipes(body.Recipes)

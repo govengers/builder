@@ -352,6 +352,43 @@ func BatchUpdateProject(parameters UpdateProjectParameters, body api.UpdateProje
 	return call, nil
 }
 
+// RotateOriginWebhookSecretParameters are the parameters of RotateOriginWebhookSecret.
+type RotateOriginWebhookSecretParameters struct {
+	// Name: path parameter; required.
+	Name string
+}
+
+func (parameters RotateOriginWebhookSecretParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("name", parameters.Name)
+	return wire, nil
+}
+
+// RotateOriginWebhookSecret calls POST /api/v1/projects/{name}/origin-webhook-secret, answering 200, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) RotateOriginWebhookSecret(ctx context.Context, parameters RotateOriginWebhookSecretParameters, options *client.CallOptions) (*api.OriginWebhookSecretItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.OriginWebhookSecretItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/projects/{name}/origin-webhook-secret", Parameters: wire, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchRotateOriginWebhookSecret is a RotateOriginWebhookSecret call as one call of a batch (D47, Client.Batch).
+func BatchRotateOriginWebhookSecret(parameters RotateOriginWebhookSecretParameters) (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "rotateOriginWebhookSecret"}
+	wire, err := parameters.wire()
+	if err != nil {
+		return call, err
+	}
+	call.Parameters = wire
+	return call, nil
+}
+
 // FetchOriginParameters are the parameters of FetchOrigin.
 type FetchOriginParameters struct {
 	// Name: path parameter; required.

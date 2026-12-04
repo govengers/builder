@@ -20,7 +20,12 @@ func toProjectItem(project model.Project) api.ProjectItem {
 			return api.Recipe{Name: recipe.Name, Command: recipe.Command, TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: api.RecipeKind(recipe.Kind)}
 		}),
 		DefaultBranch: project.DefaultBranch, ProtectedBranches: project.ProtectedBranches, WarmRecipes: project.WarmRecipes,
-		CreatedBy: project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
+		OriginCredential: api.OriginCredentialState{
+			Set: project.Secrets.Credential != nil, SetAt: project.Secrets.CredentialSetAt,
+			ClearedAt: project.Secrets.CredentialClearedAt, Reason: project.Secrets.CredentialClearedReason,
+		},
+		OriginWebhookSecretRotatedAt: project.Secrets.WebhookSecretRotatedAt,
+		CreatedBy:                    project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
 	}
 }
 

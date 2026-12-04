@@ -211,6 +211,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
+		config.String("SEAL_KEYS").Default("").Sensitive().Into(&values.origin.sealKeys),                // required once a project holds an origin secret (B116)
 		config.StringArray("ORIGIN_ALLOWED_NETWORKS").Default(nil).Into(&values.origin.allowedNetworks), // empty: every public address, no private one (B110)
 		config.Int("ORIGIN_FETCH_INTERVAL_SECONDS").Default(10).Into(&values.origin.fetchIntervalSeconds),
 		config.Int("ORIGIN_PACK_MAXIMUM_MEBIBYTES").Default(1024).Into(&values.origin.packMaximumMebibytes),
@@ -380,6 +381,7 @@ type services struct {
 	fetcher   *service.MirrorFetcher
 	publisher *service.MirrorPublisher
 	origins   *originRequests
+	secrets   *service.OriginSecrets
 }
 
 // dispatcherSlots answers the dispatcher's slots to the figures: the figures are an observer of
@@ -498,10 +500,16 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository); err != nil {
 		return nil, err
 	}
+	if err := requireSealKeys(&options.Origin, projectRepository); err != nil {
+		return nil, err
+	}
+	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
+		return nil, err
+	}
 	var failures [5]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{
-		ProjectRepository: projectRepository, Mirror: created.publisher, Fetches: created.origins,
+		ProjectRepository: projectRepository, Mirror: created.publisher, Fetches: created.origins, Secrets: created.secrets,
 	})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,

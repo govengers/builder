@@ -83,13 +83,40 @@ type ProjectItem struct {
 	// required with an https origin; ProtectedBranches are the patterns whose branches give trust,
 	// each with at most one *, which matches within one path component (empty: the default branch
 	// alone); WarmRecipes are run ahead on every new head of the default branch.
-	DefaultBranch     *string   `json:"defaultBranch"`
-	ProtectedBranches []string  `json:"protectedBranches"`
-	WarmRecipes       []string  `json:"warmRecipes"`
-	CreatedBy         uuid.UUID `json:"createdBy"`
-	UpdatedBy         uuid.UUID `json:"updatedBy"`
-	CreatedAt         time.Time `json:"createdAt"`
-	UpdatedAt         time.Time `json:"updatedAt"`
+	DefaultBranch     *string  `json:"defaultBranch"`
+	ProtectedBranches []string `json:"protectedBranches"`
+	WarmRecipes       []string `json:"warmRecipes"`
+	// OriginCredential says whether a private origin's credential is set, never the credential
+	// (design B110); OriginWebhookSecretRotatedAt when the webhook secret was last made.
+	OriginCredential             OriginCredentialState `json:"originCredential"`
+	OriginWebhookSecretRotatedAt *time.Time            `json:"originWebhookSecretRotatedAt"`
+	CreatedBy                    uuid.UUID             `json:"createdBy"`
+	UpdatedBy                    uuid.UUID             `json:"updatedBy"`
+	CreatedAt                    time.Time             `json:"createdAt"`
+	UpdatedAt                    time.Time             `json:"updatedAt"`
+}
+
+// OriginCredentialState is what the API answers of a credential: whether it is set and since
+// when, or when and why it was cleared (design B110: a change of the origin's host clears it).
+type OriginCredentialState struct {
+	Set       bool       `json:"set"`
+	SetAt     *time.Time `json:"setAt"`
+	ClearedAt *time.Time `json:"clearedAt"`
+	Reason    *string    `json:"reason"`
+}
+
+// OriginCredential is a private origin's credential as an admin writes it; it is sealed at rest and
+// never answered (design B110).
+type OriginCredential struct {
+	User  string `json:"user" validate:"required"`
+	Token string `json:"token" validate:"required"`
+}
+
+// OriginWebhookSecretItem is a new webhook secret, shown once (design B110).
+type OriginWebhookSecretItem struct {
+	Project     string     `json:"project"`
+	Secret      string     `json:"secret"`
+	FormerUntil *time.Time `json:"formerUntil"`
 }
 
 // CreateProjectRequest creates a project.
@@ -114,6 +141,9 @@ type UpdateProjectRequest struct {
 	DefaultBranch     *string  `json:"defaultBranch,omitempty"`
 	ProtectedBranches []string `json:"protectedBranches,omitempty"`
 	WarmRecipes       []string `json:"warmRecipes,omitempty"`
+	// OriginCredential sets a private origin's credential; clearOriginCredential removes it.
+	OriginCredential      *OriginCredential `json:"originCredential,omitempty"`
+	ClearOriginCredential bool              `json:"clearOriginCredential,omitempty"`
 }
 
 // ProjectParameters name one project.

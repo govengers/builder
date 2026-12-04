@@ -7,6 +7,10 @@ RETURNING *;
 UPDATE projects SET image = @image, origin_url = @origin_url, default_branch = @default_branch,
     protected_branches = @protected_branches, warm_recipes = @warm_recipes,
     origin_generation = @origin_generation, origin_url_generation = @origin_url_generation,
+    origin_credential = @origin_credential, origin_credential_set_at = @origin_credential_set_at,
+    origin_credential_cleared_at = @origin_credential_cleared_at, origin_credential_cleared_reason = @origin_credential_cleared_reason,
+    origin_webhook_secret = @origin_webhook_secret, origin_webhook_secret_rotated_at = @origin_webhook_secret_rotated_at,
+    origin_webhook_secret_former = @origin_webhook_secret_former, origin_webhook_secret_former_until = @origin_webhook_secret_former_until,
     updated_by = @actor, updated_at = now()
 WHERE id = @id
 RETURNING *;
@@ -48,3 +52,7 @@ SELECT id FROM projects
 WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL AND id > @after
 ORDER BY id
 LIMIT @page_size;
+
+-- name: CountProjectsWithSecrets :one
+-- How many projects hold a sealed origin secret, which only a server with SEAL_KEYS can open (B116).
+SELECT count(*) FROM projects WHERE origin_credential IS NOT NULL OR origin_webhook_secret IS NOT NULL;

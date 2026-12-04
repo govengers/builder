@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -61,4 +62,22 @@ func TestFreeBytesReadsTheDataVolume(t *testing.T) {
 	require.Positive(t, free)
 	_, err = freeBytes("/does/not/exist")
 	require.Error(t, err)
+}
+
+func TestSealKeysAreParsedAndChecked(t *testing.T) {
+	t.Parallel()
+	valid := validOrigin()
+	valid.sealKeys = "2026-12:" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	require.NoError(t, valid.validate())
+	require.Len(t, valid.keys, 1)
+	secrets, err := newOriginSecrets(&valid)
+	require.NoError(t, err)
+	require.NotNil(t, secrets)
+
+	broken := validOrigin()
+	broken.sealKeys = "no-secret"
+	require.Error(t, broken.validate())
+	short := validOrigin()
+	short.sealKeys = "k:" + base64.StdEncoding.EncodeToString([]byte("short"))
+	require.Error(t, short.validate())
 }

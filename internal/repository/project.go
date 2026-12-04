@@ -194,7 +194,12 @@ func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Proje
 	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{
 		ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, DefaultBranch: project.DefaultBranch,
 		ProtectedBranches: orEmpty(project.ProtectedBranches), WarmRecipes: orEmpty(project.WarmRecipes),
-		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration, Actor: actor.KeyID(ctx),
+		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration,
+		OriginCredential: project.Secrets.Credential, OriginCredentialSetAt: project.Secrets.CredentialSetAt,
+		OriginCredentialClearedAt: project.Secrets.CredentialClearedAt, OriginCredentialClearedReason: project.Secrets.CredentialClearedReason,
+		OriginWebhookSecret: project.Secrets.WebhookSecret, OriginWebhookSecretRotatedAt: project.Secrets.WebhookSecretRotatedAt,
+		OriginWebhookSecretFormer: project.Secrets.FormerWebhookSecret, OriginWebhookSecretFormerUntil: project.Secrets.FormerWebhookSecretUntil,
+		Actor: actor.KeyID(ctx),
 	})
 	if err != nil {
 		return nil, err
@@ -275,6 +280,12 @@ func toProject(row sqlc.Project, recipes []model.Recipe) *model.Project {
 			DefaultBranch: row.DefaultBranch, ProtectedBranches: orEmpty(row.ProtectedBranches), WarmRecipes: orEmpty(row.WarmRecipes),
 		},
 		OriginGeneration: row.OriginGeneration, OriginURLGeneration: row.OriginUrlGeneration,
+		Secrets: model.OriginSecrets{
+			Credential: row.OriginCredential, CredentialSetAt: row.OriginCredentialSetAt,
+			CredentialClearedAt: row.OriginCredentialClearedAt, CredentialClearedReason: row.OriginCredentialClearedReason,
+			WebhookSecret: row.OriginWebhookSecret, WebhookSecretRotatedAt: row.OriginWebhookSecretRotatedAt,
+			FormerWebhookSecret: row.OriginWebhookSecretFormer, FormerWebhookSecretUntil: row.OriginWebhookSecretFormerUntil,
+		},
 		CreatedBy: row.CreatedBy, UpdatedBy: row.UpdatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
 }
@@ -318,6 +329,15 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 
 // mirroredPage is how many projects one read of the mirrored ones answers.
 const mirroredPage = 1000
+
+// CountWithSecrets answers how many projects hold a sealed origin secret.
+func (r *ProjectRepository) CountWithSecrets(ctx context.Context) (int64, error) {
+	count, err := sqlc.New(r.transactions.database(ctx)).CountProjectsWithSecrets(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count projects with secrets: %w", mapError(err))
+	}
+	return count, nil
+}
 
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
 // publication.

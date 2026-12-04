@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/auth/seal"
 	"github.com/govengers/events/safehttp"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/jackc/pgx/v5"
@@ -24,6 +25,8 @@ import (
 
 // originConfiguration is what the origin mirror reads (docs/deployment.md, design B116).
 type originConfiguration struct {
+	sealKeys                   string
+	keys                       []seal.Key
 	allowedNetworks            []string
 	allowed                    []netip.Prefix
 	fetchIntervalSeconds       int
@@ -40,6 +43,16 @@ func (c *originConfiguration) validate() error {
 	}
 	if c.repositoryMaximumMebibytes <= c.packMaximumMebibytes {
 		return errors.New("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES must be more than ORIGIN_PACK_MAXIMUM_MEBIBYTES: the protected step's reserve is one pack")
+	}
+	if c.sealKeys != "" {
+		keys, err := seal.ParseKeys(c.sealKeys)
+		if err != nil {
+			return fmt.Errorf("SEAL_KEYS: %w", err)
+		}
+		if _, err := seal.New(&seal.Options{Keys: keys}); err != nil {
+			return fmt.Errorf("SEAL_KEYS: %w", err)
+		}
+		c.keys = keys
 	}
 	c.allowed = nil
 	for _, network := range c.allowedNetworks {
@@ -66,6 +79,37 @@ func newOriginUpstream(values *originConfiguration) (*http.Client, error) {
 		Timeout: limits.Budget, MaximumResponseBytes: limits.AnswerBytes, MaximumRedirects: 0,
 		AllowPrivateNetworks: len(values.allowed) > 0, AllowedNetworks: values.allowed,
 	})
+}
+
+// newOriginSecrets seals and opens the origins' secrets under SEAL_KEYS (EVT-006); without the
+// setting it keeps none.
+func newOriginSecrets(values *originConfiguration) (*service.OriginSecrets, error) {
+	if len(values.keys) == 0 {
+		return service.NewOriginSecrets(nil), nil
+	}
+	sealer, err := seal.New(&seal.Options{Keys: values.keys})
+	if err != nil {
+		return nil, fmt.Errorf("SEAL_KEYS: %w", err)
+	}
+	return service.NewOriginSecrets(sealer), nil
+}
+
+// requireSealKeys fails the start of a server without SEAL_KEYS while a project holds a sealed
+// origin secret: it could open none of them (B116).
+func requireSealKeys(values *originConfiguration, projects *repository.ProjectRepository) error {
+	if len(values.keys) > 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	count, err := projects.CountWithSecrets(ctx)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		return fmt.Errorf("SEAL_KEYS is required: %d projects hold sealed origin secrets", count)
+	}
+	return nil
 }
 
 // originRequests hands the projects' fetch requests to the origin service, which is built after
@@ -131,7 +175,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		Leadership: options.Leader, Limits: options.Origin.limits(),
 		Interval: time.Duration(options.Origin.fetchIntervalSeconds) * time.Second, AtOnce: options.Origin.fetchesAtOnce,
 		FreeBytes: func() (int64, error) { return freeBytes(dataDirectory) }, Unavailable: reached.mirror,
-		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed),
+		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed), Secrets: businessServices.secrets,
 	})
 	if err != nil {
 		return nil, err

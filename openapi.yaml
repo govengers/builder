@@ -355,6 +355,70 @@
         ],
         "type": "object"
       },
+      "OriginCredential": {
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "token"
+        ],
+        "type": "object"
+      },
+      "OriginCredentialState": {
+        "properties": {
+          "clearedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          },
+          "set": {
+            "type": "boolean"
+          },
+          "setAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "set",
+          "setAt",
+          "clearedAt",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "OriginWebhookSecretItem": {
+        "properties": {
+          "formerUntil": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "secret",
+          "formerUntil"
+        ],
+        "type": "object"
+      },
       "PresenceItem": {
         "properties": {
           "display": {
@@ -396,7 +460,15 @@
           "name": {
             "type": "string"
           },
+          "originCredential": {
+            "$ref": "#/components/schemas/OriginCredentialState"
+          },
           "originUrl": {
+            "nullable": true,
+            "type": "string"
+          },
+          "originWebhookSecretRotatedAt": {
+            "format": "date-time",
             "nullable": true,
             "type": "string"
           },
@@ -439,6 +511,8 @@
           "defaultBranch",
           "protectedBranches",
           "warmRecipes",
+          "originCredential",
+          "originWebhookSecretRotatedAt",
           "createdBy",
           "updatedBy",
           "createdAt",
@@ -2687,6 +2761,9 @@
       },
       "UpdateProjectRequest": {
         "properties": {
+          "clearOriginCredential": {
+            "type": "boolean"
+          },
           "clearOriginUrl": {
             "type": "boolean"
           },
@@ -2695,6 +2772,9 @@
           },
           "image": {
             "type": "string"
+          },
+          "originCredential": {
+            "$ref": "#/components/schemas/OriginCredential"
           },
           "originUrl": {
             "type": "string"
@@ -3386,7 +3466,7 @@
         }
       },
       "patch": {
-        "description": "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
+        "description": "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110). originCredential is sealed and never answered; a change of the origin's scheme, host or port clears it.",
         "operationId": "updateProject",
         "parameters": [
           {
@@ -3519,6 +3599,70 @@
             "call"
           ],
           "target": "fetchOrigin"
+        }
+      }
+    },
+    "/api/v1/projects/{name}/origin-webhook-secret": {
+      "post": {
+        "description": "Makes a new webhook secret for a project's https origin, shown once; the former one stays valid for 24 hours (design B110). Needs SEAL_KEYS.",
+        "operationId": "rotateOriginWebhookSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OriginWebhookSecretItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "rotateOriginWebhookSecret"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "rotateOriginWebhookSecret"
         }
       }
     },

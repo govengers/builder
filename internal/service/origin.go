@@ -72,6 +72,7 @@ type OriginService struct {
 	ended        func(project uuid.UUID, fetch OriginFetch)
 	ladder       []time.Duration
 	feed         livewire.ChangeFeed
+	secrets      *OriginSecrets
 
 	mutex   sync.Mutex
 	run     context.Context //nolint:containedctx // the current leading period's, which every fetch derives from
@@ -118,6 +119,8 @@ type OriginServiceOptions struct {
 	// ChangeFeed brings the projects' changes after their commits (B112 (4)); without it a leading
 	// period's start fetches every mirrored project, and only fetchOrigin asks later.
 	ChangeFeed livewire.ChangeFeed
+	// Secrets open a private origin's credential for the relay; nil fetches every origin without one.
+	Secrets *OriginSecrets
 }
 
 // NewOriginService checks its options.
@@ -132,8 +135,15 @@ func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 		publisher: options.Publisher, leadership: options.Leadership, limits: options.Limits, interval: options.Interval,
 		atOnce: options.AtOnce, freeBytes: options.FreeBytes, unavailable: options.Unavailable, metrics: options.Metrics,
 		emitter: options.Emitter, ended: options.Ended, states: map[uuid.UUID]*originState{},
-		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed,
+		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed, secrets: orSecrets(options.Secrets),
 	}, nil
+}
+
+func orSecrets(secrets *OriginSecrets) *OriginSecrets {
+	if secrets == nil {
+		return NewOriginSecrets(nil)
+	}
+	return secrets
 }
 
 func orLadder(ladder []time.Duration) []time.Duration {
@@ -413,7 +423,11 @@ func (s *OriginService) fetchSteps(ctx context.Context, id uuid.UUID) OriginFetc
 	if _, err := s.repositories.MarkMirror(ctx, id, project.OriginURLGeneration); err != nil {
 		return fetch.failedBefore(err)
 	}
-	session, err := s.relay(ctx, origin.Target{URL: address, MaximumAnswerBytes: s.limits.AnswerBytes})
+	credential, err := s.secrets.OpenCredential(*project)
+	if err != nil {
+		return fetch.failedBefore(err)
+	}
+	session, err := s.relay(ctx, origin.Target{URL: address, Credential: credential, MaximumAnswerBytes: s.limits.AnswerBytes})
 	if err != nil {
 		return fetch.failedBefore(err)
 	}
