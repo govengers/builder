@@ -1,7 +1,8 @@
 // Command builder is the CLI of a builder server (docs/cli.md): `builder run <recipe>`
 // snapshots the working tree, pushes it and follows the run to its verdict; `builder api` is the
 // generated command of every API route (pkg/command); `builder runner` is PID 1 of a sandbox
-// (design B87), dispatched before anything of the CLI runs.
+// (design B87) and `builder agent` the agent of a host (B80), both dispatched before anything of
+// the CLI runs.
 package main
 
 import (
@@ -25,6 +26,9 @@ var version = "dev"
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "runner" {
 		os.Exit(runRunner(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "agent" {
+		os.Exit(runAgent(os.Args[2:], os.Stderr))
 	}
 	os.Exit(run())
 }
