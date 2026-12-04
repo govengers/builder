@@ -140,13 +140,16 @@ An entry housekeeping moved into `trash/` that turned out not to be the one it d
 server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
 
 From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
-(design B117), one repository at a time in a window in which that repository's receive-packs, intakes, origin fetch
-steps, checkouts and the agent's fetches wait: at most 120 s plus 0.25 s per MiB of the repository's packs (about 36
-minutes at the mirror's ceiling of 8 GiB). A window needs free space of twice the repository's pack bytes and about
-1 KiB of memory per object; without them the repository is skipped (`no_room`). A repository with git work in flight
-for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window waits for that work.
-Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the difference to it;
-watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
+(design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
+about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
+fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s, which the CLI retries
+with backoff; so a push to a repository of 8 GiB may take up to 36 minutes of retries while its window runs, once a
+day. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
+container's memory limit counts); without them the repository is skipped (`no_room`). A repository with git work in
+flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window runs in a job of
+its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its
+own after the pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the
+difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
 `builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert over 3 days).
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
