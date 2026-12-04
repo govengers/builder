@@ -77,6 +77,19 @@ type Dispatcher struct {
 	// returned; housekeeping waits for the one or the other (B75).
 	reconciled chan struct{}
 	ended      chan struct{}
+	// unread are the runs whose read failed for a while, resyncLater a resynchronisation that
+	// did: the one retry timer (retryStop disarms it, retryAttempt counts its rounds) brings them
+	// back to handleChanges; maximumUnread bounds unread (readFailed). unreadable are the runs
+	// whose read failed for good, each until it is dispatched, unreadableList a list of the open
+	// runs that failed for good, until a resynchronisation reads it (readiness).
+	unread         map[uuid.UUID]bool
+	resyncLater    bool
+	retryStop      func() bool
+	retryAttempt   int
+	maximumUnread  int
+	unreadable     map[uuid.UUID]error
+	unreadableList error
+	readFailures   prometheus.Counter
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -114,6 +127,11 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, reconciled: make(chan struct{}), ended: make(chan struct{}),
+		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread, unreadable: map[uuid.UUID]error{},
+		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "dispatch_read_failures_total",
+			Help: "Reads of the record by the dispatcher that failed for good; their runs wait for the next resynchronisation.",
+		}),
 	}
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
@@ -132,6 +150,9 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	dispatcher.scheduler = scheduler
 	if err := registerSchedulerGauges(options.Registerer, options.Namespace, scheduler); err != nil {
 		return nil, err
+	}
+	if err := options.Registerer.Register(dispatcher.readFailures); err != nil {
+		return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
 	}
 	return dispatcher, nil
 }
@@ -227,6 +248,10 @@ func (d *Dispatcher) stop() {
 	for run, stop := range d.deadlines {
 		stop()
 		delete(d.deadlines, run)
+	}
+	if d.retryStop != nil {
+		d.retryStop()
+		d.retryStop = nil
 	}
 	d.mutex.Unlock()
 	d.work.Wait()
@@ -505,9 +530,16 @@ func (d *Dispatcher) Ready(context.Context) error {
 		return errors.New("the runtime cannot be asked for leftover sandboxes; no run starts")
 	case len(d.stuck) > 0:
 		return fmt.Errorf("%d leftover sandboxes could not be removed; each holds a slot", len(d.stuck))
-	default:
-		return nil
+	case d.unreadableList != nil:
+		return fmt.Errorf("the read of the open runs failed for good; they wait for the next resynchronisation: %w", d.unreadableList)
 	}
+	if err := unreadableReport(d.unreadable); err != nil {
+		return fmt.Errorf("a read of the record failed for good; its runs wait for their next change or resynchronisation: %w", err)
+	}
+	if err := d.executions.unreadableError(); err != nil {
+		return fmt.Errorf("an execution's read of the record failed for good; its run stays queued: %w", err)
+	}
+	return nil
 }
 
 // onChange notes a changed run for the handling goroutine; the feed's callbacks must return at
@@ -567,35 +599,81 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	open, err := d.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued)
+	// A failed read is tried again with the next retry round (readFailed), never in place: change
+	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
+	// slow database still completes.
+	open, err := d.runs.InStatesEachPageWithin(ctx, recordAttemptTimeout, model.RunStateWaiting, model.RunStateQueued)
 	if err != nil {
 		we.Failure(err)
+		d.readFailed(ctx, err, true)
 		return
 	}
+	// The open runs were read: the list is answered, and every run read here is dispatched below,
+	// which ends its report. A watched run whose read fails for good below reports it again.
+	d.mutex.Lock()
+	d.unreadableList = nil
+	d.mutex.Unlock()
 	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range open {
 		d.dispatch(ctx, run)
 	}
-	watched := append(d.executions.Executing(), d.logs.Followed()...)
+	watched := d.watched(open)
+	answered := true
 	for _, id := range watched {
-		run, err := d.runs.ByID(ctx, id)
+		run, err := d.byID(ctx, id)
 		if err != nil {
 			we.Err("resync.error", err)
+			d.readFailed(ctx, err, false, id)
+			answered = false
 			continue
 		}
 		d.dispatch(ctx, *run)
 	}
+	if answered {
+		d.readsAnswered()
+	}
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
+}
+
+// watched are the runs a resynchronisation reads one by one besides the open ones: those this
+// server executes, those whose log someone follows, and those whose read failed for good (the
+// dispatcher's or an execution's), so a run that ended while the feed reconnected ends its report.
+// Each once, none of open.
+func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
+	seen := make(map[uuid.UUID]bool, len(open))
+	for _, run := range open {
+		seen[run.ID] = true
+	}
+	d.mutex.Lock()
+	failed := slices.Collect(maps.Keys(d.unreadable))
+	d.mutex.Unlock()
+	var watched []uuid.UUID
+	for _, ids := range [][]uuid.UUID{d.executions.Executing(), d.logs.Followed(), failed, d.executions.unreadableRuns()} {
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				watched = append(watched, id)
+			}
+		}
+	}
+	return watched
 }
 
 // handleAll reads the changed runs, each a unit of work of its own, and acts on them oldest first,
 // so queued runs get the free slots in the order they were queued (B71).
 func (d *Dispatcher) handleAll(ctx context.Context, ids []uuid.UUID) {
 	runs := make([]model.Run, 0, len(ids))
+	answered := true
 	for _, id := range ids {
-		if run, found := d.read(ctx, id); found {
-			runs = append(runs, run)
+		run, err := d.read(ctx, id)
+		if err != nil {
+			answered = false
+			continue
 		}
+		runs = append(runs, run)
+	}
+	if answered && len(ids) > 0 {
+		d.readsAnswered()
 	}
 	slices.SortFunc(runs, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range runs {
@@ -603,18 +681,28 @@ func (d *Dispatcher) handleAll(ctx context.Context, ids []uuid.UUID) {
 	}
 }
 
-// read reads one changed run (a unit of work of its own).
-func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, bool) {
+// read reads one changed run (a unit of work of its own); a failed read goes to readFailed.
+func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, error) {
 	we := wideevent.Begin(d.emitter, "run.change")
 	defer we.Emit()
 	we.UUID("run.id", id)
-	run, err := d.runs.ByID(wideevent.NewContext(ctx, we), id)
+	ctx = wideevent.NewContext(ctx, we)
+	run, err := d.byID(ctx, id)
 	if err != nil {
 		we.Failure(err)
-		return model.Run{}, false
+		d.readFailed(ctx, err, false, id)
+		return model.Run{}, err
 	}
 	we.String("run.state", string(run.State)).Success()
-	return *run, true
+	return *run, nil
+}
+
+// byID reads one run within recordAttemptTimeout: a hung statement must not hold the
+// dispatcher.
+func (d *Dispatcher) byID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	return d.runs.ByID(read, id)
 }
 
 // queuedAt is when a run was queued, or requested before that.
@@ -625,8 +713,12 @@ func queuedAt(run model.Run) time.Time {
 	return run.CreatedAt
 }
 
-// dispatch acts on a run's state.
+// dispatch acts on a run's state; the run was read, so a read of it that failed for good is
+// answered.
 func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
+	d.mutex.Lock()
+	delete(d.unreadable, run.ID)
+	d.mutex.Unlock()
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)
@@ -636,12 +728,13 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 			// Its old sandbox is still being removed: a new one would share its labels and name.
 			return
 		}
+		d.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 		d.offer(ctx, run)
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
 		d.forget(run.ID)
 		d.scheduler.Withdraw(run.ID)
-		d.executions.Cancel(run.ID)
+		d.executions.Cancel(run.ID, run.State) // drops a failed read of it too
 		d.logs.End(run.ID)
 	case model.RunStateRunning:
 	}
@@ -974,19 +1067,14 @@ func (d *Dispatcher) turnAway(ctx context.Context, run uuid.UUID) {
 	}
 }
 
-// redispatch reads a run again and acts on its state, retrying the read with backoff while the
-// server lives: a run whose offer it carries must not be stranded by one failed read.
+// redispatch reads a run again and acts on its state; a failed read goes to readFailed, whose
+// retry round brings the run back, so a run whose offer it carries is not stranded by one failed
+// read and nothing waits on a retry loop of its own.
 func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
-	var current *model.Run
-	_, err := retry(ctx, func() error {
-		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
-		defer cancel()
-		var err error
-		current, err = d.runs.ByID(read, id)
-		return err
-	}, finalError)
+	current, err := d.byID(ctx, id)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.redispatch_error", err)
+		d.readFailed(ctx, err, false, id)
 		return
 	}
 	d.dispatch(ctx, *current)

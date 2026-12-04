@@ -30,6 +30,16 @@ func (d *Dispatcher) TurnAway(ctx context.Context, run uuid.UUID) {
 	d.turnAway(ctx, run)
 }
 
+// Counts answers how many runs execute and how many wait for a slot.
+func (d *Dispatcher) Counts() (executing, waiting int) {
+	return d.scheduler.Counts()
+}
+
+// KeepUnread bounds the runs kept for another read; set it before Run.
+func (d *Dispatcher) KeepUnread(runs int) {
+	d.maximumUnread = runs
+}
+
 // OnSync calls hook with the run directory of every saved outcome the service syncs, before it
 // syncs it. Set it before the service executes.
 func (s *ExecutionService) OnSync(hook func(directory string)) {
