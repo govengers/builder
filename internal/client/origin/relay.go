@@ -1,0 +1,248 @@
+// Package origin is builder's client of a project's origin, the code host whose branches the
+// mirror follows (design B110, B111). git never talks to the origin: it fetches from a relay that
+// listens on loopback for one fetch and forwards exactly the two requests of git's smart HTTP
+// protocol, `GET info/refs?service=git-upload-pack` and `POST git-upload-pack`. Everything else,
+// the dumb protocol's paths included, is refused, so git can never fall back to the dumb walker,
+// which writes loose objects, indexes packs without --strict and passes a .git tree entry.
+//
+// The relay counts while it forwards: the answers' bytes of one fetch are bounded, a transfer
+// during which no byte arrives for the stall window is aborted, and every upstream request runs
+// on the fetch's context, whose deadline is the fetch's budget. The credential is added by the
+// relay itself, so it is never in a git process's environment, arguments or configuration. The
+// upstream client is the caller's: main gives it govengers/events' safehttp client (EVT-005),
+// which checks every address in its dialer and follows no redirect.
+//
+// The relay also lists the origin's branches itself (ListRefs): protocol version 2's ls-refs with
+// one ref-prefix line per prefix the caller asks for, since git ls-remote sends no prefix for a
+// pattern and so would read every ref of the origin.
+package origin
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The smart protocol's content types (git's http-protocol documentation).
+const (
+	advertisementType = "application/x-git-upload-pack-advertisement"
+	requestType       = "application/x-git-upload-pack-request"
+	resultType        = "application/x-git-upload-pack-result"
+)
+
+// userAgent starts with git/ like git's own: code hosts tell a git client by that prefix.
+const userAgent = "git/builder"
+
+// Defaults of a zero Options value.
+const (
+	DefaultStallTimeout        = 60 * time.Second
+	DefaultMaximumRequestBytes = 64 << 20
+)
+
+// forwardedRequestHeaders are the only headers of git's request the relay passes on.
+var forwardedRequestHeaders = []string{"Git-Protocol", "Accept", "Content-Type", "Content-Encoding"}
+
+// Upstream sends the relay's requests to the origin. *http.Client satisfies it.
+type Upstream interface {
+	Do(request *http.Request) (*http.Response, error)
+}
+
+// Options configures the Relay. Upstream is required.
+type Options struct {
+	Upstream Upstream
+	// StallTimeout aborts an answer during which no byte arrived for this long, 60 s when zero
+	// (B111). The origin's keepalives count: a slow preparation of a pack is no stall.
+	StallTimeout time.Duration
+	// MaximumRequestBytes bounds one request of git as received, gzip-compressed or not, 64 MiB
+	// when zero.
+	MaximumRequestBytes int64
+	// Metrics counts the refusals; nil counts nothing.
+	Metrics *Metrics
+}
+
+// Relay opens Sessions, one per fetch.
+type Relay struct {
+	upstream            Upstream
+	stallTimeout        time.Duration
+	maximumRequestBytes int64
+	metrics             *Metrics
+}
+
+// NewRelay builds the relay.
+func NewRelay(options *Options) (*Relay, error) {
+	if options == nil || options.Upstream == nil {
+		return nil, errors.New("origin: Upstream is required")
+	}
+	if options.StallTimeout < 0 || options.MaximumRequestBytes < 0 {
+		return nil, errors.New("origin: negative StallTimeout or MaximumRequestBytes")
+	}
+	return &Relay{
+		upstream:            options.Upstream,
+		stallTimeout:        orDefault(options.StallTimeout, DefaultStallTimeout),
+		maximumRequestBytes: orDefault(options.MaximumRequestBytes, DefaultMaximumRequestBytes),
+		metrics:             options.Metrics,
+	}, nil
+}
+
+// Credential is what the relay sends as HTTP basic authentication to the origin.
+type Credential struct {
+	User  string
+	Token string
+}
+
+// Target is the origin one Session forwards to.
+type Target struct {
+	// URL is the origin's https URL without user information, query or fragment (B110).
+	URL *url.URL
+	// Credential is optional, for a private origin.
+	Credential *Credential
+	// MaximumAnswerBytes bounds the answers' bytes of the whole session: the pack limit plus the
+	// advertisement (B111).
+	MaximumAnswerBytes int64
+}
+
+// Session is the relay of one fetch: a listener on loopback that lives until Close.
+type Session struct {
+	relay   *Relay
+	target  Target
+	token   string
+	cancel  context.CancelFunc
+	server  *http.Server
+	served  chan error
+	address string
+
+	answerBytes atomic.Int64
+	closing     sync.Once
+
+	mutex   sync.Mutex
+	failure error
+}
+
+// Open starts a session. The requests git sends through it run on ctx, whose deadline is the
+// fetch's budget; Close ends them.
+func (r *Relay) Open(ctx context.Context, target Target) (*Session, error) {
+	if target.URL == nil || target.URL.Scheme != "https" && target.URL.Scheme != "http" {
+		return nil, errors.New("origin: the target needs an http or https URL")
+	}
+	if target.MaximumAnswerBytes <= 0 {
+		return nil, errors.New("origin: the target needs MaximumAnswerBytes")
+	}
+	token, err := newToken()
+	if err != nil {
+		return nil, err
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("origin: listen on loopback: %w", err)
+	}
+	sessionContext, cancel := context.WithCancel(ctx)
+	session := &Session{
+		relay:   r,
+		target:  target,
+		token:   token,
+		cancel:  cancel,
+		served:  make(chan error, 1),
+		address: listener.Addr().String(),
+	}
+	session.server = &http.Server{
+		Handler:           http.HandlerFunc(session.serve),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return sessionContext },
+	}
+	go func() { session.served <- session.server.Serve(listener) }()
+	return session, nil
+}
+
+// URL is what git fetches from.
+func (s *Session) URL() string {
+	return "http://" + s.address + "/" + s.token + "/"
+}
+
+// AnswerBytes is what the origin's answers brought so far.
+func (s *Session) AnswerBytes() int64 {
+	return s.answerBytes.Load()
+}
+
+// Failure is the first reason the session refused or failed a request, nil when none.
+func (s *Session) Failure() error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.failure
+}
+
+// Close stops the listener and every request still running, and returns the session's Failure.
+// A second call only returns it.
+func (s *Session) Close() error {
+	s.closing.Do(s.shutdown)
+	return s.Failure()
+}
+
+func (s *Session) shutdown() {
+	s.cancel()
+	shutdownContext, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if err := s.server.Shutdown(shutdownContext); err != nil {
+		_ = s.server.Close() // the handlers are cancelled; what is left are idle connections
+	}
+	if err := <-s.served; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		s.fail(fmt.Errorf("origin: relay listener: %w", err))
+	}
+}
+
+// fail records the session's first failure.
+func (s *Session) fail(err error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.failure == nil {
+		s.failure = err
+	}
+}
+
+// refuse records a refusal, counts it and answers git.
+func (s *Session) refuse(writer http.ResponseWriter, reason Reason, detail string, status int) {
+	s.fail(s.refusal(reason, detail))
+	http.Error(writer, "refused by the relay", status)
+}
+
+func newToken() (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", fmt.Errorf("origin: token: %w", err)
+	}
+	return hex.EncodeToString(token[:]), nil
+}
+
+// upstreamURL is the origin's URL with the smart protocol's path appended.
+func (s *Session) upstreamURL(path, query string) string {
+	upstream := *s.target.URL
+	upstream.Path = strings.TrimSuffix(upstream.Path, "/") + path
+	upstream.RawPath = ""
+	upstream.RawQuery = query
+	return upstream.String()
+}
+
+// authorize adds the relay's own headers to a request to the origin.
+func (s *Session) authorize(request *http.Request) {
+	request.Header.Set("User-Agent", userAgent)
+	request.Header.Set("Accept-Encoding", "identity")
+	if credential := s.target.Credential; credential != nil {
+		request.SetBasicAuth(credential.User, credential.Token)
+	}
+}
+
+func orDefault[T comparable](value, fallback T) T {
+	var zero T
+	if value == zero {
+		return fallback
+	}
+	return value
+}
