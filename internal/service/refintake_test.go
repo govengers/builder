@@ -193,19 +193,20 @@ type pacedTrees struct {
 	walks   atomic.Int32
 	held    int32
 	release chan struct{}
+	once    sync.Once
 	delay   time.Duration
 }
 
-// releaseAfter ends the held walks after delay, and at the test's end at the latest: a held walk
-// waits for nothing else.
-func (p *pacedTrees) releaseAfter(t *testing.T, delay time.Duration) {
-	var once sync.Once
-	release := func() { once.Do(func() { close(p.release) }) }
-	timer := time.AfterFunc(delay, release)
-	t.Cleanup(func() {
-		timer.Stop()
-		release()
-	})
+// releaseHeld ends the held walks; again is harmless. A test defers it before it starts the held
+// counts: a held walk waits for nothing else, so a failure before the release would block the
+// application's cleanup (its dispatcher waits for its counts) for good.
+func (p *pacedTrees) releaseHeld() {
+	p.once.Do(func() { close(p.release) })
+}
+
+// releaseAfter ends the held walks after delay.
+func (p *pacedTrees) releaseAfter(delay time.Duration) {
+	time.AfterFunc(delay, p.releaseHeld)
 }
 
 func (p *pacedTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
@@ -230,6 +231,7 @@ func (p *pacedTrees) Walk(ctx context.Context, project uuid.UUID, revision strin
 func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	t.Parallel()
 	trees := &pacedTrees{held: service.CountsAtOnce, release: make(chan struct{}), delay: 4500 * time.Millisecond}
+	defer trees.releaseHeld() // before any held count starts, so a failed setup still ends them
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		CountTimeout: 6 * time.Second, RecoveryTimeout: 9 * time.Second,
 		Trees: func(remote *git.Repositories) service.Trees {
@@ -246,7 +248,7 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("pushed.go", "package pushed\n")
-	trees.releaseAfter(t, 2500*time.Millisecond)
+	trees.releaseAfter(2500*time.Millisecond)
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
@@ -267,6 +269,7 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
 	t.Parallel()
 	trees := &pacedTrees{held: service.CountsAtOnce, release: make(chan struct{}), delay: 5 * time.Second}
+	defer trees.releaseHeld() // before any held count starts, so a failed setup still ends them
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		CountTimeout: 6 * time.Second, RecoveryTimeout: 9 * time.Second,
 		Trees: func(remote *git.Repositories) service.Trees {
@@ -283,7 +286,7 @@ func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("pushed.go", "package pushed\n")
-	trees.releaseAfter(t, 6500*time.Millisecond)
+	trees.releaseAfter(6500*time.Millisecond)
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
