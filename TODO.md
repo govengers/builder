@@ -11,7 +11,6 @@ it came from.
 - CI template: a job whose cache key is new (a new recipe job, a changed Dockerfile) starts cold ("Cache not found for input keys: go-recipe-...-Linux-..."), because its restore keys fall back only to caches of the same job; on `main` at `984c3ab` every job restored its cache (PR #13).
 - Settings check (`cmd/server/configuration_test.go`): a changed fixed value in compose (`LISTEN_ADDRESS`) or a composed expression (`${RUNS_AT_ONCE:-4}0`) passes, and a documented default written without backticks parses as empty; validate fixed settings and reject unexpected forms (review of pull request #10).
 - Alerts: a `promtool test rules` file for `deploy/prometheus/alerts.yml` with a firing and a recovering series per rule, run by `just check` once promtool is in the toolchain; `internal/service/alerts_test.go` proves only that the rules use registered metrics and labels (review of pull request #12, round 2).
-- Dispatcher: a run another dispatcher finished (a replica's startup reconciliation, W8b leadership) stops this server's execution with the cause of a cancel, so the execution writes a stages-only outcome file, has it refused and labels the run `cancelled` on `run.execute`, `runs_finished_total` and `execution_duration_seconds`; give a run that ended elsewhere its own cause that stops the execution without stages or a verdict label (review of pull request #12, round 5; a follow-up pull request right after #12, before W8b).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 

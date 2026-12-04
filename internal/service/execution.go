@@ -38,12 +38,27 @@ type Sandboxes interface {
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
 var errRunCancelled = errors.New("the run was cancelled")
 
-// runEndedError is the cause Cancel gives: the run ended in the record (cancelled, or finished by
-// another hand) in state. It is errRunCancelled for errors.Is.
+// errRunEndedElsewhere is the cause of an execution's end when another hand finished its run (the
+// startup reconciliation of another server, B66): the record holds the run's end and verdict, so
+// this execution writes neither its stages nor a verdict, and counts no verdict.
+var errRunEndedElsewhere = errors.New("the run was finished elsewhere")
+
+// runEndedError is the cause Cancel gives: the run ended in the record in state. It is
+// errRunCancelled for errors.Is when the run was cancelled, errRunEndedElsewhere when it was
+// finished.
 type runEndedError struct{ state model.RunState }
 
-func (e runEndedError) Error() string        { return fmt.Sprintf("%s: it is %s", errRunCancelled, e.state) }
-func (e runEndedError) Is(target error) bool { return target == errRunCancelled }
+func (e runEndedError) Error() string { return fmt.Sprintf("%s: it is %s", e.sentinel(), e.state) }
+func (e runEndedError) Is(target error) bool {
+	return target == e.sentinel()
+}
+
+func (e runEndedError) sentinel() error {
+	if e.state == model.RunStateFinished {
+		return errRunEndedElsewhere
+	}
+	return errRunCancelled
+}
 
 // ExecutionService executes one queued run end to end: it moves it to running, checks out its
 // workspace, creates and runs its sandbox with the log written, records the verdict, and
@@ -105,7 +120,7 @@ func newExecutionMetrics(namespace string) executionMetrics {
 	return executionMetrics{
 		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "finished_total",
-			Help: "Runs the server executed to their end, by kind and verdict (green, red, errored, cancelled, stopped).",
+			Help: "Runs the server executed to their end, by kind and verdict (green, red, errored, cancelled, stopped, ended_elsewhere: another server finished the run).",
 		}, []string{"kind", "verdict"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "execution_duration_seconds",
@@ -297,10 +312,12 @@ func (s *ExecutionService) untrack(run uuid.UUID) {
 	delete(s.cancels, run)
 }
 
-// The verdict label of an execution that ended without one.
+// The verdict label of an execution that ended without one: its run was cancelled, the server
+// stopped, or another hand finished its run (B66).
 const (
-	verdictCancelled = "cancelled"
-	verdictStopped   = "stopped"
+	verdictCancelled      = "cancelled"
+	verdictStopped        = "stopped"
+	verdictEndedElsewhere = "ended_elsewhere"
 )
 
 // execute runs the queued run and answers the label of how it ended. ctx is the run's own,
@@ -332,8 +349,8 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	s.removeSandbox(server, run.ID)
 	stages.SandboxRemoved = now()
 	switch {
-	case errors.Is(context.Cause(ctx), errRunCancelled):
-		return s.cancelled(server, run, log, stages)
+	case errors.Is(context.Cause(ctx), errRunCancelled), errors.Is(context.Cause(ctx), errRunEndedElsewhere):
+		return s.endedMeanwhile(ctx, server, run, log, stages)
 	case ctx.Err() != nil:
 		closeLog(ctx, log)
 		we.String("run.stopped", "the server stopped")
@@ -345,13 +362,51 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	}
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
 	if !decided {
-		return s.cancelled(server, run, log, stages)
+		return s.endedMeanwhile(ctx, server, run, log, stages)
 	}
 	we.String("sandbox.termination", string(termination.Kind))
 	if outcome.Verdict == model.VerdictErrored {
 		s.metrics.failures.WithLabelValues(string(termination.Kind)).Inc()
 	}
 	return s.finish(ctx, server, run, log, ending{outcome: outcome, started: true, stages: stages})
+}
+
+// endedMeanwhile ends the execution of a run that ended in the record while it executed: its log
+// is closed; cancelled, the stages it passed go beside the cancel; finished by another hand,
+// nothing of this execution is written (endedElsewhere).
+func (s *ExecutionService) endedMeanwhile(ctx, server context.Context, run *model.Run, log *runlog.Writer, stages *model.Stages) string {
+	if s.finishedElsewhere(ctx, server, run.ID) {
+		closeLog(server, log)
+		s.logs.End(run.ID)
+		return s.endedElsewhere(ctx, run.ID)
+	}
+	return s.cancelled(server, run, log, stages)
+}
+
+// finishedElsewhere says whether the run's end in the record is a finish by another hand, not a
+// cancel: the cause Cancel gave, else (a conflict the change feed has not announced yet) one
+// bounded read of the run. A read that fails takes the end for a cancel, whose guarded stage write
+// changes nothing on a finished run.
+func (s *ExecutionService) finishedElsewhere(ctx, server context.Context, id uuid.UUID) bool {
+	cause := context.Cause(ctx)
+	switch {
+	case errors.Is(cause, errRunEndedElsewhere):
+		return true
+	case errors.Is(cause, errRunCancelled):
+		return false
+	}
+	read, cancel := context.WithTimeout(server, recordAttemptTimeout)
+	defer cancel()
+	current, err := s.runs.ByID(read, id)
+	return err == nil && current.State == model.RunStateFinished
+}
+
+// endedElsewhere ends the execution of a run another hand finished: what it kept for the record
+// goes, and the run ends with the label that says so, never as a cancel (B66).
+func (s *ExecutionService) endedElsewhere(ctx context.Context, id uuid.UUID) string {
+	removeOutcome(s.logs.Directory(id))
+	wideevent.FromContext(ctx).String("run.ended", "finished elsewhere")
+	return verdictEndedElsewhere
 }
 
 // cancelled ends the execution of a run cancelled meanwhile: its log is closed, and the stages it
@@ -591,20 +646,21 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 		we.Failure(err)
 		return string(outcome.Verdict)
 	}
-	if err != nil {
+	// The run ended in the record (finished, or ended meanwhile): its log's followers end here
+	// too, not only through the change feed, which may miss a change while it reconnects (B72).
+	switch {
+	case err != nil && s.finishedElsewhere(ctx, server, run.ID):
+		s.logs.End(run.ID)
+		return s.endedElsewhere(ctx, run.ID)
+	case err != nil:
 		// A cancel won while the verdict was written: the stages go beside the cancel (B8, B62),
 		// kept in the outcome file until the record has them.
 		s.recordCancelledStages(server, run.ID, *stages)
-	} else {
-		removeOutcome(s.logs.Directory(run.ID))
-	}
-	// The run ended in the record (finished, or cancelled meanwhile): its log's followers end
-	// here too, not only through the change feed, which may miss a change while it reconnects
-	// (B72).
-	s.logs.End(run.ID)
-	if err != nil {
+		s.logs.End(run.ID)
 		return verdictCancelled
 	}
+	removeOutcome(s.logs.Directory(run.ID))
+	s.logs.End(run.ID)
 	s.observeStages(we, finished)
 	return string(outcome.Verdict)
 }

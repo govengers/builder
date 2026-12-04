@@ -54,7 +54,7 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
-| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
+| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`, and `ended_elsewhere` for an execution whose run another server finished meanwhile, B66). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
 | `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `record`), and `verdict`: from its request to its verdict |
 | `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
 | `runs_log_bytes` | | a finished run's log size |
