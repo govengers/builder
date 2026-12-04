@@ -338,16 +338,24 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
 		return counted, err
 	}
-	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
+	// The count's time is its timeout, or less when the caller's deadline comes first (a push's
+	// taking keeps part of its window for keeping the push, B66): either one passing is a count
+	// that ran out of time, B92's errored run, never a failed taking that leaves the run waiting.
+	// Only a cancel of the caller (the server's stop) is no answer.
+	limit := s.countTimeout
+	if deadline, bounded := ctx.Deadline(); bounded {
+		limit = min(limit, max(0, time.Until(deadline)).Round(time.Millisecond))
+	}
+	bounded, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	totals, err := count(bounded)
 	switch {
 	case model.Refused(err):
 		wideevent.FromContext(ctx).String("tree.count", "cut")
 		return TreeCount{Refusal: err}, nil
-	case err != nil && ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded):
+	case err != nil && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(bounded.Err(), context.DeadlineExceeded):
 		wideevent.FromContext(ctx).String("tree.count", "timed out")
-		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
+		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, limit)
 	case err != nil:
 		return TreeCount{}, err
 	}

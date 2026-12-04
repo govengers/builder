@@ -154,6 +154,33 @@ func TestACountThatRunsOutOfTimeEndsTheRunErrored(t *testing.T) {
 	require.Nil(t, withRef.QueuedAt, "never queued")
 }
 
+// At the production ratio of count timeout to recovery window (20 s to 30 s, here 2 s to 3 s) a
+// push's count ends before its own timeout, where the taking keeps a third of its window for
+// keeping the push; that end is a count out of time all the same: the run ends errored with B92's
+// summary, never waiting for its deadline and never "no push received" (review of PR #30).
+func TestACountTheTakingsWindowEndsIsACountOutOfTime(t *testing.T) {
+	t.Parallel()
+	trees := &heldTrees{walking: make(chan struct{}, 2), released: make(chan struct{})}
+	defer close(trees.released)
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: 2 * time.Second, RecoveryTimeout: 3 * time.Second,
+	}))
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	ended, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, ended.State, "never left waiting")
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	require.True(t, strings.HasPrefix(ended.Summary, model.ErrNotCounted.Error()+": not within "), ended.Summary)
+	require.NotEqual(t, model.SummaryNoPush, ended.Summary)
+}
+
 // A server that stopped between a request with ref and its intake leaves a waiting run: the
 // next start's reconciliation takes its intake (B66, B92).
 func TestAWaitingRunWithARefIsTakenAtTheNextStart(t *testing.T) {
