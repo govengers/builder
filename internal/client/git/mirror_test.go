@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504 is about Go before 1.6.3; the tests serve git's http-backend with it
@@ -417,4 +419,37 @@ func TestGitsTextLeavesWithoutTheRelaysURL(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "0123456789abcdef0123456789abcdef")
 	require.Contains(t, err.Error(), "<origin relay>")
+}
+
+func TestAPackWithMoreObjectsThanItsBoundIsBoundedBeforeAnyIsRead(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	for index := range 5 {
+		served.commitFile(fmt.Sprintf("FILE-%d", index), fmt.Sprintf("%d\n", index))
+	}
+	repositories, project := newMirror(t)
+	fetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
+	fetch.Limits.PackObjects = 4
+
+	_, err := repositories.FetchMirror(t.Context(), fetch)
+
+	var bounded *model.FetchBoundedError
+	require.ErrorAs(t, err, &bounded)
+	require.Equal(t, model.LimitObjects, bounded.Limit)
+}
+
+func TestAPausedStepIsNoBudgetOfItsOwn(t *testing.T) {
+	t.Parallel()
+	repositories, project := newMirror(t)
+	silent := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		<-request.Context().Done()
+	}))
+	defer silent.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(500*time.Millisecond, cancel)
+
+	_, err := repositories.FetchMirror(ctx, mirrorFetch(project, silent.URL+"/project.git", []string{"main"}, nil))
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, errors.Is(err, model.ErrFetchBounded), "a cancel by a pause or a shutdown is not the budget")
 }

@@ -63,7 +63,7 @@ const headRefPrefix = "refs/heads/"
 
 // RefLister lists an origin's refs: a relay session (origin.Session).
 type RefLister interface {
-	ListRefs(ctx context.Context, prefixes []string, maximumRefs int) ([]origin.Ref, error)
+	ListRefs(ctx context.Context, prefixes []string, keep func(name string) bool, maximumRefs int) ([]origin.Ref, error)
 }
 
 // Compile-time proof that a relay session lists.
@@ -83,7 +83,7 @@ type MirrorFetcher struct {
 // MirrorFetcherOptions are the dependencies of a MirrorFetcher.
 type MirrorFetcherOptions struct {
 	Repositories mirrorRepositories // required
-	// MaximumBranches is ORIGIN_MAXIMUM_BRANCHES, model.MaximumOriginBranches when zero (B111).
+	// MaximumBranches is ORIGIN_MAXIMUM_BRANCHES (B116), model.MaximumOriginBranches when zero.
 	MaximumBranches int
 }
 
@@ -164,26 +164,28 @@ func (f *MirrorFetcher) listAndFetch(ctx context.Context, request MirrorStepRequ
 	return &MirrorStepResult{Listed: listed, Fetched: fetched}, nil
 }
 
-// list reads the step's branches from the origin and keeps those the step takes.
+// list reads the step's branches from the origin and keeps those the step takes: the listing
+// itself selects, so names the step does not take never count against its bound (B111).
 func (f *MirrorFetcher) list(ctx context.Context, request MirrorStepRequest) (map[string]string, error) {
-	// One more than the bound, so that the count below can tell a step at its bound from one over it.
-	refs, err := request.Lister.ListRefs(ctx, request.Selection.listing(request.Step), f.maximumBranches+1)
+	takes := func(name string) bool {
+		branch, isBranch := strings.CutPrefix(name, headRefPrefix)
+		return isBranch && request.Selection.takes(request.Step, branch)
+	}
+	refs, err := request.Lister.ListRefs(ctx, request.Selection.listing(request.Step), takes, f.maximumBranches)
+	var tooMany *origin.TooManyRefsError
+	if errors.As(err, &tooMany) {
+		return nil, &model.FetchBoundedError{Limit: model.LimitCount, Detail: fmt.Sprintf("more than %d branches in the %s step", f.maximumBranches, request.Step)}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("mirror: list the %s step: %w", request.Step, err)
 	}
-	listed := map[string]string{}
+	listed := make(map[string]string, len(refs))
 	for _, ref := range refs {
-		branch, isBranch := strings.CutPrefix(ref.Name, headRefPrefix)
-		if !isBranch || !request.Selection.takes(request.Step, branch) {
-			continue
-		}
+		branch := strings.TrimPrefix(ref.Name, headRefPrefix)
 		if !model.ValidBranchName(branch) {
 			return nil, &model.FetchRejectedError{Check: model.RejectionNames, Detail: fmt.Sprintf("branch %q", model.OriginExcerpt(branch))}
 		}
 		listed[branch] = ref.ID
-	}
-	if len(listed) > f.maximumBranches {
-		return nil, &model.FetchBoundedError{Limit: model.LimitCount, Detail: fmt.Sprintf("%d branches in the %s step", len(listed), request.Step)}
 	}
 	return listed, nil
 }

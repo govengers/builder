@@ -130,6 +130,7 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	output, err = other.push(urlOf(evicting), other.commit(otherTree)+":refs/runs/"+evicting.String())
 	require.NoError(t, err, output)
 	require.NoError(t, repositories.Accept(t.Context(), project, evicting, model.Snapshot{Commit: other.commit(otherTree), Tree: otherTree}, true))
+	require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns))
 	require.NotContains(t, advertised(t, repositories, project), "refs/bases/"+first.String(), "the base left the advertisement")
 	require.NoError(t, repositories.Consolidate(t.Context(), project))
 
@@ -170,6 +171,7 @@ func TestARetiredBaseIsKeptUntilItExpires(t *testing.T) {
 		output, err := caller.push(server.URL+"/git/"+run.String()+".git", caller.commit(tree)+":refs/runs/"+run.String())
 		require.NoError(t, err, output)
 		require.NoError(t, repositories.Accept(t.Context(), project, run, model.Snapshot{Commit: caller.commit(tree), Tree: tree}, true))
+		require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns))
 	}
 	refs := gitOutput(t, repositories.Path(project), "for-each-ref", "--format=%(refname)", "refs/retired/")
 	require.Contains(t, refs, "/"+runs[0].String(), "the evicted base is retired, not deleted")

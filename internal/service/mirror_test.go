@@ -3,6 +3,8 @@ package service_test
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -20,16 +22,19 @@ type listing struct {
 	prefixes [][]string
 }
 
-func (l *listing) ListRefs(_ context.Context, prefixes []string, _ int) ([]origin.Ref, error) {
+// ListRefs keeps and counts as the relay's session does: the refs under the prefixes that keep
+// selects, more than maximumRefs of them a *origin.TooManyRefsError.
+func (l *listing) ListRefs(_ context.Context, prefixes []string, keep func(name string) bool, maximumRefs int) ([]origin.Ref, error) {
 	l.prefixes = append(l.prefixes, prefixes)
 	var answered []origin.Ref
 	for _, ref := range l.refs {
-		for _, prefix := range prefixes {
-			if len(ref.Name) >= len(prefix) && ref.Name[:len(prefix)] == prefix {
-				answered = append(answered, ref)
-				break
-			}
+		if !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(ref.Name, prefix) }) || !keep(ref.Name) {
+			continue
 		}
+		if len(answered) == maximumRefs {
+			return nil, &origin.TooManyRefsError{Maximum: maximumRefs}
+		}
+		answered = append(answered, ref)
 	}
 	return answered, nil
 }
@@ -133,6 +138,20 @@ func TestARejectionWithoutAPackIsFetchedOnceMoreWithRefetch(t *testing.T) {
 	_, err = step(t, withPack, lister, service.MirrorStepProtected)
 	require.ErrorIs(t, err, model.ErrFetchRejected)
 	require.Len(t, withPack.fetched, 1, "a pack that lacks objects is rejected, not fetched again")
+}
+
+func TestNamesTheProtectedStepDoesNotTakeNeverStopIt(t *testing.T) {
+	refs := []origin.Ref{ref("main"), ref("release/1.0")}
+	for index := range model.MaximumOriginBranches + 1 {
+		refs = append(refs, ref(fmt.Sprintf("release/x/%d", index)))
+	}
+	repositories := &fetches{}
+
+	result, err := step(t, repositories, &listing{refs: refs}, service.MirrorStepProtected)
+
+	require.NoError(t, err, "10 001 names below the pattern's prefix that it does not match")
+	require.Equal(t, []string{"main", "release/1.0"}, repositories.fetched[0].Branches)
+	require.Len(t, result.Listed, 2)
 }
 
 func TestAStepOverTheBranchBoundIsBounded(t *testing.T) {

@@ -69,3 +69,13 @@ func (e *UpstreamError) Error() string {
 }
 
 func (e *UpstreamError) Unwrap() error { return e.Err }
+
+// TooManyRefsError is a listing that selected more refs than the caller's bound: the step's
+// count of branches (B111), not a refusal of the relay.
+type TooManyRefsError struct {
+	Maximum int
+}
+
+func (e *TooManyRefsError) Error() string {
+	return fmt.Sprintf("origin: the listing selects more than %d refs", e.Maximum)
+}

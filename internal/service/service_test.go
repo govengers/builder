@@ -213,3 +213,11 @@ func (unusedTrees) ParentTree(context.Context, uuid.UUID, string) (string, error
 func (unusedTrees) Difference(context.Context, uuid.UUID, string, string, model.TreeBounds) (model.TreeTotals, error) {
 	return model.TreeTotals{}, nil
 }
+
+func (unusedTrees) Hold(ctx context.Context, _ uuid.UUID) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}
+
+func (unusedTrees) TryHold(ctx context.Context, _ uuid.UUID) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}

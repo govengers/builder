@@ -26,12 +26,14 @@ type outgoingRequest struct {
 // cut like one that stops in the middle (B111). cancel ends the request; the caller holds it.
 func (s *Session) exchange(ctx context.Context, cancel context.CancelFunc, route route, outgoing outgoingRequest) (*answerBody, error) {
 	built := s.upstreamURL(route.path, route.query)
-	body := outgoing.body
-	if body == nil {
-		body = http.NoBody
+	watch := s.watch(cancel)
+	var body io.Reader = http.NoBody
+	if outgoing.body != nil {
+		body = &uploadReader{reader: outgoing.body, watch: watch} // an upload in progress is no stall
 	}
 	request, err := http.NewRequestWithContext(ctx, route.method, built, body)
 	if err != nil {
+		watch.stop()
 		return nil, fmt.Errorf("origin: build the request: %w", err)
 	}
 	request.ContentLength = outgoing.contentLength
@@ -42,7 +44,6 @@ func (s *Session) exchange(ctx context.Context, cancel context.CancelFunc, route
 		request.Header[name] = values
 	}
 	s.authorize(request)
-	watch := s.watch(cancel)
 	response, err := s.relay.upstream.Do(request)
 	if err != nil {
 		watch.stop()
@@ -108,6 +109,21 @@ func (s *Session) watch(cancel context.CancelFunc) *stallWatch {
 
 func (w *stallWatch) reset() { w.timer.Reset(w.window) }
 func (w *stallWatch) stop()  { w.timer.Stop() }
+
+// uploadReader resets the stall window on every byte of the request that goes out: git's request
+// body may take its time to arrive while the origin waits for it.
+type uploadReader struct {
+	reader io.Reader
+	watch  *stallWatch
+}
+
+func (r *uploadReader) Read(buffer []byte) (int, error) {
+	count, err := r.reader.Read(buffer)
+	if count > 0 {
+		r.watch.reset()
+	}
+	return count, err
+}
 
 // answerBody is an answer the relay reads, for git or for itself.
 type answerBody struct {

@@ -253,18 +253,18 @@ func TestListRefsAsksTheOriginOnlyForThePrefixes(t *testing.T) {
 	served := newBareOrigin(t)
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: serve(t, served.smartHandler(t))})
 
-	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/main"}, 10)
+	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/main"}, nil, 10)
 	require.NoError(t, err)
 	require.Equal(t, []origin.Ref{{Name: "refs/heads/main", ID: served.main}}, refs)
 
-	all, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, 10)
+	all, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, nil, 10)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []origin.Ref{
 		{Name: "refs/heads/main", ID: served.main},
 		{Name: "refs/heads/feature", ID: served.branch},
 	}, all)
 
-	none, err := session.ListRefs(t.Context(), []string{"refs/heads/missing"}, 10)
+	none, err := session.ListRefs(t.Context(), []string{"refs/heads/missing"}, nil, 10)
 	require.NoError(t, err)
 	require.Empty(t, none)
 }
@@ -277,7 +277,7 @@ func TestListRefsRefusesAnOriginWithoutVersion2(t *testing.T) {
 	}))
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
 
-	_, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, 10)
+	_, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, nil, 10)
 
 	require.ErrorIs(t, err, origin.ErrProtocol)
 }
@@ -398,7 +398,7 @@ func TestAnUnreachableOriginIsAnUpstreamError(t *testing.T) {
 	server.Close()
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
 
-	_, err = session.ListRefs(t.Context(), nil, 10)
+	_, err = session.ListRefs(t.Context(), nil, nil, 10)
 
 	var upstream *origin.UpstreamError
 	require.ErrorAs(t, err, &upstream)

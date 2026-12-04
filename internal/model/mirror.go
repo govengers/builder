@@ -65,6 +65,8 @@ const (
 	LimitCount  FetchLimit = "branches"
 	// LimitRepository: the project's repository would pass ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES.
 	LimitRepository FetchLimit = "repository"
+	// LimitObjects: a pack with more objects than PackObjects.
+	LimitObjects FetchLimit = "objects"
 )
 
 // FetchBoundedError is a step over a limit.
@@ -103,6 +105,9 @@ type FetchLimits struct {
 	AnswerBytes int64
 	// Descriptors is RLIMIT_NOFILE.
 	Descriptors int64
+	// PackObjects bounds a pack's objects: 4096 per MiB of P, above the densest legitimate history
+	// measured (about 2600 per MiB) and within what the server's own check may hold.
+	PackObjects int64
 }
 
 // NewFetchLimits derives every limit of a fetch from the pack limit in mebibytes. The
@@ -116,6 +121,7 @@ func NewFetchLimits(packMebibytes int64) FetchLimits {
 		ScratchBytes: 2 * packMebibytes * mebibyte,
 		AnswerBytes:  packMebibytes*mebibyte + 64*mebibyte,
 		Descriptors:  1024,
+		PackObjects:  4096 * packMebibytes,
 	}
 }
 
@@ -153,6 +159,9 @@ func (p BranchPattern) ListingPrefix() string {
 	return "refs/heads/" + prefix
 }
 
+// maximumComponentLength is a file name's bound on the file systems the data directory lives on.
+const maximumComponentLength = 255
+
 // ValidBranchName approximates `git check-ref-format --branch` for a name without refs/heads/:
 // components that do not begin with a dot or end with .lock, no `..`, no control character,
 // space, `~ ^ : ? * [ \`, no `@{`, not `@`, no empty component, no trailing dot or slash.
@@ -167,7 +176,9 @@ func ValidBranchName(name string) bool {
 		}
 	}
 	for component := range strings.SplitSeq(name, "/") {
-		if component == "" || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+		// A component over 255 bytes would pass the scratch repository's reftable and fail the
+		// publication as a loose ref of the project's repository.
+		if component == "" || len(component) > maximumComponentLength || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
 			return false
 		}
 	}

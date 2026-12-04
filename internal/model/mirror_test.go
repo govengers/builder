@@ -21,6 +21,7 @@ func TestFetchLimitsDeriveFromThePackLimit(t *testing.T) {
 	require.Equal(t, int64(2<<30), limits.ScratchBytes)
 	require.Equal(t, int64(1088<<20), limits.AnswerBytes)
 	require.Equal(t, int64(1024), limits.Descriptors)
+	require.Equal(t, int64(4096*1024), limits.PackObjects)
 }
 
 func TestBranchPatternsMatchWithinOnePathComponent(t *testing.T) {
@@ -62,6 +63,8 @@ func TestBranchPatternsHaveAtMostOneStar(t *testing.T) {
 	require.ErrorIs(t, model.ValidateBranchPattern(".x"), model.ErrInvalid)
 	require.ErrorIs(t, model.ValidateBranchPattern("x@{y"), model.ErrInvalid)
 	require.ErrorIs(t, model.ValidateBranchPattern("x\x01"), model.ErrInvalid)
+	require.True(t, model.ValidBranchName("release/"+strings.Repeat("x", 255)))
+	require.False(t, model.ValidBranchName("release/"+strings.Repeat("x", 256)), "a component the file system cannot hold")
 }
 
 func TestListingPrefixIsThePatternsLiteralPart(t *testing.T) {
