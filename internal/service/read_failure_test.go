@@ -404,6 +404,32 @@ func TestAResyncReadsARunWhoseExecutionReadFailedForGood(t *testing.T) {
 		"the resync read the ended run")
 }
 
+// A run that ended and whose change read failed for good is read by the next clean
+// resynchronisation, which ends its report: no later change of it may ever come.
+func TestAResyncEndsTheReportOfAnEndedRunWhoseChangeReadFailedForGood(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
+	refusing := application.NewRefusingRuns(t)
+	changes, resyncs := make(chan livewire.Change), make(chan struct{})
+	dispatcher, _ := newDispatcher(t, application, dispatching{runs: refusing.Service, feed: scriptedFeed{changes: changes, resyncs: resyncs}})
+	runDispatcher(t, dispatcher)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.resync", "outcome": "success"})
+
+	refusing.Break.Store(true)
+	changes <- changed(run)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "outcome": "failure", "read.permanent": "true"})
+	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
+
+	refusing.Break.Store(false)
+	resyncs <- struct{}{}
+	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
+		"the clean resync read the ended run")
+}
+
 // A watched run whose read fails for good in a resynchronisation is reported, though the same
 // resynchronisation read the open runs.
 func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
