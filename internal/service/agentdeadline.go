@@ -208,7 +208,7 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		defer cancel()
 		var err error
-		running, err = d.runs.RunningOfAgent(reading, key)
+		running, err = d.runningOf(reading, key)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	if err != nil {
@@ -274,7 +274,7 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) {
 		defer release()
 		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 		defer cancel()
-		_, err := d.runs.GiveUpOnAgent(attempt, run, key, fence, summary)
+		_, err := d.giveUpOn(attempt, run, key, fence, summary)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	we.Int("run.give_up_attempts", attempts)

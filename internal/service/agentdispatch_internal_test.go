@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -195,15 +196,37 @@ func newLogs(t *testing.T) *runlog.Logs {
 	return logs
 }
 
-// A revocation a check finds before the dispatch serves is kept until it does (B82).
-func TestARevocationBeforeTheDispatchServesIsKept(t *testing.T) {
+// A revocation a check finds before the dispatch serves is kept until it does, and ends the
+// agent's running runs once Run begins (B82).
+func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.hub, dispatch.attemptTimeout = &AgentHub{}, time.Second
+	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
 	dispatch.revoking = map[uuid.UUID]bool{}
 	dispatch.graces = map[uuid.UUID]*deadline{agent.key: {stop: func() bool { return true }}}
+	run := model.Run{ID: uuid.New(), AssignmentFence: 2}
+	ended := make(chan string, 1)
+	dispatch.runningOf = func(_ context.Context, key uuid.UUID) ([]model.Run, error) {
+		require.Equal(t, agent.key, key)
+		return []model.Run{run}, nil
+	}
+	dispatch.giveUpOn = func(_ context.Context, id, key uuid.UUID, fence int64, summary string) (*model.Run, error) {
+		require.Equal(t, []any{run.ID, agent.key, run.AssignmentFence}, []any{id, key, fence})
+		ended <- summary
+		return &run, nil
+	}
 
 	dispatch.Revoked(agent.key)
-
-	require.True(t, dispatch.revoking[agent.key], "kept for Run")
 	require.Empty(t, dispatch.graces, "no grace: the revocation ends the runs")
+	serving, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = dispatch.Run(serving) }()
+
+	select {
+	case summary := <-ended:
+		require.Equal(t, model.SummaryAgentRevoked, summary)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kept revocation ended nothing")
+	}
 }

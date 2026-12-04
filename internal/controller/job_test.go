@@ -73,3 +73,25 @@ func TestTheHousekeepingPassAndTheFactsMaintenanceRunDailyAtTheirTime(t *testing
 		require.Equal(t, time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC), daily.Next(now.Add(-time.Minute)))
 	}
 }
+
+// A pass that waits to start does not absorb the scheduled daily pass: the daily one has a key of
+// its own, so its long and eventual windows (B117) still run that day.
+func TestAWaitingPassDoesNotAbsorbTheDailyPass(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	requested, err := application.Execution.Housekeeping.RequestPass(t.Context())
+	require.NoError(t, err)
+	var daily *jobs.PreparedJob
+	for _, schedule := range schedules() {
+		if schedule.Name == model.HousekeepingPassKind.Name() {
+			daily = schedule.Job
+		}
+	}
+	require.NotNil(t, daily)
+	store, err := jobspostgres.New(&jobspostgres.Options{Pool: application.Pool})
+	require.NoError(t, err)
+	enqueued, err := store.Enqueue(t.Context(), application.Pool, daily)
+	require.NoError(t, err)
+	require.Len(t, enqueued, 1)
+	require.NotEqual(t, requested, enqueued[0], "two passes wait, the daily one apart")
+}
