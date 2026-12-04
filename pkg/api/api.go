@@ -133,6 +133,12 @@ type RunItem struct {
 	StartedAt      *time.Time `json:"startedAt"`
 	FinishedAt     *time.Time `json:"finishedAt"`
 	CancelledAt    *time.Time `json:"cancelledAt"`
+	ServerVersion  *string    `json:"serverVersion"`
+	// Stages are the boundaries the run passed between its states and what was measured on the
+	// way; stageDurations how long it spent in each stage both of whose ends it reached (design
+	// B8), in the order a run passes them.
+	Stages         RunStages       `json:"stages"`
+	StageDurations []StageDuration `json:"stageDurations"`
 	// Fresh is a run that executes whatever the record holds; Replayed one answered from the
 	// record (design B74): green from SourceRun, an executed run, which saved SavedSeconds.
 	Fresh        bool       `json:"fresh"`
@@ -147,6 +153,104 @@ type RunItem struct {
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.
 type HousekeepingItem struct {
 	JobID uuid.UUID `json:"jobId"`
+}
+
+// Stage names one timed stretch of a run (design B8), named by the step that ends it.
+type Stage string
+
+// The stages of a run, in the order a run passes them; verdict spans them all, from the request
+// to the verdict.
+const (
+	StageRequest   Stage = "request"
+	StagePush      Stage = "push"
+	StageIntake    Stage = "intake"
+	StageQueue     Stage = "queue"
+	StageSlot      Stage = "slot"
+	StageCheckout  Stage = "checkout"
+	StagePrepare   Stage = "prepare"
+	StageImage     Stage = "image"
+	StageNetwork   Stage = "network"
+	StageContainer Stage = "container"
+	StageEvents    Stage = "events"
+	StageStart     Stage = "start"
+	StageLaunch    Stage = "launch"
+	StageCommand   Stage = "command"
+	StageRemove    Stage = "remove"
+	StageRecord    Stage = "record"
+	StageVerdict   Stage = "verdict"
+)
+
+// Stages are every stage, in the order a run passes them.
+func Stages() []Stage {
+	return []Stage{
+		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageRecord, StageVerdict,
+	}
+}
+
+// RunStages are the boundaries a run passed between its states, null for one it did not reach:
+// its push (with the request's bytes and the pack's objects), its slot, its checkout (with the
+// files and bytes written), the steps of its sandbox's creation (prepared, image ready, network,
+// container, its creation seen on the runtime's events), its command, the sandbox's removal, and
+// its log's size.
+type RunStages struct {
+	PushBeganAt        *time.Time `json:"pushBeganAt"`
+	PushReceivedAt     *time.Time `json:"pushReceivedAt"`
+	PackBytes          *int64     `json:"packBytes"`
+	PackObjects        *int64     `json:"packObjects"`
+	SlotGrantedAt      *time.Time `json:"slotGrantedAt"`
+	CheckoutBeganAt    *time.Time `json:"checkoutBeganAt"`
+	CheckoutEndedAt    *time.Time `json:"checkoutEndedAt"`
+	CheckoutFiles      *int64     `json:"checkoutFiles"`
+	CheckoutBytes      *int64     `json:"checkoutBytes"`
+	SandboxPreparedAt  *time.Time `json:"sandboxPreparedAt"`
+	ImageReadyAt       *time.Time `json:"imageReadyAt"`
+	NetworkCreatedAt   *time.Time `json:"networkCreatedAt"`
+	ContainerCreatedAt *time.Time `json:"containerCreatedAt"`
+	SandboxCreatedAt   *time.Time `json:"sandboxCreatedAt"`
+	CommandStartedAt   *time.Time `json:"commandStartedAt"`
+	CommandEndedAt     *time.Time `json:"commandEndedAt"`
+	SandboxRemovedAt   *time.Time `json:"sandboxRemovedAt"`
+	LogBytes           *int64     `json:"logBytes"`
+}
+
+// StageDuration is how long a run spent in one stage, in milliseconds.
+type StageDuration struct {
+	Stage        Stage `json:"stage"`
+	Milliseconds int64 `json:"milliseconds"`
+}
+
+// RunFiguresItem are the figures of the Live page (design B43), of one project or of every
+// project: the runs open now, today's finished runs by verdict, the median and 90th percentile of
+// their time from request to verdict, the median queue wait of the runs that got their slot in the
+// last hour, the seconds answered runs saved today and the slots. Today is day in timeZone.
+type RunFiguresItem struct {
+	ID                          string `json:"id"` // the scope: a project's name, or "all"
+	Waiting                     int    `json:"waiting"`
+	Queued                      int    `json:"queued"`
+	Running                     int    `json:"running"`
+	Green                       int    `json:"green"`
+	Red                         int    `json:"red"`
+	Errored                     int    `json:"errored"`
+	TimeToVerdictMedianMs       *int64 `json:"timeToVerdictMedianMs"`
+	TimeToVerdictPercentile90Ms *int64 `json:"timeToVerdictPercentile90Ms"`
+	QueueWaitMedianMs           *int64 `json:"queueWaitMedianMs"`
+	SavedSeconds                int64  `json:"savedSeconds"`
+	SlotsInUse                  int    `json:"slotsInUse"`
+	SlotsTotal                  int    `json:"slotsTotal"`
+	Day                         string `json:"day"`
+	TimeZone                    string `json:"timeZone"`
+	// Rebuilding says the server is rebuilding the figures from the record (at its start, after a
+	// lost connection to it): they may lag the runs until the next push says false.
+	Rebuilding bool `json:"rebuilding"`
+	// Truncated says a sample set of the durations reached the server's capacity today: the counts
+	// stay exact, the medians and percentiles leave out the runs past it.
+	Truncated bool `json:"truncated"`
+}
+
+// RunFiguresParameters narrow the figures to one project.
+type RunFiguresParameters struct {
+	Project *string `query:"project"`
 }
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type ApiKey struct {
@@ -42,37 +43,177 @@ type Recipe struct {
 }
 
 type Run struct {
-	ID              uuid.UUID
-	ProjectID       uuid.UUID
-	Recipe          string
-	Command         []string
-	TimeoutSeconds  int32
-	Kind            string
-	Image           string
-	ImageDigest     *string
-	State           string
-	Verdict         *string
-	CommitHash      *string
-	TreeHash        *string
-	ExitCode        *int32
-	Summary         string
-	PushTokenHash   []byte
-	RequestedBy     uuid.UUID
-	CancelledBy     *uuid.UUID
-	CreatedAt       time.Time
-	QueuedAt        *time.Time
-	StartedAt       *time.Time
-	FinishedAt      *time.Time
-	CancelledAt     *time.Time
-	Fresh           bool
-	AnsweredFrom    *uuid.UUID
-	SavedSeconds    *int32
-	WorkspaceCommit *string
-	ExecutionPolicy *string
-	JudgedOrder     *int64
-	TreeFiles       *int64
-	TreeBytes       *int64
-	TreeSubmodules  *int64
+	ID                 uuid.UUID
+	ProjectID          uuid.UUID
+	Recipe             string
+	Command            []string
+	TimeoutSeconds     int32
+	Kind               string
+	Image              string
+	ImageDigest        *string
+	State              string
+	Verdict            *string
+	CommitHash         *string
+	TreeHash           *string
+	ExitCode           *int32
+	Summary            string
+	PushTokenHash      []byte
+	RequestedBy        uuid.UUID
+	CancelledBy        *uuid.UUID
+	CreatedAt          time.Time
+	QueuedAt           *time.Time
+	StartedAt          *time.Time
+	FinishedAt         *time.Time
+	CancelledAt        *time.Time
+	Fresh              bool
+	AnsweredFrom       *uuid.UUID
+	SavedSeconds       *int32
+	WorkspaceCommit    *string
+	ExecutionPolicy    *string
+	JudgedOrder        *int64
+	TreeFiles          *int64
+	TreeBytes          *int64
+	TreeSubmodules     *int64
+	PushBeganAt        *time.Time
+	PushReceivedAt     *time.Time
+	PackBytes          *int64
+	PackObjects        *int64
+	SlotGrantedAt      *time.Time
+	CheckoutBeganAt    *time.Time
+	CheckoutEndedAt    *time.Time
+	CheckoutFiles      *int64
+	CheckoutBytes      *int64
+	SandboxPreparedAt  *time.Time
+	ImageReadyAt       *time.Time
+	NetworkCreatedAt   *time.Time
+	ContainerCreatedAt *time.Time
+	SandboxCreatedAt   *time.Time
+	CommandStartedAt   *time.Time
+	CommandEndedAt     *time.Time
+	SandboxRemovedAt   *time.Time
+	LogBytes           *int64
+	ServerVersion      *string
+}
+
+type RunFact struct {
+	RunID                 uuid.UUID
+	FinishedOn            pgtype.Date
+	FinishedAt            time.Time
+	ProjectID             uuid.UUID
+	Project               string
+	Recipe                string
+	Kind                  string
+	RequestedBy           uuid.UUID
+	Verdict               string
+	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
+	ImageDigest           *string
+	ServerVersion         *string
+	RequestMilliseconds   *int64
+	PushMilliseconds      *int64
+	IntakeMilliseconds    *int64
+	QueueMilliseconds     *int64
+	SlotMilliseconds      *int64
+	CheckoutMilliseconds  *int64
+	PrepareMilliseconds   *int64
+	ImageMilliseconds     *int64
+	NetworkMilliseconds   *int64
+	ContainerMilliseconds *int64
+	EventsMilliseconds    *int64
+	StartMilliseconds     *int64
+	LaunchMilliseconds    *int64
+	CommandMilliseconds   *int64
+	RemoveMilliseconds    *int64
+	RecordMilliseconds    *int64
+	VerdictMilliseconds   int64
+	PackBytes             *int64
+	PackObjects           *int64
+	CheckoutFiles         *int64
+	CheckoutBytes         *int64
+	LogBytes              *int64
+}
+
+type RunFactsAll struct {
+	RunID                 uuid.UUID
+	FinishedOn            pgtype.Date
+	FinishedAt            time.Time
+	ProjectID             uuid.UUID
+	Project               string
+	Recipe                string
+	Kind                  string
+	RequestedBy           uuid.UUID
+	Verdict               string
+	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
+	ImageDigest           *string
+	ServerVersion         *string
+	RequestMilliseconds   *int64
+	PushMilliseconds      *int64
+	IntakeMilliseconds    *int64
+	QueueMilliseconds     *int64
+	SlotMilliseconds      *int64
+	CheckoutMilliseconds  *int64
+	PrepareMilliseconds   *int64
+	ImageMilliseconds     *int64
+	NetworkMilliseconds   *int64
+	ContainerMilliseconds *int64
+	EventsMilliseconds    *int64
+	StartMilliseconds     *int64
+	LaunchMilliseconds    *int64
+	CommandMilliseconds   *int64
+	RemoveMilliseconds    *int64
+	RecordMilliseconds    *int64
+	VerdictMilliseconds   int64
+	PackBytes             *int64
+	PackObjects           *int64
+	CheckoutFiles         *int64
+	CheckoutBytes         *int64
+	LogBytes              *int64
+}
+
+type RunFactsDefault struct {
+	RunID                 uuid.UUID
+	FinishedOn            pgtype.Date
+	FinishedAt            time.Time
+	ProjectID             uuid.UUID
+	Project               string
+	Recipe                string
+	Kind                  string
+	RequestedBy           uuid.UUID
+	Verdict               string
+	Replayed              bool
+	AnsweredFrom          *uuid.UUID
+	SavedSeconds          *int64
+	ImageDigest           *string
+	ServerVersion         *string
+	RequestMilliseconds   *int64
+	PushMilliseconds      *int64
+	IntakeMilliseconds    *int64
+	QueueMilliseconds     *int64
+	SlotMilliseconds      *int64
+	CheckoutMilliseconds  *int64
+	PrepareMilliseconds   *int64
+	ImageMilliseconds     *int64
+	NetworkMilliseconds   *int64
+	ContainerMilliseconds *int64
+	EventsMilliseconds    *int64
+	StartMilliseconds     *int64
+	LaunchMilliseconds    *int64
+	CommandMilliseconds   *int64
+	RemoveMilliseconds    *int64
+	RecordMilliseconds    *int64
+	VerdictMilliseconds   int64
+	PackBytes             *int64
+	PackObjects           *int64
+	CheckoutFiles         *int64
+	CheckoutBytes         *int64
+	LogBytes              *int64
+}
+
+type RunFactsStaged struct {
+	Day pgtype.Date
 }
 
 type RunFile struct {

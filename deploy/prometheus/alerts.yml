@@ -1,0 +1,36 @@
+# Alert rules on builder's metrics (docs/deployment.md, "Metrics"). Every series they use has a test that
+# asserts it moves (MET-007). Thresholds are starting points; tune them to the load.
+groups:
+  - name: builder
+    rules:
+      - alert: BuilderRunsErrored
+        # The infrastructure, not the trees, ends runs: an image, the runtime, the host (design B63).
+        # The tree's classes (commit_not_found, submodules, workspace_too_large) are the caller's.
+        expr: sum(increase(builder_sandbox_failures_total{class!~"commit_not_found|submodules|workspace_too_large"}[30m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} runs errored by the infrastructure in 30 minutes"
+      - alert: BuilderQueueBacklog
+        # Every slot taken and runs waiting for one, for longer than a run of a check should take.
+        expr: builder_runs_waiting_for_slot > 0 and builder_runs_executing >= builder_runs_slots
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} runs waited 15 minutes for a slot"
+      - alert: BuilderSlowVerdicts
+        # The 90th percentile from a request to its verdict over the last hour (design B8).
+        expr: histogram_quantile(0.9, sum by (le) (rate(builder_runs_stage_duration_seconds_bucket{stage="verdict"}[1h]))) > 900
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "p90 verdict latency is {{ $value }} seconds"
+      - alert: BuilderChangeFeedFailing
+        # Live reads and the dispatcher miss changes while the record's change feed reconnects (design B1).
+        expr: increase(builder_change_feed_errors_total[10m]) > 5
+        labels:
+          severity: critical
+        annotations:
+          summary: "the change feed failed {{ $value }} times in 10 minutes"

@@ -27,7 +27,8 @@ func toRunItem(run model.Run) api.RunItem {
 	item := api.RunItem{
 		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command,
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
-		State: api.RunState(run.State), ExitCode: run.ExitCode,
+		State: api.RunState(run.State), ExitCode: run.ExitCode, ServerVersion: optionalText(run.ServerVersion),
+		Stages: toRunStages(run.Stages), StageDurations: toStageDurations(run.StageDurations()),
 		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
@@ -50,4 +51,53 @@ func toRunItem(run model.Run) api.RunItem {
 
 func toKeyItem(key model.APIKey) api.KeyItem {
 	return api.KeyItem{ID: key.ID, Name: key.Name, Role: api.Role(key.Role), CreatedBy: key.CreatedBy, CreatedAt: key.CreatedAt, RevokedAt: key.RevokedAt}
+}
+
+func toRunStages(stages model.Stages) api.RunStages {
+	return api.RunStages{
+		PushBeganAt: stages.PushBegan, PushReceivedAt: stages.PushReceived, PackBytes: stages.PackBytes, PackObjects: stages.PackObjects,
+		SlotGrantedAt: stages.SlotGranted, CheckoutBeganAt: stages.CheckoutBegan, CheckoutEndedAt: stages.CheckoutEnded,
+		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
+		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
+		SandboxCreatedAt: stages.SandboxCreated,
+		CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
+		LogBytes: stages.LogBytes,
+	}
+}
+
+func toStageDurations(durations []model.StageDuration) []api.StageDuration {
+	return mapItems(durations, func(duration model.StageDuration) api.StageDuration {
+		return api.StageDuration{Stage: api.Stage(duration.Stage), Milliseconds: duration.Duration.Milliseconds()}
+	})
+}
+
+// figuresOfAll is the id of the figures of every project.
+const figuresOfAll = "all"
+
+func toRunFiguresItem(project string, figures model.RunFigures) api.RunFiguresItem {
+	milliseconds := func(duration *time.Duration) *int64 {
+		if duration == nil {
+			return nil
+		}
+		return new(duration.Milliseconds())
+	}
+	id := project
+	if id == "" {
+		id = figuresOfAll
+	}
+	return api.RunFiguresItem{
+		ID: id, Waiting: figures.Waiting, Queued: figures.Queued, Running: figures.Running,
+		Green: figures.Green, Red: figures.Red, Errored: figures.Errored,
+		TimeToVerdictMedianMs: milliseconds(figures.TimeToVerdictMedian), TimeToVerdictPercentile90Ms: milliseconds(figures.TimeToVerdictPercentile90),
+		QueueWaitMedianMs: milliseconds(figures.QueueWaitMedian), SavedSeconds: int64(figures.Saved / time.Second),
+		SlotsInUse: figures.SlotsInUse, SlotsTotal: figures.SlotsTotal, Day: figures.Day, TimeZone: figures.TimeZone,
+		Rebuilding: figures.Rebuilding, Truncated: figures.Truncated,
+	}
+}
+
+func optionalText(text string) *string {
+	if text == "" {
+		return nil
+	}
+	return &text
 }

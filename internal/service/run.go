@@ -27,6 +27,8 @@ type RunService struct {
 	pins   Pins
 	trees  Trees
 	bounds model.TreeBounds
+	// version is what the runs this server executes or ends record as its version (B41).
+	version string
 	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
 	counts       chan struct{}
 	countTimeout time.Duration
@@ -77,8 +79,9 @@ const (
 	defaultCountTimeout = 20 * time.Second
 )
 
-// RunServiceOptions are the dependencies of a RunService: all are required but CountTimeout. The
-// bounds of a workspace are B71's (WORKSPACE_MAXIMUM_FILES, WORKSPACE_MAXIMUM_MEBIBYTES).
+// RunServiceOptions are the dependencies of a RunService: all are required but CountTimeout and
+// ServerVersion. The bounds of a workspace are B71's (WORKSPACE_MAXIMUM_FILES,
+// WORKSPACE_MAXIMUM_MEBIBYTES).
 type RunServiceOptions struct {
 	RunRepository *repository.RunRepository
 	Pins          Pins
@@ -86,6 +89,9 @@ type RunServiceOptions struct {
 	TreeBounds    model.TreeBounds
 	// CountTimeout bounds one count at intake, 20 s when zero.
 	CountTimeout time.Duration
+	// ServerVersion is what the runs this server executes or ends record as its version (B41),
+	// "dev" by default.
+	ServerVersion string
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
@@ -96,7 +102,8 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 	}
 	return &RunService{
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
-		counts: make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
+		version: cmp.Or(options.ServerVersion, "dev"),
+		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
 		flights: map[flightKey]*flight{},
 	}, nil
 }
@@ -362,19 +369,20 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, nil
 }
 
-// Bound answers nil for a run whose tree is within the bounds. A run counted at intake is judged
-// by its totals; a run without them (from before W8c) is walked once, the fallback of B92.
-func (s *RunService) Bound(ctx context.Context, run *model.Run) error {
+// Bound answers the totals of a run's tree and nil for a tree within the bounds. A run counted at
+// intake is judged by its totals; a run without them (from before W8c) is walked once, the
+// fallback of B92. The totals are nil for a count cut at a bound.
+func (s *RunService) Bound(ctx context.Context, run *model.Run) (*model.TreeTotals, error) {
 	if run.TreeTotals != nil {
-		return s.bounds.Check(*run.TreeTotals)
+		return run.TreeTotals, s.bounds.Check(*run.TreeTotals)
 	}
 	counted, err := s.counting(ctx, run.ProjectID, run.Tree, func(ctx context.Context) (model.TreeTotals, error) {
 		return s.walk(ctx, run.ProjectID, run.Commit, nil)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return counted.Refusal
+	return counted.Totals, counted.Refusal
 }
 
 func recordTotals(ctx context.Context, totals model.TreeTotals, method string) {
@@ -411,53 +419,66 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 }
 
 // Queue queues a waiting run whose snapshot arrived (B10, B11), or a run with ref with its
-// commit's tree, with the totals of its tree (B92).
-func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "queueRun", queuedWith(snapshot, &totals))
+// commit's tree, with the totals of its tree (B92) and the stages of its push (B8).
+func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "queueRun", queuedWith(snapshot, &totals, stages))
 }
 
-// QueueRefused queues a waiting run with its snapshot and the totals of its tree (nil for a count
-// cut at a bound) and, in the same transaction, finishes it with the refusal's outcome: a tree
-// over B71's bounds or with a submodule is errored before it is offered (B92). A run that no
-// longer waits is model.ErrConflict.
-func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount) (*model.Run, error) {
-	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, counted.Totals), func(current model.Run) (model.Run, error) {
-		return current.Finished(failureOutcome(counted.Refusal))
+// QueueRefused queues a waiting run with its snapshot, the totals of its tree (nil for a count
+// cut at a bound) and the stages of its push and, in the same transaction, finishes it with the
+// refusal's outcome: a tree over B71's bounds or with a submodule is errored before it is offered
+// (B92). A run that no longer waits is model.ErrConflict.
+func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
+	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
+		return s.finishedBy(current, failureOutcome(counted.Refusal))
 	})
 }
 
 // Refuse finishes a waiting run errored at its intake before it has a tree to queue with: a
 // commit the repository lacks, a count that ran into its timeout (B69, B92). commit is the commit
-// the run was taken for, the pushed snapshot's or its ref: a finished run names its commit. A run
-// that no longer waits is model.ErrConflict.
-func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error) (*model.Run, error) {
+// the run was taken for, the pushed snapshot's or its ref: a finished run names its commit, with
+// the stages of its push (B8). A run that no longer waits is model.ErrConflict.
+func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "refuseRun", func(current model.Run) (model.Run, error) {
 		if current.State != model.RunStateWaiting {
 			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run is refused at its intake: %w", id, current.State, model.ErrConflict)
 		}
 		current.Commit = commit
-		return current.Finished(failureOutcome(cause))
+		current.Stages = current.Stages.With(stages)
+		return s.finishedBy(current, failureOutcome(cause))
 	})
 }
 
-// queuedWith is the move to queued with a snapshot and its tree's totals, if known; a repeat of
-// the same snapshot keeps the run as it is (B66).
-func queuedWith(snapshot model.Snapshot, totals *model.TreeTotals) func(current model.Run) (model.Run, error) {
+// finishedBy is the run finished with outcome by this server: a run the record ended names the
+// version of the server that recorded its end, unless one that executed it is named (B41).
+func (s *RunService) finishedBy(current model.Run, outcome model.Outcome) (model.Run, error) {
+	finished, err := current.Finished(outcome)
+	finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+	return finished, err
+}
+
+// queuedWith is the move to queued with a snapshot, its tree's totals, if known, and the stages of
+// its push; a repeat of the same snapshot keeps the run as it is (B66).
+func queuedWith(snapshot model.Snapshot, totals *model.TreeTotals, stages model.Stages) func(current model.Run) (model.Run, error) {
 	return func(current model.Run) (model.Run, error) {
 		next, err := current.Queued(snapshot)
 		if err != nil || next.State == current.State {
-			return next, err
+			return next, err // a repeated queue records nothing again
 		}
 		next.TreeTotals = totals
+		next.Stages = current.Stages.With(stages)
 		return next, nil
 	}
 }
 
-// Start marks a queued run running: a sandbox took it as start says (model.Run.Started). A run
-// cancelled meanwhile answers model.ErrConflict: the launch removes what it created (B62).
-func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start) (*model.Run, error) {
+// Start marks a queued run running: a sandbox took it as start says (model.Run.Started), after
+// the stages its launch passed (B8). A run cancelled meanwhile answers model.ErrConflict: the
+// launch removes what it created (B62).
+func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "startRun", func(current model.Run) (model.Run, error) {
-		return current.Started(start)
+		started, err := current.Started(start)
+		started.Stages, started.ServerVersion = current.Stages.With(stages), s.version
+		return started, err
 	})
 }
 
@@ -517,15 +538,25 @@ type Answer struct {
 // run of the key, green, within the age; otherwise model.ErrConflict and nothing changes.
 func (s *RunService) Answer(ctx context.Context, id uuid.UUID, answer Answer) (*model.Run, error) {
 	return s.runs.Answer(ctx, id, answer.Key, answer.MaximumAge, func(current model.Run) (model.Run, error) {
-		return current.Answered(answer.Source, answer.Key, answer.Now)
+		answered, err := current.Answered(answer.Source, answer.Key, answer.Now)
+		answered.ServerVersion = s.version // the server that answered it; no stage past its queue (B8)
+		return answered, err
 	})
 }
 
 // Finish finishes a run with its outcome (B63): verdict, exit code and one summary line, cut with
 // model.SummaryLine; model.TimedOut is the outcome of a timeout. A queued run finishes only as
-// errored.
-func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome) (*model.Run, error) {
+// errored. stages are the boundaries the run passed since its start (B8).
+func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
-		return current.Finished(outcome)
+		current.Stages = current.Stages.With(stages)
+		return s.finishedBy(current, outcome)
 	})
+}
+
+// RecordCancelledStages writes the stages a cancelled run's execution passed before it stopped
+// (B8); a run that is not cancelled is left alone (B62).
+func (s *RunService) RecordCancelledStages(ctx context.Context, id uuid.UUID, stages model.Stages) error {
+	_, err := s.runs.RecordCancelledStages(ctx, id, stages)
+	return err
 }

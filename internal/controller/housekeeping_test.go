@@ -94,7 +94,7 @@ func TestAPassAnAdminRequestedActsAsThatAdmin(t *testing.T) {
 	require.NoError(t, err)
 	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
 		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit,
-		HousekeepingService: application.Execution.Housekeeping,
+		HousekeepingService: application.Execution.Housekeeping, FactService: application.Facts,
 	})
 	require.NoError(t, err)
 	require.NoError(t, jobController.Register(worker))

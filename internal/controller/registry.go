@@ -42,6 +42,7 @@ type RegistryOptions struct {
 	ProjectService *service.ProjectService
 	RunService     *service.RunService
 	KeyService     *service.KeyService
+	FiguresService *service.FiguresService
 	// HousekeepingService takes the requests of a housekeeping pass (B75).
 	HousekeepingService *service.HousekeepingService
 	Observer            livewire.Observer
@@ -50,11 +51,13 @@ type RegistryOptions struct {
 
 // NewRegistry declares the API of M1 (docs/design.md): projects, runs and API keys.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
-	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil || options.HousekeepingService == nil {
-		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService and the HousekeepingService")
+	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil || options.HousekeepingService == nil ||
+		options.FiguresService == nil {
+		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService and the FiguresService")
 	}
 	return newRegistry(&controllers{
 		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
+		figures: options.FiguresService,
 	}, options.Observer, options.StartUnit)
 }
 
@@ -63,6 +66,7 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 func Contract() (*livewire.Registry, error) {
 	return newRegistry(&controllers{
 		projects: &service.ProjectService{}, runs: &service.RunService{}, keys: &service.KeyService{}, housekeeping: &service.HousekeepingService{},
+		figures: &service.FiguresService{},
 	}, nil, nil)
 }
 
@@ -72,6 +76,7 @@ type controllers struct {
 	runs         *service.RunService
 	keys         *service.KeyService
 	housekeeping *service.HousekeepingService
+	figures      *service.FiguresService
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -97,6 +102,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		livewire.NewMutation("cancelRun", http.MethodPost, "/runs/{id}/cancel", &livewire.MutationOptions[api.RunParameters, livewire.NoBody, api.RunItem]{
 			Description: "Cancels a waiting, queued or running run; its requester or an admin may.",
 			Check:       isMember, Handle: declarations.cancelRun,
+		}),
+		livewire.NewObject("runFigures", "/run-figures", &livewire.ObjectOptions[api.RunFiguresItem, api.RunFiguresParameters]{
+			Description: "The figures of the Live page (design B43), of one project or of every project: open runs, today's finished runs by verdict, their time to verdict, the last hour's queue wait, the slots. Live: pushed after every change of the runs.",
+			Tables:      []string{service.FiguresTable}, Read: isKey, Load: declarations.runFigures,
 		}),
 		livewire.NewMutation("runHousekeeping", http.MethodPost, "/housekeeping", &livewire.MutationOptions[livewire.NoParameters, livewire.NoBody, api.HousekeepingItem]{
 			Description: "Requests a housekeeping pass (design B75): the files and accepted refs of runs past the retention go, git packs and prunes. A worker starts it within a minute; a pass already waiting takes the request.",
@@ -210,6 +219,14 @@ func (c *controllers) cancelRun(ctx context.Context, parameters *api.RunParamete
 		return nil, responseError(err)
 	}
 	return new(toRunItem(*run)), nil
+}
+
+func (c *controllers) runFigures(_ context.Context, parameters *api.RunFiguresParameters) (*api.RunFiguresItem, error) {
+	project := ""
+	if parameters.Project != nil {
+		project = *parameters.Project
+	}
+	return new(toRunFiguresItem(project, c.figures.Snapshot(project))), nil
 }
 
 func (c *controllers) runHousekeeping(ctx context.Context, _ *livewire.NoParameters, _ *livewire.NoBody) (*api.HousekeepingItem, error) {
