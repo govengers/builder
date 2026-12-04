@@ -119,7 +119,12 @@ func (c *AgentSocketController) serve(ginContext *gin.Context) {
 	defer socket.Close(websocket.CloseNormalClosure, "")
 	key, generation, outcome := c.open(ctx, ginContext.Request, socket)
 	we.String("agent.connection", outcome)
-	if outcome != service.ConnectionAccepted {
+	switch outcome {
+	case service.ConnectionAccepted:
+	case "": // refused by the hub, which counted it
+		we.Success()
+		return
+	default:
 		c.hub.Counted(outcome)
 		we.Success()
 		return
@@ -154,6 +159,7 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseTryAgainLater, "the key could not be read")
 		return uuid.Nil, 0, service.ConnectionFailed
 	}
+	socket.connection.SetReadLimit(agentReadLimit) // the hello's too
 	hello, outcome := readHello(socket, c.rhythm.HelloTimeout)
 	if outcome != "" {
 		return uuid.Nil, 0, outcome
@@ -163,13 +169,18 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
 	}, socket)
 	if err != nil {
+		// The hub counted the outcome.
 		wideevent.FromContext(ctx).Err("agent.connect_error", err)
-		if errors.Is(err, leadership.ErrNotLeading) || errors.Is(context.Cause(ctx), leadership.ErrNotLeading) {
+		switch {
+		case errors.Is(err, leadership.ErrNotLeading):
 			socket.Close(protocol.CloseNotLeader, "not the leader")
-			return uuid.Nil, 0, service.ConnectionNotLeader
+			return uuid.Nil, 0, ""
+		case errors.Is(err, model.ErrNotFound):
+			socket.Close(protocol.CloseUnauthorized, "not an active agent key")
+			return uuid.Nil, 0, ""
 		}
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
-		return uuid.Nil, 0, service.ConnectionFailed
+		return uuid.Nil, 0, ""
 	}
 	welcome := protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
