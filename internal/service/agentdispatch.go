@@ -291,6 +291,9 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 		if endedAt == nil || run.AgentID == nil {
 			continue
 		}
+		if run.Stages.LogBytes != nil && d.copySizeLocked(run.ID) >= *run.Stages.LogBytes {
+			continue // the copy has the log its verdict reported: complete
+		}
 		if remaining := endedAt.Add(logCompletion).Sub(now); remaining > 0 {
 			d.endCopyIn(run.ID, assignment{agent: *run.AgentID, fence: run.AssignmentFence}, remaining)
 			d.logs.End(run.ID)
@@ -373,8 +376,8 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		delete(d.settling, run)
 		agent := d.agents[held.agent]
 		if err == nil && current.State.Ended() {
-			d.endCopy(run, held) // its log completes as Withdraw's would (B89)
-			d.logs.End(run)      // no change of it comes: B72's followers end with the copy
+			d.endCopyFrom(run, held, cmp.Or(current.FinishedAt, current.CancelledAt)) // as Withdraw's would (B89)
+			d.logs.End(run)                                                           // no change of it comes: B72's followers end with the copy
 		}
 		d.mutex.Unlock()
 		if err == nil && agent != nil && current.State.Ended() {

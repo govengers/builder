@@ -155,8 +155,14 @@ func (h *Hello) validate() error {
 	case h.Capacity.Free != 0:
 		return errors.New("capacity.free is 0 in a hello: the leader learns the free slots from capacity")
 	}
-	for _, held := range h.HeldRuns() {
-		if held.LogBytes < 0 || held.LogBytes > MaximumLogBytes {
+	for _, raw := range h.Holding {
+		var held Held
+		switch err := json.Unmarshal(raw, &held); {
+		case err != nil:
+			return fmt.Errorf("holding: %w", err)
+		case held.Run == uuid.Nil || held.Fence <= 0:
+			return errors.New("holding: each entry names a run and its fence")
+		case held.LogBytes < 0 || held.LogBytes > MaximumLogBytes:
 			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Run, MaximumLogBytes)
 		}
 	}

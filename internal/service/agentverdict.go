@@ -169,7 +169,7 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
 	written, err := d.runs.FinishOnAgent(attempt, finished.Run, model.AgentVerdict{
-		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest,
+		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
 		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
 		Stages:  model.Stages{Delivered: d.delivered(finished.Run), Reported: new(verdict.reported)},
 	})
