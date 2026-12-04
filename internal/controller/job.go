@@ -80,7 +80,7 @@ func Schedules(options *ScheduleOptions) []jobs.Schedule {
 		{Name: auditMaintainKind.Name(), Next: jobs.Every(maintainInterval), Job: auditMaintainKind.New(struct{}{}, nil)},
 		{
 			Name: model.HousekeepingPassKind.Name(), Next: options.HousekeepingAt,
-			Job: model.HousekeepingPassKind.New(struct{}{}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey}),
+			Job: model.HousekeepingPassKind.New(model.HousekeepingPass{Daily: true}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey}),
 		},
 		{Name: factsMaintainKind.Name(), Next: options.FactsAt, Job: factsMaintainKind.New(struct{}{}, nil)},
 	}
@@ -99,7 +99,12 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 		})),
 		jobs.Handle(worker, auditMaintainKind, maintenance(c.audit.Maintain)),
 		jobs.Handle(worker, factsMaintainKind, maintenance(c.facts.Housekeep)),
-		jobs.Handle(worker, model.HousekeepingPassKind, maintenance(c.housekeeping.Pass)),
+		jobs.Handle(worker, model.HousekeepingPassKind, func(ctx context.Context, job *jobs.Job[model.HousekeepingPass]) error {
+			return c.housekeeping.PassOf(ctx, job.Payload)
+		}),
+		jobs.Handle(worker, model.CollectionKind, func(ctx context.Context, job *jobs.Job[model.CollectionPayload]) error {
+			return c.housekeeping.Collect(ctx, job.Payload)
+		}),
 		jobs.Handle(worker, model.ConsolidationKind, func(ctx context.Context, job *jobs.Job[model.ConsolidationPayload]) error {
 			return c.housekeeping.Consolidate(ctx, job.Payload.ProjectID)
 		}),
