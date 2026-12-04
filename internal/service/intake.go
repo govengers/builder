@@ -68,6 +68,7 @@ const PushDuration = 30 * time.Minute
 // and tree itself and queues the run.
 type IntakeService struct {
 	recoveryTimeout time.Duration
+	reserve         time.Duration // of the recovery window, for keepForCount
 	runs            *RunService
 	projects        *repository.ProjectRepository
 	remote          Remote
@@ -133,6 +134,10 @@ type IntakeServiceOptions struct {
 	// RecoveryTimeout bounds the taking of a push after its client went, its accept's retries
 	// included; 30 s when zero.
 	RecoveryTimeout time.Duration
+	// KeepReserve is the part of a push's recovery window kept for keeping a push that found no
+	// free count (B92); a tenth of RecoveryTimeout when zero. Tests with a short window set more,
+	// so the keep's git calls never race a busy runner.
+	KeepReserve time.Duration
 	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
 	// leader before it writes (B81).
 	Leadership Leadership
@@ -158,10 +163,14 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 			return nil, fmt.Errorf("intake service: register metrics: %w", err)
 		}
 	}
+	recoveryTimeout := cmp.Or(options.RecoveryTimeout, defaultRecoveryTimeout)
+	if options.KeepReserve < 0 || options.KeepReserve >= recoveryTimeout {
+		return nil, fmt.Errorf("intake service: KeepReserve %s must lie within RecoveryTimeout %s", options.KeepReserve, recoveryTimeout)
+	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		recoveryTimeout: cmp.Or(options.RecoveryTimeout, defaultRecoveryTimeout),
-		runs:            options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
+		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, recoveryTimeout/keepShare),
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
 	}, nil
 }
 
@@ -443,11 +452,11 @@ func countWindow(ctx context.Context, reserve time.Duration) (context.Context, c
 }
 
 // keepReserve is the part of a push's recovery window kept for keepForCount: a tenth, 3 s at the
-// default. The keep is a read of the pushed ref and one ref transaction, milliseconds; the rest
-// is the count's (its slot wait and its 20 s timeout).
-func (s *IntakeService) keepReserve() time.Duration { return s.recoveryTimeout / keepShare }
+// default (KeepReserve). The keep is a read of the pushed ref and one ref transaction,
+// milliseconds; the rest is the count's (its slot wait and its 20 s timeout).
+func (s *IntakeService) keepReserve() time.Duration { return s.reserve }
 
-// keepShare: a tenth of the recovery window is kept for keepForCount.
+// keepShare: a tenth of the recovery window is kept for keepForCount unless KeepReserve says otherwise.
 const keepShare = 10
 
 // defaultRecoveryTimeout bounds taking a push after its client went (B66).

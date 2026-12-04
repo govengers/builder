@@ -379,9 +379,10 @@ func TestAFrameThatBreaksTheProtocolEndsTheRunner(t *testing.T) {
 
 // TestEveryCatchableSignalIsTakenAndReapingGoesOn sends each signal the runner can catch while
 // its command runs: by kill, and queued with every negative si_code an unprivileged process may
-// forge, to the process and to each of its threads. Outside a pid namespace the kernel delivers
-// 32 to 34, which Go leaves at their default, so they are left to the container test, where PID
-// 1 never receives them.
+// forge, to the process and to each of its threads. 32 and 34, which Go leaves at their default,
+// are sent too: the runner catches them (B87), and outside a pid namespace the kernel would
+// otherwise deliver their default and end it; as PID 1 the default ended it too, when the signal
+// came while the runner's main thread blocked it (the container test).
 func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	t.Parallel()
 	agent := startRunner(t, runnerSettings{})
@@ -393,7 +394,7 @@ func TestEveryCatchableSignalIsTakenAndReapingGoesOn(t *testing.T) {
 	pid := agent.process.Process.Pid
 	threads := threadsOf(t, pid)
 	for number := 1; number <= 64; number++ {
-		if number == int(syscall.SIGKILL) || number == int(syscall.SIGSTOP) || (number >= 32 && number <= 34) {
+		if number == int(syscall.SIGKILL) || number == int(syscall.SIGSTOP) {
 			continue
 		}
 		require.NoError(t, syscall.Kill(pid, syscall.Signal(number)), "signal %d", number)
