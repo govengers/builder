@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
@@ -380,7 +381,10 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 				require.NoError(t, err)
 			}
 		},
-		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 300 * time.Millisecond},
+		// The bound ends the held commit's attempt; every other attempt (the retry's move and its
+		// read back, the verdict) must fit it on a busy runner too, or it pauses the server once more
+		// and the start takes a third attempt: 3 s, not the 300 ms that a loaded host overran.
+		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 3 * time.Second},
 	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
@@ -912,4 +916,65 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 	awaitFilters(t, observer, 1)
 	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
 	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}
+
+// A paused leader keeps its agents' connections (B81) and closes a new dial with 4503: it is not
+// the leader now (B82).
+func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := agent.Hello(testapplication.NewHello())
+	require.Equal(t, application.Leader.Epoch(), welcome.Epoch)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: key}).AwaitClose())
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: "bld_unknown", Subprotocols: []string{"builder-agent.2"}}).AwaitClose(),
+		"the leadership is checked first, before the key and the version")
+	require.True(t, application.Agents.Current(keyID, welcome.Generation), "the connection stays through the pause")
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Equal(t, welcome.Generation+1, again.Hello(testapplication.NewHello()).Generation, "admitted again once the server leads")
+}
+
+// A disconnect during a pause is lost to the record; the resume marks every agent without a
+// current connection disconnected, so the live resource agents does not show it connected for
+// good (B82).
+func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	require.NoError(t, agent.Connection.Close()) // the agent goes while the record is out of reach
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 10*time.Second, 10*time.Millisecond)
+	var disconnected *time.Time
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))
+	require.Nil(t, disconnected, "the paused server wrote nothing")
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	application.Events.AwaitFields(t, map[string]string{"name": "agent.reconcile", "outcome": "success", "agents.marked_disconnected": "1"})
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))
+	require.NotNil(t, disconnected, "the resume marked it")
+	var audited int
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_audit WHERE mutation = 'disconnectAgent' AND parameters->>'agent' = $1", keyID.String()).Scan(&audited))
+	require.Equal(t, 1, audited, "with its audit row")
 }

@@ -305,8 +305,10 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
-	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero.
+	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero;
+	// KeepReserve is the part of it kept for keeping a push without a free count, a tenth when zero.
 	RecoveryTimeout time.Duration
+	KeepReserve     time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
 	// IntakeRemote replaces the git remote the intake works with, for a test that watches or
@@ -319,6 +321,8 @@ type ExecutionOptions struct {
 	// DataDirectory is the data directory of a test that starts a second server on the first
 	// one's (a restart); empty for one of the test's own.
 	DataDirectory string
+	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
+	AgentRhythm controller.AgentRhythm
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
@@ -408,7 +412,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
-		RecoveryTimeout: options.RecoveryTimeout, Leadership: application.leadership(),
+		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{

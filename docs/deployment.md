@@ -33,6 +33,7 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
+| `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that are older. |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
@@ -140,12 +141,23 @@ An entry housekeeping moved into `trash/` that turned out not to be the one it d
 `<id>.replaced` and counted in `builder_housekeeping_quarantined_entries`: something replaced a directory of the
 server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
 
-Housekeeping prunes no git object yet: a pruned run's commit, trees and blobs stay in its project's repository until
-the object collection of W17b. A repository grows by what its runs change, as a snapshot on a base is sent as the
-difference to it; watch `builder_data_directory_bytes{kind="git"}`.
+From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
+(design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
+about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
+fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s with the window's end.
+The refused run's deadline moves past that end, so the CLI's retry with backoff lands once the window ended, when that
+end is within the CLI's 30-minute push budget; when it is later (a repository over about 6.5 GiB of packs, or a window
+that waits for work in flight), `builder run` stops at once with "the project's repository is under maintenance until
+<time>" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
+1.8 GiB) run only after the daily pass at `HOUSEKEEPING_AT`; choose that hour for the least pushing. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
+container's memory limit counts); without them the repository is skipped (`no_room`). A repository with git work in
+flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window runs in a job of
+its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its
+own after the pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the
+difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
+`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert over 3 days).
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row), the git objects of the
-projects' repositories (until W17b), and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
