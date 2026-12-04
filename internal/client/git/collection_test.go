@@ -156,7 +156,7 @@ func TestAWindowWaitsForAHoldThatNamesAnUnreachableObject(t *testing.T) {
 	t.Parallel()
 	repo := newCollection(t)
 	old := repo.blob(t, "old unreachable", true)
-	held, release, err := repo.repositories.Hold(t.Context(), repo.project)
+	held, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err)
 	_ = held
 
@@ -247,11 +247,11 @@ func TestReceivePackTakesAPackNamingAnUnreachableObject(t *testing.T) {
 func TestABusyRepositoryIsLeftAsItIs(t *testing.T) {
 	t.Parallel()
 	repo := newCollection(t)
-	_, release, err := repo.repositories.Hold(t.Context(), repo.project)
+	_, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err)
 	busy := repo.collect(t, model.CollectOptions{Drain: 200 * time.Millisecond})
 	require.Equal(t, model.CollectionBusy, busy.Result)
-	_, again, err := repo.repositories.Hold(t.Context(), repo.project)
+	_, again, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err, "the gate is open again")
 	again()
 	release()
@@ -319,6 +319,37 @@ func TestAConsolidationAfterAWindowKeepsTheCruftPack(t *testing.T) {
 	after, err := filepath.Glob(filepath.Join(repo.path, "objects", "pack", "*.mtimes"))
 	require.NoError(t, err)
 	require.Equal(t, cruft, after)
+}
+
+// A window names its end while it runs, its start plus its drain's and its bound's and the time of
+// its checks and its measure, in whole seconds rounded up, and no longer once it ended (B117).
+func TestAWindowNamesItsEndWhileItRuns(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	_, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
+	require.NoError(t, err)
+	_, running := repo.repositories.WindowEnd(repo.project)
+	require.False(t, running)
+	began := time.Now()
+	collected := make(chan model.Collection, 1)
+	go func() {
+		collected <- repo.repositories.Collect(t.Context(), repo.project, model.CollectOptions{
+			Drain: 2 * time.Second, Bound: generous, Admit: admitted,
+		})
+	}()
+	var end time.Time
+	require.Eventually(t, func() bool {
+		end, running = repo.repositories.WindowEnd(repo.project)
+		return running
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, end.Nanosecond(), "whole seconds")
+	promised := 2*time.Second + time.Minute + 40*time.Second // drain, bound, the three checks before and the measure after
+	require.False(t, end.Before(began.Add(promised)))
+	require.False(t, end.After(time.Now().Add(promised+time.Second)))
+	require.Equal(t, model.CollectionBusy, (<-collected).Result, "the hold outlived the drain")
+	release()
+	_, running = repo.repositories.WindowEnd(repo.project)
+	require.False(t, running, "an ended window names no end")
 }
 
 // invocationRecorder runs git and keeps the arguments of every invocation it ran with the files it
@@ -395,7 +426,7 @@ func TestAWindowThatNoLongerFitsIsNotReached(t *testing.T) {
 	}})
 	require.Equal(t, model.CollectionNotReached, collected.Result)
 	require.True(t, repo.has(t, old), "nothing collected")
-	_, release, err := repo.repositories.Hold(t.Context(), repo.project)
+	_, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err, "gate and lock open again")
 	release()
 }
@@ -457,6 +488,29 @@ func TestAFailedMeasureAfterTheWindowIsUnknown(t *testing.T) {
 	require.ErrorIs(t, unmeasured.AfterError, context.Canceled, "skipped after its context ended")
 }
 
+// A repository that grew during the drain never keeps its window past the end it promised: the
+// window measured under the exclusive lock that no longer fits before that end is not reached,
+// nothing written, and the repository opens by the end (B117).
+func TestAWindowNeverRunsPastTheEndItPromised(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	old := repo.blob(t, "unreachable and old", true)
+	calls := 0
+	grown := func(int64) time.Duration { // the first bound is from the files before the drain
+		calls++
+		if calls == 1 {
+			return time.Minute
+		}
+		return time.Hour
+	}
+	collected := repo.repositories.Collect(t.Context(), repo.project, model.CollectOptions{Drain: time.Second, Bound: grown, Admit: admitted})
+	require.Equal(t, model.CollectionNotReached, collected.Result)
+	require.ErrorIs(t, collected.Reason, model.ErrNoTime)
+	require.True(t, repo.has(t, old), "nothing collected")
+	_, running := repo.repositories.WindowEnd(repo.project)
+	require.False(t, running, "open again")
+}
+
 // stallingRunner runs git, but a `for-each-ref` stalls until its context ends.
 type stallingRunner struct{ process.Exec }
 
@@ -485,6 +539,68 @@ func TestAStalledCheckBeforeTheWindowGivesTheLocksBack(t *testing.T) {
 	gate, lock := repositories.CollectionFiles(project)
 	require.True(t, lockedBy(t, gate, syscall.LOCK_EX), "the gate is open again")
 	require.True(t, lockedBy(t, lock, syscall.LOCK_EX), "the lock is free again")
+}
+
+// The cleanup before a window reads no file that could stall it while it holds the repository: a
+// `.keep` that is a FIFO stays, and the window ends by the end it promised (B117).
+func TestAStalledLeftoverKeepsNoWindowPastItsEnd(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	fifo := filepath.Join(repo.path, "objects", "pack", "pack-stalled.keep")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	collected := make(chan model.Collection, 1)
+	go func() {
+		collected <- repo.repositories.Collect(t.Context(), repo.project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	}()
+	select {
+	case collection := <-collected:
+		require.Equal(t, model.CollectionCollected, collection.Result, collection.Reason)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the window stalled on the FIFO")
+	}
+	require.FileExists(t, fifo, "no regular file: left alone")
+	gate, lock := repo.repositories.CollectionFiles(repo.project)
+	require.True(t, lockedBy(t, gate, syscall.LOCK_EX))
+	require.True(t, lockedBy(t, lock, syscall.LOCK_EX))
+}
+
+// endWatcher runs git and notes the window's end it sees while the repack runs.
+type endWatcher struct {
+	process.Exec
+	repositories *git.Repositories
+	project      uuid.UUID
+	seen         time.Time
+}
+
+func (w *endWatcher) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if slices.Contains(invocation.Arguments, "repack") {
+		w.seen, _ = w.repositories.WindowEnd(w.project)
+	}
+	return w.Exec.Run(ctx, invocation)
+}
+
+// A window of its own whose repository grew during the drain moves the end it promised later once,
+// from the measure under the exclusive lock, and collects (B117).
+func TestAWindowOfItsOwnMovesItsEndOnce(t *testing.T) {
+	t.Parallel()
+	watcher := &endWatcher{project: uuid.Must(uuid.NewV7())}
+	repositories, err := git.New(&git.Options{Runner: watcher, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	watcher.repositories = repositories
+	require.NoError(t, repositories.Prepare())
+	require.NoError(t, repositories.Ensure(t.Context(), watcher.project))
+	calls := 0
+	grown := func(int64) time.Duration {
+		calls++
+		if calls == 1 {
+			return time.Minute
+		}
+		return time.Hour
+	}
+	began := time.Now()
+	collected := repositories.Collect(t.Context(), watcher.project, model.CollectOptions{MayMoveEnd: true, Drain: time.Second, Bound: grown, Admit: admitted})
+	require.Equal(t, model.CollectionCollected, collected.Result, collected.Reason)
+	require.False(t, watcher.seen.Before(began.Add(time.Hour)), "the end moved past the grown bound: %s", watcher.seen)
 }
 
 // slowRunner runs git, each `for-each-ref` and `count-objects` after a delay that honours the
@@ -520,4 +636,26 @@ func TestTheChecksBeforeAWindowAreBoundedEachOnItsOwn(t *testing.T) {
 	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/"+uuid.Must(uuid.NewV7()).String())
 	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
 	require.Equal(t, model.CollectionCollected, collected.Result, "6 s + 6 s of checks, each within its 10 s: %v", collected.Reason)
+}
+
+// The cleanup checks its context per file, not per quarantine: a quarantine of many files stops
+// at the end the window promised, the rest left for the next window (B117).
+func TestTheCleanupOfALargeQuarantineStopsAtItsEnd(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	quarantine := filepath.Join(repo.path, "objects", "tmp_objdir-incoming-large")
+	require.NoError(t, os.MkdirAll(filepath.Join(quarantine, "pack"), 0o750))
+	for index := range 30000 {
+		require.NoError(t, os.WriteFile(filepath.Join(quarantine, fmt.Sprintf("%05d", index)), nil, 0o600))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	err := git.RemoveLeftovers(ctx, repo.path)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(began), 500*time.Millisecond, "stopped within moments of its end")
+	require.DirExists(t, quarantine, "the rest stays for the next window")
+
+	require.NoError(t, git.RemoveLeftovers(t.Context(), repo.path))
+	require.NoDirExists(t, quarantine, "the next window removes it")
 }

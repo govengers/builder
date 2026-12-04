@@ -216,6 +216,53 @@ func TestRunLeavesAWaitingRunAloneAfterAPackMayHaveGone(t *testing.T) {
 	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
 }
 
+// A push the server's object collection refused, which git may report only as a broken
+// connection, is tried again once the window ended when that lies within the push's budget
+// (design B117).
+func TestRunPushesAgainAfterAWindowWithinItsBudget(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushErrors = []error{errors.New("send-pack: unexpected disconnect while reading sideband packet")}
+	harness.api.waitingReads = 1
+	harness.api.maintenanceUntil = new(time.Now().Add(200 * time.Millisecond))
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Len(t, harness.pushes, 2, "pushed again after the window")
+	require.Empty(t, harness.api.cancels)
+	require.Contains(t, harness.stderr.String(), "under maintenance until")
+}
+
+// A window that ends past the push's budget stops the CLI at once with exit code 5, naming the
+// time, and leaves the run, which the server ends errored (design B117).
+func TestRunStopsWithExitFiveWhenAWindowOutlastsItsBudget(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushErrors = []error{errors.New("RPC failed; HTTP 503")}
+	harness.api.waitingReads = 1
+	until := time.Now().Add(time.Hour)
+	harness.api.maintenanceUntil = &until
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitMaintenance, exit)
+	require.Len(t, harness.pushes, 1, "never retried blindly")
+	require.Empty(t, harness.api.cancels)
+	require.Contains(t, harness.stderr.String(), "under maintenance until "+until.Local().Format(time.RFC3339)+" at the latest")
+}
+
+// A window's end recorded before the push began is no refusal of that push: its failure stays
+// ambiguous (design B66, B117).
+func TestRunTakesAnOldWindowForNoRefusal(t *testing.T) {
+	harness := newHarness(t)
+	harness.pushErrors = []error{errors.New("the connection was reset")}
+	harness.api.waitingReads = 1
+	harness.api.maintenanceUntil = new(time.Now().Add(-time.Minute))
+
+	require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
+	require.Len(t, harness.pushes, 1)
+	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
+}
+
 func TestRunWithoutFollowStopsAfterThePush(t *testing.T) {
 	harness := newHarness(t)
 
@@ -573,6 +620,7 @@ type harness struct {
 	pushes         []push.Target
 	pushedCommit   string
 	pushError      error
+	pushErrors     []error // the errors of the first pushes, one each, before pushError
 	interruptPush  bool
 	failStdout     bool
 	interrupt      context.CancelFunc
@@ -616,12 +664,19 @@ func newHarness(t *testing.T) *harness {
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
 		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {
+			require.NotNil(t, target.Refused, "a refusal of the server's object collection is not retried blindly")
+			target.Refused = nil
 			built.pushes = append(built.pushes, target)
 			built.pushedCommit = taken.Commit
 			if built.interruptPush {
 				built.interrupt() // Ctrl-C while the push runs
 				<-ctx.Done()
 				return "", ctx.Err()
+			}
+			if len(built.pushErrors) > 0 {
+				failure := built.pushErrors[0]
+				built.pushErrors = built.pushErrors[1:]
+				return "", failure
 			}
 			return taken.Commit, built.pushError
 		},
@@ -650,13 +705,15 @@ type fakeAPI struct {
 	onRequest    func(ctx context.Context)
 	runErrors    int // reads of the run that fail before it answers
 	waitingReads int // reads of the run that answer waiting before it answers run
-	reads        int
-	mutex        sync.Mutex
-	run          cli.Run
-	requests     []cli.RunRequest
-	cancels      []string
-	filters      []cli.RunFilter
-	cancelError  error
+	// maintenanceUntil is the window's end a waiting read names (design B117).
+	maintenanceUntil *time.Time
+	reads            int
+	mutex            sync.Mutex
+	run              cli.Run
+	requests         []cli.RunRequest
+	cancels          []string
+	filters          []cli.RunFilter
+	cancelError      error
 }
 
 func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
@@ -680,7 +737,7 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 	}
 	if f.waitingReads > 0 {
 		f.waitingReads--
-		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting}, nil
+		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting, MaintenanceUntil: f.maintenanceUntil}, nil
 	}
 	return f.run, nil
 }

@@ -12,7 +12,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 )
 
 func TestTheRoomLedgerReservesWithinTheFreeSpace(t *testing.T) {
@@ -61,9 +63,6 @@ type collectingRemote struct {
 	collectedAt map[uuid.UUID]time.Time
 	afterError  error
 	took        time.Duration
-	// drainsFully spends the window's whole drain of its context's time before its admission, as
-	// a drain that waited for holds to its end does.
-	drainsFully bool
 }
 
 func (r *collectingRemote) Projects() ([]uuid.UUID, error) { return r.projects, nil }
@@ -84,11 +83,6 @@ func (r *collectingRemote) Collect(ctx context.Context, project uuid.UUID, optio
 	r.drains[project] = options.Drain
 	if ctx.Err() != nil {
 		return model.Collection{Result: model.CollectionFailed, Reason: ctx.Err()}
-	}
-	if deadline, bounded := ctx.Deadline(); bounded && r.drainsFully {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-options.Drain))
-		defer cancel()
 	}
 	packBytes, grew := r.grown[project]
 	if !grew {
@@ -292,7 +286,7 @@ func TestAWindowThePauseEndedIsNoAttempt(t *testing.T) {
 	service.collections.record(project, model.CollectionBusy, time.Now())
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	collected := service.collectOne(ctx, project, collectionDrain, false)
+	collected := service.collectOne(ctx, project, collectionDrain, inPass)
 	require.Equal(t, model.CollectionNotReached, collected.collection.Result)
 	state := service.collections.state(project)
 	require.Equal(t, model.CollectionBusy, state.last)
@@ -357,29 +351,55 @@ func TestAnUnmeasuredWindowFreesNothing(t *testing.T) {
 	project := uuid.New()
 	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{project: 1 << 20})
 	remote.afterError = errors.New("the measure after the window: context deadline exceeded")
-	collected := service.collectOne(t.Context(), project, collectionDrain, false)
+	collected := service.collectOne(t.Context(), project, collectionDrain, inPass)
 	require.Equal(t, model.CollectionCollected, collected.collection.Result)
 	require.Zero(t, testutil.ToFloat64(service.collectionMetrics.freed), "no measure, nothing freed")
 	require.Equal(t, remote.afterError.Error(), collected.fields()["measure_error"])
 
 	remote.afterError = nil
-	collected = service.collectOne(t.Context(), project, collectionDrain, false)
+	collected = service.collectOne(t.Context(), project, collectionDrain, inPass)
 	require.InDelta(t, float64(1<<20), testutil.ToFloat64(service.collectionMetrics.freed), 0, "measured: all of it went")
 	require.NotContains(t, collected.fields(), "measure_error")
 }
 
-// Inside a job of its own the window's bound starts at its admission, from the measure under the
-// exclusive lock: a repository that grew while a long drain waited is still collected (B117).
+// growingRepositories are the real repositories, whose windows see their repository grow during
+// the drain: the bound from the measure under the exclusive lock is far longer than the one from
+// the files before the drain.
+type growingRepositories struct {
+	*git.Repositories
+}
+
+func (g growingRepositories) Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection {
+	calls := 0
+	bound := options.Bound
+	options.Bound = func(packBytes int64) time.Duration {
+		calls++
+		if calls == 1 {
+			return bound(packBytes)
+		}
+		return bound(packBytes) + 20*time.Minute // what landed while the drain waited
+	}
+	return g.Repositories.Collect(ctx, project, options)
+}
+
+// A job of its own moves the end it promised later once, from the measure under the exclusive
+// lock, and collects a repository that grew during its drain; a window in a pass keeps its promise
+// and gives the repository back (B117).
 func TestAJobCollectsARepositoryThatGrewDuringItsDrain(t *testing.T) {
 	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
 	growing := uuid.New()
-	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{growing: 1 << 30})
-	remote.grown[growing] = 2 << 30
-	remote.drainsFully = true
-	report := service.collectOne(t.Context(), growing, eventualDrain, true)
-	require.Equal(t, model.CollectionCollected, report.collection.Result)
-	require.NoError(t, service.Collect(t.Context(), model.CollectionPayload{ProjectID: growing, Eventual: true}))
-	require.Equal(t, model.CollectionCollected, service.collections.state(growing).last, "the job's window ran")
+	require.NoError(t, repositories.Ensure(t.Context(), growing))
+	service, _, _ := newCollecting(t, map[uuid.UUID]int64{growing: 0})
+	service.remote = growingRepositories{repositories}
+
+	require.Equal(t, model.CollectionNotReached, service.collectOne(t.Context(), growing, collectionDrain, inDailyPass).collection.Result,
+		"a pass keeps the end it promised")
+	require.NoError(t, service.Collect(t.Context(), model.CollectionPayload{ProjectID: growing}))
+	require.Equal(t, model.CollectionCollected, service.collections.state(growing).last, "the job moved its end and ran")
+	require.False(t, repositories.CollectedAt(growing).IsZero())
 }
 
 // Repositories take their turns within a rank by their last attempt, oldest first: two that keep

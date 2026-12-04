@@ -423,7 +423,7 @@ func (s *ExecutionService) checkout(ctx context.Context, run *model.Run, workspa
 		return "", "", err
 	}
 	// One hold over P(T)'s write and the fetch that reads it (B117).
-	held, release, err := s.remote.Hold(ctx, run.ProjectID)
+	held, release, err := s.remote.Hold(ctx, run.ProjectID, model.HoldCheckout)
 	if err != nil {
 		return "", "", err
 	}

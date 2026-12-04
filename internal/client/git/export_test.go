@@ -32,3 +32,6 @@ func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, b
 func (r *Repositories) CollectionFiles(project uuid.UUID) (gate, lock string) {
 	return filepath.Join(r.Path(project), collectionGate), filepath.Join(r.Path(project), collectionLock)
 }
+
+// RemoveLeftovers is the cleanup before and after a window's work, for a test that bounds it.
+func RemoveLeftovers(ctx context.Context, path string) error { return removeLeftovers(ctx, path) }

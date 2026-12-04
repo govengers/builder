@@ -118,6 +118,7 @@ type Run struct {
 	AgentID            *uuid.UUID
 	AgentSession       *uuid.UUID
 	AssignmentFence    int64
+	MaintenanceUntil   *time.Time
 	DeliveredAt        *time.Time
 	ReportedAt         *time.Time
 }
