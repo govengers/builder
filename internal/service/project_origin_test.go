@@ -70,3 +70,50 @@ func TestAChangeOfTheOriginResetsTheMirrorBeforeItCommits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://example.com/b.git", *read.OriginURL, "a change whose reset failed does not commit")
 }
+
+// fetchRecorder records the projects a fetch was asked for.
+type fetchRecorder struct {
+	mutex     sync.Mutex
+	requested []uuid.UUID
+}
+
+func (r *fetchRecorder) Request(project uuid.UUID) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.requested = append(r.requested, project)
+}
+
+func TestACreatedOrChangedOriginIsFetched(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	fetches := &fetchRecorder{}
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Fetches: fetches})
+	require.NoError(t, err)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	ctx := (&services{keys: keys}).acting(t, model.RoleAdmin)
+
+	created, err := projects.Create(ctx, model.NewProject{
+		Name: "mirrored", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"),
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	_, err = projects.Create(ctx, model.NewProject{Name: "pushed", Image: "sandbox:1"})
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{created.ID}, fetches.requested, "a project without an origin fetches nothing")
+
+	_, err = projects.Update(ctx, "mirrored", model.ProjectChange{Image: new("sandbox:2")})
+	require.NoError(t, err)
+	require.Len(t, fetches.requested, 1, "the origin generation stayed")
+	_, err = projects.Update(ctx, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}})
+	require.NoError(t, err)
+	require.Len(t, fetches.requested, 2)
+
+	_, err = projects.FetchOrigin(ctx, "mirrored")
+	require.NoError(t, err)
+	require.Len(t, fetches.requested, 3)
+	_, err = projects.FetchOrigin(ctx, "pushed")
+	require.ErrorIs(t, err, model.ErrInvalid)
+	_, err = projects.FetchOrigin(ctx, "missing")
+	require.ErrorIs(t, err, model.ErrNotFound)
+}

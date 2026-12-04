@@ -20,6 +20,12 @@ import (
 type ProjectService struct {
 	projects *repository.ProjectRepository
 	mirror   originChanges
+	fetches  fetchRequests
+}
+
+// fetchRequests ask for a fetch of a project's origin (OriginService).
+type fetchRequests interface {
+	Request(project uuid.UUID)
 }
 
 // originChanges remove the former origin's mirror when a project's origin changes (B110): under
@@ -35,6 +41,9 @@ type ProjectServiceOptions struct {
 	// Mirror is the origin mirror's publisher; without it a change of the origin leaves the mirror
 	// to the next fetch's mark (B111).
 	Mirror originChanges
+	// Fetches are told of a project created with a mirrored origin and of a change of its origin
+	// generation (B112 (4)), and take the admin's fetchOrigin.
+	Fetches fetchRequests
 }
 
 // NewProjectService fails without the ProjectRepository.
@@ -42,7 +51,29 @@ func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) 
 	if options == nil || options.ProjectRepository == nil {
 		return nil, errors.New("project service: ProjectRepository is required")
 	}
-	return &ProjectService{projects: options.ProjectRepository, mirror: options.Mirror}, nil
+	return &ProjectService{projects: options.ProjectRepository, mirror: options.Mirror, fetches: options.Fetches}, nil
+}
+
+// FetchOrigin asks for a fetch of the project's origin now (B112 (3)); a project without a
+// mirrored origin is model.ErrInvalid.
+func (s *ProjectService) FetchOrigin(ctx context.Context, name string) (*model.Project, error) {
+	wideevent.FromContext(ctx).String("project.name", name)
+	project, err := s.projects.ByName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if !project.Mirrored() || project.DefaultBranch == nil || s.fetches == nil {
+		return nil, &model.ValidationError{Fields: map[string]string{"name": "a project whose https origin has its default branch"}}
+	}
+	s.fetches.Request(project.ID)
+	return project, nil
+}
+
+// requestFetch asks for a fetch of a project whose origin is mirrored.
+func (s *ProjectService) requestFetch(project *model.Project) {
+	if s.fetches != nil && project.Mirrored() && project.DefaultBranch != nil {
+		s.fetches.Request(project.ID)
+	}
 }
 
 // Fields are the fields a project read filters, sorts and searches by.
@@ -70,7 +101,12 @@ func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (
 	if err := project.Validate(); err != nil {
 		return nil, err
 	}
-	return s.projects.Create(ctx, project)
+	created, err := s.projects.Create(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	s.requestFetch(created)
+	return created, nil
 }
 
 // Update changes a project's settings; its name never changes. A change of the origin's URL
@@ -79,12 +115,24 @@ func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (
 // a lost commit leaves an empty mirror, never the former origin's heads under the new settings.
 func (s *ProjectService) Update(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", name)
-	if s.mirror == nil {
-		return s.projects.Update(ctx, name, change.Apply)
-	}
 	current, err := s.projects.ByName(ctx, name)
 	if err != nil {
 		return nil, err
+	}
+	updated, err := s.update(ctx, current, name, change)
+	if err != nil {
+		return nil, err
+	}
+	if updated.OriginGeneration != current.OriginGeneration {
+		s.requestFetch(updated)
+	}
+	return updated, nil
+}
+
+// update writes the change, resetting the mirror when the origin's URL changes.
+func (s *ProjectService) update(ctx context.Context, current *model.Project, name string, change model.ProjectChange) (*model.Project, error) {
+	if s.mirror == nil {
+		return s.projects.Update(ctx, name, change.Apply)
 	}
 	release := s.mirror.Hold(current.ID)
 	defer release()

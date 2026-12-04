@@ -37,3 +37,10 @@ SELECT * FROM recipes WHERE project_id = ANY(@project_ids::uuid[]) ORDER BY proj
 -- Holds the project against an update until the transaction ends, so a run copies an image and
 -- recipes of one version of the project (B61).
 SELECT * FROM projects WHERE name = @name FOR SHARE;
+
+-- name: GetProjectByID :one
+SELECT * FROM projects WHERE id = @id;
+
+-- name: ListMirroredProjectIDs :many
+-- The projects whose origin the server mirrors (B110): an https origin with its default branch.
+SELECT id FROM projects WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL ORDER BY id;

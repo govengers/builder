@@ -101,6 +101,15 @@ export function updateProject(client: runtime.Client, parameters: UpdateProjectP
   return client.call(calls.updateProject, parameters, body, options)
 }
 
+export interface FetchOriginParameters {
+  name: string
+}
+
+/** POST /api/v1/projects/{name}/fetch-origin, answering 202. */
+export function fetchOrigin(client: runtime.Client, parameters: FetchOriginParameters, options?: runtime.CallOptions): Promise<types.ProjectItem> {
+  return client.call(calls.fetchOrigin, parameters, undefined, options)
+}
+
 export type RequestRunParameters = runtime.NoParameters
 
 /** POST /api/v1/runs, answering 201. */
@@ -144,6 +153,7 @@ export function revokeKey(client: runtime.Client, parameters: RevokeKeyParameter
 export const calls = {
   createProject: runtime.mutation<CreateProjectParameters, types.CreateProjectRequest, types.ProjectItem>({ name: 'createProject', method: 'POST', path: '/projects', pathParameters: [], body: true, content: true }),
   updateProject: runtime.mutation<UpdateProjectParameters, types.UpdateProjectRequest, types.ProjectItem>({ name: 'updateProject', method: 'PATCH', path: '/projects/{name}', pathParameters: ['name'], body: true, content: true }),
+  fetchOrigin: runtime.mutation<FetchOriginParameters, undefined, types.ProjectItem>({ name: 'fetchOrigin', method: 'POST', path: '/projects/{name}/fetch-origin', pathParameters: ['name'], body: false, content: true }),
   requestRun: runtime.mutation<RequestRunParameters, types.RequestRunRequest, types.RequestedRunItem>({ name: 'requestRun', method: 'POST', path: '/runs', pathParameters: [], body: true, content: true }),
   cancelRun: runtime.mutation<CancelRunParameters, undefined, types.RunItem>({ name: 'cancelRun', method: 'POST', path: '/runs/{id}/cancel', pathParameters: ['id'], body: false, content: true }),
   runHousekeeping: runtime.mutation<RunHousekeepingParameters, undefined, types.HousekeepingItem>({ name: 'runHousekeeping', method: 'POST', path: '/housekeeping', pathParameters: [], body: false, content: true }),

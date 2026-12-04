@@ -9,6 +9,7 @@ require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/govengers/auth v1.4.0
 	github.com/govengers/config/v2 v2.0.0
+	github.com/govengers/events v0.1.0
 	github.com/govengers/jobs v1.1.0
 	github.com/govengers/livewire v1.1.0
 	github.com/govengers/postgrestest v0.1.0

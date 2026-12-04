@@ -37,6 +37,12 @@ health check of the compose deployment.
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
+| `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both. Loopback, link-local and the metadata addresses stay refused. |
+| `ORIGIN_FETCH_INTERVAL_SECONDS` | `10` | Seconds between two fetch starts of one project (design B112); requests in between set one pending flag. |
+| `ORIGIN_PACK_MAXIMUM_MEBIBYTES` | `1024` | The pack limit P of a fetch (design B111): every limit derives from it: CPU 60 s + 0.75 s/MiB and address space 1 GiB + 4 MiB/MiB per git process, the fetch's budget 240 s + 2 s/MiB, the scratch quota twice P, the relay's answers P + 64 MiB. At the default a first fetch of up to 1 GiB and about 3 million objects of history. |
+| `ORIGIN_MAXIMUM_BRANCHES` | `10000` | Most branches of one step of a fetch (protected, other); more end the step `bounded`. |
+| `ORIGIN_FETCHES_AT_ONCE` | `2` | Fetches running at once over all projects; the others wait in the order they were asked for. Each reserves the scratch quota on the data volume before it starts. |
+| `ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES` | `8192` | Bound of a project's repository's present object bytes for an import (design B111); the unprotected branches' step leaves one pack limit free for the protected one. Raise it until collection (W17b) lowers a repository's size. |
 
 ## Endpoints
 

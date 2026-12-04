@@ -76,20 +76,27 @@ type mirrorRepositories interface {
 
 // MirrorFetcher runs the steps of an origin fetch.
 type MirrorFetcher struct {
-	repositories mirrorRepositories
+	repositories    mirrorRepositories
+	maximumBranches int
 }
 
 // MirrorFetcherOptions are the dependencies of a MirrorFetcher.
 type MirrorFetcherOptions struct {
 	Repositories mirrorRepositories // required
+	// MaximumBranches is ORIGIN_MAXIMUM_BRANCHES, model.MaximumOriginBranches when zero (B111).
+	MaximumBranches int
 }
 
 // NewMirrorFetcher fails without the Repositories.
 func NewMirrorFetcher(options *MirrorFetcherOptions) (*MirrorFetcher, error) {
-	if options == nil || options.Repositories == nil {
-		return nil, errors.New("mirror fetcher: Repositories is required")
+	if options == nil || options.Repositories == nil || options.MaximumBranches < 0 {
+		return nil, errors.New("mirror fetcher: Repositories is required, MaximumBranches not negative")
 	}
-	return &MirrorFetcher{repositories: options.Repositories}, nil
+	maximum := options.MaximumBranches
+	if maximum == 0 {
+		maximum = model.MaximumOriginBranches
+	}
+	return &MirrorFetcher{repositories: options.Repositories, maximumBranches: maximum}, nil
 }
 
 // MirrorStepRequest is one step of one fetch.
@@ -104,6 +111,9 @@ type MirrorStepRequest struct {
 	// Seeds are the mirror's heads of both steps, by branch.
 	Seeds  map[string]string
 	Limits model.FetchLimits
+	// Listed, when set, is told the step's selection of each listing before the fetch: the
+	// publication of the deletions the listing alone shows (B111).
+	Listed func(ctx context.Context, listed map[string]string) error
 }
 
 // MirrorStepResult is a validated step: the branches the listing had for the step, and the
@@ -132,6 +142,11 @@ func (f *MirrorFetcher) listAndFetch(ctx context.Context, request MirrorStepRequ
 	if err != nil {
 		return nil, err
 	}
+	if request.Listed != nil {
+		if err := request.Listed(ctx, listed); err != nil {
+			return nil, err
+		}
+	}
 	fetch := git.MirrorFetch{
 		Project: request.Project, Name: fmt.Sprintf("%s-%s", request.FetchID, request.Step), URL: request.URL,
 		Branches: slices.Sorted(maps.Keys(listed)), Seeds: request.Seeds, Limits: request.Limits,
@@ -152,7 +167,7 @@ func (f *MirrorFetcher) listAndFetch(ctx context.Context, request MirrorStepRequ
 // list reads the step's branches from the origin and keeps those the step takes.
 func (f *MirrorFetcher) list(ctx context.Context, request MirrorStepRequest) (map[string]string, error) {
 	// One more than the bound, so that the count below can tell a step at its bound from one over it.
-	refs, err := request.Lister.ListRefs(ctx, request.Selection.listing(request.Step), model.MaximumOriginBranches+1)
+	refs, err := request.Lister.ListRefs(ctx, request.Selection.listing(request.Step), f.maximumBranches+1)
 	if err != nil {
 		return nil, fmt.Errorf("mirror: list the %s step: %w", request.Step, err)
 	}
@@ -167,7 +182,7 @@ func (f *MirrorFetcher) list(ctx context.Context, request MirrorStepRequest) (ma
 		}
 		listed[branch] = ref.ID
 	}
-	if len(listed) > model.MaximumOriginBranches {
+	if len(listed) > f.maximumBranches {
 		return nil, &model.FetchBoundedError{Limit: model.LimitCount, Detail: fmt.Sprintf("%d branches in the %s step", len(listed), request.Step)}
 	}
 	return listed, nil

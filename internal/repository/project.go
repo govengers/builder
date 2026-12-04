@@ -287,6 +287,25 @@ func orEmpty(values []string) []string {
 	return values
 }
 
+// ByID reads a project with its recipes, or model.ErrNotFound.
+func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
+	database := r.transactions.database(ctx)
+	row, err := sqlc.New(database).GetProjectByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("project %s: %w", id, mapError(err))
+	}
+	return withRecipes(ctx, database, row)
+}
+
+// MirroredIDs answers the projects whose origin the server mirrors.
+func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
+	ids, err := sqlc.New(r.transactions.database(ctx)).ListMirroredProjectIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
+	}
+	return ids, nil
+}
+
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
 // publication.
 func (r *ProjectRepository) OriginGeneration(ctx context.Context, project uuid.UUID) (int64, error) {

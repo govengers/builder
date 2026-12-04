@@ -139,6 +139,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	running, err := newApplication(&applicationOptions{
 		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
 		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Figures: values.figures, Housekeeping: values.housekeeping,
+		Origin: values.origin,
 	})
 	if err != nil {
 		return nil, err
