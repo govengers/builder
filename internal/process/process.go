@@ -47,12 +47,6 @@ type ExitError struct {
 	Code     int
 	Stderr   string
 	Argument string // the first argument, the subcommand, for the message
-	// Signal is the signal that ended the program (Code is then -1), nil when it exited: a limit
-	// of limit-exec ends it with SIGXCPU or SIGXFSZ (B111).
-	Signal os.Signal
-	// CPU is the processor time the program and the children it waited for used: a child that a
-	// limit ended leaves only this behind when the program itself exits with an error (B111).
-	CPU time.Duration
 }
 
 func (e *ExitError) Error() string {
@@ -99,10 +93,7 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	}
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
-		return result, &ExitError{
-			Program: invocation.Program, Argument: first(invocation.Arguments), Code: exitError.ExitCode(), Stderr: string(result.Stderr),
-			Signal: signalOf(exitError), CPU: cpuOf(exitError),
-		}
+		return result, &ExitError{Program: invocation.Program, Argument: first(invocation.Arguments), Code: exitError.ExitCode(), Stderr: string(result.Stderr)}
 	}
 	if err != nil {
 		return result, fmt.Errorf("run %s %s: %w", invocation.Program, first(invocation.Arguments), err)

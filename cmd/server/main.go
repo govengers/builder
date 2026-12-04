@@ -12,7 +12,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -124,8 +123,8 @@ func (c *configuration) readinessDelay() time.Duration {
 const usage = "usage: server [probe]"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == process.LimitExecCommand {
-		os.Exit(limitExec(os.Stderr, os.Args[2:]))
+	if status, handled := process.LimitExecMain(os.Args, os.Stderr); handled {
+		os.Exit(status)
 	}
 	probing, err := parseArguments(os.Args[1:])
 	if err != nil {
@@ -139,16 +138,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-// limitExec sets the limits and becomes the program; it returns only when that failed.
-func limitExec(stderr io.Writer, arguments []string) int {
-	limits, command, err := process.ParseLimitExec(arguments)
-	if err == nil {
-		err = process.LimitExec(limits, command)
-	}
-	fmt.Fprintln(stderr, err)
-	return 2
 }
 
 // parseArguments answers whether the command line asks for `probe`; anything else than no
