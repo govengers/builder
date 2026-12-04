@@ -108,6 +108,7 @@ func Command() *cli.Command {
 			}},
 			callCommand("create-project", "POST /api/v1/projects, answering 201", "POST", "/projects", true, nil),
 			callCommand("update-project", "PATCH /api/v1/projects/{name}, answering 200", "PATCH", "/projects/{name}", true, updateProjectParameters()),
+			callCommand("fetch-origin", "POST /api/v1/projects/{name}/fetch-origin, answering 202", "POST", "/projects/{name}/fetch-origin", false, fetchOriginParameters()),
 			callCommand("request-run", "POST /api/v1/runs, answering 201", "POST", "/runs", true, nil),
 			callCommand("cancel-run", "POST /api/v1/runs/{id}/cancel, answering 200", "POST", "/runs/{id}/cancel", false, cancelRunParameters()),
 			callCommand("run-housekeeping", "POST /api/v1/housekeeping, answering 202", "POST", "/housekeeping", false, nil),
@@ -666,6 +667,12 @@ func runFiguresParameters() []parameter {
 }
 
 func updateProjectParameters() []parameter {
+	return []parameter{
+		{flag: "name", wire: "name", kind: kindString, required: true, usage: "path parameter; required"},
+	}
+}
+
+func fetchOriginParameters() []parameter {
 	return []parameter{
 		{flag: "name", wire: "name", kind: kindString, required: true, usage: "path parameter; required"},
 	}

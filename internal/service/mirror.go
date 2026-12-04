@@ -111,6 +111,9 @@ type MirrorStepRequest struct {
 	// Seeds are the mirror's heads of both steps, by branch.
 	Seeds  map[string]string
 	Limits model.FetchLimits
+	// Listed, when set, is told the step's selection of each listing before the fetch: the
+	// publication of the deletions the listing alone shows (B111).
+	Listed func(ctx context.Context, listed map[string]string) error
 }
 
 // MirrorStepResult is a validated step: the branches the listing had for the step, and the
@@ -138,6 +141,11 @@ func (f *MirrorFetcher) listAndFetch(ctx context.Context, request MirrorStepRequ
 	listed, err := f.list(ctx, request)
 	if err != nil {
 		return nil, err
+	}
+	if request.Listed != nil {
+		if err := request.Listed(ctx, listed); err != nil {
+			return nil, err
+		}
 	}
 	fetch := git.MirrorFetch{
 		Project: request.Project, Name: fmt.Sprintf("%s-%s", request.FetchID, request.Step), URL: request.URL,

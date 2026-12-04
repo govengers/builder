@@ -70,3 +70,42 @@ func TestAChangeOfTheOriginResetsTheMirrorBeforeItCommits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://example.com/b.git", *read.OriginURL, "a change whose reset failed does not commit")
 }
+
+// fetchRecorder records the projects a fetch was asked for.
+type fetchRecorder struct {
+	mutex     sync.Mutex
+	requested []uuid.UUID
+}
+
+func (r *fetchRecorder) Request(project uuid.UUID) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.requested = append(r.requested, project)
+}
+
+func TestFetchOriginAsksForAFetchOfAMirroredProject(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	fetches := &fetchRecorder{}
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Fetches: fetches})
+	require.NoError(t, err)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	ctx := (&services{keys: keys}).acting(t, model.RoleAdmin)
+	created, err := projects.Create(ctx, model.NewProject{
+		Name: "mirrored", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"),
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	_, err = projects.Create(ctx, model.NewProject{Name: "pushed", Image: "sandbox:1"})
+	require.NoError(t, err)
+	require.Empty(t, fetches.requested, "a creation reaches the origins through the change feed, after its commit")
+
+	_, err = projects.FetchOrigin(ctx, "mirrored")
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{created.ID}, fetches.requested)
+	_, err = projects.FetchOrigin(ctx, "pushed")
+	require.ErrorIs(t, err, model.ErrInvalid)
+	_, err = projects.FetchOrigin(ctx, "missing")
+	require.ErrorIs(t, err, model.ErrNotFound)
+}

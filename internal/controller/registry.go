@@ -94,6 +94,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
 			Check:       isAdmin, Handle: declarations.updateProject,
 		}),
+		livewire.NewMutation("fetchOrigin", http.MethodPost, "/projects/{name}/fetch-origin", &livewire.MutationOptions[api.ProjectParameters, livewire.NoBody, api.ProjectItem]{
+			Description: "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused.",
+			Check:       isAdmin, Status: http.StatusAccepted, Handle: declarations.fetchOrigin,
+		}),
 		declarations.runResource(),
 		livewire.NewMutation("requestRun", http.MethodPost, "/runs", &livewire.MutationOptions[livewire.NoParameters, api.RequestRunRequest, api.RequestedRunItem]{
 			Description: "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
@@ -188,6 +192,14 @@ func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameter
 	})
 	if err != nil {
 		return nil, responseError(err)
+	}
+	return new(toProjectItem(*project)), nil
+}
+
+func (c *controllers) fetchOrigin(ctx context.Context, parameters *api.ProjectParameters, _ *livewire.NoBody) (*api.ProjectItem, error) {
+	project, err := c.projects.FetchOrigin(ctx, parameters.Name)
+	if err != nil {
+		return nil, err
 	}
 	return new(toProjectItem(*project)), nil
 }

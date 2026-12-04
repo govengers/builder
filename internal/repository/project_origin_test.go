@@ -3,6 +3,7 @@ package repository_test
 import (
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -39,6 +40,15 @@ func TestTheOriginSettingsAndGenerationsAreStored(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), moved.OriginGeneration)
 	require.Equal(t, int64(1), moved.OriginURLGeneration)
+
+	_, err = projects.Create(ctx, model.NewProject{Name: "pushed", Image: "sandbox:1"})
+	require.NoError(t, err)
+	mirrored, err := projects.MirroredIDs(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{created.ID}, mirrored, "an https origin with its default branch only")
+	byID, err := projects.ByID(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, "mirrored", byID.Name)
 
 	generation, err := projects.OriginGeneration(ctx, created.ID)
 	require.NoError(t, err)

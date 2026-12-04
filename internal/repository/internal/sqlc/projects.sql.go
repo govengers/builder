@@ -20,6 +20,31 @@ func (q *Queries) DeleteRecipes(ctx context.Context, projectID uuid.UUID) error 
 	return err
 }
 
+const getProjectByID = `-- name: GetProjectByID :one
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE id = $1
+`
+
+func (q *Queries) GetProjectByID(ctx context.Context, id uuid.UUID) (Project, error) {
+	row := q.db.QueryRow(ctx, getProjectByID, id)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Image,
+		&i.OriginUrl,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.UpdatedBy,
+		&i.UpdatedAt,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
+	)
+	return i, err
+}
+
 const getProjectByName = `-- name: GetProjectByName :one
 SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1
 `
@@ -108,6 +133,40 @@ type InsertRecipesParams struct {
 	Command        []string
 	TimeoutSeconds int32
 	Kind           string
+}
+
+const listMirroredProjectIDs = `-- name: ListMirroredProjectIDs :many
+SELECT id FROM projects
+WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL AND id > $1
+ORDER BY id
+LIMIT $2
+`
+
+type ListMirroredProjectIDsParams struct {
+	After    uuid.UUID
+	PageSize int32
+}
+
+// One page of the projects whose origin the server mirrors (B110): an https origin with its
+// default branch, after the id the former page ended at.
+func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredProjectIDsParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listMirroredProjectIDs, arg.After, arg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listProjectsByIDs = `-- name: ListProjectsByIDs :many
