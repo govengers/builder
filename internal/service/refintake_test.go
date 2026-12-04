@@ -391,7 +391,7 @@ func (f failingKeeps) Accept(ctx context.Context, project, run uuid.UUID, snapsh
 
 // After receive-pack's report the server cannot send a keepalive, so a push's taking, its wait for
 // a free count and the keep of a push that found none together, stays within one recovery window:
-// the CLI's stall bound (60 s of no byte, docs/cli.md) lies above it (review of PR #30).
+// the CLI's stall rule (below 1 B/s for 60 s in a row, docs/cli.md) lies above it (review of PR #30).
 func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	t.Parallel()
 	const window = 2 * time.Second
