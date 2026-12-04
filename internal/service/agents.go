@@ -137,6 +137,11 @@ type AgentHub struct {
 	// wakes the worker that checks them.
 	checking map[uuid.UUID]bool
 	checked  chan struct{}
+	// retrying are the keys whose check failed, checked again after a backoff (one armed retry,
+	// checkTries the failed passes in a row).
+	retrying   map[uuid.UUID]bool
+	checkArmed bool
+	checkTries int
 }
 
 // agentLink is an agent's current connection.
@@ -170,6 +175,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{},
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
+		retrying: map[uuid.UUID]bool{},
 	}
 	hub.connected = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace: options.Namespace, Name: "agents_connected", Help: "Agents with a current connection.",
@@ -595,6 +601,8 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 	unit := wideevent.NewContext(ctx, we)
 	closed := 0
 	var failures []error
+	var failed []uuid.UUID
+	defer func() { h.retryChecks(ctx, failed) }()
 	for _, id := range keys {
 		revoked, err := func() (bool, error) {
 			unlockKey, err := h.lockKey(unit, id)
@@ -609,12 +617,13 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 		}()
 		if err != nil {
 			failures = append(failures, err)
+			failed = append(failed, id)
 		}
 		if revoked {
 			closed++
 		}
 	}
-	we.Int("agents.checked", len(keys)).Int("agents.revoked", closed)
+	we.Int("agents.checked", len(keys)).Int("agents.revoked", closed).Int("agents.check_failed", len(failed))
 	if err := errors.Join(failures...); err != nil {
 		we.Failure(err)
 		return
@@ -686,6 +695,37 @@ func (h *AgentHub) closeCurrent(key uuid.UUID, code int, reason string) bool {
 	}
 	link.connection.Close(code, reason)
 	return true
+}
+
+// retryChecks checks the keys whose check failed again after a backoff, until a check of them
+// succeeds (B82): one retry is armed at most, none after ctx ended.
+func (h *AgentHub) retryChecks(ctx context.Context, failed []uuid.UUID) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	if len(failed) == 0 {
+		if len(h.retrying) == 0 {
+			h.checkTries = 0
+		}
+		return
+	}
+	for _, key := range failed {
+		h.retrying[key] = true
+	}
+	if h.checkArmed || ctx.Err() != nil {
+		return
+	}
+	h.checkArmed = true
+	h.checkTries++
+	time.AfterFunc(retryBackoff(h.checkTries), func() {
+		h.mutex.Lock()
+		keys := slices.Collect(maps.Keys(h.retrying))
+		clear(h.retrying)
+		h.checkArmed = false
+		h.mutex.Unlock()
+		if ctx.Err() == nil {
+			h.Check(keys...)
+		}
+	})
 }
 
 // Check queues keys for their check: an agent whose key was revoked loses its connection and its

@@ -319,3 +319,65 @@ func TestAnAbandonedRunIsNotDeliveredAgainByAResume(t *testing.T) {
 	again.Read(protocol.TypeSettled, &settled) // the first frame after the welcome: no assign came
 	require.Equal(t, assign.Run, settled.Run)
 }
+
+// A grace write held back by a lock does not outlive a hello: the hello waits for the attempt in
+// flight, and no later attempt of that grace writes, even after the agent's next disconnect; only
+// the new grace gives the run away (B85).
+func TestAGraceWriteInFlightDoesNotOutliveAHello(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		// The attempt in flight outlasts the hello, the disconnect and the lock's release, unless
+		// the hello waits for it.
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 3 * time.Second,
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	first := awaitTimer(t, armed, isGrace)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+	ended := make(chan struct{})
+	go func() { defer close(ended); first.work() }() // its write waits for the row lock
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(hello) // completes once the attempt in flight gave up
+	require.NoError(t, again.Connection.Close())
+	second := awaitTimer(t, armed, isGrace)
+	require.NoError(t, locking.Rollback(t.Context()))
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first grace's give-up went on")
+	}
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+
+	second.work()
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+}
+
+// A held run that ended is settled without a report: only its settled was lost (B86).
+func TestAHeldRunThatEndedIsSettledWithoutAReport(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	_, err := application.Runs.Cancel(asAdmin(t, application), assign.Run)
+	require.NoError(t, err)
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+
+	holding := hello
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(holding)
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, "cancelled", settled.State)
+	require.Empty(t, application.Events.Matching("name", "agent.unknown_run"))
+}

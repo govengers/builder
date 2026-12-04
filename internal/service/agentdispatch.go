@@ -56,11 +56,15 @@ type AgentDispatch struct {
 	// settled: the read of their state failed so far (settleEnded).
 	settling      map[uuid.UUID]assignment
 	settlingTries int
-	settleArmed   bool // one retry of settleEnded is armed, at most
+	settleArmed   bool        // one retry of settleEnded is armed, at most
+	settleStop    func() bool // its timer's stop, for Stop
 	// readRun reads a run of the record (the RunService's ByID; a test's to fail).
 	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them and the settlements' retry.
+	// revoking are the agents whose revocation a check found before Run: their runs end once
+	// the dispatch serves.
+	revoking  map[uuid.UUID]bool
 	graces    map[uuid.UUID]*deadline
 	backstops map[uuid.UUID]*deadline
 	stopped   bool // Stop: no deadline is armed any more
@@ -101,7 +105,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
-		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, afterFunc: options.AfterFunc,
+		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
 	}
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
@@ -312,11 +316,12 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		return failures
 	}
 	d.settleArmed = true
-	d.afterFunc(retryBackoff(d.settlingTries), func() {
+	d.settleStop = d.afterFunc(retryBackoff(d.settlingTries), func() {
 		d.mutex.Lock()
-		d.settleArmed = false
+		d.settleArmed, d.settleStop = false, nil
+		stopped := d.stopped
 		d.mutex.Unlock()
-		if serving.Err() == nil {
+		if serving.Err() == nil && !stopped {
 			d.settleEnded(serving)
 		}
 	})
@@ -333,7 +338,12 @@ func found(assignments map[uuid.UUID]assignment, run uuid.UUID) bool {
 func (d *AgentDispatch) Run(ctx context.Context) error {
 	d.mutex.Lock()
 	d.ctx = ctx
+	revoked := slices.Collect(maps.Keys(d.revoking))
+	clear(d.revoking)
 	d.mutex.Unlock()
+	for _, key := range revoked { // revocations a check found before the dispatch served (B82)
+		go d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryAgentRevoked})
+	}
 	d.assign()
 	<-ctx.Done()
 	return nil
@@ -349,6 +359,10 @@ func (d *AgentDispatch) Stop() {
 	}
 	for run := range d.backstops {
 		d.disarmBackstop(run)
+	}
+	if d.settleStop != nil {
+		d.settleStop()
+		d.settleArmed, d.settleStop = false, nil
 	}
 }
 

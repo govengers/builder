@@ -77,10 +77,10 @@ func (d *AgentDispatch) graceEnded(key uuid.UUID, armed *deadline) {
 		return
 	}
 	// The grace stays registered while its runs are given up: a hello or a newer grace ends it.
-	d.giveUpAll(ctx, key, model.SummaryLostAgent, func() bool {
+	d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryLostAgent, absent: true, valid: func() bool {
 		_, connected := d.agents[key]
 		return d.graces[key] == armed && !connected && !d.paused
-	})
+	}})
 	d.mutex.Lock()
 	if d.graces[key] == armed {
 		delete(d.graces, key)
@@ -185,16 +185,20 @@ func (d *AgentDispatch) Revoked(key uuid.UUID) {
 	d.mutex.Lock()
 	d.disarmGrace(key)
 	ctx := d.ctx
+	if ctx == nil {
+		d.revoking[key] = true // a check at the start, before Run: kept until the dispatch serves
+	}
 	d.mutex.Unlock()
 	if ctx != nil {
-		go d.giveUpAll(ctx, key, model.SummaryAgentRevoked, nil)
+		go d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryAgentRevoked})
 	}
 }
 
-// giveUpAll gives up every running run of the agent with summary: the read of its runs and each
-// guarded write tried again with backoff while the server lives and valid, if set, holds (under the
-// mutex).
-func (d *AgentDispatch) giveUpAll(ctx context.Context, key uuid.UUID, summary string, valid func() bool) {
+// giveUpAll gives up every running run of the end's agent as end says: the read of its runs and
+// each guarded write tried again with backoff while the server lives and end.valid, if set, holds
+// (under the mutex).
+func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
+	key, summary, valid := end.agent, end.summary, end.valid
 	errStopped := errors.New("stopped")
 	var running []model.Run
 	_, err := retry(ctx, func() error {
@@ -216,7 +220,8 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, key uuid.UUID, summary st
 		return
 	}
 	for _, run := range running {
-		d.giveUp(ctx, runEnd{run: run.ID, agent: key, fence: run.AssignmentFence, summary: summary, valid: valid})
+		end.run, end.fence = run.ID, run.AssignmentFence
+		d.giveUp(ctx, end)
 	}
 }
 
@@ -239,6 +244,10 @@ type runEnd struct {
 	fence      int64
 	summary    string
 	valid      func() bool
+	// absent is an end decided by the agent's absence (the grace): each attempt holds the agent's
+	// lock, which a hello holds through its registration and welcome, so no hello completes
+	// between the attempt's check and its write.
+	absent bool
 }
 
 // giveUp finishes the run of the agent's assignment `errored` with its summary, guarded by state,
@@ -251,6 +260,13 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) {
 	ctx = wideevent.NewContext(ctx, we)
 	errStopped := errors.New("stopped: superseded, paused, or the agent is back")
 	attempts, err := retry(ctx, func() error {
+		if end.absent {
+			unlockKey, err := d.hub.lockKey(ctx, key)
+			if err != nil {
+				return err
+			}
+			defer unlockKey()
+		}
 		if !d.stillValid(end.valid) {
 			return errStopped
 		}
