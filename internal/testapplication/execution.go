@@ -40,6 +40,7 @@ type Sandboxes struct {
 	mutex       sync.Mutex
 	script      Script
 	createError error
+	measured    model.Sandbox // what a failing Create answers it measured
 	onCreate    func(job model.Job)
 	jobs        []model.Job
 	removed     []uuid.UUID
@@ -94,6 +95,13 @@ func (s *Sandboxes) FailCreate(err error) {
 	s.createError = err
 }
 
+// FailCreateAfter makes every Create fail with err, answering the steps measured before.
+func (s *Sandboxes) FailCreateAfter(err error, measured model.Sandbox) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.createError, s.measured = err, measured
+}
+
 // OnCreate calls hook with every job before its sandbox is created.
 func (s *Sandboxes) OnCreate(hook func(job model.Job)) {
 	s.mutex.Lock()
@@ -126,7 +134,7 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if s.createError != nil {
-		return model.Sandbox{}, s.createError
+		return s.measured, s.createError
 	}
 	s.jobs = append(s.jobs, job)
 	if s.live == nil {
@@ -263,7 +271,6 @@ type Execution struct {
 	Executions    *service.ExecutionService
 	Answers       *service.AnswerService
 	Policy        string // the execution policy's fingerprint
-	Metrics       *prometheus.Registry
 	LogService    *service.LogService
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
@@ -271,6 +278,8 @@ type Execution struct {
 	// Housekeeping runs a pass when a test calls its Pass; nothing schedules it.
 	Housekeeping        *service.HousekeepingService
 	HousekeepingRecords *repository.HousekeepingRepository
+	// Metrics is the registry the execution's services register on.
+	Metrics *prometheus.Registry
 }
 
 // ExecutionOptions configure a test application's execution: the clock of the dispatcher's
@@ -287,6 +296,11 @@ type ExecutionOptions struct {
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
+	// Registerer, when set, takes the execution's metrics in place of Metrics, which stays empty.
+	Registerer prometheus.Registerer
+	// SlotsChanged, when set, is told every change of the slots or of the runs waiting for one,
+	// after the figures; it must not block.
+	SlotsChanged func()
 	// Retention is housekeeping's (B75), 30 days when zero;
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
@@ -329,6 +343,14 @@ func treeBounds(options ExecutionOptions) model.TreeBounds {
 	return options.TreeBounds
 }
 
+// registerer is what the execution's metrics register on: options' Registerer, else Metrics.
+func (e *Execution) registerer(options ExecutionOptions) prometheus.Registerer {
+	if options.Registerer != nil {
+		return options.Registerer
+	}
+	return e.Metrics
+}
+
 // newRemote is the execution of a test application with its data directory and its git remote,
 // which the run service pins with and counts in before the rest exists.
 func newRemote(t *testing.T, options ExecutionOptions) *Execution {
@@ -349,6 +371,7 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 // execution policy.
 func (e *Execution) newExecutors(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) {
 	t.Helper()
+	metrics := e.registerer(options)
 	bounds := treeBounds(options)
 	e.Policy = model.ExecutionPolicy{Sandbox: []string{"--fake"}, WorkspaceBytes: bounds.MaximumBytes, WorkspaceFiles: bounds.MaximumFiles}.Fingerprint()
 	if options.ExecutionPolicy != "" {
@@ -358,7 +381,7 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	e.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.Sandboxes, Logs: e.Logs, DataDirectory: e.DataDirectory,
 		ExecutionPolicy: e.Policy, Leadership: application.leadership(), RecordAttemptTimeout: options.RecordAttemptTimeout,
-		Emitter: application.Events, Registerer: e.Metrics, Namespace: server.Namespace,
+		Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	maximumAge := options.AnswerMaximumAge
@@ -367,7 +390,7 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: e.Metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 }
@@ -376,18 +399,18 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 // already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	metrics := telemetry.NewRegistry()
-	execution.Metrics = metrics
+	execution.Metrics = telemetry.NewRegistry()
+	metrics := execution.registerer(options)
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
+	execution.newExecutors(t, application, repositories, options)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote), Consolidations: repositories.Housekeeping,
-		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now, RecoveryTimeout: options.RecoveryTimeout,
-		Leadership: application.leadership(),
+		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
+		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
+		RecoveryTimeout: options.RecoveryTimeout, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
-	execution.newExecutors(t, application, repositories, options)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
 		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace,
 	})
@@ -410,6 +433,12 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
+		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
+			application.Figures.SlotsChanged()
+			if options.SlotsChanged != nil {
+				options.SlotsChanged()
+			}
+		},
 		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
@@ -427,7 +456,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
 	})
 	require.NoError(t, err)
-	execution.Metrics, execution.HousekeepingRecords = metrics, repositories.Housekeeping
+	execution.HousekeepingRecords = repositories.Housekeeping
 	return execution
 }
 

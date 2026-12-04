@@ -45,13 +45,18 @@ func (e *Events) Emit(we *wideevent.Event) {
 func (e *Events) Matching(key string, value any) []map[string]any {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	var matching []map[string]any
+	return e.matching(key, value)
+}
+
+// matching answers the events whose field key holds value; the caller holds mutex.
+func (e *Events) matching(key string, value any) []map[string]any {
+	var found []map[string]any
 	for _, event := range e.events {
 		if field(event.fields, key) == value {
-			matching = append(matching, event.fields)
+			found = append(found, event.fields)
 		}
 	}
-	return matching
+	return found
 }
 
 // Await waits until an event whose field key holds value was emitted, pushed by Emit, never
@@ -59,6 +64,32 @@ func (e *Events) Matching(key string, value any) []map[string]any {
 func (e *Events) Await(t *testing.T, key string, value any) map[string]any {
 	t.Helper()
 	return e.await(t, fmt.Sprintf("%s %v", key, value), func(fields map[string]any) bool { return field(fields, key) == value })
+}
+
+// AwaitCount waits until count events whose field key holds value were emitted, as Await does,
+// and answers them.
+func (e *Events) AwaitCount(t *testing.T, key string, value any, count int) []map[string]any {
+	t.Helper()
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
+	defer cancel()
+	for {
+		e.mutex.Lock()
+		if found := e.matching(key, value); len(found) >= count {
+			e.mutex.Unlock()
+			return found
+		}
+		if e.emitted == nil {
+			e.emitted = make(chan struct{})
+		}
+		emitted := e.emitted
+		e.mutex.Unlock()
+		select {
+		case <-emitted:
+		case <-ctx.Done():
+			t.Fatalf("fewer than %d events with %s %v within %s; the events that came:\n%s", count, key, value, awaitDeadline, e.report(started))
+		}
+	}
 }
 
 // AwaitFields waits until an event whose fields hold every value, compared as text, was

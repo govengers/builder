@@ -74,6 +74,20 @@ func TestAPushedSnapshotIsQueuedRunAndJudged(t *testing.T) {
 	require.Equal(t, []string{"just", "check"}, run.Recipe.Command)
 	push := application.Events.AwaitFields(t, map[string]string{"git.push": "accepted"})
 	require.Equal(t, requested.ID.String(), push["run"].(map[string]any)["id"])
+	require.NotNil(t, run.Stages.PushBegan, "the push's stages travel with the queue (B8)")
+	require.False(t, run.Stages.PushReceived.Before(*run.Stages.PushBegan))
+	require.False(t, run.QueuedAt.Before(*run.Stages.PushReceived))
+	require.Positive(t, *run.Stages.PackBytes)
+	require.Equal(t, int64(3), *run.Stages.PackObjects, "a commit, its tree and one blob")
+	pushed, err := application.Execution.Metrics.Gather()
+	require.NoError(t, err)
+	var packs uint64
+	for _, family := range pushed {
+		if family.GetName() == "builder_git_push_bytes" {
+			packs = family.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+	require.Equal(t, uint64(1), packs, "the accepted push's bytes")
 	require.Contains(t, application.Execution.Sandboxes.Removed(), requested.ID, "the sandbox is removed after the run")
 	job := application.Execution.Sandboxes.Jobs()[0]
 	require.NoDirExists(t, job.Workspace, "the workspace is removed after the run")

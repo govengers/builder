@@ -380,6 +380,10 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	var advertised strings.Builder
 	require.NoError(t, application.Execution.Remote.Advertise(t.Context(), projectID, &advertised))
 	require.Contains(t, advertised.String(), "refs/bases/"+requested.ID.String(), "its base is written with its count")
+	require.NotNil(t, taken.Stages.PackBytes, "the push's stages waited with it (B8)")
+	sizes := metricFamily(t, application.Execution.Metrics, "builder_git_push_bytes").GetMetric()[0].GetHistogram()
+	require.Equal(t, uint64(1), sizes.GetSampleCount(), "its size is recorded once, when its intake took it")
+	require.InDelta(t, float64(*taken.Stages.PackBytes), sizes.GetSampleSum(), 0)
 }
 
 // A count of a tree that ends with an error of its own (not the tree's answer) or a panic is no

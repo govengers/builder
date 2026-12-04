@@ -61,6 +61,10 @@ type Sandbox struct {
 	Job         Job
 	Container   string
 	ImageDigest string
+	// The times of the steps of its creation (B8), zero for a step a runtime does not report.
+	ImageReady       time.Time
+	NetworkCreated   time.Time
+	ContainerCreated time.Time
 }
 
 // Leftover is what an earlier server left of a run's sandbox: the containers and networks by

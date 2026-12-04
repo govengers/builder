@@ -25,10 +25,20 @@ func CommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 }
 
-// InTransaction runs work in a transaction of pool and commits it on CommitContext; work that
+// Beginner begins a transaction: a pool, a connection taken from one, a pgx connection.
+type Beginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+var (
+	_ Beginner = (*pgxpool.Pool)(nil)
+	_ Beginner = (*pgx.Conn)(nil)
+)
+
+// InTransaction runs work in a transaction of database and commits it on CommitContext; work that
 // fails, or panics, rolls it back.
-func InTransaction(ctx context.Context, pool *pgxpool.Pool, work func(transaction pgx.Tx) error) error {
-	transaction, err := pool.Begin(ctx)
+func InTransaction(ctx context.Context, database Beginner, work func(transaction pgx.Tx) error) error {
+	transaction, err := database.Begin(ctx)
 	if err != nil {
 		return err
 	}

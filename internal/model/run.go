@@ -94,6 +94,10 @@ type Run struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time
+	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
+	// version of the server that executed it or recorded its end.
+	Stages        Stages
+	ServerVersion string
 	// TreeTotals are the totals of the run's tree, counted once at intake (B92); nil for a run
 	// that waits for its push, a run with a ref whose commit the repository lacks at its request,
 	// and every run from before W8c.

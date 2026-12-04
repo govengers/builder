@@ -138,7 +138,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	front.mutex.Unlock()
 	running, err := newApplication(&applicationOptions{
 		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
-		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Housekeeping: values.housekeeping,
+		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Figures: values.figures, Housekeeping: values.housekeeping,
 	})
 	if err != nil {
 		return nil, err
@@ -147,7 +147,8 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 }
 
 // publish runs the startup tasks once the leadership is established (the start's reconciliation
-// completed, B66, B81): it stores the first admin key and asks for the housekeeping pass (B75).
+// completed, B66, B81): it stores the first admin key, keeps the fact partitions (B41) and asks
+// for the housekeeping pass (B75).
 // Then it hands the API's listener to the router and readiness to the application. Until then
 // the standby's handler answers, liveness 200 and everything else 503.
 func (f *front) publish(ctx context.Context, running *application, bootstrapAdminKey string) error {
@@ -174,6 +175,7 @@ func (a *application) startupTasks(ctx context.Context, emitter wideevent.Emitte
 		fenced, release := a.leader.FenceContext(ctx)
 		err := bootstrapAdmin(fenced, emitter, a.keys, bootstrapAdminKey)
 		if err == nil {
+			maintainFacts(fenced, emitter, a.facts)
 			err = requestHousekeeping(fenced, emitter, a.housekeeping)
 		}
 		paused := errors.Is(context.Cause(fenced), leadership.ErrNotLeading)
