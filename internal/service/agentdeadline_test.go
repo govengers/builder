@@ -508,3 +508,55 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	recorded := awaitRun(t, application, next.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, recorded.Verdict, "kept across the reconnect")
 }
+
+// Overlapping forgotten hellos reconcile once: the newer supersedes the older, and no clear of an
+// earlier forget erases a later forget of the same session (B85).
+func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
+	t.Parallel()
+	afterFunc, _ := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 300 * time.Millisecond,
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	admin := application.Client(t, testapplication.AdminKey)
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	forget := func(connection *testapplication.FakeAgent) {
+		require.NoError(t, connection.Connection.Close())
+		require.Eventually(t, func() bool {
+			for generation := int64(1); generation < 10; generation++ {
+				if application.Agents.Current(keyID, generation) {
+					return false
+				}
+			}
+			return true
+		}, 5*time.Second, 10*time.Millisecond)
+		_, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+		require.NoError(t, err)
+	}
+	forget(agent)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello) // its reconciliation waits for the lock
+	second := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	second.Hello(hello) // the same session again, while the first is pending
+	require.NoError(t, locking.Rollback(t.Context()))
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+
+	second.Capacity(2, 2, 0)
+	later := requestRef(t, application, assign.Commit)
+	var next protocol.Assign
+	second.Read(protocol.TypeAssign, &next) // an ordinary session after the reconciliation
+	require.Equal(t, later, next.Run)
+	forget(second)          // forgotten again, the same session
+	time.Sleep(time.Second) //nolint:forbidigo // a superseded reconciliation, if any, would clear now
+
+	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, third.Hello(hello).Assignments)
+	endedWith(t, application, later, model.SummaryLostAgent) // the later forget stood
+}
