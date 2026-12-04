@@ -136,9 +136,8 @@ func TestEveryCommandLineIsPinnedToTheEngine(t *testing.T) { //nolint:parallelte
 	t.Setenv("DOCKER_CONTEXT", "remote")
 	t.Setenv("DOCKER_HOST", "")
 	standIn := filepath.Join(t.TempDir(), "docker")
-	require.NoError(t, os.WriteFile(standIn, []byte(`#!/bin/sh
-if [ "$1" = image ] && [ "$2" = inspect ]; then printf '[{"Id":"%s|%s"}]\n' "$DOCKER_HOST" "$DOCKER_CONTEXT"; fi
-`), 0o700)) //nolint:gosec // G306: the stand-in runs
+	script := "#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then printf '[{\"Id\":\"%s|%s\"}]\\n' \"$DOCKER_HOST\" \"$DOCKER_CONTEXT\"; fi\n"
+	require.NoError(t, os.WriteFile(standIn, []byte(script), 0o700)) //nolint:gosec // G306: the stand-in runs
 	socket, _ := engineAt(t, func(writer http.ResponseWriter, _ *http.Request) {
 		http.Error(writer, "busy", http.StatusInternalServerError) // every lookup goes to the command line
 	})
