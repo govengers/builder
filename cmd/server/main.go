@@ -205,7 +205,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
-		config.Int("AGENT_GRACE_SECONDS").Default(minimumAgentGraceSeconds).Into(&values.agentGraceSeconds), // B85
+		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds), // B85
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),                        // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays),              // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
