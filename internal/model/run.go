@@ -122,6 +122,10 @@ type Run struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (B75); nil while
 	// they are kept.
 	FilesPrunedAt *time.Time
+	// MaintenanceUntil is the end of the object collection's window that refused a push of the
+	// run while it waited, its waiting deadline moved past it (B66, B117); nil for a run no window
+	// refused.
+	MaintenanceUntil *time.Time
 	// AgentID is the key of the agent the run is assigned to, AgentSession the session of the
 	// agent's process that took it, both nil for a run no agent took (B83); AssignmentFence counts
 	// the run's assignments, and every frame of an agent about the run carries it.
@@ -202,6 +206,12 @@ const (
 	SummaryAgentRevoked      = "the agent's key was revoked"
 	SummaryAgentDidNotReport = "the agent did not report"
 )
+
+// SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved
+// and that got no push by it (B66, B117).
+func SummaryMaintenance(until time.Time) string {
+	return "the project's repository was under maintenance until " + until.UTC().Format(time.RFC3339) + " at the latest"
+}
 
 // RefName is the ref a run's snapshot is pushed to (B10).
 func (r Run) RefName() string { return "refs/runs/" + r.ID.String() }
@@ -295,6 +305,16 @@ func (r Run) Finished(outcome Outcome) (Run, error) {
 	moved, err := r.moved(RunStateFinished)
 	moved.Verdict, moved.ExitCode, moved.Summary = outcome.Verdict, outcome.ExitCode, outcome.Summary
 	return moved, err
+}
+
+// ExpiredUnderMaintenance answers a waiting run whose deadline a collection's window moved
+// finished errored, its summary naming the window's end (B66, B117): a pushed run finishes
+// without a commit.
+func (r Run) ExpiredUnderMaintenance() (Run, error) {
+	if r.State != RunStateWaiting || r.MaintenanceUntil == nil {
+		return Run{}, fmt.Errorf("run %s is %s, only a waiting run a window refused ends under maintenance: %w", r.ID, r.State, ErrConflict)
+	}
+	return r.Finished(Errored(SummaryMaintenance(*r.MaintenanceUntil)))
 }
 
 // Cancelled answers the run cancelled by caller, who must be its requester or an admin.

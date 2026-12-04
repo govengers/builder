@@ -1338,6 +1338,11 @@
           "kind": {
             "$ref": "#/components/schemas/RecipeKind"
           },
+          "maintenanceUntil": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "project": {
             "type": "string"
           },
@@ -1438,7 +1443,8 @@
           "replayed",
           "sourceRun",
           "savedSeconds",
-          "filesPrunedAt"
+          "filesPrunedAt",
+          "maintenanceUntil"
         ],
         "type": "object"
       },
