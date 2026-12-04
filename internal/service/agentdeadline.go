@@ -355,12 +355,17 @@ func finishedOf(run uuid.UUID, verdict model.AgentVerdict) protocol.Finished {
 // act carries out a hello's decisions once its connection is registered: the verdicts go through
 // the register of agentverdict.go, the give-ups are written on their own.
 func (d *AgentDispatch) act(key uuid.UUID, generation int64, actions helloActions) {
+	d.mutex.Lock()
+	if actions.forgotten == nil {
+		// The record forgets this session not: an earlier session's reconciliation that failed
+		// keeps no later one from work (its own session's next hello reconciles again).
+		delete(d.forgetting, key)
+	}
+	ctx := d.ctx
+	d.mutex.Unlock()
 	for _, finished := range actions.verdicts {
 		d.report(key, generation, finished)
 	}
-	d.mutex.Lock()
-	ctx := d.ctx
-	d.mutex.Unlock()
 	if ctx == nil {
 		return
 	}
@@ -423,7 +428,7 @@ func (d *AgentDispatch) reconcileForgotten(ctx context.Context, key uuid.UUID, a
 		if !d.stillForgetting(key, pending) {
 			return errSuperseded
 		}
-		return d.hub.Reconciled(ctx, key, actions.session, *actions.forgotten)
+		return d.reconciled(ctx, key, actions.session, *actions.forgotten)
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errSuperseded) })
 	if err != nil {
 		if !errors.Is(err, errSuperseded) {

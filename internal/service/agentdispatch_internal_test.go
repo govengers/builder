@@ -234,3 +234,22 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 		t.Fatal("the kept revocation ended nothing")
 	}
 }
+
+// A forgotten hello's reconciliation that a newer one superseded never ends the forget's
+// treatment, and an ordinary hello of the agent drops a reconciliation that is pending (B85).
+func TestASupersededReconciliationClearsNothing(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	cleared := 0
+	dispatch.reconciled = func(context.Context, uuid.UUID, uuid.UUID, time.Time) error { cleared++; return nil }
+	older, newer := &forgottenHello{runs: map[uuid.UUID]bool{}}, &forgottenHello{runs: map[uuid.UUID]bool{}}
+	dispatch.forgetting = map[uuid.UUID]*forgottenHello{agent.key: newer}
+	forgottenAt := time.Now()
+
+	dispatch.reconcileForgotten(context.Background(), agent.key, helloActions{session: uuid.New(), forgotten: &forgottenAt}, older)
+	require.Zero(t, cleared, "the superseded one stops before its clear")
+	require.Same(t, newer, dispatch.forgetting[agent.key])
+
+	dispatch.act(agent.key, 1, helloActions{excluded: map[uuid.UUID]bool{}})
+	require.Empty(t, dispatch.forgetting, "an ordinary hello keeps no earlier session's reconciliation")
+}
