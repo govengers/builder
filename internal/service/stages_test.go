@@ -352,12 +352,14 @@ func TestAVerdictNeverWaitsForPendingStages(t *testing.T) {
 	application.Execution.Sandboxes.SetScript(nil)
 	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET log_bytes = NULL WHERE id = $1", cancelled) // a stage the record lacks
 	require.NoError(t, err)
-	require.NoError(t, application.Execution.Executions.KeepPendingStages(cancelled, model.Stages{LogBytes: new(int64(1))}))
-	holder, err := application.Pool.Begin(t.Context()) // the record stalls on the cancelled run's row
+	// The record stalls on the cancelled run's row before its stages are pending: the change the
+	// UPDATE above sends asks for a settling too, and one that ran before the lock would write them.
+	holder, err := application.Pool.Begin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = holder.Rollback(context.WithoutCancel(t.Context())) }()
 	_, err = holder.Exec(t.Context(), "SELECT FROM runs WHERE id = $1 FOR UPDATE", cancelled)
 	require.NoError(t, err)
+	require.NoError(t, application.Execution.Executions.KeepPendingStages(cancelled, model.Stages{LogBytes: new(int64(1))}))
 
 	began := time.Now()
 	judged := awaitExecution(t, application, requestRef(t, application, commit))
@@ -424,4 +426,24 @@ func TestAFailedSyncOfAKeptFileIsOnTheSettlingsEvent(t *testing.T) {
 	application.Execution.Executions.SettleCancelled(t.Context())
 	settling := application.Events.AwaitFields(t, map[string]string{"name": "run.settle_stages"})
 	require.Contains(t, fmt.Sprint(settling), "the disk is gone", "%v", settling)
+}
+
+// A run without the totals of its tree (from before W8c) is counted when it executes (B92): its
+// checkout records the files and bytes of that count (B8).
+func TestARunCountedAtItsExecutionRecordsItsCheckoutsSize(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET tree_files = NULL, tree_bytes = NULL, tree_submodules = NULL WHERE id = $1", run)
+	require.NoError(t, err)
+
+	application.Execution.Executions.Execute(t.Context(), run)
+	executed, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, executed.Verdict)
+	require.Nil(t, executed.TreeTotals, "the execution's count is no intake's")
+	require.NotNil(t, executed.Stages.CheckoutFiles, "the files the execution counted")
+	require.Positive(t, *executed.Stages.CheckoutFiles)
+	require.Positive(t, *executed.Stages.CheckoutBytes)
 }
