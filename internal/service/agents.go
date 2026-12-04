@@ -94,6 +94,10 @@ type AgentHub struct {
 	// connecting counts the connects under way per key, whose rows the reconciliation leaves.
 	connecting map[uuid.UUID]int
 	closed     bool
+	// rows orders the reconciliation against the connects: a connect writes and registers under
+	// its read lock, the reconciliation reads the connections and writes under its write lock, so
+	// it never marks a row a connect wrote after it looked.
+	rows sync.RWMutex
 }
 
 // agentLink is an agent's current connection.
@@ -191,6 +195,13 @@ func (h *AgentHub) Counted(outcome string) {
 // ended the write the leadership's error; a revocation that reached the feed while the record
 // was written closes the new connection with 4401 at once.
 func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, error) {
+	h.rows.RLock()
+	registered := false
+	defer func() {
+		if !registered {
+			h.rows.RUnlock()
+		}
+	}()
 	h.mutex.Lock()
 	h.connecting[key]++
 	h.mutex.Unlock()
@@ -227,6 +238,8 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
 		replaced.connection.Close(protocol.CloseReplaced, "replaced")
 	}
+	registered = true
+	h.rows.RUnlock()
 	// The key's revocation may have reached the feed between the write and the registration,
 	// when the hub knew no connection of it: the key is checked once more.
 	h.checkKeys(ctx, []uuid.UUID{key})
@@ -357,6 +370,8 @@ func signal(wake chan<- struct{}) {
 func (h *AgentHub) reconcile(ctx context.Context) {
 	we := wideevent.Begin(h.emitter, "agent.reconcile")
 	defer we.Emit()
+	h.rows.Lock()
+	defer h.rows.Unlock()
 	h.mutex.Lock()
 	kept := make([]uuid.UUID, 0, len(h.current)+len(h.connecting))
 	for key := range h.current {
