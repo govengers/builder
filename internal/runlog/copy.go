@@ -54,7 +54,7 @@ func (c *Copier) Append(offset int64, data []byte) (int64, error) {
 		return c.written, nil
 	}
 	data = data[c.written-offset:]
-	if room := int64(c.logs.head+c.logs.tail+copySlack) - c.written; int64(len(data)) > room {
+	if room := c.logs.CopyBound() - c.written; int64(len(data)) > room {
 		data = data[:max(room, 0)]
 	}
 	if len(data) == 0 {
@@ -68,6 +68,10 @@ func (c *Copier) Append(offset int64, data []byte) (int64, error) {
 	}
 	return c.written, nil
 }
+
+// CopyBound is the most a copy holds: the bound of a log (B71) and its cut line. With the default
+// bounds it is protocol.MaximumLogBytes, the agent's own.
+func (l *Logs) CopyBound() int64 { return int64(l.head + l.tail + copySlack) }
 
 // Size is the bytes the copy holds.
 func (c *Copier) Size() int64 {

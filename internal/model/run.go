@@ -189,6 +189,10 @@ type AgentVerdict struct {
 	Fence   int64
 	Outcome Outcome
 	Digest  string
+	// LogBytes is the length of the agent's log of the run (B89); AgentStages the stages it
+	// reports, as it sent them (B99, read with W8e).
+	LogBytes    int64
+	AgentStages []byte
 }
 
 // The summaries of a run the server ended on its own (B66).

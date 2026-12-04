@@ -98,7 +98,7 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			we.Failure(errAgentGone) // the agent reports again after its reconnect (B86)
 			return
 		}
-		if copied := d.copySize(run); copied < finished.LogBytes {
+		if copied, needed := d.copySize(run), d.logNeeded(verdict.key, finished); copied < needed {
 			// B89: the verdict is written once the copy has the log it reports.
 			d.askResend(verdict.key, run, copied)
 			we.Int64("run.log_copied", copied)

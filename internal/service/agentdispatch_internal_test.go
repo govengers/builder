@@ -78,6 +78,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
 
@@ -247,4 +248,33 @@ func TestASupersededReconciliationClearsNothing(t *testing.T) {
 
 	dispatch.act(agent.key, 1, helloActions{excluded: map[uuid.UUID]bool{}})
 	require.Empty(t, dispatch.forgetting, "an ordinary hello keeps no earlier session's reconciliation")
+}
+
+// At the start, the copies of agents' runs that ended less than the completion's bound ago are
+// taken up with their original bound; an older one is complete already (B89).
+func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	recent, old := uuid.New(), uuid.New()
+	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
+	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
+		return []model.Run{
+			{ID: recent, AgentID: &agent.key, AssignmentFence: 3, CancelledAt: &endedRecently},
+			{ID: old, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedLongAgo},
+		}, nil
+	}
+
+	require.Empty(t, dispatch.recoverCopies(context.Background()))
+
+	require.Contains(t, dispatch.copies, recent)
+	require.NotContains(t, dispatch.copies, old)
+	require.True(t, dispatch.copies[recent].ending)
+	require.Equal(t, int64(3), dispatch.copies[recent].fence)
+	require.Len(t, delays, 1)
+	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1, "its original bound: 60 s after its end")
 }

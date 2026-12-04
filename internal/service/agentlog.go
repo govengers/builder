@@ -23,7 +23,14 @@ type runCopy struct {
 	ending bool
 	stop   func() bool // the logCompletion timer of an ended run
 	end    int64       // the length of the agent's closed file (logEnd), -1 before
+	// asked is the offset the last resend asked for, at askedAt: a gap is asked for once until
+	// the copy moves past it or resendAgain passed.
+	asked   int64
+	askedAt time.Time
 }
+
+// resendAgain is how long a resend of one offset stands before it is asked again.
+const resendAgain = 2 * time.Second
 
 // logCompletion bounds how long the copy of an ended run waits for the agent's logEnd (B89).
 const logCompletion = 60 * time.Second
@@ -65,7 +72,7 @@ func (d *AgentDispatch) copierOf(key, run uuid.UUID, fence int64) *runlog.Copier
 		if !owned || owner.agent != key || owner.fence != fence {
 			return nil
 		}
-		current = &runCopy{agent: key, fence: fence, end: -1}
+		current = &runCopy{agent: key, fence: fence, end: -1, asked: -1}
 		d.copies[run] = current
 	}
 	if current.agent != key || current.fence != fence {
@@ -120,10 +127,30 @@ func (d *AgentDispatch) copySizeLocked(run uuid.UUID) int64 {
 func (d *AgentDispatch) askResend(key, run uuid.UUID, offset int64) {
 	d.mutex.Lock()
 	agent := d.agents[key]
+	if current := d.copies[run]; current != nil {
+		if current.asked == offset && time.Since(current.askedAt) < resendAgain {
+			agent = nil // asked already: the agent is sending from there
+		} else {
+			current.asked, current.askedAt = offset, time.Now()
+		}
+	}
 	d.mutex.Unlock()
 	if agent != nil {
 		agent.send(protocol.Resend{Type: protocol.TypeResend, Run: run, Offset: offset})
 	}
+}
+
+// logNeeded is how much of the run's log the copy must hold before the agent's verdict is
+// written (B89): the length finished reports, at most a copy's bound, and nothing for a report
+// that is no running assignment of the agent with that fence: the record refuses it anyway.
+func (d *AgentDispatch) logNeeded(key uuid.UUID, finished protocol.Finished) int64 {
+	d.mutex.Lock()
+	owner, owned := d.running[finished.Run]
+	d.mutex.Unlock()
+	if !owned || owner.agent != key || owner.fence != finished.Fence {
+		return 0
+	}
+	return min(finished.LogBytes, d.logs.CopyBound())
 }
 
 // endLog takes the agent's logEnd: the copy of the ended run closes once it has the bytes, which
@@ -133,7 +160,7 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 	current := d.copies[end.Run]
 	if current == nil {
 		if owner, owned := d.running[end.Run]; owned && owner.agent == key && owner.fence == end.Fence {
-			current = &runCopy{agent: key, fence: end.Fence, end: -1}
+			current = &runCopy{agent: key, fence: end.Fence, end: -1, asked: -1}
 			d.copies[end.Run] = current
 		}
 	}
@@ -153,9 +180,14 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 // endCopy starts the completion of an ended run's copy (B89): frames of its last fence are taken
 // until the agent's logEnd, or logCompletion. The caller holds the mutex.
 func (d *AgentDispatch) endCopy(run uuid.UUID, owner assignment) {
+	d.endCopyIn(run, owner, logCompletion)
+}
+
+// endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
+func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner assignment, delay time.Duration) {
 	current := d.copies[run]
 	if current == nil {
-		current = &runCopy{agent: owner.agent, fence: owner.fence, end: -1}
+		current = &runCopy{agent: owner.agent, fence: owner.fence, end: -1, asked: -1}
 		d.copies[run] = current
 	}
 	if current.ending {
@@ -170,7 +202,7 @@ func (d *AgentDispatch) endCopy(run uuid.UUID, owner assignment) {
 	if d.stopped {
 		return // the server stops: nothing is armed after
 	}
-	current.stop = d.afterFunc(logCompletion, func() {
+	current.stop = d.afterFunc(delay, func() {
 		d.mutex.Lock()
 		defer d.mutex.Unlock()
 		if d.copies[run] == current {
