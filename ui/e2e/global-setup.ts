@@ -37,6 +37,27 @@ function started(server: ChildProcess, timeout = 60_000): Promise<string> {
   })
 }
 
+/**
+ * Resolves once the server serves: it listens as a standby first and answers 503 until it leads
+ * its database and ran its startup tasks (design B81), so the journeys wait for /api/ready.
+ * The one wait in a setup that has no event for it; bounded.
+ */
+async function ready(base: string, timeout = 60_000): Promise<void> {
+  const deadline = Date.now() + timeout
+  let last = 'no answer'
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${base}/api/ready`)
+      if (response.ok) return
+      last = `${response.status} ${await response.text()}`
+    } catch (error) {
+      last = String(error)
+    }
+    await new Promise((done) => setTimeout(done, 100))
+  }
+  throw new Error(`the server was not ready within ${timeout / 1000} s: ${last}`)
+}
+
 export default async function setup(): Promise<() => Promise<void>> {
   const binary = process.env['E2E_SERVER']
   const scratch = process.env['E2E_SCRATCHDB']
@@ -65,6 +86,7 @@ export default async function setup(): Promise<() => Promise<void>> {
   try {
     const port = await started(server)
     process.env['E2E_BASE_URL'] = `http://localhost:${port}`
+    await ready(process.env['E2E_BASE_URL'])
     process.env['E2E_ADMIN_KEY'] = adminKey
     return stop
   } catch (error) {
