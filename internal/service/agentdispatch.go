@@ -66,7 +66,9 @@ type AgentDispatch struct {
 	// RunService's ByID, RunningOfAgent and GiveUpOnAgent; a test's to drive).
 	readRun   func(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	runningOf func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
-	giveUpOn  func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error)
+	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
+	reconciled func(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
+	giveUpOn   func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them and the settlements' retry.
 	// revoking are the agents whose revocation a check found before Run: their runs end once
@@ -117,7 +119,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
 		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent,
-		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
+		reconciled: options.AgentHub.Reconciled,
+		graces:     map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
 	}
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }

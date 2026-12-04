@@ -59,3 +59,36 @@ func TestOnlyAnActiveAgentKeyConnects(t *testing.T) {
 	_, _, err = repositories.Agents.Connect(ctx, member.ID, hello)
 	require.ErrorIs(t, err, model.ErrNotFound)
 }
+
+// The end of a forget's treatment clears only that forget: a delayed clear of an earlier forget
+// leaves a later forget of the same session (B85).
+func TestAnEarlierForgetsClearLeavesALaterForget(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	issued, err := secret.Generate(secret.PrefixAPIKey)
+	require.NoError(t, err)
+	key, err := repositories.Keys.Create(ctx, model.NewAPIKey{Name: "agent", Role: model.RoleAgent}, issued.Hash)
+	require.NoError(t, err)
+	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
+	_, _, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	first, err := repositories.Agents.Forget(ctx, key.ID)
+	require.NoError(t, err)
+	_, forgotten, err := repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	require.Equal(t, first.ForgottenAt, forgotten, "the hello names the forget it answers")
+	second, err := repositories.Agents.Forget(ctx, key.ID) // the same session, forgotten again
+	require.NoError(t, err)
+	require.NotEqual(t, first.ForgottenAt, second.ForgottenAt)
+
+	require.NoError(t, repositories.Agents.Reconciled(ctx, key.ID, hello.Session, *first.ForgottenAt)) // delayed
+	_, forgotten, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	require.Equal(t, second.ForgottenAt, forgotten, "the later forget stands")
+
+	require.NoError(t, repositories.Agents.Reconciled(ctx, key.ID, hello.Session, *second.ForgottenAt))
+	_, forgotten, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	require.Nil(t, forgotten, "an ordinary session once its forget is reconciled")
+}
