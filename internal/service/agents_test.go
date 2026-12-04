@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnect
 
 func (*scriptedRecords) Disconnect(context.Context, uuid.UUID, int64) error { return nil }
 
-func (*scriptedRecords) DisconnectAllBut(context.Context, map[uuid.UUID]int64) (int, error) {
-	return 0, nil
+func (*scriptedRecords) DisconnectAllBut(context.Context, map[uuid.UUID]int64) (int, bool, error) {
+	return 0, false, nil
 }
 
 func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
@@ -96,4 +97,97 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))
+}
+
+// unreadableKeys fails every read of a key.
+type unreadableKeys struct{}
+
+func (unreadableKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
+	return nil, errors.New("the database is away")
+}
+
+// A key the hub cannot read after the connect closes the connection with 1013: a key check fails
+// closed, and the agent dials again (B82).
+func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: unreadableKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+
+	_, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
+	require.NoError(t, err)
+	require.Equal(t, protocol.CloseTryAgain, connection.closed())
+}
+
+// reconcilePass is one scripted outcome of the reconciliation.
+type reconcilePass struct {
+	more bool
+	err  error
+}
+
+// passingRecords answers the reconciliation's passes a test scripts and records when each ran.
+type passingRecords struct {
+	scriptedRecords
+	passes []reconcilePass
+	ran    chan time.Time
+}
+
+func (r *passingRecords) DisconnectAllBut(context.Context, map[uuid.UUID]int64) (int, bool, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.ran <- time.Now()
+	if len(r.passes) == 0 {
+		return 0, false, nil
+	}
+	next := r.passes[0]
+	r.passes = r.passes[1:]
+	if next.more {
+		return 1000, true, next.err
+	}
+	return 0, false, next.err
+}
+
+// resyncingFeed resynchronises once, then delivers nothing until ctx ends.
+type resyncingFeed struct{}
+
+func (resyncingFeed) Run(ctx context.Context, _ func(livewire.Change), resync func()) error {
+	resync()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A failed reconciliation is tried again after a backoff, a full pass at once, until a pass marks
+// every stale row: no row stays connected until the next resynchronisation (B82).
+func TestTheReconciliationRunsUntilAPassMarksEveryStaleRow(t *testing.T) {
+	t.Parallel()
+	records := &passingRecords{passes: []reconcilePass{{err: errors.New("the database is away")}, {more: true}, {}}, ran: make(chan time.Time, 8)}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- hub.Run(ctx) }()
+
+	var ran []time.Time
+	for range 3 {
+		select {
+		case at := <-records.ran:
+			ran = append(ran, at)
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "a pass did not follow", "passes so far: %d", len(ran))
+		}
+	}
+	require.GreaterOrEqual(t, ran[1].Sub(ran[0]), 900*time.Millisecond, "a failed pass backs off")
+	select {
+	case <-records.ran:
+		require.FailNow(t, "a pass that marked every stale row is followed by none")
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	require.NoError(t, <-stopped)
 }

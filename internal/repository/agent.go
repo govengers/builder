@@ -74,16 +74,16 @@ func (r *AgentRepository) Disconnect(ctx context.Context, key uuid.UUID, generat
 }
 
 // DisconnectAllBut marks every agent disconnected that is marked connected, but the connections
-// of kept (key and generation), and answers how many it marked: the disconnects a pause or a stop
-// lost, and the rows of a process that died (B82). Each marked agent gets its audit row.
-func (r *AgentRepository) DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (int, error) {
+// of kept (key and generation), at most disconnectAgentsAPass, and answers how many it marked and
+// whether more may be left: the disconnects a pause or a stop lost, and the rows of a process that
+// died (B82). Each marked agent gets its audit row.
+func (r *AgentRepository) DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (marked int, more bool, err error) {
 	keys, generations := make([]uuid.UUID, 0, len(kept)), make([]int64, 0, len(kept))
 	for key, generation := range kept {
 		keys, generations = append(keys, key), append(generations, generation)
 	}
-	marked := 0
 	change := Change{Operation: "disconnectAgents", Parameters: map[string]any{"kept": len(kept)}}
-	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+	err = r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		rows, err := queries.DisconnectAgentsBut(ctx, sqlc.DisconnectAgentsButParams{KeptKeys: keys, KeptGenerations: generations})
 		if err != nil {
 			return err
@@ -102,10 +102,13 @@ func (r *AgentRepository) DisconnectAllBut(ctx context.Context, kept map[uuid.UU
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("disconnect the agents without a connection: %w", mapError(err))
+		return 0, false, fmt.Errorf("disconnect the agents without a connection: %w", mapError(err))
 	}
-	return marked, nil
+	return marked, marked == disconnectAgentsAPass, nil
 }
+
+// disconnectAgentsAPass is the LIMIT of DisconnectAgentsBut.
+const disconnectAgentsAPass = 1000
 
 // List answers the agents, the most recently connected first, at most 1000.
 func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {

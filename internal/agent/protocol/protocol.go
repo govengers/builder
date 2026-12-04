@@ -27,6 +27,7 @@ const (
 	CloseNoHello      = 4408 // no hello within HelloTimeout
 	CloseVersion      = 4409 // another protocol version
 	CloseNotLeader    = 4503 // the server does not lead its installation now
+	CloseTryAgain     = 1013 // the server could not check the agent's key: dial again
 )
 
 // The frame types of version 1 this package decodes.

@@ -98,6 +98,9 @@ func (s *ExecutionService) SettleCancelled(ctx context.Context) { s.settleCancel
 // CountsAtOnce is the bound of the counts of trees at once (B92).
 const CountsAtOnce = countsAtOnce
 
+// DefaultRecoveryTimeout is the recovery window of a push's taking when none is set (B66).
+const DefaultRecoveryTimeout = defaultRecoveryTimeout
+
 // Counts answers how many runs execute and how many wait for a slot.
 func (d *Dispatcher) Counts() (executing, waiting int) {
 	return d.agents.Counts()
