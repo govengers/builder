@@ -106,6 +106,12 @@ WHERE id = @id AND state = 'cancelled'
     OR command_ended_at IS NULL AND sqlc.narg(command_ended_at)::timestamptz IS NOT NULL
     OR sandbox_removed_at IS NULL AND sqlc.narg(sandbox_removed_at)::timestamptz IS NOT NULL
     OR log_bytes IS NULL AND sqlc.narg(log_bytes)::bigint IS NOT NULL);
+-- name: OpenRunsAmong :many
+-- The runs among ids of the project that are still open (design B68, B117: their base is their
+-- workspace commit and is never retired): one indexed read of the few ids beyond the newest bases.
+SELECT id FROM runs
+WHERE project_id = @project_id AND id = ANY(@ids::uuid[]) AND state IN ('waiting', 'queued', 'running');
+
 -- name: GetTreeTotals :one
 -- The totals of a tree of the project, from any run that counted it (design B92): equal trees
 -- have equal totals, so the run of a base that is pruned or forgotten is not needed.

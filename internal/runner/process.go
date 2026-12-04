@@ -47,15 +47,15 @@ const highestSignal = 64
 // catchTheDefaults gives every signal still at its default, whose default would end the process,
 // a handler that does nothing: Go's runtime leaves 32 and 34 (and any it does not handle) at
 // SIG_DFL. As PID 1 the runner should not die of them, and the kernel drops a SIG_DFL signal to
-// a namespace's init only when it is sent, and only when the thread it looks at (the thread group's
-// leader) does not block the signal at that moment; Go blocks every signal on a thread while
+// a namespace's init only when it is sent, and only when the thread the signal is sent to (for
+// kill(1), the leader) does not block it at that moment; Go blocks every signal on a thread while
 // that thread forks the command or creates a thread, so a sibling's signal 32 sent then kills
 // PID 1 (measured: exits 160 and 162 under load, B87). A handler, unlike SIG_IGN, does not reach
 // the command: execve resets every handled signal to its default.
 func catchTheDefaults() error {
 	for number := 1; number <= highestSignal; number++ {
 		signal := syscall.Signal(number)
-		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP || ignoredByDefault(signal) {
+		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP || cannotEndTheProcess(signal) {
 			continue
 		}
 		atDefault, err := isDefault(signal)
@@ -72,11 +72,14 @@ func catchTheDefaults() error {
 	return nil
 }
 
-// ignoredByDefault says whether the kernel's default for the signal is to ignore it, so it can
-// end no process: SIGCHLD, SIGCONT, SIGURG and SIGWINCH.
-func ignoredByDefault(signal syscall.Signal) bool {
+// cannotEndTheProcess says whether the signal's default can end no namespace init: SIGCHLD,
+// SIGCONT, SIGURG and SIGWINCH are ignored by default, and the stop signals SIGTSTP, SIGTTIN and
+// SIGTTOU stop a process instead of ending it, which the kernel never does to a namespace's init
+// for a signal from inside (get_signal drops it). Go leaves the stop signals at their default
+// too; signal.Notify takes them in Run.
+func cannotEndTheProcess(signal syscall.Signal) bool {
 	switch signal {
-	case syscall.SIGCHLD, syscall.SIGCONT, syscall.SIGURG, syscall.SIGWINCH:
+	case syscall.SIGCHLD, syscall.SIGCONT, syscall.SIGURG, syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
 		return true
 	default:
 		return false
