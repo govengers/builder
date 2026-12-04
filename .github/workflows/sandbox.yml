@@ -160,10 +160,10 @@ jobs:
           test "$(docker port builder-server-1)" = "8080/tcp -> 127.0.0.1:8080"
           test -z "$(docker port builder-postgres-1)"
           test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.Config.User}}' builder-server-1)" = "true [ALL] [no-new-privileges:true] 1000:1000"
-          # tini is PID 1 and the server its child, so orphans of the server's process groups are reaped
-          docker exec builder-server-1 ps -o pid,ppid,comm
+          # tini is PID 1 and its one child is the server (the health check's `/server probe` is no child of PID 1)
+          docker exec builder-server-1 ps -o pid,ppid,args
           test "$(docker exec builder-server-1 cat /proc/1/comm)" = tini
-          test "$(docker exec builder-server-1 sh -c 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = server ] && sed -n "s/^PPid:[[:space:]]*//p" "$p/status"; done')" = 1
+          test "$(docker exec builder-server-1 sh -c 'for p in /proc/[0-9]*; do [ "$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)" = 1 ] && tr "\0" " " < "$p/cmdline" && echo; done')" = "/server "
       - name: A run end to end in the hardened server (M1)
         working-directory: deploy/compose
         run: |
@@ -263,33 +263,44 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "executed in $executed ms, answered in $answered ms"
           test "$answered" -lt 1000
-      - name: A cancelled run leaves no zombie in the server's container (tini reaps)
-        env:
-          BUILDER_URL: http://127.0.0.1:8080
-          BUILDER_PROJECT: zombies
+      - name: PID 1 reaps orphans (tini), and the server alone as PID 1 does not (control)
+        working-directory: deploy/compose
         run: |
           set -euo pipefail
-          export BUILDER_API_KEY="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' deploy/compose/.env)"
-          curl -sf -H "Authorization: Bearer $BUILDER_API_KEY" -H 'Content-Type: application/json' -X POST "$BUILDER_URL/api/v1/projects" \
-            -d '{"name":"zombies","image":"alpine:3.22","recipes":[{"name":"long","command":["sh","-c","echo started; sleep 300"],"timeoutSeconds":600,"kind":"check"}]}' > /dev/null
-          tree="$RUNNER_TEMP/zombies"
-          git init --quiet "$tree"
-          echo 'module example.com/zombies' > "$tree/go.mod"
-          cd "$tree"
-          run="$("$RUNNER_TEMP/builder" run long --no-follow --json | jq -r 'select(.event == "requested") | .run')"
-          # a test script may wait on a deadline; the server itself polls nothing (B1)
-          for _ in $(seq 120); do
-            [ "$(curl -sf -H "Authorization: Bearer $BUILDER_API_KEY" "$BUILDER_URL/api/v1/runs/$run" | jq -r .state)" = running ] && break
+          # An orphan left in the container: the exec's shell ends at once, its sleep goes to PID 1 and ends 3 s
+          # later. A PID 1 that reaps leaves no zombie; the server as PID 1 (a Go program) leaves one. The control
+          # runs the same image with --entrypoint /server on a database of its own on the compose network (a
+          # database belongs to one installation).
+          orphan() {
+            docker exec "$1" sh -c 'sleep 3 & exit 0'
+            test "$(docker exec "$1" sh -c 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = sleep ] && sed -n "s/^PPid:[[:space:]]*//p" "$p/status"; done')" = 1
+          }
+          zombies() { docker exec "$1" sh -c 'grep -l "^State:.*Z" /proc/[0-9]*/status 2>/dev/null | wc -l'; }
+          docker compose -p builder exec -T postgres createdb -U builder control
+          password="$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)"
+          docker run -d --name builder-control --network builder_default --user 1000:1000 \
+            -e DATABASE_URL="postgres://builder:$password@postgres:5432/control?sslmode=disable" \
+            -e BOOTSTRAP_ADMIN_KEY="$(openssl rand -base64 32)" -e DATA_DIRECTORY=/tmp/data \
+            --entrypoint /server builder-server:ci > /dev/null
+          for _ in $(seq 60); do  # a test script may wait on a deadline: until the control serves
+            docker exec builder-control /server probe > /dev/null 2>&1 && break
             sleep 1
           done
-          "$RUNNER_TEMP/builder" cancel "$run"
-          zombies() { docker exec builder-server-1 sh -c 'grep -l "^State:.*Z" /proc/[0-9]*/status 2>/dev/null | wc -l'; }
-          for _ in $(seq 30); do
-            [ "$(zombies)" -eq 0 ] && break
-            sleep 1
-          done
-          docker exec builder-server-1 ps -o pid,ppid,stat,comm
-          test "$(zombies)" -eq 0
+          test "$(docker exec builder-control cat /proc/1/comm)" = server
+          orphan builder-server-1
+          orphan builder-control
+          sleep 5
+          docker exec builder-server-1 ps -o pid,ppid,stat,args
+          docker exec builder-control ps -o pid,ppid,stat,args
+          test "$(zombies builder-server-1)" -eq 0
+          test "$(zombies builder-control)" -eq 1
+          docker rm -f builder-control > /dev/null
+      - name: SIGTERM reaches the server through tini, which drains and exits 0
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          docker compose -p builder stop server
+          test "$(docker inspect -f '{{.State.ExitCode}}' builder-server-1)" = 0
       - name: Logs
         if: failure()
         working-directory: deploy/compose

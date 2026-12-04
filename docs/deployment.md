@@ -97,9 +97,10 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   `--group-add "$(stat -c %g /var/run/docker.sock)"`. Whoever holds the socket controls the host; only the
   server gets it, never a sandbox (design B70).
 - **The image's entry point as it is:** `tini` runs as PID 1 and starts the server as its child, so the orphans
-  of every process group the server kills (a cancelled git or Docker client call leaves its grandchildren to
-  PID 1) are reaped; a server that ran as PID 1 itself kept them as zombies for its life. Whoever replaces the
-  entry point (`--entrypoint`, a Kubernetes `command`) runs `/sbin/tini -- /server` or adds `--init`.
+  of the git calls the server runs in a process group of their own (their descendants go to PID 1 when the
+  group's leader ends) are reaped; a server that ran as PID 1 itself kept them as zombies for its life. tini
+  forwards SIGTERM and passes the server's exit status through. Whoever replaces the entry point
+  (`--entrypoint`, a Kubernetes `command`) runs `/sbin/tini -- /server` or adds `--init`.
 - **The data directory** at the same absolute path on the host and in the container, owned by uid 1000 (the
   server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Its layout:
 
