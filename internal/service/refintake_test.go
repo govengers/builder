@@ -932,8 +932,10 @@ func (r troubledRemote) TreeOf(ctx context.Context, project uuid.UUID, commit st
 }
 
 // A waiting run whose landed push the startup's intake fails to take (a transient failure) keeps
-// its deadline: its expiry takes the push, so the run never waits without one until the next start
-// (B66). Before, the failure armed nothing, and under load the row-lock test waited for good.
+// its deadline: its expiry takes the push (B66). Before, the failed intake armed nothing, a gap in
+// the reconciliation's invariant that every waiting run has its deadline: in production the
+// initial resync arms waiting runs anyway, but this test's silent feed suppresses it, as the
+// row-lock test's did, which then waited for good.
 func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 	t.Parallel()
 	fail := &atomic.Bool{}
@@ -1066,6 +1068,57 @@ func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) 
 			require.Equal(t, model.RunStateCancelled, cancelled.State)
 			require.Equal(t, summary, cancelled.Summary)
 		})
+	}
+}
+
+// windowedSnapshots is the git remote whose snapshot reads a collection's window puts off until
+// until (B117).
+type windowedSnapshots struct {
+	*git.Repositories
+	until time.Time
+}
+
+func (w windowedSnapshots) Snapshot(context.Context, uuid.UUID, uuid.UUID) (model.Snapshot, error) {
+	return model.Snapshot{}, &model.MaintenanceError{Until: w.until}
+}
+
+// A collection's window that puts off the startup's intake of a landed push is no failure of the
+// reconciliation: the run's deadline is armed past the window's end, as its expiry would (B117).
+func TestAWindowAtTheStartMovesTheRunsDeadline(t *testing.T) {
+	t.Parallel()
+	until := time.Now().Add(2 * time.Hour)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return windowedSnapshots{Repositories: remote, until: until}
+		},
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
+	timer := newClock()
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	defer func() {
+		stop()
+		require.NoError(t, <-stopped)
+	}()
+	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
+	require.NotContains(t, reconciled, "degraded", "no failure: %v", reconciled)
+	select {
+	case delay := <-timer.armed:
+		require.Greater(t, delay, time.Until(until), "armed past the window's end, not at the hour after the request")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the put-off intake armed no deadline")
 	}
 }
 

@@ -484,10 +484,16 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 			continue
 		}
 		taken, err := d.intake.Reconcile(ctx, run)
+		var maintenance *model.MaintenanceError
 		switch {
 		case taken:
 			queued++
 		case err == nil, errors.Is(err, ErrPushInFlight):
+			d.arm(server, run)
+		case errors.As(err, &maintenance):
+			// A collection's window put the intake off: no failure, the deadline moves past the
+			// window's end (B117).
+			run.MaintenanceUntil = &maintenance.Until
 			d.arm(server, run)
 		default:
 			// A failed intake keeps the run's deadline too: its expiry takes the landed push again or
