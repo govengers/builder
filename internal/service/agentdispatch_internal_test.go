@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -203,6 +204,9 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.hub, dispatch.attemptTimeout = &AgentHub{}, time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
+	metrics, err := newDispatchMetrics(prometheus.NewRegistry(), "builder")
+	require.NoError(t, err)
+	dispatch.metrics = metrics
 	dispatch.revoking = map[uuid.UUID]bool{}
 	dispatch.graces = map[uuid.UUID]*deadline{agent.key: {stop: func() bool { return true }}}
 	run := model.Run{ID: uuid.New(), AssignmentFence: 2}
