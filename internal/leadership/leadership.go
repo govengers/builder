@@ -116,6 +116,7 @@ type Leader struct {
 	generation uint64        // raised at every withdrawal: sessions and fences of an older one are the pre-pause ones
 	admitted   bool          // sessions may open and fences hold: from the drain to the next loss
 	live       atomic.Uint64 // the generation while admitted, else 0: what the pool's sockets check before they send
+	stopping   atomic.Bool   // Run's context ended: the server drains and stops, and pauses for nothing
 	changed    chan struct{} // closed and replaced at every change of state
 	owner      *ownership    // the lock session and its watch, while the process holds the lock and leads or establishes
 	kept       *lockSession  // the lock session a pause it did not cause kept, unwatched, for the resume to drain on
@@ -395,6 +396,8 @@ func (l *Leader) withdrawLocked() {
 // the resume is tried with backoff, each attempt on the lock session the pause kept or else a
 // fresh one: it checks the epoch, drains, is watched and establishes. Acquire must have succeeded.
 func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
+	stopWatching := context.AfterFunc(ctx, func() { l.stopping.Store(true) })
+	defer stopWatching()
 	err := l.establish(ctx, hooks, 0)
 	for {
 		if err == nil {
@@ -406,14 +409,14 @@ func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 			}
 		} else {
 			if ctx.Err() != nil {
-				return nil //nolint:nilerr // the server stops; its establishment failed with it
+				return nil // the server stops; its establishment failed with it
 			}
 			l.pause(causeEstablish, hooks)
 		}
 		err = l.resumeWithBackoff(ctx, hooks)
 		switch {
 		case ctx.Err() != nil:
-			return nil //nolint:nilerr // the server stops while paused; Close releases what is left
+			return nil // the server stops while paused; Close releases what is left
 		case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
 			return err
 		}

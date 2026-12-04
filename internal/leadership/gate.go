@@ -111,8 +111,15 @@ func (l *Leader) Lost(connection *pgx.Conn) {
 // was sent, then it failed by a timeout, a cancel or a lost connection, so it may still commit.
 // A session of the current generation pauses the server, and the drain of the resume ends the
 // session: once Await returns, the record holds the commit's outcome, and only then may anything
-// read it back. A session of an older generation was ended by the drain or the loss already.
+// read it back. A session of an older generation was ended by the drain or the loss already. A
+// stopping server keeps its leadership while it drains (B81, LAY-003) and pauses for no such
+// commit: the next start's drain settles it.
 func (l *Leader) Unsettled(connection *pgx.Conn, err error) {
+	if l.stopping.Load() {
+		// A commit the stop cut (a job's own transaction): the next start's drain settles it,
+		// and nothing of this process reads it back.
+		return
+	}
 	l.mutex.Lock()
 	generation, known := l.sessions[connection]
 	current := known && l.admitted && generation == l.generation

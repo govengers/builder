@@ -595,17 +595,16 @@ func errorOf(err error, output string) error {
 	return errors.New(output)
 }
 
-// A commit of the intake whose outcome is unknown pauses the server like the executor's (B81):
+// A commit of the intake that runs into its bound has an unknown outcome and pauses the server like
+// the executor's (B81):
 // the resume's drain settles it before anything reads it back.
 func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
-	var canceller commitCanceller
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, WrapDial: canceller.wrap,
-		Execution: testapplication.ExecutionOptions{Idle: true},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	projectID, _ := project(t, application)
 	requested := requestWaiting(t, application)
@@ -614,9 +613,9 @@ func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	require.NoError(t, err)
 	holdCommits(t, observer, "AFTER UPDATE ON runs", "NEW.state = 'queued'")
 
-	ctx, cancel := context.WithCancel(t.Context())
+	// The commit runs into the taking's bound (its caller's deadline): its outcome is unknown.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	canceller.arm(cancel)
 	_, err = application.Execution.Intake.Reconcile(ctx, *run)
 	require.Error(t, err)
 	require.Equal(t, leadership.StatePaused, leaderState(application.Leader), "paused before the queue's error returned")
@@ -634,29 +633,20 @@ func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	require.True(t, taken, "the push is taken again, its ref kept")
 }
 
-// A mutation of the API whose commit has no answer pauses the server too: here a unit of the
-// socket, whose context ends with its socket (REST detaches its writes, B81).
-func TestAMutationWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
+// A mutation of the API whose commit runs into its bound pauses the server too (B81).
+func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
-	var canceller commitCanceller
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, WrapDial: canceller.wrap,
-		Execution: testapplication.ExecutionOptions{Idle: true},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
-	admin, err := application.Keys.Authenticate(t.Context(), testapplication.AdminKey)
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(auth.WithIdentity(t.Context(), actor.IdentityOf(*admin)))
+	ctx, cancel := context.WithTimeout(adminContext(t, application), time.Second)
 	defer cancel()
 
-	canceller.arm(cancel)
-	_, _, err = application.Engine.Call(ctx, livewire.CallRequest{
-		Target: "createProject", Source: livewire.MapSource{},
-		Body: []byte(`{"name":"builder","image":"example.com/sandbox:1","recipes":[{"name":"check","command":["true"],"timeoutSeconds":60,"kind":"check"}]}`),
-	})
+	_, _, err := application.Engine.Call(ctx, createProject())
 	require.Error(t, err)
 	require.Equal(t, leadership.StatePaused, leaderState(application.Leader), "paused before the mutation's error returned")
 	application.Events.AwaitFields(t, map[string]string{"name": "leadership.lost", "leadership.cause": "unsettled"})
@@ -666,6 +656,79 @@ func TestAMutationWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	var projects int
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM projects").Scan(&projects))
 	require.Zero(t, projects, "the drain ended the held commit before the server led again")
+}
+
+// A socket's unit runs on the socket's context, which its close ends; a mutation whose socket
+// closes during its commit still commits (database.CommitContext), and the server keeps leading.
+func TestAMutationWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	var canceller commitCanceller
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
+	ctx, cancel := context.WithCancel(adminContext(t, application))
+	defer cancel()
+	canceller.arm(cancel) // the socket closes once the commit went out
+	called := make(chan error, 1)
+	go func() {
+		_, _, err := application.Engine.Call(ctx, createProject())
+		called <- err
+	}()
+	awaitCancelled(ctx, t)
+	_, err := observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
+	require.NoError(t, err)
+
+	require.NoError(t, <-called, "the mutation answers: its commit landed")
+	var projects int
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM projects").Scan(&projects))
+	require.Equal(t, 1, projects, "the commit ran on to its answer")
+	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
+	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}
+
+// A read runs on the request's context, which a client that drops the request ends; a read cut
+// during its commit leaves the server leading.
+func TestAReadWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
+	t.Parallel()
+	var canceller commitCanceller
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	ctx, cancel := context.WithCancel(adminContext(t, application))
+	defer cancel()
+	canceller.arm(cancel) // the client goes once the read's commit went out
+
+	_, _ = application.Engine.Read(ctx, livewire.ReadRequest{Target: "projects", Source: livewire.MapSource{}})
+	require.Error(t, ctx.Err(), "the read's commit was sent")
+	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
+	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}
+
+func adminContext(t *testing.T, application *testapplication.Application) context.Context {
+	t.Helper()
+	admin, err := application.Keys.Authenticate(t.Context(), testapplication.AdminKey)
+	require.NoError(t, err)
+	return auth.WithIdentity(t.Context(), actor.IdentityOf(*admin))
+}
+
+func createProject() livewire.CallRequest {
+	return livewire.CallRequest{
+		Target: "createProject", Source: livewire.MapSource{},
+		Body: []byte(`{"name":"builder","image":"example.com/sandbox:1","recipes":[{"name":"check","command":["true"],"timeoutSeconds":60,"kind":"check"}]}`),
+	}
+}
+
+// awaitCancelled waits until ctx ended.
+func awaitCancelled(ctx context.Context, t *testing.T) {
+	t.Helper()
+	select {
+	case <-ctx.Done():
+	case <-t.Context().Done():
+		t.Fatal("the commit never went out")
+	}
 }
 
 func leaderState(leader *leadership.Leader) leadership.State {

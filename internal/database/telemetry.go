@@ -51,24 +51,45 @@ type queryTracer struct {
 
 type (
 	queryStartKey struct{}
-	commitKey     struct{}
+	statementKey  struct{}
 )
+
+// statement is what the tracer tells apart: a transaction's bounds, and everything else.
+type statement int
+
+const (
+	otherStatement statement = iota
+	beginStatement
+	commitStatement
+	rollbackStatement
+)
+
+// wroteKey marks, in a connection's CustomData, an open transaction that changed a row.
+const wroteKey = "builder.wrote"
 
 func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	ctx = context.WithValue(ctx, queryStartKey{}, time.Now())
-	if isCommit(data.SQL) {
-		ctx = context.WithValue(ctx, commitKey{}, true)
-	}
-	return ctx
+	return context.WithValue(ctx, statementKey{}, kindOf(data.SQL))
 }
 
 func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryEndData) {
+	kind, _ := ctx.Value(statementKey{}).(statement)
+	marks := connection.PgConn().CustomData()
+	wrote, _ := marks[wroteKey].(bool)
+	switch {
+	case kind == otherStatement && data.Err == nil && changedRows(data.CommandTag):
+		marks[wroteKey] = true
+	case kind != otherStatement:
+		delete(marks, wroteKey) // a transaction begins or ends
+	}
 	if data.Err != nil && t.watcher != nil {
 		// Every write of a transaction is decided by its commit, the explicit one of the
-		// repositories' and livewire's transactions: whatever context it ran on, a commit
-		// without the database's answer may have landed. A statement outside a transaction (the
-		// jobs' leases, housekeeping's idempotent passes) is settled by its own design.
-		if committing, _ := ctx.Value(commitKey{}).(bool); committing && unanswered(data.Err) {
+		// repositories' and livewire's transactions (both commit on CommitContext, so only a
+		// timeout or a lost connection leaves it without an answer): a commit of a transaction
+		// that changed a row and got no answer may have landed. One that changed nothing (a
+		// read) decides nothing. A statement outside a transaction (the jobs' leases,
+		// housekeeping's idempotent passes) is settled by its own design.
+		if kind == commitStatement && wrote && unanswered(data.Err) {
 			t.watcher.Unsettled(connection, data.Err)
 		}
 		// A connection closed by a failed statement whose context still runs was lost: pgx
@@ -92,9 +113,25 @@ func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, da
 	}
 }
 
-// isCommit says whether a statement is the commit of a transaction, as pgx sends it.
-func isCommit(statement string) bool {
-	return strings.EqualFold(strings.TrimSpace(statement), "commit")
+// kindOf tells a transaction's bounds, as pgx sends them, from any other statement.
+func kindOf(sql string) statement {
+	sql = strings.ToLower(strings.TrimSpace(sql))
+	switch {
+	case sql == "commit":
+		return commitStatement
+	case sql == "rollback":
+		return rollbackStatement
+	case sql == "begin" || strings.HasPrefix(sql, "begin "):
+		return beginStatement
+	default:
+		return otherStatement
+	}
+}
+
+// changedRows says whether a statement changed a row. A data-modifying CTE under a SELECT
+// answers SELECT and is not seen; builder runs none inside a transaction.
+func changedRows(tag pgconn.CommandTag) bool {
+	return (tag.Insert() || tag.Update() || tag.Delete() || strings.HasPrefix(tag.String(), "MERGE")) && tag.RowsAffected() > 0
 }
 
 // unanswered says whether a statement failed without the database's answer, after it may have

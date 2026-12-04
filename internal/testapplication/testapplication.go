@@ -181,7 +181,8 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
 	require.NoError(t, err)
-	transactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	livewireTransactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	transactor := database.NewTransactor(livewireTransactor)
 	filters, filtersError := postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
 	idempotency, idempotencyError := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	listener, listenerError := postgresadapter.NewListener(&postgresadapter.ListenerOptions{

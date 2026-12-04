@@ -297,7 +297,7 @@ type application struct {
 
 // stores are livewire's Postgres adapters.
 type stores struct {
-	transactor  *postgresadapter.Transactor
+	transactor  livewire.Transactor
 	filters     *postgresadapter.FilterStore
 	idempotency *postgresadapter.IdempotencyStore
 	audit       *postgresadapter.AuditStore
@@ -374,7 +374,9 @@ func newApplication(options *applicationOptions) (*application, error) {
 func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(err error)) (*stores, error) {
 	var created stores
 	var failures [5]error
-	created.transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	var transactor *postgresadapter.Transactor
+	transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	created.transactor = database.NewTransactor(transactor) // commits on database.CommitContext (B81)
 	created.filters, failures[1] = postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
 	created.idempotency, failures[2] = postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	created.audit, failures[3] = postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: pool})

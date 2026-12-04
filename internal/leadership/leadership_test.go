@@ -366,9 +366,25 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 // newPool is the leader's pool on its database, as the server opens it.
 func newPool(t *testing.T, leader *candidate) *pgxpool.Pool {
 	t.Helper()
+	return newPoolDialing(t, leader, nil)
+}
+
+// newPoolDialing is newPool whose sockets wrap wraps, when not nil.
+func newPoolDialing(t *testing.T, leader *candidate, wrap func(net.Conn) net.Conn) *pgxpool.Pool {
+	t.Helper()
 	configuration, err := database.PoolConfig(leader.url, 4, leader)
 	require.NoError(t, err)
 	leader.ConfigurePool(configuration)
+	if wrap != nil {
+		dial := configuration.ConnConfig.DialFunc
+		configuration.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+			connection, err := dial(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return wrap(connection), nil
+		}
+	}
 	pool, err := database.Open(t.Context(), configuration)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -642,4 +658,119 @@ func TestTheLockSessionRunsWithTheProvenSettings(t *testing.T) {
 	}, shown, "as the database applies them to the session")
 	require.Equal(t, net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: time.Second, Count: 3}, leadership.LockKeepAlive(),
 		"the client's socket probes alike")
+}
+
+// commitCutter cuts the commit its test armed, as a caller that goes during the commit: the
+// socket's reads end with a passed deadline from the moment the commit goes out (as pgx's deadline
+// handler ends them), so its answer never arrives, and the caller's context ends.
+type commitCutter struct {
+	cancel atomic.Pointer[context.CancelFunc]
+}
+
+func (c *commitCutter) arm(cancel context.CancelFunc) { c.cancel.Store(&cancel) }
+
+func (c *commitCutter) wrap(connection net.Conn) net.Conn {
+	return &cuttingConnection{Conn: connection, cutter: c}
+}
+
+type cuttingConnection struct {
+	net.Conn
+	cutter *commitCutter
+}
+
+func (c *cuttingConnection) Write(message []byte) (int, error) {
+	if len(message) == 0 || message[0] != 'Q' || !strings.Contains(string(message), "commit\x00") {
+		return c.Conn.Write(message)
+	}
+	cancel := c.cutter.cancel.Swap(nil)
+	if cancel == nil {
+		return c.Conn.Write(message)
+	}
+	if err := c.SetReadDeadline(time.Now()); err != nil {
+		return 0, err
+	}
+	written, err := c.Conn.Write(message)
+	(*cancel)()
+	return written, err
+}
+
+func TestACommitItsCallerCutPausesOnlyWhenTheTransactionWrote(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := administration(t, url)
+	_, err := test.Exec(t.Context(), "CREATE TABLE marks (id int)")
+	require.NoError(t, err)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	var cutter commitCutter
+	pool := newPoolDialing(t, leader.candidate, cutter.wrap)
+	cutCommit := func(statement string) error {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		transaction, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		_, err = transaction.Exec(ctx, statement)
+		require.NoError(t, err)
+		cutter.arm(cancel)
+		return transaction.Commit(ctx)
+	}
+
+	require.Error(t, cutCommit("SELECT count(*) FROM marks"), "a read whose client went during its commit")
+	require.Equal(t, leadership.StateLeading, state(leader.candidate), "a transaction that changed nothing decides nothing (B81)")
+	require.Error(t, cutCommit("UPDATE marks SET id = 2"), "a write that changed no row")
+	require.Equal(t, leadership.StateLeading, state(leader.candidate))
+	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
+
+	require.Error(t, cutCommit("INSERT INTO marks VALUES (1)"))
+	require.Equal(t, leadership.StatePaused, state(leader.candidate), "a write's commit without an answer may have landed")
+	<-leader.paused
+	leader.resumes <- struct{}{}
+	<-leader.resumed
+	awaitState(t, leader.candidate, leadership.StateLeading)
+}
+
+// The repositories' and livewire's transactions commit on database.CommitContext: a caller that
+// goes (a dropped request, a closed socket, the server's stop) does not cut the commit, so its
+// outcome stays known and the server keeps leading.
+func TestACommitOnCommitContextOutlivesItsCaller(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	test := holdCommits(t, url)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	pool := newPool(t, leader.candidate)
+	ctx, cancel := context.WithCancel(t.Context())
+	committed := make(chan error, 1)
+	go func() {
+		committed <- database.InTransaction(ctx, pool, func(transaction pgx.Tx) error {
+			_, err := transaction.Exec(ctx, "INSERT INTO marks VALUES (1)")
+			return err
+		})
+	}()
+	awaitHeldCommit(t, test)
+
+	cancel() // the caller goes while the commit is in flight
+	require.Equal(t, leadership.StateLeading, state(leader.candidate), "its outcome stays known")
+	leader.stop() // and the server stops meanwhile (SIGTERM)
+	_, err := test.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
+	require.NoError(t, err)
+	require.NoError(t, <-committed, "the commit ran on to its answer")
+	require.Equal(t, 1, marks(t, test))
+	require.Empty(t, leader.events.Matching("name", "leadership.lost"), "a clean stop with a commit in flight loses nothing")
+	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
+}
+
+// awaitHeldCommit waits until a commit waits for the advisory lock 4242 of holdCommits.
+func awaitHeldCommit(t *testing.T, test *pgx.Conn) {
+	t.Helper()
+	for {
+		var waiting bool
+		require.NoError(t, test.QueryRow(t.Context(), "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted)").Scan(&waiting))
+		if waiting {
+			return
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatal("no commit waits")
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
+		}
+	}
 }
