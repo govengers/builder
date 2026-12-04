@@ -33,6 +33,11 @@
             "nullable": true,
             "type": "string"
           },
+          "forgottenAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "generation": {
             "format": "int64",
             "type": "integer"
@@ -71,7 +76,8 @@
           "capacity",
           "generation",
           "connectedAt",
-          "disconnectedAt"
+          "disconnectedAt",
+          "forgottenAt"
         ],
         "type": "object"
       },
@@ -2835,6 +2841,71 @@
             "subscribe"
           ],
           "target": "agents"
+        }
+      }
+    },
+    "/api/v1/agents/{id}/forget": {
+      "post": {
+        "description": "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",
+        "operationId": "forgetAgent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "forgetAgent"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "forgetAgent"
         }
       }
     },

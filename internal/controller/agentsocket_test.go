@@ -235,3 +235,45 @@ func TestAHelloOverTheReadLimitCloses(t *testing.T) {
 	_ = agent.Connection.WriteMessage(websocket.TextMessage, []byte(oversizedHello())) // the server may close before it is written
 	require.Equal(t, websocket.CloseMessageTooBig, agent.AwaitClose())
 }
+
+// An admin forgets an agent only while it has no connection; the record then shows when (B85).
+func TestAnAgentIsForgottenOnlyWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	admin := application.Client(t, testapplication.AdminKey)
+
+	_, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	requireRefusal(t, err, http.StatusConflict)
+	_, err = admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: uuid.New()}, nil)
+	requireRefusal(t, err, http.StatusNotFound)
+
+	require.NoError(t, agent.Connection.Close())
+	// The record shows the disconnect after the hub ended the connection.
+	require.Eventually(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 5*time.Second, 10*time.Millisecond)
+	forgotten, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, forgotten.ForgottenAt)
+	require.Equal(t, forgotten.ForgottenAt, agents(t, application)[0].ForgottenAt)
+}
+
+// An agent the hub has no connection of is forgotten even when its disconnect's write was lost:
+// the forget writes it (B85).
+func TestAnAgentWhoseDisconnectWasLostIsForgotten(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 5*time.Second, 10*time.Millisecond)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE agents SET disconnected_at = NULL WHERE key_id = $1", keyID) // the write a pause lost
+	require.NoError(t, err)
+
+	forgotten, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, forgotten.DisconnectedAt)
+	require.NotNil(t, forgotten.ForgottenAt)
+}

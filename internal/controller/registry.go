@@ -118,6 +118,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "The agents that connected (design B82), the most recently connected first, at most 1000: each key's session, version, limits, slots and the generation of its current connection.",
 			Tables:      []string{"agents"}, Read: isAdmin, Load: declarations.listAgents,
 		}),
+		livewire.NewMutation("forgetAgent", http.MethodPost, "/agents/{id}/forget", &livewire.MutationOptions[api.AgentParameters, livewire.NoBody, api.AgentItem]{
+			Description: "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",
+			Check:       isAdmin, Handle: declarations.forgetAgent,
+		}),
 		livewire.NewList("keys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
 			Description: "The newest API keys, revoked ones included, at most 1000.",
 			Tables:      []string{"api_keys"}, Read: isAdmin, Load: declarations.listKeys,
@@ -266,6 +270,14 @@ func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, b
 		return nil, responseError(err)
 	}
 	return &api.IssuedKeyItem{ID: issued.ID, Name: issued.Name, Role: api.Role(issued.Role), Key: issued.Secret, CreatedAt: issued.CreatedAt}, nil
+}
+
+func (c *controllers) forgetAgent(ctx context.Context, parameters *api.AgentParameters, _ *livewire.NoBody) (*api.AgentItem, error) {
+	agent, err := c.agents.Forget(ctx, parameters.ID)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toAgentItem(*agent)), nil
 }
 
 func (c *controllers) revokeKey(ctx context.Context, parameters *api.KeyParameters, _ *livewire.NoBody) (*api.KeyItem, error) {
