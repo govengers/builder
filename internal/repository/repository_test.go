@@ -10,6 +10,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
+	"github.com/govengers/livewire/postgresadapter"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -363,6 +365,43 @@ func TestEveryOpenRunIsReadPastOnePage(t *testing.T) {
 		}
 		return strings.Compare(left.ID.String(), right.ID.String())
 	}))
+}
+
+// Each page of the open runs gets the bound, not the whole list: a list whose pages together take
+// longer than the bound is still read (B71).
+func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	first := queuedRun(t, repositories)
+	_, err := pool.Exec(t.Context(), `
+		INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at)
+		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
+		FROM runs, generate_series(1, 600) WHERE id = $1`, first.ID)
+	require.NoError(t, err)
+	// Every statement of this pool waits a second before it runs; the bound per page is 1.5 s,
+	// so two pages take longer than one bound.
+	configuration := pool.Config().Copy()
+	configuration.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
+		select {
+		case <-time.After(time.Second):
+			return true, nil
+		case <-ctx.Done():
+			return true, ctx.Err()
+		}
+	}
+	slow, err := pgxpool.NewWithConfig(t.Context(), configuration)
+	require.NoError(t, err)
+	t.Cleanup(slow.Close)
+	audit, err := postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: slow})
+	require.NoError(t, err)
+	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: slow, Auditor: audit})
+	require.NoError(t, err)
+
+	started := time.Now()
+	open, err := runs.InStatesEachPageWithin(t.Context(), 1500*time.Millisecond, model.RunStateQueued)
+	require.NoError(t, err)
+	require.Len(t, open, 601)
+	require.Greater(t, time.Since(started), 1500*time.Millisecond, "the pages together took longer than one bound")
 }
 
 func TestTheNewestJudgedRunIsReadForTheWholeKey(t *testing.T) {

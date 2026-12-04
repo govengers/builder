@@ -383,6 +383,12 @@ func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]
 	return s.runs.InStates(ctx, states...)
 }
 
+// InStatesEachPageWithin answers the runs in the states, oldest first, each page of the read
+// within perPage.
+func (s *RunService) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
+	return s.runs.InStatesEachPageWithin(ctx, perPage, states...)
+}
+
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an
 // admin (model.CanCancel).
 func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, error) {

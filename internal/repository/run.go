@@ -296,11 +296,23 @@ const openRunsPage = 500
 
 // InStates reads every run in the states, oldest first, a page at a time.
 func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
+	return r.inStates(ctx, 0, states)
+}
+
+// InStatesEachPageWithin reads every run in the states like InStates, each page within perPage:
+// a bound on one statement, so a long list on a slow database still completes page by page.
+func (r *RunRepository) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
+	return r.inStates(ctx, perPage, states)
+}
+
+// inStates reads the runs in the states a page at a time, each page within perPage when it is
+// positive.
+func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, states []model.RunState) ([]model.Run, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var runs []model.Run
 	parameters := sqlc.ListRunsInStatesParams{States: enumValues(states), Maximum: openRunsPage}
 	for {
-		rows, err := queries.ListRunsInStates(ctx, parameters)
+		rows, err := r.listPage(ctx, queries, perPage, parameters)
 		if err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
@@ -313,6 +325,16 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 		last := rows[len(rows)-1].Run
 		parameters.AfterCreatedAt, parameters.AfterID = last.CreatedAt, last.ID
 	}
+}
+
+// listPage reads one page of runs in their states, within perPage when it is positive.
+func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, perPage time.Duration, parameters sqlc.ListRunsInStatesParams) ([]sqlc.ListRunsInStatesRow, error) {
+	if perPage > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, perPage)
+		defer cancel()
+	}
+	return queries.ListRunsInStates(ctx, parameters)
 }
 
 // NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red,

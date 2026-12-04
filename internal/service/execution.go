@@ -38,6 +38,13 @@ type Sandboxes interface {
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
 var errRunCancelled = errors.New("the run was cancelled")
 
+// runEndedError is the cause Cancel gives: the run ended in the record (cancelled, or finished by
+// another hand) in state. It is errRunCancelled for errors.Is.
+type runEndedError struct{ state model.RunState }
+
+func (e runEndedError) Error() string        { return fmt.Sprintf("%s: it is %s", errRunCancelled, e.state) }
+func (e runEndedError) Is(target error) bool { return target == errRunCancelled }
+
 // ExecutionService executes one queued run end to end: it moves it to running, checks out its
 // workspace, creates and runs its sandbox with the log written, records the verdict, and
 // removes the sandbox and the workspace (B20, B61 to B63, B69 to B71). The log stays.
@@ -52,6 +59,9 @@ type ExecutionService struct {
 	metrics   executionMetrics
 	mutex     sync.Mutex
 	cancels   map[uuid.UUID]context.CancelCauseFunc
+	// unreadable are the runs whose read to execute failed for good, each with its failure
+	// (readiness), until the run is read, offered again or ends (forgetUnreadable).
+	unreadable map[uuid.UUID]error
 	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
 	syncOutcome func(directory string) error
 }
@@ -73,8 +83,9 @@ type ExecutionServiceOptions struct {
 
 // executionMetrics are the runs' RED metrics (B41 in M1).
 type executionMetrics struct {
-	finished *prometheus.CounterVec
-	duration *prometheus.HistogramVec
+	finished     *prometheus.CounterVec
+	duration     *prometheus.HistogramVec
+	readFailures prometheus.Counter
 }
 
 // NewExecutionService fails without a dependency or when its metrics are registered already.
@@ -93,8 +104,12 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 			Help:    "Time from a run's start to its verdict, checkout and sandbox included, by verdict.",
 			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 3600},
 		}, []string{"verdict"}),
+		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "runs", Name: "execution_read_failures_total",
+			Help: "Reads of a run to execute that failed for good; the run stays queued for the next resynchronisation.",
+		}),
 	}
-	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration} {
+	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration, metrics.readFailures} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("execution service: register metrics: %w", err)
 		}
@@ -102,17 +117,20 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 	return &ExecutionService{
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, emitter: options.Emitter, metrics: metrics,
-		cancels: map[uuid.UUID]context.CancelCauseFunc{}, syncOutcome: syncOutcome,
+		cancels: map[uuid.UUID]context.CancelCauseFunc{}, unreadable: map[uuid.UUID]error{}, syncOutcome: syncOutcome,
 	}, nil
 }
 
-// Cancel ends the execution of a run that was cancelled; a run that does not execute here is
-// left alone.
-func (s *ExecutionService) Cancel(run uuid.UUID) {
+// Cancel ends the execution of a run that ended in the record, in state (cancelled or
+// finished), and drops a failed read of it; a run that does not execute here is left alone. It
+// holds the mutex while it does both, so a read that failed for good meanwhile sees the end and is
+// not reported (read).
+func (s *ExecutionService) Cancel(run uuid.UUID, state model.RunState) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	delete(s.unreadable, run)
 	if cancel, found := s.cancels[run]; found {
-		cancel(errRunCancelled)
+		cancel(runEndedError{state: state})
 	}
 }
 
@@ -131,9 +149,8 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	defer cancel(nil)
 	s.track(id, cancel)
 	defer s.untrack(id)
-	run, err := s.runs.ByID(ctx, id)
-	if err != nil {
-		we.Failure(err)
+	run, read := s.read(runContext, id)
+	if !read {
 		return
 	}
 	if run.State != model.RunStateQueued {
@@ -148,6 +165,83 @@ func (s *ExecutionService) Execute(ctx context.Context, id uuid.UUID) {
 	if !we.HasError() {
 		we.Success()
 	}
+}
+
+// read reads the run to execute. The run holds its slot while a transient failure is tried again
+// with backoff, under the run's own context: a cancel meanwhile ends it and frees the slot (B62).
+// A permanent failure is reported (the event, a metric, readiness) and not tried again: the slot
+// is freed, the run stays queued until the dispatcher's next resynchronisation offers it.
+func (s *ExecutionService) read(ctx context.Context, id uuid.UUID) (*model.Run, bool) {
+	we := wideevent.FromContext(ctx)
+	var run *model.Run
+	attempts, err := retry(ctx, func() error {
+		read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+		defer cancel()
+		var err error
+		run, err = s.runs.ByID(read, id)
+		return err
+	}, func(err error) bool { return finalError(err) || !transientFailure(err) })
+	if attempts > 1 {
+		we.Int("run.read_attempts", attempts)
+	}
+	var ended runEndedError
+	switch {
+	case err == nil:
+		s.forgetUnreadable(id)
+		return run, true
+	case errors.As(context.Cause(ctx), &ended):
+		// The end of the run may end the read itself: either way the run is no longer queued.
+		we.String("run.skipped", "no longer queued").String("run.state", string(ended.state)).Success()
+	case ctx.Err() != nil:
+		we.String("run.stopped", "the server stopped while its read failed").Success()
+	case !finalError(err):
+		if ended, reported := s.reportUnreadable(ctx, id, err); !reported {
+			// The run ended while its read failed: nothing waits for it.
+			we.String("run.skipped", "no longer queued").String("run.state", string(ended.state)).Success()
+			break
+		}
+		we.Failure(err).Bool("read.permanent", true)
+		s.metrics.readFailures.Inc()
+	default:
+		we.Failure(err)
+	}
+	return nil, false
+}
+
+// reportUnreadable keeps a run's read that failed for good for readiness, unless the run ended
+// meanwhile: the end is checked under the mutex Cancel holds, so a Cancel either came first and is
+// seen here, or comes after and drops the report.
+func (s *ExecutionService) reportUnreadable(ctx context.Context, id uuid.UUID, err error) (runEndedError, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	var ended runEndedError
+	if errors.As(context.Cause(ctx), &ended) {
+		return ended, false
+	}
+	s.unreadable[id] = err
+	return runEndedError{}, true
+}
+
+// unreadableRuns answers the runs whose read to execute failed for good and is still reported.
+func (s *ExecutionService) unreadableRuns() []uuid.UUID {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Collect(maps.Keys(s.unreadable))
+}
+
+// forgetUnreadable drops a run's failed read: the run was read, is offered again or ended.
+func (s *ExecutionService) forgetUnreadable(run uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.unreadable, run)
+}
+
+// unreadableError reports the runs whose read to execute failed for good and that were neither
+// read since, offered again nor ended (readiness); nil when there are none.
+func (s *ExecutionService) unreadableError() error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return unreadableReport(s.unreadable)
 }
 
 // Executing answers the runs this server executes now.
