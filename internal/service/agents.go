@@ -22,7 +22,7 @@ import (
 type AgentRecords interface {
 	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (int64, error)
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
-	DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (marked int, more bool, err error)
+	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
 }
 
@@ -96,12 +96,9 @@ type AgentHub struct {
 	// seen is the highest generation the hub admitted per agent, kept across disconnects: a
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
-	// keyLocks serialise per agent its admission and its revocation (lockKey).
+	// keyLocks serialise per agent its admission, its revocation and the reconciliation's mark
+	// of its row (lockKey).
 	keyLocks map[uuid.UUID]*keyLock
-	// rows orders the reconciliation against the connects: a connect writes and registers under
-	// its read lock, the reconciliation reads the connections and writes under its write lock, so
-	// it never marks a row a connect wrote after it looked.
-	rows sync.RWMutex
 }
 
 // agentLink is an agent's current connection.
@@ -202,15 +199,12 @@ func (h *AgentHub) Counted(outcome string) {
 // and the key is checked once more before the connection is answered: a revocation never leaves
 // a connection of its key behind.
 func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, error) {
-	unlockKey := h.lockKey(key)
+	unlockKey, err := h.lockKey(ctx, key)
+	if err != nil {
+		h.Counted(ConnectionFailed)
+		return 0, err
+	}
 	defer unlockKey()
-	h.rows.RLock()
-	registered := false
-	defer func() {
-		if !registered {
-			h.rows.RUnlock()
-		}
-	}()
 	generation, err := h.connect(ctx, key, hello)
 	if err != nil {
 		return 0, err
@@ -238,39 +232,48 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
 		replaced.connection.Close(protocol.CloseReplaced, "replaced")
 	}
-	registered = true
-	h.rows.RUnlock()
 	// A revocation that committed after the write found no connection of the key yet: the key
-	// is read once more, under the key's lock.
-	h.checkKeyLocked(ctx, key)
+	// is read once more, under the key's lock. A connection it closed is no connection at all.
+	if err := h.checkKeyLocked(ctx, key); err != nil {
+		h.Disconnect(ctx, key, generation, err.reason)
+		return 0, err
+	}
 	return generation, nil
 }
 
 // keyLock is one agent's lock, with the holders and waiters that keep it in keyLocks.
 type keyLock struct {
-	sync.Mutex
+	held  chan struct{}
 	users int
 }
 
-// lockKey takes the agent's lock and answers its release.
-func (h *AgentHub) lockKey(key uuid.UUID) func() {
+// lockKey takes the agent's lock and answers its release, or ctx's error when ctx ends first.
+func (h *AgentHub) lockKey(ctx context.Context, key uuid.UUID) (func(), error) {
 	h.mutex.Lock()
 	lock, found := h.keyLocks[key]
 	if !found {
-		lock = &keyLock{}
+		lock = &keyLock{held: make(chan struct{}, 1)}
 		h.keyLocks[key] = lock
 	}
 	lock.users++
 	h.mutex.Unlock()
-	lock.Lock()
-	return func() {
-		lock.Unlock()
+	leave := func() {
 		h.mutex.Lock()
 		defer h.mutex.Unlock()
 		if lock.users--; lock.users == 0 {
 			delete(h.keyLocks, key)
 		}
 	}
+	select {
+	case lock.held <- struct{}{}:
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+	return func() {
+		<-lock.held
+		leave()
+	}, nil
 }
 
 // connect writes the agent's hello, fenced and bounded.
@@ -287,9 +290,14 @@ func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.Counted(ConnectionUnauthorized)
 		return 0, err
 	}
+	// A pause ended the write: the fence's cause tells it even when the server leads again by now.
+	if cause := context.Cause(writing); cause != nil && ctx.Err() == nil {
+		h.Counted(ConnectionNotLeader)
+		return 0, errors.Join(cause, err)
+	}
 	if admitError := h.Admit(); admitError != nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, errors.Join(admitError, err) // a pause ended the write
+		return 0, errors.Join(admitError, err)
 	}
 	h.Counted(ConnectionFailed)
 	return 0, err
@@ -447,21 +455,32 @@ func (r *agentRetry) stop() {
 func (h *AgentHub) reconcile(ctx context.Context) reconcileOutcome {
 	we := wideevent.Begin(h.emitter, "agent.reconcile")
 	defer we.Emit()
-	h.rows.Lock() // no connect writes or registers meanwhile
-	defer h.rows.Unlock()
+	ctx = wideevent.NewContext(ctx, we)
 	h.mutex.Lock()
 	kept := make(map[uuid.UUID]int64, len(h.current))
 	for key, link := range h.current {
 		kept[key] = link.generation
 	}
 	h.mutex.Unlock()
-	writing, release := h.fence(wideevent.NewContext(ctx, we))
-	defer release()
-	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
-	defer cancel()
-	marked, more, err := h.records.DisconnectAllBut(bounded, kept)
-	we.Int("agents.connected", len(kept)).Int("agents.marked_disconnected", marked).Bool("agents.more", more)
+	reading, cancel := context.WithTimeout(ctx, agentWriteTimeout)
+	stale, more, err := h.records.Stale(reading, kept)
+	cancel()
+	marked := 0
+	var failures []error
 	if err != nil {
+		failures = append(failures, err)
+	}
+	for _, row := range stale {
+		done, markError := h.disconnectStale(ctx, row)
+		if markError != nil {
+			failures = append(failures, markError)
+		}
+		if done {
+			marked++
+		}
+	}
+	we.Int("agents.connected", len(kept)).Int("agents.marked_disconnected", marked).Bool("agents.more", more)
+	if err := errors.Join(failures...); err != nil {
 		we.Failure(err)
 		return reconcileFailed
 	}
@@ -470,6 +489,28 @@ func (h *AgentHub) reconcile(ctx context.Context) reconcileOutcome {
 		return reconcileMore
 	}
 	return reconciled
+}
+
+// disconnectStale marks the agent's row disconnected unless a connection of its generation is
+// current by now; under the agent's lock no connect of it is in flight meanwhile, so a row a
+// connect wrote after the list is either registered or left behind.
+func (h *AgentHub) disconnectStale(ctx context.Context, row model.AgentGeneration) (bool, error) {
+	unlockKey, err := h.lockKey(ctx, row.Key)
+	if err != nil {
+		return false, err
+	}
+	defer unlockKey()
+	if h.Current(row.Key, row.Generation) {
+		return false, nil
+	}
+	writing, release := h.fence(ctx)
+	defer release()
+	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+	defer cancel()
+	if err := h.records.Disconnect(bounded, row.Key, row.Generation); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // checkKeys closes the connection of every key among keys that is no active agent key any more,
@@ -485,7 +526,10 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 	var failures []error
 	for _, id := range keys {
 		revoked, err := func() (bool, error) {
-			unlockKey := h.lockKey(id)
+			unlockKey, err := h.lockKey(unit, id)
+			if err != nil {
+				return false, err
+			}
 			defer unlockKey()
 			reading, cancel := context.WithTimeout(unit, agentWriteTimeout) // its own, from the lock on
 			defer cancel()
@@ -506,24 +550,47 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 	we.Success()
 }
 
-// checkKeyLocked closes the agent's connection unless its key is an active agent key; the caller
-// holds the key's lock. A failed read closes it too (checkKey).
-func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) {
+// keyRefusedError is a connection the final key check closed, with the reason of its disconnect.
+type keyRefusedError struct {
+	reason string
+	err    error
+}
+
+func (e *keyRefusedError) Error() string { return "the agent's key: " + e.err.Error() }
+func (e *keyRefusedError) Unwrap() error { return e.err }
+
+// checkKeyLocked closes the agent's connection unless its key is an active agent key, and answers
+// why it closed it; the caller holds the key's lock. A failed read closes it too: with 4503 while
+// the server does not lead (the dial is refused as at its start), else as checkKey does.
+func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) *keyRefusedError {
 	reading, cancel := context.WithTimeout(ctx, agentWriteTimeout)
 	defer cancel()
-	if _, err := h.checkKey(reading, key); err != nil {
-		wideevent.FromContext(ctx).Err("agent.key_error", err)
+	closed, err := h.checkKey(reading, key)
+	if admitError := h.Admit(); err != nil && admitError != nil {
+		h.closeCurrent(key, protocol.CloseNotLeader, "not the leader")
+		return &keyRefusedError{reason: DisconnectUnchecked, err: errors.Join(admitError, err)}
 	}
+	switch {
+	case err != nil:
+		wideevent.FromContext(ctx).Err("agent.key_error", err)
+		return &keyRefusedError{reason: DisconnectUnchecked, err: err}
+	case closed:
+		return &keyRefusedError{reason: DisconnectRevoked, err: model.ErrNotFound}
+	}
+	return nil
 }
 
 // checkKey closes the agent's current connection with 4401 unless its key is an active agent key
 // and says whether it closed one; the caller holds the key's lock. A key it cannot read closes
 // the connection with 1013 (B82): a check fails closed, and the agent dials again, its key read
-// at the handshake.
+// at the handshake. Not while the server does not lead: a paused leader keeps its agents (B81),
+// and the resume's resynchronisation checks every key again.
 func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (bool, error) {
 	key, err := h.keys.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
-		h.closeCurrent(id, protocol.CloseTryAgain, "the agent's key could not be checked; dial again")
+		if h.Admit() == nil {
+			h.closeCurrent(id, protocol.CloseTryAgain, "the agent's key could not be checked; dial again")
+		}
 		return false, err
 	}
 	if err == nil && key.Active() && key.Role == model.RoleAgent {

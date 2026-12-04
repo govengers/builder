@@ -39,3 +39,9 @@ type AgentConnection struct {
 	Limits   AgentLimits
 	Capacity int
 }
+
+// AgentGeneration is one connection of an agent in the record: its key and generation.
+type AgentGeneration struct {
+	Key        uuid.UUID
+	Generation int64
+}

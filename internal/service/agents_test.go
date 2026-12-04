@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -34,8 +35,8 @@ func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnect
 
 func (*scriptedRecords) Disconnect(context.Context, uuid.UUID, int64) error { return nil }
 
-func (*scriptedRecords) DisconnectAllBut(context.Context, map[uuid.UUID]int64) (int, bool, error) {
-	return 0, false, nil
+func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
+	return nil, false, nil
 }
 
 func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
@@ -117,9 +118,112 @@ func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
 	require.NoError(t, err)
 	connection := &recordedConnection{}
 
-	_, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
-	require.NoError(t, err)
+	key := uuid.New()
+	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	require.Error(t, err, "no welcome")
 	require.Equal(t, protocol.CloseTryAgain, connection.closed())
+	require.False(t, hub.Current(key, 1), "the closed connection is no connection")
+}
+
+// revokedKeys answers every key as revoked: the revocation landed after the connect's write.
+type revokedKeys struct{}
+
+func (revokedKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
+	return nil, model.ErrNotFound
+}
+
+// A revocation that commits between the connect's write and its registration is seen by the final
+// read: the connection is closed with 4401 and removed before any welcome (B82).
+func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: revokedKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+	key := uuid.New()
+
+	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	require.ErrorIs(t, err, model.ErrNotFound)
+	require.Equal(t, protocol.CloseUnauthorized, connection.closed())
+	require.False(t, hub.Current(key, 1))
+}
+
+// blockedRecords hold the reconciliation's read until released and answer every connect.
+type blockedRecords struct {
+	scriptedRecords
+	listing  chan struct{}
+	released chan struct{}
+}
+
+func (*blockedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, error) {
+	return 1, nil
+}
+
+func (r *blockedRecords) Stale(ctx context.Context, _ map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
+	close(r.listing)
+	select {
+	case <-r.released:
+	case <-ctx.Done():
+	}
+	return nil, false, nil
+}
+
+// A reconciliation waiting on the database holds no lock a connect of an agent needs (B82's 2 s
+// welcome).
+func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
+	t.Parallel()
+	records := &blockedRecords{listing: make(chan struct{}), released: make(chan struct{})}
+	defer close(records.released)
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = hub.Run(ctx) }()
+	<-records.listing
+
+	connecting, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	_, err = hub.Connect(connecting, uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	require.NoError(t, err)
+}
+
+// pausingLeadership leads by the time a write returns, but its fence ended the write: a pause
+// that resumed meanwhile.
+type pausingLeadership struct{}
+
+func (pausingLeadership) Available() error { return nil }
+func (pausingLeadership) Epoch() int64     { return 1 }
+func (pausingLeadership) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	fenced, cancel := context.WithCancelCause(ctx)
+	cancel(leadership.ErrNotLeading)
+	return fenced, func() { cancel(nil) }
+}
+
+// cancelledRecords fail every connect with its context's end.
+type cancelledRecords struct{ scriptedRecords }
+
+func (*cancelledRecords) Connect(ctx context.Context, _ uuid.UUID, _ model.AgentConnection) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+// A pause that ended the connect's write is a refusal as not the leader (4503), even when the
+// server leads again by the time the write returns.
+func TestAConnectAPauseEndedIsRefusedAsNotTheLeader(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &cancelledRecords{}, AgentKeys: activeKeys{}, Leadership: pausingLeadership{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	_, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	require.ErrorIs(t, err, leadership.ErrNotLeading)
 }
 
 // reconcilePass is one scripted outcome of the reconciliation.
@@ -135,19 +239,16 @@ type passingRecords struct {
 	ran    chan time.Time
 }
 
-func (r *passingRecords) DisconnectAllBut(context.Context, map[uuid.UUID]int64) (int, bool, error) {
+func (r *passingRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.ran <- time.Now()
 	if len(r.passes) == 0 {
-		return 0, false, nil
+		return nil, false, nil
 	}
 	next := r.passes[0]
 	r.passes = r.passes[1:]
-	if next.more {
-		return 1000, true, next.err
-	}
-	return 0, false, next.err
+	return nil, next.more, next.err
 }
 
 // resyncingFeed resynchronises once, then delivers nothing until ctx ends.

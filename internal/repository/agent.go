@@ -73,42 +73,27 @@ func (r *AgentRepository) Disconnect(ctx context.Context, key uuid.UUID, generat
 	return nil
 }
 
-// DisconnectAllBut marks every agent disconnected that is marked connected, but the connections
-// of kept (key and generation), at most disconnectAgentsAPass, and answers how many it marked and
-// whether more may be left: the disconnects a pause or a stop lost, and the rows of a process that
-// died (B82). Each marked agent gets its audit row.
-func (r *AgentRepository) DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (marked int, more bool, err error) {
+// Stale answers the agents marked connected but the connections of kept (key and generation), at
+// most staleAgentsAPass, and whether more may be left: the disconnects a pause or a stop lost, and
+// the rows of a process that died (B82).
+func (r *AgentRepository) Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error) {
 	keys, generations := make([]uuid.UUID, 0, len(kept)), make([]int64, 0, len(kept))
 	for key, generation := range kept {
 		keys, generations = append(keys, key), append(generations, generation)
 	}
-	change := Change{Operation: "disconnectAgents", Parameters: map[string]any{"kept": len(kept)}}
-	err = r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		rows, err := queries.DisconnectAgentsBut(ctx, sqlc.DisconnectAgentsButParams{KeptKeys: keys, KeptGenerations: generations})
-		if err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return errNoChange
-		}
-		for _, row := range rows {
-			if err := r.transactions.record(ctx, "disconnectAgent", map[string]any{
-				"agent": row.KeyID, "generation": row.Generation, "reason": "no connection of the leader holds it",
-			}); err != nil {
-				return err
-			}
-		}
-		marked = len(rows)
-		return nil
-	})
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListStaleAgents(ctx, sqlc.ListStaleAgentsParams{KeptKeys: keys, KeptGenerations: generations})
 	if err != nil {
-		return 0, false, fmt.Errorf("disconnect the agents without a connection: %w", mapError(err))
+		return nil, false, fmt.Errorf("list the agents without a connection: %w", mapError(err))
 	}
-	return marked, marked == disconnectAgentsAPass, nil
+	stale = make([]model.AgentGeneration, 0, len(rows))
+	for _, row := range rows {
+		stale = append(stale, model.AgentGeneration{Key: row.KeyID, Generation: row.Generation})
+	}
+	return stale, len(rows) == staleAgentsAPass, nil
 }
 
-// disconnectAgentsAPass is the LIMIT of DisconnectAgentsBut.
-const disconnectAgentsAPass = 1000
+// staleAgentsAPass is the LIMIT of ListStaleAgents.
+const staleAgentsAPass = 1000
 
 // List answers the agents, the most recently connected first, at most 1000.
 func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {

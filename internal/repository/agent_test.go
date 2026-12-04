@@ -12,8 +12,9 @@ import (
 )
 
 // The reconciliation of the agents keeps exactly the connections it names, each by its key and
-// generation: a row of another generation than the kept one is marked, with its audit row (B82).
-func TestTheAgentsWithoutAConnectionAreMarkedByKeyAndGeneration(t *testing.T) {
+// generation: a row of another generation than the kept one is stale, and its disconnect gets its
+// audit row (B82).
+func TestTheAgentsWithoutAConnectionAreStaleByKeyAndGeneration(t *testing.T) {
 	t.Parallel()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
 	ctx := asAdmin(t, repositories.Keys)
@@ -28,14 +29,15 @@ func TestTheAgentsWithoutAConnectionAreMarkedByKeyAndGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), second)
 
-	marked, more, err := repositories.Agents.DisconnectAllBut(ctx, map[uuid.UUID]int64{key.ID: second})
+	stale, more, err := repositories.Agents.Stale(ctx, map[uuid.UUID]int64{key.ID: second})
 	require.NoError(t, err)
-	require.Zero(t, marked, "its current generation is kept")
+	require.Empty(t, stale, "its current generation is kept")
 	require.False(t, more)
-	marked, more, err = repositories.Agents.DisconnectAllBut(ctx, map[uuid.UUID]int64{key.ID: 1})
+	stale, more, err = repositories.Agents.Stale(ctx, map[uuid.UUID]int64{key.ID: 1})
 	require.NoError(t, err)
-	require.Equal(t, 1, marked, "a later generation than the kept one is no connection of it")
-	require.False(t, more, "a pass below its limit leaves none")
+	require.Equal(t, []model.AgentGeneration{{Key: key.ID, Generation: second}}, stale, "a later generation than the kept one is no connection of it")
+	require.False(t, more, "a list below its limit leaves none")
+	require.NoError(t, repositories.Agents.Disconnect(ctx, key.ID, second))
 	agents, err := repositories.Agents.List(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, agents[0].DisconnectedAt)
