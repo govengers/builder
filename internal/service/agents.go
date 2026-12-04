@@ -20,7 +20,8 @@ import (
 
 // AgentRecords is what the hub writes and reads of the agents (repository.AgentRepository).
 type AgentRecords interface {
-	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (int64, error)
+	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten bool, err error)
+	Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error)
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
@@ -248,7 +249,8 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
-	generation, err := h.connect(ctx, key, hello)
+	generation, forgotten, err := h.connect(ctx, key, hello)
+	hello.Forgotten = forgotten
 	if err != nil {
 		return 0, AgentWelcome{}, err
 	}
@@ -281,21 +283,29 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.Disconnect(ctx, key, generation, err.reason)
 		return 0, AgentWelcome{}, err
 	}
+	welcome, err := h.welcome(ctx, key, generation, hello, connection)
+	if err != nil {
+		return 0, AgentWelcome{}, err
+	}
+	return generation, welcome, nil
+}
+
+// welcome asks the observer what the connection's welcome carries; one it cannot answer closes
+// the connection, which is then no connection, so nothing keeps it current.
+func (h *AgentHub) welcome(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
 	if h.observer == nil {
-		return generation, AgentWelcome{Assignments: []protocol.Assign{}}, nil
+		return AgentWelcome{Assignments: []protocol.Assign{}}, nil
 	}
 	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
 	if err != nil {
-		// No welcome: the connection is no connection, so nothing keeps it current.
 		if errors.Is(err, errAssignmentsInFlight) {
 			connection.Close(protocol.CloseTryAgain, "the agent's assignments are being written; dial again")
 		} else {
 			connection.Close(closeInternalError, "the record could not be read")
 		}
 		h.Disconnect(ctx, key, generation, DisconnectClosed)
-		return 0, AgentWelcome{}, err
 	}
-	return generation, welcome, nil
+	return welcome, err
 }
 
 // keyLock is one agent's lock, with the holders and waiters that keep it in keyLocks.
@@ -334,30 +344,30 @@ func (h *AgentHub) lockKey(ctx context.Context, key uuid.UUID) (func(), error) {
 }
 
 // connect writes the agent's hello, fenced and bounded.
-func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, error) {
+func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, bool, error) {
 	writing, release := h.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
 	defer cancel()
-	generation, err := h.records.Connect(bounded, key, hello)
+	generation, forgotten, err := h.records.Connect(bounded, key, hello)
 	switch {
 	case err == nil:
-		return generation, nil
+		return generation, forgotten, nil
 	case errors.Is(err, model.ErrNotFound):
 		h.Counted(ConnectionUnauthorized)
-		return 0, err
+		return 0, false, err
 	}
 	// A pause ended the write: the fence's cause tells it even when the server leads again by now.
 	if cause := context.Cause(writing); cause != nil && ctx.Err() == nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, errors.Join(cause, err)
+		return 0, false, errors.Join(cause, err)
 	}
 	if admitError := h.Admit(); admitError != nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, errors.Join(admitError, err)
+		return 0, false, errors.Join(admitError, err)
 	}
 	h.Counted(ConnectionFailed)
-	return 0, err
+	return 0, false, err
 }
 
 // closeGoingAway is the close of every agent connection at the server's stop.
@@ -697,6 +707,28 @@ func (h *AgentHub) connectedKeys() []uuid.UUID {
 	}
 	slices.SortFunc(keys, func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
 	return keys
+}
+
+// Forget declares an agent gone (B85, the admin's forgetAgent): refused while it has a current
+// connection (model.ErrConflict); the agent's lock keeps a hello from landing meanwhile, and the
+// write is fenced.
+func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error) {
+	unlockKey, err := h.lockKey(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockKey()
+	h.mutex.Lock()
+	_, connected := h.current[key]
+	h.mutex.Unlock()
+	if connected {
+		return nil, fmt.Errorf("forget agent %s: it is connected: %w", key, model.ErrConflict)
+	}
+	writing, release := h.fence(ctx)
+	defer release()
+	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+	defer cancel()
+	return h.records.Forget(bounded, key)
 }
 
 // List answers the agents as the record knows them, the live resource agents' read.

@@ -210,3 +210,28 @@ func TestAResumeArmsTheGraceOfAnAgentWithoutAConnection(t *testing.T) {
 	awaitTimer(t, armed, isGrace).work()
 	endedWith(t, application, assign.Run, model.SummaryLostAgent)
 }
+
+// The hello of a session an admin forgot records nothing it holds: its running run is errored
+// "lost the agent" and the agent is told to stop it (B85).
+func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
+	t.Parallel()
+	afterFunc, _ := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+	_, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+
+	back := hello // the stopped agent wakes up, with an outcome of its run
+	back.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1,` +
+		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, again.Hello(back).Assignments)
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	var settled protocol.Settled
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, assign.Run, settled.Run)
+}

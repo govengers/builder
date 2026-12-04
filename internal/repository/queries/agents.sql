@@ -11,7 +11,7 @@ ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
     connected_at = EXCLUDED.connected_at, disconnected_at = NULL
-RETURNING generation;
+RETURNING generation, forgotten_session;
 
 -- name: DisconnectAgent :execrows
 -- The end of the connection of a generation; a newer one's row stays as it is.
@@ -20,9 +20,21 @@ WHERE key_id = @key_id AND generation = @generation AND disconnected_at IS NULL;
 
 -- name: ListAgents :many
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
-    a.connected_at, a.disconnected_at
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000;
+
+-- name: GetAgent :one
+SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
+FROM agents a JOIN api_keys k ON k.id = a.key_id
+WHERE a.key_id = @key_id;
+
+-- name: ForgetAgent :execrows
+-- An admin declares an agent gone (B85): the session it has now is the forgotten one. Only an
+-- agent without a current connection; the hub holds the agent's lock, so none connects meanwhile.
+UPDATE agents SET forgotten_session = session, forgotten_at = now()
+WHERE key_id = @key_id AND disconnected_at IS NOT NULL;
 
 -- name: ListStaleAgents :many
 -- Every agent marked connected but the connections a server holds, each by its key and

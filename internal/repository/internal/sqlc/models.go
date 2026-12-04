@@ -12,16 +12,18 @@ import (
 )
 
 type Agent struct {
-	KeyID          uuid.UUID
-	Session        uuid.UUID
-	Version        string
-	Cpus           float64
-	MemoryBytes    int64
-	Processes      int64
-	Capacity       int64
-	Generation     int64
-	ConnectedAt    time.Time
-	DisconnectedAt *time.Time
+	KeyID            uuid.UUID
+	Session          uuid.UUID
+	Version          string
+	Cpus             float64
+	MemoryBytes      int64
+	Processes        int64
+	Capacity         int64
+	Generation       int64
+	ConnectedAt      time.Time
+	DisconnectedAt   *time.Time
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
 }
 
 type ApiKey struct {

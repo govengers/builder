@@ -203,9 +203,18 @@ type helloActions struct {
 // reconcileHello decides about the agent's running runs at its hello (B86): a held outcome of a
 // running assignment of the agent is recorded, whatever its session; an `abandoned` run is
 // `errored` "lost the agent" (B85); a running run of another session that the agent neither holds
-// with an outcome nor abandoned is `errored` "the agent restarted".
+// with an outcome nor abandoned is `errored` "the agent restarted". The hello of a session an
+// admin forgot records nothing: every running run of the agent is `errored` "lost the agent", and
+// each run it holds is told to stop (B85).
 func reconcileHello(hello model.AgentConnection, running []model.Run) helloActions {
 	actions := helloActions{excluded: map[uuid.UUID]bool{}}
+	if hello.Forgotten {
+		for _, run := range running {
+			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.AssignmentFence, summary: model.SummaryLostAgent})
+			actions.excluded[run.ID] = true
+		}
+		return actions
+	}
 	for _, run := range running {
 		held := slices.IndexFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == run.ID && held.Fence == run.AssignmentFence })
 		abandoned := slices.ContainsFunc(hello.Abandoned, func(stopped model.HeldRun) bool {

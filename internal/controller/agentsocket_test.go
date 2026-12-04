@@ -235,3 +235,25 @@ func TestAHelloOverTheReadLimitCloses(t *testing.T) {
 	_ = agent.Connection.WriteMessage(websocket.TextMessage, []byte(oversizedHello())) // the server may close before it is written
 	require.Equal(t, websocket.CloseMessageTooBig, agent.AwaitClose())
 }
+
+// An admin forgets an agent only while it has no connection; the record then shows when (B85).
+func TestAnAgentIsForgottenOnlyWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	admin := application.Client(t, testapplication.AdminKey)
+
+	_, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	requireRefusal(t, err, http.StatusConflict)
+	_, err = admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: uuid.New()}, nil)
+	requireRefusal(t, err, http.StatusNotFound)
+
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+	forgotten, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, forgotten.ForgottenAt)
+	require.Equal(t, forgotten.ForgottenAt, agents(t, application)[0].ForgottenAt)
+}
