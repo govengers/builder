@@ -211,7 +211,7 @@ func TestARepositoryBusyThreePassesInARowGetsAnEventualWindow(t *testing.T) {
 	require.Zero(t, service.oldestFailing(), "collected: no alert")
 	require.Zero(t, service.collections.state(busy).busy)
 
-	service.collections.record(busy, model.CollectionNotReached)
+	service.collections.record(busy, model.CollectionNotReached, time.Now())
 	require.Zero(t, service.oldestFailing(), "not reached is no failure")
 }
 
@@ -289,7 +289,7 @@ func TestAWindowThePauseEndedIsNoAttempt(t *testing.T) {
 	t.Parallel()
 	project := uuid.New()
 	service, _, _ := newCollecting(t, map[uuid.UUID]int64{project: 1 << 20})
-	service.collections.record(project, model.CollectionBusy)
+	service.collections.record(project, model.CollectionBusy, time.Now())
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	collected := service.collectOne(ctx, project, collectionDrain, false)
@@ -306,22 +306,22 @@ func TestTheOldestFailingAgeOutlastsARestart(t *testing.T) {
 	project := uuid.New()
 	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{project: 1 << 20})
 	remote.uncollected[project] = time.Now().Add(-4 * 24 * time.Hour)
-	service.collections.record(project, model.CollectionFailed)
+	service.collections.record(project, model.CollectionFailed, time.Now())
 	require.InDelta(t, (4 * 24 * time.Hour).Seconds(), service.oldestFailing().Seconds(), 60)
-	service.collections.record(project, model.CollectionNotReached)
+	service.collections.record(project, model.CollectionNotReached, time.Now())
 	require.InDelta(t, (4 * 24 * time.Hour).Seconds(), service.oldestFailing().Seconds(), 60, "not reached keeps the failure")
 
 	restarted, restartedRemote, _ := newCollecting(t, map[uuid.UUID]int64{project: 1 << 20})
 	restartedRemote.uncollected[project] = remote.uncollected[project]
 	require.Zero(t, restarted.oldestFailing(), "nothing known before the next pass")
-	restarted.collections.record(project, model.CollectionTimedOut)
+	restarted.collections.record(project, model.CollectionTimedOut, time.Now())
 	require.InDelta(t, (4 * 24 * time.Hour).Seconds(), restarted.oldestFailing().Seconds(), 60, "the age from the files, not from the restart")
 }
 
 // A repository whose attempt failed for a passing reason and that a full pass then did not reach
-// rises to the front for the next pass: it is attempted again within two passes after its failure,
-// however full the passes stay (B117).
-func TestAFailedRepositoryIsTriedAgainWithinTwoPasses(t *testing.T) {
+// rises to the front with the others not reached, and takes its turn among them by its last
+// attempt: it is attempted again however full the passes stay (B117).
+func TestAFailedRepositoryIsTriedAgainAmongTheNotReached(t *testing.T) {
 	t.Parallel()
 	failed, first, second := uuid.New(), uuid.New(), uuid.New()
 	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{failed: 1 << 20, first: 1 << 20, second: 1 << 20})
@@ -344,7 +344,10 @@ func TestAFailedRepositoryIsTriedAgainWithinTwoPasses(t *testing.T) {
 	results := onlyOne()
 	require.Equal(t, model.CollectionCollected, results[first], "not reached: ahead of the failed one")
 	require.Equal(t, model.CollectionNotReached, results[failed])
-	require.Equal(t, model.CollectionCollected, onlyOne()[failed], "not reached by a full pass: at the front of the next")
+	results = onlyOne()
+	require.Equal(t, model.CollectionCollected, results[second], "the other one not reached, its turn older")
+	require.Equal(t, model.CollectionNotReached, results[failed])
+	require.Equal(t, model.CollectionCollected, onlyOne()[failed], "not reached again: its turn now")
 }
 
 // A measure after the window that failed leaves the freed bytes alone and names its error on the
@@ -377,4 +380,37 @@ func TestAJobCollectsARepositoryThatGrewDuringItsDrain(t *testing.T) {
 	require.Equal(t, model.CollectionCollected, report.collection.Result)
 	require.NoError(t, service.Collect(t.Context(), model.CollectionPayload{ProjectID: growing, Eventual: true}))
 	require.Equal(t, model.CollectionCollected, service.collections.state(growing).last, "the job's window ran")
+}
+
+// Repositories take their turns within a rank by their last attempt, oldest first: two that keep
+// failing do not hold the front between them, and a healthy and a busy repository progress too,
+// however full the passes stay (B117).
+func TestEveryRepositoryProgressesWhileOthersKeepFailing(t *testing.T) {
+	t.Parallel()
+	failingOne, failingTwo, healthy, busy := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{failingOne: 1 << 20, failingTwo: 1 << 20, healthy: 1 << 20, busy: 1 << 20})
+	remote.projects = []uuid.UUID{failingOne, failingTwo, healthy, busy}
+	remote.collectedAt[failingOne] = time.Now().Add(-4 * time.Hour) // the oldest collections
+	remote.collectedAt[failingTwo] = time.Now().Add(-3 * time.Hour)
+	remote.collectedAt[healthy] = time.Now().Add(-2 * time.Hour)
+	remote.collectedAt[busy] = time.Now().Add(-time.Hour)
+	remote.results[failingOne] = model.CollectionFailed
+	remote.results[failingTwo] = model.CollectionNoRoom
+	remote.results[busy] = model.CollectionBusy
+	remote.took = 1100 * time.Millisecond
+	attempts := map[uuid.UUID]int{}
+	for range 8 {
+		ctx, cancel := context.WithTimeout(t.Context(), collectionDrain+windowBound(1<<20)+time.Second) // room for one window
+		report := newPassReport()
+		require.NoError(t, service.collectStep(ctx, report, false))
+		cancel()
+		for project, result := range resultsOf(report) {
+			if result != model.CollectionNotReached {
+				attempts[project]++
+			}
+		}
+	}
+	for name, project := range map[string]uuid.UUID{"failing one": failingOne, "failing two": failingTwo, "healthy": healthy, "busy": busy} {
+		require.GreaterOrEqual(t, attempts[project], 2, "%s had its turns: %v", name, attempts)
+	}
 }

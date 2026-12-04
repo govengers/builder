@@ -158,13 +158,14 @@ func hostAvailableMemory() (int64, bool) {
 }
 
 // collectionState is what the passes know of one repository: how many attempts in a row found it
-// busy and ran into their bound, how its last attempt ended, and whether the last pass did not
-// reach it. A pass that does not reach a repository changes nothing of its last attempt.
+// busy and ran into their bound, how and when its last attempt ended, and whether the last pass
+// did not reach it. A pass that does not reach a repository changes nothing of its last attempt.
 type collectionState struct {
-	busy     int
-	timedOut int
-	last     model.CollectionResult
-	skipped  bool
+	busy      int
+	timedOut  int
+	last      model.CollectionResult
+	attempted time.Time
+	skipped   bool
 }
 
 // failed says whether the repository's last attempt failed for a reason of its own: not busy,
@@ -207,8 +208,8 @@ func (c *collections) state(project uuid.UUID) collectionState {
 	return collectionState{}
 }
 
-// record notes how a repository's window went, or that the pass did not reach it.
-func (c *collections) record(project uuid.UUID, result model.CollectionResult) {
+// record notes how a repository's window went at now, or that the pass did not reach it.
+func (c *collections) record(project uuid.UUID, result model.CollectionResult, now time.Time) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.states == nil {
@@ -223,7 +224,7 @@ func (c *collections) record(project uuid.UUID, result model.CollectionResult) {
 		state.skipped = true
 		return
 	}
-	state.skipped, state.last = false, result
+	state.skipped, state.last, state.attempted = false, result, now
 	state.busy = countInARow(state.busy, result == model.CollectionBusy)
 	state.timedOut = countInARow(state.timedOut, result == model.CollectionTimedOut)
 }
@@ -329,7 +330,7 @@ func (r collectionReport) fields() map[string]any {
 }
 
 // collectStep collects the repositories a pass has time for (B117), in the order rank gives, the
-// oldest collection first within a rank: a window starts only when the pass's time left covers
+// oldest turn first within a rank (turn): a window starts only when the pass's time left covers
 // its drain and its bound; one that never fits a pass, an eventual one and one that ran into its
 // bound twice in a row are requested as a job of their own, and one longer than 10 minutes only
 // after the daily pass.
@@ -342,7 +343,7 @@ func (s *HousekeepingService) collectStep(ctx context.Context, report *passRepor
 		if order := cmp.Compare(s.collections.state(left).rank(), s.collections.state(right).rank()); order != 0 {
 			return order
 		}
-		return s.remote.CollectedAt(left).Compare(s.remote.CollectedAt(right))
+		return s.turn(left).Compare(s.turn(right))
 	})
 	deadline, bounded := ctx.Deadline()
 	notReached := 0
@@ -380,10 +381,21 @@ func (s *HousekeepingService) collectStep(ctx context.Context, report *passRepor
 	return nil
 }
 
+// turn is when the repository last had its turn: its last attempt since the start, else, from its
+// files, its last collection or, never collected, its gate file (UncollectedSince). Repositories
+// whose attempts keep failing so take turns with the others instead of keeping their old
+// collection's place (B117).
+func (s *HousekeepingService) turn(project uuid.UUID) time.Time {
+	if attempted := s.collections.state(project).attempted; !attempted.IsZero() {
+		return attempted
+	}
+	return s.remote.UncollectedSince(project)
+}
+
 // notReached records a repository the pass had no time for.
 func (s *HousekeepingService) notReached(project uuid.UUID, report *passReport) {
 	collection := model.Collection{Result: model.CollectionNotReached}
-	s.collections.record(project, collection.Result)
+	s.collections.record(project, collection.Result, s.now())
 	s.collectionMetrics.collections.WithLabelValues(string(collection.Result)).Inc()
 	report.collections = append(report.collections, collectionReport{project: project, collection: collection})
 }
@@ -396,7 +408,7 @@ func (s *HousekeepingService) collectOne(ctx context.Context, project uuid.UUID,
 	if collection.Result != model.CollectionCollected && errors.Is(ctx.Err(), context.Canceled) {
 		collection.Result, collection.Reason = model.CollectionNotReached, errors.Join(errors.New("the server paused or stopped"), collection.Reason)
 	}
-	s.collections.record(project, collection.Result)
+	s.collections.record(project, collection.Result, s.now())
 	s.collectionMetrics.collections.WithLabelValues(string(collection.Result)).Inc()
 	s.collectionMetrics.window.WithLabelValues(string(collection.Result)).Observe((collection.Drain + collection.Window).Seconds())
 	measured := collection.AfterError == nil

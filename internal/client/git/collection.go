@@ -55,14 +55,18 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	defer closeLock(closed.gate)
 	defer closeLock(closed.lock)
 	collection := model.Collection{Drain: drained}
-	if err := r.checkRefs(ctx, path); err != nil {
+	// The checks before the window hold the repository exclusive: bounded on their own, the
+	// window's bound counts from the measure (B117).
+	checking, cancel := context.WithTimeout(ctx, checksTimeout)
+	defer cancel()
+	if err := r.checkRefs(checking, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionDangling, err
 		if !errors.Is(err, errDangling) {
 			collection.Result = model.CollectionFailed
 		}
 		return collection
 	}
-	if collection.Before, err = r.countObjects(ctx, path); err != nil {
+	if collection.Before, err = r.countObjects(checking, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionFailed, err
 		return collection
 	}
@@ -93,8 +97,12 @@ func admissionResult(err error) model.CollectionResult {
 	}
 }
 
-// measureTimeout bounds the measure after a window, which still holds the repository exclusive.
-const measureTimeout = 10 * time.Second
+// checksTimeout bounds the check of the refs and the measure before a window, and
+// measureTimeout the measure after it: both hold the repository exclusive.
+const (
+	checksTimeout  = 10 * time.Second
+	measureTimeout = 10 * time.Second
+)
 
 // measureAfter measures the repository after its window, within measureTimeout and only while the
 // window's context lives: a window whose context ended (its fence, a stop) gives the repository

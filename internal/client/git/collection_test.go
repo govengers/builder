@@ -456,3 +456,33 @@ func TestAFailedMeasureAfterTheWindowIsUnknown(t *testing.T) {
 	})
 	require.ErrorIs(t, unmeasured.AfterError, context.Canceled, "skipped after its context ended")
 }
+
+// stallingRunner runs git, but a `for-each-ref` stalls until its context ends.
+type stallingRunner struct{ process.Exec }
+
+func (s stallingRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if slices.Contains(invocation.Arguments, "for-each-ref") {
+		<-ctx.Done()
+		return process.Result{}, ctx.Err()
+	}
+	return s.Exec.Run(ctx, invocation)
+}
+
+// The checks before a window are bounded on their own, inside a job too, whose context has no
+// deadline: a stalled one gives the repository and its locks back within the bound (B117).
+func TestAStalledCheckBeforeTheWindowGivesTheLocksBack(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: stallingRunner{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	began := time.Now()
+	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	require.Equal(t, model.CollectionFailed, collected.Result)
+	require.ErrorIs(t, collected.Reason, context.DeadlineExceeded)
+	require.Less(t, time.Since(began), 20*time.Second, "within the checks' bound")
+	gate, lock := repositories.CollectionFiles(project)
+	require.True(t, lockedBy(t, gate, syscall.LOCK_EX), "the gate is open again")
+	require.True(t, lockedBy(t, lock, syscall.LOCK_EX), "the lock is free again")
+}
