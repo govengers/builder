@@ -183,9 +183,25 @@ func (b *builder) stop(t *testing.T) {
 	default:
 	}
 	require.NoError(t, b.process.Process.Signal(syscall.SIGTERM))
-	<-b.exited
+	select {
+	case <-b.exited:
+	case <-time.After(stopTimeout):
+		// A server that does not end: its goroutines (Go's dump on SIGQUIT goes to stderr, which
+		// the events keep) and its events tell where it waits.
+		_ = b.process.Process.Signal(syscall.SIGQUIT)
+		select {
+		case <-b.exited:
+		case <-time.After(10 * time.Second):
+			_ = b.process.Process.Kill()
+			<-b.exited
+		}
+		t.Fatalf("the server did not stop within %s of SIGTERM; its events and goroutines:\n%s", stopTimeout, b.events.text())
+	}
 	require.NoError(t, *b.exit, "the server stops cleanly on SIGTERM (LAY-003)")
 }
+
+// stopTimeout bounds a server's stop on SIGTERM: its drain's own bound (30 s) and some margin.
+const stopTimeout = 60 * time.Second
 
 // readEvents reads the server's wide events, keeps them, sends the API's address once the server
 // wrote the event until names (and its listeners were bound), and records the server's end.
