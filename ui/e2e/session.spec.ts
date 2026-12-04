@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Login ui/src/session.ts ui/src/shell internal/authentication
 import { expect, test } from '@playwright/test'
-import { adminKey, api, issueKey } from './helpers'
+import { adminKey, api, issueKey, signIn } from './helpers'
 
 test('@smoke a key signs the browser in; afterwards no script, URL or storage holds it', async ({ page, context }) => {
   await page.goto('/projects')
@@ -45,4 +45,24 @@ test('a member sees projects but may not create one', async ({ page }) => {
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('heading', { name: 'Projects', level: 1 })).toBeVisible()
   await expect(page.getByRole('button', { name: 'New project' })).toHaveCount(0)
+})
+
+test('a sign-out the server did not confirm keeps the page, says so and tries again', async ({ page }) => {
+  await signIn(page)
+  await page.goto('/projects')
+  await expect(page.getByRole('heading', { name: 'Projects', level: 1 })).toBeVisible()
+  let refuse = true
+  await page.route('/auth/logout', async (route) => {
+    if (refuse) await route.fulfill({ status: 503, contentType: 'application/json', body: '{"code":"internal","message":"internal error"}', headers: { 'Retry-After': '1' } })
+    else await route.continue()
+  })
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByText('The sign-out failed: the server waits for its database')).toBeVisible()
+  await expect(page).toHaveURL(/\/projects$/)
+  expect((await page.request.get('/api/v1/projects')).status()).toBe(200)
+
+  refuse = false
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page).toHaveURL(/\/login/)
+  expect((await page.request.get('/api/v1/projects')).status()).toBe(401)
 })

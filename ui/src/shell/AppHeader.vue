@@ -2,14 +2,16 @@
 // The top bar of docs/mockups/live.html on the library's tokens: the brand, the navigation as
 // tabs, and on the right the connection's state, who is signed in, the theme switch and sign-out.
 // A local shell, not govengers/ui's AppShell, whose navigation is a sidebar (docs/ui.md).
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useLiveStatus } from '@/api/vue'
-import { identity, signOut } from '@/session'
+import { pausedSentence } from '@/errors'
+import { identity, SignInError, signOut } from '@/session'
 import Button from '@/ui/Button/Button.vue'
 import Icon from '@/ui/Icon/Icon.vue'
 import { useTheme } from '@/ui/theme'
+import { toast } from '@/ui/Toast/toast'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -24,12 +26,28 @@ const nav = [
 const dark = computed(() => theme.value === 'dark' || (theme.value === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches))
 const statusLabel = computed(() => ({ idle: 'idle', connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', ended: 'offline' })[status.value])
 
+// Sign-in only once the server confirmed the sign-out: a failed one keeps the page and the session
+// as the server still holds them, says why and offers to try again.
+const leaving = ref(false)
 async function leave(): Promise<void> {
+  leaving.value = true
   try {
     await signOut()
+  } catch (failure) {
+    if (identity.value !== null) {
+      toast({ message: signOutFailure(failure), variant: 'danger', action: { label: 'Try again', run: () => void leave() } })
+      return
+    }
   } finally {
-    await router.replace({ name: 'login' })
+    leaving.value = false
   }
+  await router.replace({ name: 'login' })
+}
+
+function signOutFailure(failure: unknown): string {
+  if (failure instanceof SignInError && failure.code === 'paused') return `The sign-out failed: ${pausedSentence}.`
+  if (failure instanceof SignInError && failure.code === 'network') return 'The sign-out failed: the server cannot be reached. You are still signed in.'
+  return 'The sign-out failed. You are still signed in.'
 }
 </script>
 
@@ -49,7 +67,7 @@ async function leave(): Promise<void> {
       <button type="button" class="pill" data-action="theme" @click="set(dark ? 'light' : 'dark')">
         <Icon :name="dark ? 'sun' : 'moon'" />{{ dark ? 'Light' : 'Dark' }}
       </button>
-      <Button variant="ghost" size="sm" data-action="logout" @click="leave">
+      <Button variant="ghost" size="sm" data-action="logout" :loading="leaving" @click="leave">
         <template #icon><Icon name="log-out" /></template>Sign out
       </Button>
     </div>

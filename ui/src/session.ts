@@ -102,7 +102,10 @@ async function change(send: () => Promise<Response>): Promise<void> {
   } catch {
     failure = new SignInError('network')
   }
-  await resume().catch(() => replace(null))
+  // A failed change keeps who the browser was when the server cannot be asked either; a
+  // completed one that cannot be read back leaves nobody.
+  const before = identity.value
+  await resume().catch(() => replace(failure === undefined ? null : before))
   if (failure !== undefined) throw failure
 }
 
