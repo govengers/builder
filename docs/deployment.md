@@ -94,6 +94,7 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
 - **The Docker socket** (`/var/run/docker.sock`) mounted, and its group added to the server's user:
   `--group-add "$(stat -c %g /var/run/docker.sock)"`. Whoever holds the socket controls the host; only the
   server gets it, never a sandbox (design B70).
+- **`/bin/sh`** in the image (Alpine's busybox): every git process of a fetch gets its address-space limit from `sh`'s `ulimit -v`, so that no Go runtime runs under it (design B111). An image without it reports the mirror unavailable at the start (`startup.mirror`).
 - **The data directory** at the same absolute path on the host and in the container, owned by uid 1000 (the
   server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Its layout:
 

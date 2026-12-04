@@ -24,6 +24,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 )
 
 // origin is a code host: a working tree served by git's own http-backend, protocol version 2
@@ -495,6 +496,17 @@ func TestAPausedStepIsNoBudgetOfItsOwn(t *testing.T) {
 
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, errors.Is(err, model.ErrFetchBounded), "a cancel by a pause or a shutdown is not the budget")
+}
+
+func TestAMirrorCheckWhoseLimitExecFailsSaysTheMirrorIsUnavailable(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20,
+		LimitExecutable: filepath.Join(t.TempDir(), "missing"),
+	})
+	require.NoError(t, err)
+
+	require.ErrorIs(t, repositories.CheckMirrorPrerequisite(t.Context()), model.ErrMirrorUnavailable)
 }
 
 func TestOnlyGitsOwnLinesTellALimitOrAGoneRef(t *testing.T) {

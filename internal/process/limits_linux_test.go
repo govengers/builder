@@ -4,6 +4,7 @@ package process_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -37,17 +38,30 @@ func TestLimitExecSetsTheLimitsOfTheProgramAndItsChildren(t *testing.T) {
 // TestMain) and answers its exit status.
 func runLimited(t *testing.T, limits process.Limits, script string) int {
 	t.Helper()
-	executable, err := os.Executable() // absolute: the script runs in a directory of its own
+	status, err := limitedStatus(t.Context(), limits, script, t.TempDir())
 	require.NoError(t, err)
-	invocation := limits.Wrap(executable, process.Invocation{Program: "sh", Arguments: []string{"-c", script}, Directory: t.TempDir()})
-	_, err = process.Exec{}.Run(t.Context(), invocation)
-	if err == nil {
-		return 0
+	return status
+}
+
+// limitedStatus is runLimited without require, for goroutines other than the test's: a failure of
+// limit-exec itself (exit status 2) is an error with its text.
+func limitedStatus(ctx context.Context, limits process.Limits, script, directory string) (int, error) {
+	executable, err := os.Executable() // absolute: the script runs in a directory of its own
+	if err != nil {
+		return 0, err
 	}
+	invocation := limits.Wrap(executable, process.Invocation{Program: "sh", Arguments: []string{"-c", script}, Directory: directory})
+	_, err = process.Exec{}.Run(ctx, invocation)
 	var exitError *process.ExitError
-	require.ErrorAs(t, err, &exitError)
-	require.NotEqual(t, 2, exitError.Code, "limit-exec failed itself: %s", exitError.Stderr)
-	return exitError.Code
+	switch {
+	case err == nil:
+		return 0, nil
+	case !errors.As(err, &exitError):
+		return 0, err
+	case exitError.Code == 2:
+		return 0, fmt.Errorf("limit-exec failed itself: %s", exitError.Stderr)
+	}
+	return exitError.Code, nil
 }
 
 func TestLimitExecReportsAProcessALimitEnded(t *testing.T) {
@@ -89,9 +103,11 @@ func TestAWriteOverTheFileLimitFails(t *testing.T) {
 func TestTheAddressSpaceLimitNeverCrashesLimitExec(t *testing.T) {
 	t.Parallel()
 	limits := process.Limits{FileBytes: 1 << 20, CPU: 10 * time.Second, AddressBytes: 1 << 30, Descriptors: 64}
-	const callers, calls, busy = 12, 80, 8
-	// Busy processes keep every core taken, so the runtime's threads in each call run late: the
-	// crash needed that contention to show. At a8be16f, with -race, this test failed in 2 of 6 runs at 50 calls per caller.
+	const callers, calls, busy = 4, 80, 4
+	// Busy processes keep the cores taken, so the runtime's threads in each call run late: the
+	// crash of a Go runtime under the limit needed that contention to show (at a8be16f, with
+	// -race, 2 of 6 runs of 12 callers by 50 calls failed). No Go runtime runs under the limit any
+	// more, so a few callers keep the guard at a sane cost.
 	contention, stop := context.WithCancel(t.Context())
 	defer stop()
 	for range busy {
@@ -99,11 +115,16 @@ func TestTheAddressSpaceLimitNeverCrashesLimitExec(t *testing.T) {
 		require.NoError(t, command.Start())
 		go func() { _ = command.Wait() }()
 	}
+	directory := t.TempDir()
 	var group errgroup.Group
 	for range callers {
 		group.Go(func() error {
 			for range calls {
-				if status := runLimited(t, limits, "exit 3"); status != 3 {
+				status, err := limitedStatus(t.Context(), limits, "exit 3", directory)
+				if err != nil {
+					return err
+				}
+				if status != 3 {
 					return fmt.Errorf("exit status %d instead of 3", status)
 				}
 			}
@@ -111,6 +132,20 @@ func TestTheAddressSpaceLimitNeverCrashesLimitExec(t *testing.T) {
 		})
 	}
 	require.NoError(t, group.Wait())
+}
+
+func TestTheProgramGetsOnlyTheEnvironmentItWasGiven(t *testing.T) {
+	t.Parallel()
+	limits := process.Limits{FileBytes: 1 << 20, CPU: 10 * time.Second, AddressBytes: 1 << 30, Descriptors: 64}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	given := []string{"PATH=" + os.Getenv("PATH"), "ONLY=this"}
+	invocation := limits.Wrap(executable, process.Invocation{Program: "env", Environment: given, Directory: t.TempDir()})
+
+	result, err := process.Exec{}.Run(t.Context(), invocation)
+
+	require.NoError(t, err, string(result.Stderr))
+	require.ElementsMatch(t, given, strings.Fields(string(result.Stdout)), "the shell that sets the address-space limit adds nothing (B111)")
 }
 
 func TestTheProgramDiesWithLimitExec(t *testing.T) {
