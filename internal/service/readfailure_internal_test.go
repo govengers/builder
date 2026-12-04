@@ -8,6 +8,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
@@ -35,6 +36,33 @@ func TestTransientFailureTellsTheDatabaseFromTheStatement(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, test.transient, transientFailure(test.err))
+		})
+	}
+}
+
+// A read that failed for good and the end of its run are serialised: whichever comes first, the
+// run that ended is not reported.
+func TestAnEndedRunsReadThatFailedForGoodIsNotReported(t *testing.T) {
+	run := uuid.New()
+	failure := &pgconn.PgError{Code: "42703"}
+	for name, endFirst := range map[string]bool{"the end first": true, "the failure first": false} {
+		t.Run(name, func(t *testing.T) {
+			executions := &ExecutionService{cancels: map[uuid.UUID]context.CancelCauseFunc{}, unreadable: map[uuid.UUID]error{}}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			executions.track(run, cancel)
+			if endFirst {
+				executions.Cancel(run, model.RunStateFinished)
+				ended, reported := executions.reportUnreadable(ctx, run, failure)
+				require.False(t, reported)
+				require.Equal(t, model.RunStateFinished, ended.state)
+			} else {
+				_, reported := executions.reportUnreadable(ctx, run, failure)
+				require.True(t, reported)
+				require.Error(t, executions.unreadableError())
+				executions.Cancel(run, model.RunStateFinished)
+			}
+			require.NoError(t, executions.unreadableError(), "the run ended: nothing waits for it")
 		})
 	}
 }

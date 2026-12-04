@@ -122,10 +122,13 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 }
 
 // Cancel ends the execution of a run that ended in the record, in state (cancelled or
-// finished); a run that does not execute here is left alone.
+// finished), and drops a failed read of it; a run that does not execute here is left alone. It
+// holds the mutex while it does both, so a read that failed for good meanwhile sees the end and is
+// not reported (read).
 func (s *ExecutionService) Cancel(run uuid.UUID, state model.RunState) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	delete(s.unreadable, run)
 	if cancel, found := s.cancels[run]; found {
 		cancel(runEndedError{state: state})
 	}
@@ -192,15 +195,38 @@ func (s *ExecutionService) read(ctx context.Context, id uuid.UUID) (*model.Run, 
 	case ctx.Err() != nil:
 		we.String("run.stopped", "the server stopped while its read failed").Success()
 	case !finalError(err):
+		if ended, reported := s.reportUnreadable(ctx, id, err); !reported {
+			// The run ended while its read failed: nothing waits for it.
+			we.String("run.skipped", "no longer queued").String("run.state", string(ended.state)).Success()
+			break
+		}
 		we.Failure(err).Bool("read.permanent", true)
 		s.metrics.readFailures.Inc()
-		s.mutex.Lock()
-		s.unreadable[id] = err
-		s.mutex.Unlock()
 	default:
 		we.Failure(err)
 	}
 	return nil, false
+}
+
+// reportUnreadable keeps a run's read that failed for good for readiness, unless the run ended
+// meanwhile: the end is checked under the mutex Cancel holds, so a Cancel either came first and is
+// seen here, or comes after and drops the report.
+func (s *ExecutionService) reportUnreadable(ctx context.Context, id uuid.UUID, err error) (runEndedError, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	var ended runEndedError
+	if errors.As(context.Cause(ctx), &ended) {
+		return ended, false
+	}
+	s.unreadable[id] = err
+	return runEndedError{}, true
+}
+
+// unreadableRuns answers the runs whose read to execute failed for good and is still reported.
+func (s *ExecutionService) unreadableRuns() []uuid.UUID {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Collect(maps.Keys(s.unreadable))
 }
 
 // forgetUnreadable drops a run's failed read: the run was read, is offered again or ended.

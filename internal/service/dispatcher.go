@@ -617,7 +617,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	for _, run := range open {
 		d.dispatch(ctx, run)
 	}
-	watched := append(d.executions.Executing(), d.logs.Followed()...)
+	watched := d.watched(open)
 	answered := true
 	for _, id := range watched {
 		run, err := d.byID(ctx, id)
@@ -633,6 +633,30 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		d.readsAnswered()
 	}
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
+}
+
+// watched are the runs a resynchronisation reads one by one besides the open ones: those this
+// server executes, those whose log someone follows, and those whose read failed for good (the
+// dispatcher's or an execution's), so a run that ended while the feed reconnected ends its report.
+// Each once, none of open.
+func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
+	seen := make(map[uuid.UUID]bool, len(open))
+	for _, run := range open {
+		seen[run.ID] = true
+	}
+	d.mutex.Lock()
+	failed := slices.Collect(maps.Keys(d.unreadable))
+	d.mutex.Unlock()
+	var watched []uuid.UUID
+	for _, ids := range [][]uuid.UUID{d.executions.Executing(), d.logs.Followed(), failed, d.executions.unreadableRuns()} {
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				watched = append(watched, id)
+			}
+		}
+	}
+	return watched
 }
 
 // handleAll reads the changed runs, each a unit of work of its own, and acts on them oldest first,
@@ -710,8 +734,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.disarm(run.ID)
 		d.forget(run.ID)
 		d.scheduler.Withdraw(run.ID)
-		d.executions.forgetUnreadable(run.ID)
-		d.executions.Cancel(run.ID, run.State)
+		d.executions.Cancel(run.ID, run.State) // drops a failed read of it too
 		d.logs.End(run.ID)
 	case model.RunStateRunning:
 	}

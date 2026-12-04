@@ -379,6 +379,31 @@ func TestAnExecutionsReadFailedForGoodIsForgottenWhenItsRunEnds(t *testing.T) {
 		"the run ended: nothing waits for it")
 }
 
+// A run whose execution read failed for good and that ended while the feed missed its change is
+// read by the next resynchronisation, which ends the report.
+func TestAResyncReadsARunWhoseExecutionReadFailedForGood(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	refusing := application.NewRefusingRuns(t)
+	refusing.Break.Store(true) // only the executor's reads: the dispatcher reads the record as it is
+	resyncs := make(chan struct{})
+	dispatcher, _ := newDispatcher(t, application, dispatching{
+		runs: application.Runs, executions: refusingExecutions(t, application, refusing.Service), feed: scriptedFeed{resyncs: resyncs},
+	})
+	runDispatcher(t, dispatcher)
+
+	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "outcome": "failure", "read.permanent": "true"})
+	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
+	refusing.Break.Store(false)
+	_, err := application.Runs.Cancel(asAdmin(t, application), run) // the feed reports no change
+	require.NoError(t, err)
+	resyncs <- struct{}{}
+	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
+		"the resync read the ended run")
+}
+
 // A watched run whose read fails for good in a resynchronisation is reported, though the same
 // resynchronisation read the open runs.
 func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
@@ -386,6 +411,9 @@ func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
+	// Cancelled, so it is not among the open runs: only the watched read reads it.
+	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	require.NoError(t, err)
 	follower, err := application.Execution.Logs.Follow(run)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, follower.Close()) })
