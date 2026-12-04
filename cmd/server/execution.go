@@ -4,11 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +17,7 @@ import (
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/runlog"
@@ -127,111 +125,29 @@ func reportEngine(sandboxes *docker.Sandboxes, emitter wideevent.Emitter, regist
 const installationFile = "installation-id"
 
 // installationOf names this installation among the runtime's users (docker.InstanceLabel) and in
-// the database (B81: the leadership row, every session's application_name): a UUID
-// kept in the data directory, published once, at the first start, so every spelling of the
-// directory's path and every later start name the same installation. It is written to a
-// temporary file, synced, and linked into place, which never replaces an id already there; a
-// crash leaves either no id or a whole one. An empty or broken id file (from a copy, a hand edit)
-// is replaced with a new id and a loud event: no container can carry an id that never was. The
-// caller holds the data directory's lock (lockDataDirectory), so no other server reads it meanwhile.
+// the database (B81: the leadership row, every session's application_name): a UUID kept in the
+// data directory, published once (datadir.ID). An empty or broken id file is replaced with a new
+// id and a loud event. The caller holds the data directory's lock (lockDataDirectory).
 func installationOf(dataDirectory string, emitter wideevent.Emitter) (uuid.UUID, error) {
-	path := filepath.Join(dataDirectory, installationFile)
-	content, err := os.ReadFile(path) //nolint:gosec // G304: the server's own data directory
-	if err == nil {
-		if id, parseError := uuid.Parse(strings.TrimSpace(string(content))); parseError == nil {
-			return id, nil
-		}
+	return datadir.ID(dataDirectory, installationFile, func(path string) {
 		we := wideevent.Begin(emitter, "startup.installation")
 		we.String("installation.file", path).Bool("degraded", true).Failure(errors.New("the installation id file holds no id; a new one replaces it"))
 		we.Emit()
-		if err := os.Remove(path); err != nil {
-			return uuid.Nil, fmt.Errorf("replace %s: %w", path, err)
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return uuid.Nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	id := uuid.New()
-	staged := path + ".new"
-	if err := writeSynced(staged, []byte(id.String()+"\n")); err != nil {
-		return uuid.Nil, fmt.Errorf("write %s: %w", staged, err)
-	}
-	defer func() { _ = os.Remove(staged) }() // the link holds the id now, or the start fails
-	if err := os.Link(staged, path); err != nil {
-		return uuid.Nil, fmt.Errorf("publish %s: %w", path, err)
-	}
-	if err := syncDirectory(dataDirectory); err != nil {
-		return uuid.Nil, fmt.Errorf("sync %s: %w", dataDirectory, err)
-	}
-	return id, nil
-}
-
-func writeSynced(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(content)
-	return errors.Join(err, file.Sync(), file.Close())
+	})
 }
 
 // lockFile is the data directory's lock, held by the one server that uses it.
 const lockFile = "lock"
 
-// lockDataDirectory takes an exclusive lock on the data directory, held until the returned file
-// is closed or the process ends: two servers on one directory would remove each other's sandboxes
-// and write the same repositories (B81 (1)). A second server waits for the lock, a standby, and
-// says so on a wide event: the first one's end, not a timer, lets it go on (B1). The wait ends
-// when ctx ends; its flock then stays blocked on the open file until the lock is free or the
-// process exits, which follows.
+// lockDataDirectory takes the data directory's lock (datadir.Lock): two servers on one directory
+// would remove each other's sandboxes and write the same repositories (B81 (1)). A second server
+// waits for the lock, a standby, and says so on a wide event of its own, emitted before the wait.
 func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*os.File, error) {
-	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
-		return nil, fmt.Errorf("create %s: %w", dataDirectory, err)
-	}
-	path := filepath.Join(dataDirectory, lockFile)
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o640) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
-		err = waitForLock(ctx, file, emitter)
-		if ctx.Err() != nil {
-			// the wait's flock may still use the file: it stays open until the process ends
-			return nil, fmt.Errorf("lock %s: %w", path, ctx.Err())
-		}
-	}
-	if err != nil {
-		_ = file.Close() // the lock is the error to report
-		return nil, fmt.Errorf("lock %s: %w", path, err)
-	}
-	return file, nil
-}
-
-// waitForLock waits for the lock another server holds. That it waits is a wide event of its own,
-// emitted before the wait: an operator, and the tests, see a standby at once.
-func waitForLock(ctx context.Context, file *os.File, emitter wideevent.Emitter) error {
-	we := wideevent.Begin(emitter, "startup.data_lock")
-	we.String("data_lock.file", file.Name()).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
-	we.Emit()
-	locked := make(chan error, 1)
-	descriptor := int(file.Fd())
-	go func() {
-		locked <- recovering(func() error { return syscall.Flock(descriptor, syscall.LOCK_EX) })()
-	}()
-	select {
-	case err := <-locked:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func syncDirectory(path string) error {
-	directory, err := os.Open(path) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return datadir.Lock(ctx, dataDirectory, lockFile, func(path string) {
+		we := wideevent.Begin(emitter, "startup.data_lock")
+		we.String("data_lock.file", path).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
+		we.Emit()
+	})
 }
 
 // clients are what the execution reaches outside the process: git, the container runtime and
