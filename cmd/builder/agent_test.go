@@ -1,0 +1,47 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// agentReady serves /api/ready with status on a loopback port and points METRICS_ADDRESS at it.
+func agentReady(t *testing.T, status int) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/ready", func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(status) })
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	t.Setenv("DATA_DIRECTORY", t.TempDir())
+	t.Setenv("METRICS_ADDRESS", server.Listener.Addr().String())
+}
+
+// `builder agent probe` exits 0 when the agent's /ready answers 200, else 1 with the reason (B101).
+func TestTheAgentProbeAsksReady(t *testing.T) {
+	agentReady(t, http.StatusOK)
+	var output strings.Builder
+	require.Equal(t, 0, runAgent([]string{"probe"}, &output))
+	require.Empty(t, output.String())
+
+	agentReady(t, http.StatusServiceUnavailable)
+	output.Reset()
+	require.Equal(t, 1, probeAgent(&output, time.Second))
+	require.Contains(t, output.String(), "503 Service Unavailable")
+
+	t.Setenv("METRICS_ADDRESS", "9091")
+	output.Reset()
+	require.Equal(t, 1, probeAgent(&output, time.Second))
+	require.Contains(t, output.String(), `METRICS_ADDRESS "9091"`)
+}
+
+// Anything but no argument or `probe` is a usage error, never a second agent.
+func TestTheAgentRefusesOtherArguments(t *testing.T) {
+	var output strings.Builder
+	require.Equal(t, 2, runAgent([]string{"serve"}, &output))
+	require.Contains(t, output.String(), "usage: builder agent [probe]")
+}

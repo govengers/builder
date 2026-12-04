@@ -327,6 +327,15 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 	return run, nil
 }
 
+// ByIDAt reads one run as ByID does, and the database's clock at the read.
+func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetRunAt(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
+	}
+	return toRun(row.Run, row.Project, row.FilesPrunedAt), row.ReadAt, nil
+}
+
 // openRunsPage is how many open runs one query reads.
 const openRunsPage = 500
 
