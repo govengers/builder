@@ -212,6 +212,8 @@ func (d *Dispatcher) Run(parent context.Context) error {
 			return err
 		}
 	}
+	d.intake.OnCountWaiting(func(run uuid.UUID) { d.countLater(ctx, run) })
+	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
 	handled, executed := make(chan struct{}), make(chan struct{})
 	d.goOwned(func() {
@@ -413,11 +415,16 @@ func (d *Dispatcher) reconcileQueued(ctx, server context.Context, queued []model
 	return failures
 }
 
-// reconcileWaiting queues each waiting run whose push landed and gives every other its deadline.
+// reconcileWaiting queues each waiting run whose push landed and gives every other its deadline;
+// a run with ref gets its deadline and its intake, as at its request (B92).
 func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []model.Run) []error {
 	var failures []error
 	queued := 0
 	for _, run := range waiting {
+		if !run.Pushed {
+			d.dispatch(server, run) // its deadline and its intake outlive the attempt
+			continue
+		}
 		taken, err := d.intake.Reconcile(ctx, run)
 		switch {
 		case taken:
@@ -847,9 +854,15 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
 	delete(d.unreadable, run.ID)
 	d.mutex.Unlock()
+	if run.State != model.RunStateWaiting {
+		d.intake.LeftWaiting(run.ID)
+	}
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)
+		if !run.Pushed {
+			d.takeRef(ctx, run)
+		}
 	case model.RunStateQueued:
 		d.disarm(run.ID)
 		if d.leftBehind(run.ID) {
@@ -1089,6 +1102,67 @@ func (d *Dispatcher) forget(run uuid.UUID) {
 	}
 }
 
+// countLater takes the intake of a landed push whose count found no free count (B92) once its push
+// let go of the run: as a run with ref's, until the run's deadline.
+func (d *Dispatcher) countLater(ctx context.Context, id uuid.UUID) {
+	d.intake.AfterPush(id, func() {
+		d.goOwned(func() {
+			var current *model.Run
+			_, err := retry(ctx, func() error {
+				read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+				defer cancel()
+				var err error
+				current, err = d.runs.ByID(read, id)
+				return err
+			}, finalError)
+			switch {
+			case err == nil && current.State == model.RunStateWaiting:
+				d.takeRef(ctx, *current)
+			case err == nil:
+				d.intake.LeftWaiting(id)
+			}
+		})
+	})
+}
+
+// takeRef starts the intake of a waiting run with ref (B92), or of a landed push whose count found
+// no free count, a unit of work of its own on a goroutine of the Dispatcher's: the commit of a
+// request brought it here through the feed, so the request itself never counts. An intake that fails (the record or git for a moment) is tried
+// again with backoff until the run's deadline, which then takes it again or ends it (B66). An
+// intake of the run already under way decides it (ErrPushInFlight).
+func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
+	d.goOwned(func() {
+		we := wideevent.Begin(d.emitter, "run.intake")
+		defer we.Emit()
+		we.UUID("run.id", run.ID)
+		ctx, cancel := context.WithDeadline(wideevent.NewContext(server, we), run.CreatedAt.Add(d.deadline))
+		defer cancel()
+		attempts, err := retry(ctx, func() error {
+			// A paused server writes nothing (B81): each attempt waits for the leader, fenced.
+			if err := awaitLeader(ctx, d.leader); err != nil {
+				return err
+			}
+			fenced, release := fence(ctx, d.leader)
+			defer release()
+			_, err := d.intake.Reconcile(fenced, run)
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrPushInFlight) || finalError(err) })
+		if attempts > 1 {
+			we.Int("run.intake_attempts", attempts)
+		}
+		switch {
+		case errors.Is(err, ErrPushInFlight):
+			we.String("run.intake", "under way").Success()
+		case errors.Is(err, model.ErrConflict):
+			we.String("run.intake", "the run moved on").Success()
+		case err != nil:
+			we.Failure(err)
+		default:
+			we.String("run.intake", "decided").Success()
+		}
+	})
+}
+
 // arm sets the deadline of a waiting run, once: its request time plus WaitingDeadline (B66).
 func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
@@ -1149,7 +1223,11 @@ func (d *Dispatcher) expire(server context.Context, run model.Run) {
 		return
 	}
 	summary := model.SummaryNoPush
-	if errors.Is(err, ErrNotAccepted) {
+	switch {
+	case !run.Pushed:
+		summary = model.SummaryNotTaken
+	case errors.Is(err, ErrNotAccepted), errors.Is(err, ErrNoCount):
+		// its push landed: never "no push received" (B92)
 		summary = model.SummaryNotAccepted
 	}
 	d.cancelExpired(wideevent.NewContext(server, we), run, summary)

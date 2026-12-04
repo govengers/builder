@@ -142,7 +142,10 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
 	require.NoError(t, err)
 	prepared := newRemote(t, options)
-	application.Runs, err = service.NewRunService(&service.RunServiceOptions{RunRepository: repositories.Runs, Pins: prepared.Remote})
+	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
+		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
+		CountTimeout: options.CountTimeout,
+	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})

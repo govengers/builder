@@ -41,6 +41,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/authentication"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
@@ -332,11 +333,13 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The clients before the services that use them (LAY-002): the run service pins commits and
+	// counts trees in the git repositories (B75, B92).
 	reached, err := newClients(options.Execution, options.Installation)
 	if err != nil {
 		return nil, err
 	}
-	businessServices, err := newServices(options.Pool, livewireStores.audit, jobStore, reached.remote)
+	businessServices, err := newServices(options.Pool, livewireStores.audit, jobStore, reached.remote, options.Execution.treeBounds())
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +394,9 @@ func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(er
 	return &created, errors.Join(failures[:]...)
 }
 
-func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobspostgres.Store, pins service.Pins) (*services, error) {
+// newServices builds the business services; the run service pins commits and counts trees in
+// remote (B75, B92).
+func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories, bounds model.TreeBounds) (*services, error) {
 	var failures [3]error
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
@@ -403,7 +408,9 @@ func newServices(pool *pgxpool.Pool, auditor repository.Auditor, jobStore *jobsp
 	created := services{runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository}
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
-	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{RunRepository: runRepository, Pins: pins})
+	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
+		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: bounds,
+	})
 	return &created, errors.Join(failures[:]...)
 }
 

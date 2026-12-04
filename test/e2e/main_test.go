@@ -127,17 +127,18 @@ type startupEvent struct {
 // launch is how a test starts a server: on which database and data directory, and until which
 // event of its start it waits.
 type launch struct {
-	database string
-	data     string
-	until    string // startup.listen, startup.data_lock or startup.lead
+	environment []string // variables (KEY=value) added to the suite\'s own
+	database    string
+	data        string
+	until       string // startup.listen, startup.data_lock or startup.lead
 }
 
 // start runs the server binary on the test's own database with free ports and answers once it
 // leads: no sleep, no polling. SIGTERM stops it after the test, so a coverage build writes its
-// profile.
-func start(t *testing.T) *builder {
+// profile; environment adds variables (KEY=value) to the suite's own.
+func start(t *testing.T, environment ...string) *builder {
 	t.Helper()
-	return startWith(t, launch{database: postgres.Database(t), data: t.TempDir(), until: "startup.lead"})
+	return startWith(t, launch{database: postgres.Database(t), data: t.TempDir(), until: "startup.lead", environment: environment})
 }
 
 // startWith runs the server binary as launch says and answers once it wrote the event launch
@@ -155,6 +156,7 @@ func startWith(t *testing.T, options launch) *builder {
 		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker).
 		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
 	)
+	command.Env = append(command.Env, options.environment...)
 	events, err := command.StderrPipe()
 	require.NoError(t, err)
 	require.NoError(t, command.Start())

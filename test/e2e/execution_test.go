@@ -128,3 +128,60 @@ func TestARunningRunIsCancelledAndAMissingImageIsErrored(t *testing.T) {
 	_, frame = server.follow(t, missing.ID.String())
 	require.Equal(t, "errored", *frame.Verdict, "a missing image is the infrastructure's, never red")
 }
+
+// A tree over B71's bounds or with a submodule passes the remote's hook and is errored at intake
+// (B92), never offered to a sandbox: its log stream ends at once with the verdict.
+func TestATreeOverTheBoundsIsErroredAtIntake(t *testing.T) {
+	t.Parallel()
+	server := start(t, "WORKSPACE_MAXIMUM_FILES=2")
+	admin := server.client(t, adminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+		recipe("green", 60, "true"),
+	}}, nil)
+	require.NoError(t, err)
+	testCases := []struct {
+		name    string
+		prepare func(caller *testapplication.Checkout)
+		summary string
+	}{
+		{
+			name: "too many files",
+			prepare: func(caller *testapplication.Checkout) {
+				for _, name := range []string{"go.mod", "a.go", "b.go"} {
+					caller.Write(name, "x")
+				}
+				caller.Git("add", "-A")
+			},
+			summary: "the tree is larger than a workspace may be: more than 2 files, at most 2 files of 2147483648 bytes",
+		},
+		{
+			name: "a submodule",
+			prepare: func(caller *testapplication.Checkout) {
+				caller.Write("go.mod", "x")
+				caller.Git("add", "-A")
+				caller.Git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("a", 40)+",vendor/module/sub")
+			},
+			summary: "the tree holds a submodule, which a workspace does not take",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "green"}, nil)
+			require.NoError(t, err)
+			caller := testapplication.NewCheckout(t)
+			testCase.prepare(caller)
+			snapshot := caller.Git("commit-tree", "-m", "builder snapshot", caller.Git("write-tree"))
+			output, err := caller.Push(server.serverURL+"/git/builder.git", requested.ID.String(), *requested.PushToken, snapshot+":"+requested.RefName)
+			require.NoError(t, err, "the hook refuses neither: %s", output)
+
+			log, frame := server.follow(t, requested.ID.String())
+
+			require.Empty(t, log)
+			require.Equal(t, "errored", *frame.Verdict)
+			refused, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+			require.NoError(t, err)
+			require.Equal(t, testCase.summary, refused.Summary)
+			require.Nil(t, refused.StartedAt, "never offered to a sandbox")
+		})
+	}
+}

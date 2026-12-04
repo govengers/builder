@@ -481,8 +481,8 @@ func (c *cancellingConnection) Write(message []byte) (int, error) {
 // neverFires is an AfterFunc whose deadlines never fall due: a waiting run keeps waiting.
 func neverFires(time.Duration, func()) func() bool { return func() bool { return true } }
 
-// requestWaiting requests a run without a ref: it waits for its push.
-func requestWaiting(t *testing.T, application *testapplication.Application) *api.RequestedRunItem {
+// requestPushed requests a run without a ref: it waits for its push.
+func requestPushed(t *testing.T, application *testapplication.Application) *api.RequestedRunItem {
 	t.Helper()
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
@@ -501,7 +501,7 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{AfterFunc: neverFires},
 	})
 	projectID, _ := project(t, application)
-	requested := requestWaiting(t, application)
+	requested := requestPushed(t, application)
 	pushDirectly(t, application, projectID, requested.RefName)
 
 	terminateLockSession(t, observer, application.Leader)
@@ -521,7 +521,7 @@ func TestAWaitingRunWhosePushLandedIsQueuedAtTheStart(t *testing.T) {
 	}
 	first := testapplication.NewLeading(t, options)
 	projectID, _ := project(t, first)
-	requested := requestWaiting(t, first)
+	requested := requestPushed(t, first)
 	pushDirectly(t, first, projectID, requested.RefName)
 	first.Stop() // the server ends before it took the push
 
@@ -539,8 +539,8 @@ type pausingAccept struct {
 	pause func()
 }
 
-func (r pausingAccept) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot) error {
-	err := r.Repositories.Accept(ctx, project, run, snapshot)
+func (r pausingAccept) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
+	err := r.Repositories.Accept(ctx, project, run, snapshot, base)
 	r.pause()
 	return err
 }
@@ -566,7 +566,7 @@ func TestAClientPushThatMeetsAPauseWaitsForTheResume(t *testing.T) {
 		}},
 	})
 	project(t, application)
-	requested := requestWaiting(t, application)
+	requested := requestPushed(t, application)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 	armed.Store(true)
@@ -607,7 +607,7 @@ func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	projectID, _ := project(t, application)
-	requested := requestWaiting(t, application)
+	requested := requestPushed(t, application)
 	pushDirectly(t, application, projectID, requested.RefName)
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)

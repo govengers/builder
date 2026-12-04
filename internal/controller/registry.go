@@ -91,7 +91,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		}),
 		declarations.runResource(),
 		livewire.NewMutation("requestRun", http.MethodPost, "/runs", &livewire.MutationOptions[livewire.NoParameters, api.RequestRunRequest, api.RequestedRunItem]{
-			Description: "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it is queued at once.",
+			Description: "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
 			Check:       isMember, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.requestRun,
 		}),
 		livewire.NewMutation("cancelRun", http.MethodPost, "/runs/{id}/cancel", &livewire.MutationOptions[api.RunParameters, livewire.NoBody, api.RunItem]{

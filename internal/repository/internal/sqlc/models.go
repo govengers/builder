@@ -77,6 +77,9 @@ type Run struct {
 	WorkspaceCommit *string
 	ExecutionPolicy *string
 	JudgedOrder     *int64
+	TreeFiles       *int64
+	TreeBytes       *int64
+	TreeSubmodules  *int64
 }
 
 type RunFile struct {
