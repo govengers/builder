@@ -20,38 +20,72 @@ const (
 	backstopAfter  = 5 * time.Minute
 )
 
+// deadline is an armed grace or backstop: its timer's stop. A callback acts only while its own
+// deadline is still the registered one, so a callback that fired before a newer deadline was armed
+// neither removes that one nor acts.
+type deadline struct {
+	stop func() bool
+}
+
 // armGrace arms the agent's grace from now (B85): the later of the end of its connection and the
 // leader's acquisition, whichever the caller stands at. The caller holds the mutex.
 func (d *AgentDispatch) armGrace(key uuid.UUID) {
+	d.armGraceIn(key, d.hub.Grace())
+}
+
+// armGraceIn arms the agent's grace after delay; the caller holds the mutex.
+func (d *AgentDispatch) armGraceIn(key uuid.UUID, delay time.Duration) {
 	d.disarmGrace(key)
-	d.graces[key] = d.afterFunc(d.hub.Grace(), func() { d.graceEnded(key) })
+	if d.stopped {
+		return
+	}
+	armed := &deadline{}
+	armed.stop = d.afterFunc(delay, func() { d.graceEnded(key, armed) })
+	d.graces[key] = armed
 }
 
 // disarmGrace stops the agent's grace; the caller holds the mutex.
 func (d *AgentDispatch) disarmGrace(key uuid.UUID) {
-	if stop, armed := d.graces[key]; armed {
-		stop()
+	if armed, found := d.graces[key]; found {
+		armed.stop()
 		delete(d.graces, key)
 	}
 }
 
-// graceEnded gives the agent's running runs away (`errored` "lost the agent", B85), unless the
-// agent connected meanwhile or the server is paused (the resume arms the grace again from its
-// acquisition).
-func (d *AgentDispatch) graceEnded(key uuid.UUID) {
+// graceEnded gives the agent's running runs away (`errored` "lost the agent", B85) while armed is
+// still its grace: not once the agent connected, a newer grace was armed or the server stopped,
+// and not in a pause (the resume arms the grace again from its acquisition).
+func (d *AgentDispatch) graceEnded(key uuid.UUID, armed *deadline) {
 	d.mutex.Lock()
-	delete(d.graces, key)
-	_, connected := d.agents[key]
-	ctx := d.ctx
-	if ctx == nil && !connected && !d.paused {
-		d.graces[key] = d.afterFunc(assignRetry, func() { d.graceEnded(key) }) // Run has not begun yet
+	if d.graces[key] != armed {
+		d.mutex.Unlock()
+		return
 	}
-	skip := connected || d.paused || ctx == nil
+	ctx := d.ctx
+	if ctx == nil && !d.paused && !d.stopped {
+		armed.stop = d.afterFunc(assignRetry, func() { d.graceEnded(key, armed) }) // Run has not begun yet
+		d.mutex.Unlock()
+		return
+	}
+	_, connected := d.agents[key]
+	skip := connected || d.paused || d.stopped || ctx == nil || ctx.Err() != nil
+	if skip {
+		delete(d.graces, key)
+	}
 	d.mutex.Unlock()
 	if skip {
 		return
 	}
-	d.giveUpAll(ctx, key, model.SummaryLostAgent, true)
+	// The grace stays registered while its runs are given up: a hello or a newer grace ends it.
+	d.giveUpAll(ctx, key, model.SummaryLostAgent, func() bool {
+		_, connected := d.agents[key]
+		return d.graces[key] == armed && !connected && !d.paused
+	})
+	d.mutex.Lock()
+	if d.graces[key] == armed {
+		delete(d.graces, key)
+	}
+	d.mutex.Unlock()
 }
 
 // armBackstop arms the run's backstop (B85): its start plus 15 minutes, its recipe's timeout and 5
@@ -68,24 +102,41 @@ func (d *AgentDispatch) armBackstop(run model.Run) {
 // the mutex.
 func (d *AgentDispatch) armBackstopIn(id, key uuid.UUID, fence int64, delay time.Duration) {
 	d.disarmBackstop(id)
-	d.backstops[id] = d.afterFunc(max(delay, 0), func() {
+	if d.stopped {
+		return
+	}
+	armed := &deadline{}
+	armed.stop = d.afterFunc(max(delay, 0), func() {
 		d.mutex.Lock()
-		delete(d.backstops, id)
-		ctx, paused := d.ctx, d.paused
-		if ctx == nil && !paused {
+		if d.backstops[id] != armed {
+			d.mutex.Unlock()
+			return
+		}
+		ctx, paused, stopped := d.ctx, d.paused, d.stopped
+		if ctx == nil && !paused && !stopped {
 			d.armBackstopIn(id, key, fence, assignRetry) // Run has not begun yet
+			d.mutex.Unlock()
+			return
 		}
 		d.mutex.Unlock()
-		if ctx != nil && !paused {
-			go d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: model.SummaryAgentDidNotReport, timed: true})
+		if ctx != nil && ctx.Err() == nil && !paused && !stopped {
+			d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: model.SummaryAgentDidNotReport, valid: func() bool {
+				return d.backstops[id] == armed && !d.paused
+			}})
 		}
+		d.mutex.Lock()
+		if d.backstops[id] == armed {
+			delete(d.backstops, id)
+		}
+		d.mutex.Unlock()
 	})
+	d.backstops[id] = armed
 }
 
 // disarmBackstop stops the run's backstop; the caller holds the mutex.
 func (d *AgentDispatch) disarmBackstop(run uuid.UUID) {
-	if stop, armed := d.backstops[run]; armed {
-		stop()
+	if armed, found := d.backstops[run]; found {
+		armed.stop()
 		delete(d.backstops, run)
 	}
 }
@@ -109,69 +160,99 @@ func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	}
 }
 
+// Owners implements AgentObserver: the agents that own running runs.
+func (d *AgentDispatch) Owners() []uuid.UUID {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.ownersLocked()
+}
+
+// ownersLocked is Owners; the caller holds the mutex.
+func (d *AgentDispatch) ownersLocked() []uuid.UUID {
+	var owners []uuid.UUID
+	for _, owner := range d.running {
+		if !slices.Contains(owners, owner.agent) {
+			owners = append(owners, owner.agent)
+		}
+	}
+	return owners
+}
+
 // Revoked implements AgentObserver: the running runs of an agent whose key was revoked are
-// `errored` "the agent's key was revoked" at once, without the grace (B82).
+// `errored` "the agent's key was revoked" at once, without the grace (B82); a failed read of them
+// is tried again with backoff while the server lives.
 func (d *AgentDispatch) Revoked(key uuid.UUID) {
 	d.mutex.Lock()
 	d.disarmGrace(key)
 	ctx := d.ctx
 	d.mutex.Unlock()
 	if ctx != nil {
-		go d.giveUpAll(ctx, key, model.SummaryAgentRevoked, false)
+		go d.giveUpAll(ctx, key, model.SummaryAgentRevoked, nil)
 	}
 }
 
-// giveUpAll gives up every running run of the agent with summary.
-func (d *AgentDispatch) giveUpAll(ctx context.Context, key uuid.UUID, summary string, timed bool) {
-	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-	running, err := d.runs.RunningOfAgent(reading, key)
-	cancel()
+// giveUpAll gives up every running run of the agent with summary: the read of its runs and each
+// guarded write tried again with backoff while the server lives and valid, if set, holds (under the
+// mutex).
+func (d *AgentDispatch) giveUpAll(ctx context.Context, key uuid.UUID, summary string, valid func() bool) {
+	errStopped := errors.New("stopped")
+	var running []model.Run
+	_, err := retry(ctx, func() error {
+		if !d.stillValid(valid) {
+			return errStopped
+		}
+		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+		defer cancel()
+		var err error
+		running, err = d.runs.RunningOfAgent(reading, key)
+		return err
+	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	if err != nil {
-		we := wideevent.Begin(d.emitter, "agent.give_up")
-		we.UUID("agent.key", key).String("run.summary", summary).Failure(err)
-		we.Emit()
-		if timed {
-			d.mutex.Lock()
-			if _, connected := d.agents[key]; !connected && !d.paused {
-				d.graces[key] = d.afterFunc(retryBackoff(1), func() { d.graceEnded(key) })
-			}
-			d.mutex.Unlock()
+		if !errors.Is(err, errStopped) && ctx.Err() == nil {
+			we := wideevent.Begin(d.emitter, "agent.give_up")
+			we.UUID("agent.key", key).String("run.summary", summary).Failure(err)
+			we.Emit()
 		}
 		return
 	}
 	for _, run := range running {
-		d.giveUp(ctx, runEnd{run: run.ID, agent: key, fence: run.AssignmentFence, summary: summary, timed: timed})
+		d.giveUp(ctx, runEnd{run: run.ID, agent: key, fence: run.AssignmentFence, summary: summary, valid: valid})
 	}
 }
 
-// runEnd is a run the leader ends without its agent's verdict: the agent's assignment of fence,
-// the summary, and whether a deadline decided it (the grace, the backstop).
+// stillValid says whether an end may still be written: valid, if set, under the mutex.
+func (d *AgentDispatch) stillValid(valid func() bool) bool {
+	if valid == nil {
+		return true
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return valid()
+}
+
+// runEnd is a run the leader ends without its agent's verdict: the agent's assignment of fence and
+// the summary; valid, for a deadline's end, says under the mutex whether the deadline that decided
+// it still stands (not superseded, the agent not back, the server not paused: the resume arms the
+// deadline again).
 type runEnd struct {
 	run, agent uuid.UUID
 	fence      int64
 	summary    string
-	timed      bool
+	valid      func() bool
 }
 
 // giveUp finishes the run of the agent's assignment `errored` with its summary, guarded by state,
-// agent and fence (B83: never twice), tried again with backoff; a timed end stops in a pause,
-// since the resume arms its deadline again, and the grace's when the agent connected again.
+// agent and fence (B83: never twice), tried again with backoff while the end is still valid.
 func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) {
-	run, key, fence, summary, timed := end.run, end.agent, end.fence, end.summary, end.timed
+	run, key, fence, summary := end.run, end.agent, end.fence, end.summary
 	we := wideevent.Begin(d.emitter, "run.give_up")
 	defer we.Emit()
 	we.UUID("run.id", run).UUID("agent.key", key).Int64("run.fence", fence).String("run.summary", summary)
 	ctx = wideevent.NewContext(ctx, we)
-	errStopped := errors.New("stopped: paused, or the agent is back")
+	errStopped := errors.New("stopped: superseded, paused, or the agent is back")
 	attempts, err := retry(ctx, func() error {
-		if timed {
-			d.mutex.Lock()
-			_, connected := d.agents[key]
-			stopped := d.paused || (connected && summary == model.SummaryLostAgent)
-			d.mutex.Unlock()
-			if stopped {
-				return errStopped
-			}
+		if !d.stillValid(end.valid) {
+			return errStopped
 		}
 		writing, release := d.hub.fence(ctx)
 		defer release()

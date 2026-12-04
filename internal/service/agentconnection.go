@@ -135,8 +135,18 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	actions := reconcileHello(hello, running)
-	welcome := AgentWelcome{Assignments: []protocol.Assign{}, Settled: settled, Sent: agent.open}
+	welcome := AgentWelcome{Assignments: d.redeliver(agent, hello, running, actions), Settled: settled, Sent: agent.open}
+	d.act(key, generation, actions)
+	return welcome, nil
+}
+
+// redeliver takes the agent's running runs as its own and answers the assignments its welcome
+// delivers again: the runs of its session it does not hold, none a hello decision ends (nor does
+// a resume deliver those, B85, B86), none the record ended meanwhile.
+func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConnection, running []model.Run, actions helloActions) []protocol.Assign {
 	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	assignments := []protocol.Assign{}
 	for _, held := range hello.Holding {
 		agent.delivered[held.Run] = true
 	}
@@ -144,16 +154,17 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		if d.endedMeanwhile[run.ID] {
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
-		d.running[run.ID] = assignment{agent: key, fence: run.AssignmentFence}
+		d.running[run.ID] = assignment{agent: agent.key, fence: run.AssignmentFence}
 		d.armBackstop(run)
-		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] && !actions.excluded[run.ID] {
-			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
+		if actions.excluded[run.ID] {
+			agent.delivered[run.ID] = true
+		}
+		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] {
+			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = true
 		}
 	}
-	d.mutex.Unlock()
-	d.act(key, generation, actions)
-	return welcome, nil
+	return assignments
 }
 
 // awaitAssignments waits until no assignment of the agent is being written, at most
@@ -180,8 +191,10 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 	return nil
 }
 
-// settledOfHeld answers `settled` for each run the agent holds that the record shows ended, or
-// under another agent or assignment: its `settled` was lost with an earlier connection (B86).
+// settledOfHeld answers `settled`, and reports agent.unknown_run, for each run the agent holds or
+// abandoned that is no running assignment of this agent with that fence (B86): one that ended (its
+// `settled` was lost), runs under another agent or fence, went back to queued, or is unknown. The
+// record's state goes with it.
 func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, running []model.Run) ([]protocol.Settled, error) {
 	settled := []protocol.Settled{}
 	for _, held := range holding {
@@ -197,20 +210,14 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		case err != nil:
 			return nil, err
 		}
-		frame, done := settledOf(*run, key, held.Fence)
-		if !done {
-			continue
-		}
-		settled = append(settled, frame)
-		if !run.State.Ended() {
-			d.unknownRun(key, held, "the record runs it under another agent or assignment")
-		}
+		settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: run.ID, Fence: held.Fence, State: string(run.State)})
+		d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 	}
 	return settled, nil
 }
 
-// unknownRun reports a run an agent holds that the record does not show running under that
-// assignment and does not show ended either (B86): a database that lost a commit shows.
+// unknownRun reports a run an agent holds that the record does not show as its running assignment
+// (B86): a lost settled, or a database that lost a commit, shows.
 func (d *AgentDispatch) unknownRun(key uuid.UUID, held model.HeldRun, why string) {
 	we := wideevent.Begin(d.emitter, "agent.unknown_run")
 	we.UUID("agent.key", key).UUID("run.id", held.Run).Int64("run.fence", held.Fence).String("run.unknown_reason", why).Success()
