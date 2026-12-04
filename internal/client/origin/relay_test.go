@@ -104,7 +104,7 @@ func newRelay(t *testing.T, options *origin.Options) *origin.Relay {
 	if options.Upstream == nil {
 		options.Upstream = &http.Client{Timeout: 30 * time.Second} // test origins listen on loopback
 	}
-	relay, err := origin.NewRelay(options)
+	relay, err := origin.NewRelay(origin.AllowHTTP(options))
 	require.NoError(t, err)
 	return relay
 }
@@ -128,7 +128,7 @@ func fetch(t *testing.T, session *origin.Session) (string, error) {
 	runGit(t, scratch, "init", "--quiet", "--bare", "--template=", ".")
 	output, err := gitCommand(t, scratch,
 		"-c", "protocol.allow=never", "-c", "protocol.http.allow=always", "-c", "http.followRedirects=false",
-		"-c", "fetch.unpackLimit=1",
+		"-c", "fetch.unpackLimit=1", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60",
 		"fetch", "--quiet", "--atomic", "--no-tags", "--no-write-fetch-head", session.URL(),
 		"+refs/heads/*:refs/heads/*").CombinedOutput()
 	if err != nil {
@@ -173,31 +173,52 @@ func TestADumbOnlyOriginIsRefusedBeforeGitWritesAnObject(t *testing.T) {
 
 func TestRequestsOutsideTheSmartProtocolAreRefused(t *testing.T) {
 	served := newBareOrigin(t)
-	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: serve(t, served.smartHandler(t))})
+	address := serve(t, served.smartHandler(t))
+	relay := newRelay(t, &origin.Options{})
 	cases := []struct {
-		path   string
-		status int
-		reason origin.Reason
+		method, path, contentType string
+		status                    int
+		reason                    origin.Reason
 	}{
-		{path: "info/refs", status: http.StatusForbidden, reason: origin.ReasonDumb},
-		{path: "HEAD", status: http.StatusForbidden, reason: origin.ReasonDumb},
-		{path: "objects/info/packs", status: http.StatusForbidden, reason: origin.ReasonDumb},
-		{path: "info/refs?service=git-receive-pack", status: http.StatusForbidden, reason: origin.ReasonDumb},
-		{path: "git-receive-pack", status: http.StatusNotFound, reason: origin.ReasonPath},
+		{method: http.MethodGet, path: "info/refs", status: http.StatusForbidden, reason: origin.ReasonDumb},
+		{method: http.MethodGet, path: "HEAD", status: http.StatusForbidden, reason: origin.ReasonDumb},
+		{method: http.MethodGet, path: "objects/info/packs", status: http.StatusForbidden, reason: origin.ReasonDumb},
+		{method: http.MethodGet, path: "info/refs?service=git-receive-pack", status: http.StatusForbidden, reason: origin.ReasonDumb},
+		{method: http.MethodPost, path: "git-receive-pack", status: http.StatusNotFound, reason: origin.ReasonPath},
+		{method: http.MethodPost, path: "git-upload-pack", contentType: "text/plain", status: http.StatusUnsupportedMediaType, reason: origin.ReasonContentType},
 	}
 	for _, test := range cases {
-		t.Run(test.path, func(t *testing.T) {
-			response := get(t, session.URL()+test.path)
+		t.Run(test.method+" "+test.path, func(t *testing.T) {
+			session := open(t, relay, origin.Target{URL: address})
+			request, err := http.NewRequestWithContext(t.Context(), test.method, session.URL()+test.path, strings.NewReader("0000"))
+			require.NoError(t, err)
+			if test.contentType != "" {
+				request.Header.Set("Content-Type", test.contentType)
+			}
+
+			response := send(t, request)
+
 			require.Equal(t, test.status, response.status)
 			var refusal *origin.RefusalError
-			require.ErrorAs(t, session.Failure(), &refusal)
+			require.ErrorAs(t, session.Close(), &refusal)
+			require.Equal(t, test.reason, refusal.Reason)
 		})
 	}
+}
+
+func TestARequestWithoutTheTokenIsNoFailureOfTheSession(t *testing.T) {
+	served := newBareOrigin(t)
+	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: serve(t, served.smartHandler(t))})
 	other, err := url.Parse(session.URL())
 	require.NoError(t, err)
 	other.Path, other.RawQuery = "/not-the-token/info/refs", "service=git-upload-pack"
+
 	response := get(t, other.String())
-	require.Equal(t, http.StatusNotFound, response.status, "a request without the session's token")
+
+	require.Equal(t, http.StatusNotFound, response.status)
+	_, err = fetch(t, session)
+	require.NoError(t, err)
+	require.NoError(t, session.Close(), "a stray request on loopback is not the fetch's failure")
 }
 
 func TestTheRelayAddsTheCredentialAndGitNeverSeesIt(t *testing.T) {
@@ -232,18 +253,18 @@ func TestListRefsAsksTheOriginOnlyForThePrefixes(t *testing.T) {
 	served := newBareOrigin(t)
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: serve(t, served.smartHandler(t))})
 
-	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/main"})
+	refs, err := session.ListRefs(t.Context(), []string{"refs/heads/main"}, 10)
 	require.NoError(t, err)
 	require.Equal(t, []origin.Ref{{Name: "refs/heads/main", ID: served.main}}, refs)
 
-	all, err := session.ListRefs(t.Context(), []string{"refs/heads/"})
+	all, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, 10)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []origin.Ref{
 		{Name: "refs/heads/main", ID: served.main},
 		{Name: "refs/heads/feature", ID: served.branch},
 	}, all)
 
-	none, err := session.ListRefs(t.Context(), []string{"refs/heads/missing"})
+	none, err := session.ListRefs(t.Context(), []string{"refs/heads/missing"}, 10)
 	require.NoError(t, err)
 	require.Empty(t, none)
 }
@@ -256,7 +277,7 @@ func TestListRefsRefusesAnOriginWithoutVersion2(t *testing.T) {
 	}))
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
 
-	_, err := session.ListRefs(t.Context(), []string{"refs/heads/"})
+	_, err := session.ListRefs(t.Context(), []string{"refs/heads/"}, 10)
 
 	require.ErrorIs(t, err, origin.ErrProtocol)
 }
@@ -361,6 +382,7 @@ func TestARequestOverItsBoundIsRefused(t *testing.T) {
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, session.URL()+"git-upload-pack",
 		strings.NewReader(strings.Repeat("x", 100)))
 	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	response := send(t, request)
 
 	require.Equal(t, http.StatusRequestEntityTooLarge, response.status)
@@ -376,7 +398,7 @@ func TestAnUnreachableOriginIsAnUpstreamError(t *testing.T) {
 	server.Close()
 	session := open(t, newRelay(t, &origin.Options{}), origin.Target{URL: address})
 
-	_, err = session.ListRefs(t.Context(), nil)
+	_, err = session.ListRefs(t.Context(), nil, 10)
 
 	var upstream *origin.UpstreamError
 	require.ErrorAs(t, err, &upstream)

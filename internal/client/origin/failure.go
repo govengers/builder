@@ -23,12 +23,15 @@ const (
 	ReasonEncoding Reason = "encoding"
 	// ReasonBytes: a request of git over its bound, or the session's answers over theirs.
 	ReasonBytes Reason = "bytes"
-	// ReasonStall: no byte of an answer for the stall window.
+	// ReasonStall: no byte of an answer for the stall window, its head included.
 	ReasonStall Reason = "stall"
+	// ReasonRedirect: an answer that came from another URL than the relay sent to; the relay
+	// follows no redirect, whatever its client does.
+	ReasonRedirect Reason = "redirect"
 )
 
 // Reasons lists every Reason, for the metric's labels.
-var Reasons = []Reason{ReasonDumb, ReasonPath, ReasonContentType, ReasonEncoding, ReasonBytes, ReasonStall}
+var Reasons = []Reason{ReasonDumb, ReasonPath, ReasonContentType, ReasonEncoding, ReasonBytes, ReasonStall, ReasonRedirect}
 
 // ErrRefused matches every RefusalError.
 var ErrRefused = errors.New("origin: refused by the relay")

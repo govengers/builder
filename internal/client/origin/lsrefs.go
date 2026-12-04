@@ -22,11 +22,16 @@ type Ref struct {
 }
 
 // ListRefs lists the origin's refs whose names begin with one of prefixes, through protocol
-// version 2's ls-refs with one ref-prefix line each (B111). The answer counts against the
-// session's bound like git's own. With no prefix it lists every ref.
-func (s *Session) ListRefs(ctx context.Context, prefixes []string) ([]Ref, error) {
+// version 2's ls-refs with one ref-prefix line each (B111), and keeps only those, whatever the
+// origin sends. Its answers are bounded by the relay's listing allowance (64 MiB) besides the
+// session's bound, and more than maximumRefs matching refs end it: both as a `bytes` refusal,
+// before the server holds more than that. With no prefix it lists every ref.
+func (s *Session) ListRefs(ctx context.Context, prefixes []string, maximumRefs int) ([]Ref, error) {
+	if maximumRefs < 1 {
+		return nil, errors.New("origin: ListRefs needs a positive maximumRefs")
+	}
 	if err := s.expectVersion2(ctx); err != nil {
-		return nil, err
+		return nil, s.failed(err)
 	}
 	var command bytes.Buffer
 	writePacket(&command, "command=ls-refs\n")
@@ -36,17 +41,50 @@ func (s *Session) ListRefs(ctx context.Context, prefixes []string) ([]Ref, error
 		writePacket(&command, "ref-prefix "+prefix+"\n")
 	}
 	command.WriteString("0000")
-	body, err := s.request(ctx, uploadPackRoute, &command)
+	body, err := s.listingRequest(ctx, uploadPackRoute, &command)
 	if err != nil {
-		return nil, err
+		return nil, s.failed(err)
 	}
 	defer body.close()
-	return readRefs(body)
+	refs, err := s.readRefs(body, prefixes, maximumRefs)
+	if err != nil {
+		return nil, s.failed(err)
+	}
+	return refs, nil
+}
+
+// listingRequest sends one request of the relay's own listing in protocol version 2.
+func (s *Session) listingRequest(ctx context.Context, route route, body *bytes.Buffer) (*listingBody, error) {
+	requestContext, cancel := context.WithCancel(ctx)
+	outgoing := outgoingRequest{header: http.Header{}, contentLength: -1, limit: s.relay.maximumListingBytes}
+	outgoing.header.Set("Git-Protocol", "version=2")
+	if body != nil {
+		outgoing.body, outgoing.contentLength = body, int64(body.Len())
+		outgoing.header.Set("Content-Type", requestType)
+		outgoing.header.Set("Accept", resultType)
+	}
+	answer, err := s.exchange(requestContext, cancel, route, outgoing)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &listingBody{answerBody: answer, cancel: cancel}, nil
+}
+
+// listingBody ends its request when closed.
+type listingBody struct {
+	*answerBody
+	cancel context.CancelFunc
+}
+
+func (b *listingBody) close() {
+	b.answerBody.close()
+	b.cancel()
 }
 
 // expectVersion2 reads the capability advertisement and checks that it offers ls-refs.
 func (s *Session) expectVersion2(ctx context.Context) error {
-	body, err := s.request(ctx, advertisementRoute, nil)
+	body, err := s.listingRequest(ctx, advertisementRoute, nil)
 	if err != nil {
 		return err
 	}
@@ -90,8 +128,9 @@ func (s *Session) expectVersion2(ctx context.Context) error {
 	}
 }
 
-// readRefs reads ls-refs' answer: one line per ref, then a flush.
-func readRefs(body io.Reader) ([]Ref, error) {
+// readRefs reads ls-refs' answer line by line, keeping the refs under the prefixes, at most
+// maximumRefs of them.
+func (s *Session) readRefs(body io.Reader, prefixes []string, maximumRefs int) ([]Ref, error) {
 	reader := newPacketReader(body)
 	var refs []Ref
 	for {
@@ -109,65 +148,26 @@ func readRefs(body io.Reader) ([]Ref, error) {
 		if !found || !isObjectID(id) || name == "" {
 			return nil, fmt.Errorf("%w: ls-refs line %q", ErrProtocol, printable(line.data))
 		}
+		if !underPrefix(name, prefixes) {
+			continue
+		}
+		if len(refs) == maximumRefs {
+			return nil, s.refusal(ReasonBytes, fmt.Sprintf("the listing holds more than %d refs", maximumRefs))
+		}
 		refs = append(refs, Ref{Name: name, ID: id})
 	}
 }
 
-// answerBody is an answer the relay itself reads.
-type answerBody struct {
-	*watchedReader
-	response *http.Response
-	cancel   context.CancelFunc
-}
-
-func (b *answerBody) close() {
-	b.stop()
-	b.cancel()
-	_ = b.response.Body.Close() // abandoned or read to its end
-}
-
-// request sends one of the two routes with protocol version 2 and checks the answer's head.
-func (s *Session) request(ctx context.Context, route route, body io.Reader) (*answerBody, error) {
-	requestContext, cancel := context.WithCancel(ctx)
-	if body == nil {
-		body = http.NoBody
+func underPrefix(name string, prefixes []string) bool {
+	if len(prefixes) == 0 {
+		return true
 	}
-	upstream, err := http.NewRequestWithContext(requestContext, route.method, s.upstreamURL(route.path, route.query), body)
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("origin: build the request: %w", err)
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
 	}
-	upstream.Header.Set("Git-Protocol", "version=2")
-	if route.method == http.MethodPost {
-		upstream.Header.Set("Content-Type", requestType)
-		upstream.Header.Set("Accept", resultType)
-	}
-	s.authorize(upstream)
-	response, err := s.relay.upstream.Do(upstream)
-	if err != nil {
-		cancel()
-		return nil, s.failed(&UpstreamError{Err: err})
-	}
-	if err := s.checkAnswer(response, route); err != nil {
-		_ = response.Body.Close() // refused before reading
-		cancel()
-		return nil, s.failed(err)
-	}
-	return &answerBody{watchedReader: s.watched(response.Body, cancel), response: response, cancel: cancel}, nil
-}
-
-// checkAnswer is the relay's check of an answer's status and head.
-func (s *Session) checkAnswer(response *http.Response, route route) error {
-	if response.StatusCode != http.StatusOK {
-		return &StatusError{Status: response.StatusCode}
-	}
-	if contentType := response.Header.Get("Content-Type"); contentType != route.answerType {
-		return s.refusal(route.wrongAnswer, "content type "+printable(contentType))
-	}
-	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
-		return s.refusal(ReasonEncoding, "content encoding "+printable(encoding))
-	}
-	return nil
+	return false
 }
 
 // failed records err as the session's failure and returns it.
