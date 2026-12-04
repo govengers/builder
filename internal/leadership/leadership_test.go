@@ -758,12 +758,14 @@ func TestACommitOnCommitContextOutlivesItsCaller(t *testing.T) {
 	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
 }
 
-// awaitHeldCommit waits until a commit waits for the advisory lock 4242 of holdCommits.
+// awaitHeldCommit waits until a commit waits for the advisory lock 4242 of holdCommits in the
+// test's database (pg_locks shows every database's locks, and parallel tests take 4242 too).
 func awaitHeldCommit(t *testing.T, test *pgx.Conn) {
 	t.Helper()
 	for {
 		var waiting bool
-		require.NoError(t, test.QueryRow(t.Context(), "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted)").Scan(&waiting))
+		require.NoError(t, test.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting))
 		if waiting {
 			return
 		}
