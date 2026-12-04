@@ -14,6 +14,13 @@ SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = @id;
 
+-- name: GetRunAt :one
+-- A run as GetRun reads it, with the database's clock at the read: the time since its queue on
+-- one clock (design B99).
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at, clock_timestamp()::timestamptz AS read_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.id = @id;
+
 -- name: MoveRun :execrows
 -- One guarded statement per transition (design B62): it writes only while the run is still in
 -- the state its move was decided on, so of a cancel and a start that race exactly one wins and a

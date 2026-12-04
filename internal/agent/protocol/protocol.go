@@ -21,6 +21,9 @@ import (
 // CloseVersion.
 const Subprotocol = "builder-agent.1"
 
+// Route is the path of the agents' socket on the server (B82), which the agent dials.
+const Route = "/api/v1/agents/socket"
+
 // The close codes of the agent socket (B82); a malformed frame closes with 1007
 // (websocket.CloseInvalidFramePayloadData).
 const (
