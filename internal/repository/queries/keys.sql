@@ -36,3 +36,7 @@ RETURNING *;
 -- name: ListAPIKeys :many
 SELECT *
 FROM api_keys ORDER BY created_at DESC, id DESC LIMIT 1000;
+
+-- name: GetAPIKey :one
+SELECT *
+FROM api_keys WHERE id = @id;
