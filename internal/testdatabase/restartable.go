@@ -65,6 +65,12 @@ const (
 	cleanupReserve = (killGrace + waitGrace) + (fastStop + killGrace + waitGrace) + (immediateStop + killGrace + waitGrace) + 5*time.Second
 )
 
+// unsynced is what every start of the server runs with: no fsync. A restart's clean shutdown
+// still writes every change to the data files, which the next start reads back; only a crash of the
+// machine would lose them. Without the fsyncs, a restart's time no longer depends on how busy the
+// machine's disk is.
+var unsynced = map[string]string{"fsync": "off"}
+
 // NewRestartable starts the server; it stops after the test.
 func NewRestartable(t *testing.T) *Restartable {
 	t.Helper()
@@ -85,7 +91,7 @@ func NewRestartable(t *testing.T) *Restartable {
 	t.Cleanup(restartable.stopForGood)
 	configuration := embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(port).Database("builder").
 		RuntimePath(filepath.Join(directory, "runtime")).BinariesPath(restartable.binaries).
-		DataPath(restartable.data).Logger(restartable.output)
+		DataPath(restartable.data).Logger(restartable.output).StartParameters(unsynced)
 	require.NoError(t, embeddedpostgres.NewDatabase(configuration).Start(), "start PostgreSQL:\n%s", restartable.output.String())
 	// The first incarnation logs into embedded-postgres's own temporary file, and so does this
 	// stop of it; restarted at once, every incarnation the test sees logs into serverLog.
@@ -106,7 +112,7 @@ func (r *Restartable) Stop(t *testing.T) {
 // Start starts the server on its data and answers once it accepts connections.
 func (r *Restartable) Start(t *testing.T) {
 	t.Helper()
-	require.NoError(t, r.pgctl(t.Context(), operationBound(t, "start"), "start", "-l", r.serverLog, "-o", "-p "+strconv.FormatUint(uint64(r.port), 10)))
+	require.NoError(t, r.pgctl(t.Context(), operationBound(t, "start"), "start", "-l", r.serverLog, "-o", "-p "+strconv.FormatUint(uint64(r.port), 10)+" -c fsync=off"))
 }
 
 // operationBound is how long one stop or start may wait (operationWithin); a test whose deadline
