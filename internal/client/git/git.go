@@ -68,6 +68,9 @@ type Options struct {
 	// MaximumBaseRefs bounds the advertised base refs, 50 when zero (B68); a test retires bases
 	// sooner with fewer.
 	MaximumBaseRefs int
+	// LimitExecutable is the server's own binary, whose `limit-exec` sets the limits of a fetch's
+	// git processes (B111). Empty runs them without limits: the tests on hosts other than Linux.
+	LimitExecutable string
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -79,6 +82,8 @@ type Repositories struct {
 	hooks            string
 	maximumPackBytes int64
 	maximumBases     int
+	staging          string
+	limitExecutable  string
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
@@ -93,6 +98,7 @@ func New(options *Options) (*Repositories, error) {
 		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes,
 		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs),
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
+		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
 	}, nil
 }
 
@@ -369,7 +375,9 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 	}
 	steps := []gitCall{
 		{arguments: []string{"init", "--quiet", "--template=", workspace}},
-		{directory: workspace, configuration: []string{"uploadpack.allowAnySHA1InWant=true"}, arguments: []string{
+		// The one call that fetches from a path: no other git process of the server may use the file
+		// protocol (B111).
+		{directory: workspace, configuration: []string{"protocol.file.allow=always", "uploadpack.allowAnySHA1InWant=true"}, arguments: []string{
 			"fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", r.Path(project), commit,
 		}},
 		// No attribute-driven transformation (B69): attributes come from the empty tree, neither
@@ -404,33 +412,42 @@ type gitCall struct {
 	ownGroup bool
 	// extraFiles are handed to git and the processes it starts (process.Invocation).
 	extraFiles []*os.File
+	// limits run git through limit-exec (B111), when the Repositories have its executable.
+	limits *model.FetchLimits
 }
 
 // git runs one git process in directory with an empty configuration (package comment), no
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
-	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false", "-c", "protocol.file.allow=always"}
+	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false"}
 	for _, entry := range call.configuration {
 		arguments = append(arguments, "-c", entry)
 	}
 	if directory != "" {
 		arguments = append(arguments, "-C", directory)
 	}
-	result, err := r.runner.Run(ctx, process.Invocation{
+	invocation := process.Invocation{
 		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(), call.environment...),
 		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: call.extraFiles,
-	})
+	}
+	if call.limits != nil && r.limitExecutable != "" {
+		invocation = process.Limits{
+			FileBytes: call.limits.PackBytes, CPU: call.limits.CPU, AddressBytes: call.limits.AddressBytes, Descriptors: call.limits.Descriptors,
+		}.Wrap(r.limitExecutable, invocation)
+	}
+	result, err := r.runner.Run(ctx, invocation)
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w", call.arguments[0], err)
 	}
 	return result.Stdout, nil
 }
 
-// isolatedEnvironment is the server's environment without the variables git reads, with
-// neither system nor global configuration and without prompts.
+// isolatedEnvironment is built from nothing (B111): the path, the home git writes nothing to,
+// the C locale and UTC, neither system nor global configuration and no prompts. No setting of the
+// server (SEAL_KEYS, DATABASE_URL, ...) reaches a git process.
 func isolatedEnvironment() []string {
-	environment := slices.DeleteFunc(os.Environ(), func(entry string) bool {
-		return strings.HasPrefix(entry, "GIT_")
-	})
-	return append(environment, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+	return []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "LANG=C", "TZ=UTC",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
+	}
 }

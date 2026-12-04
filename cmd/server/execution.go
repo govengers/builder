@@ -60,8 +60,13 @@ const maximumAnswerAgeHours = 24 * 366
 func newClients(values executionConfiguration, installation uuid.UUID) (*clients, error) {
 	var created clients
 	var err error
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("the server's own binary, for limit-exec: %w", err)
+	}
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
+		LimitExecutable: executable,
 	})
 	if err != nil {
 		return nil, err
@@ -113,6 +118,23 @@ func reportEngine(sandboxes *docker.Sandboxes, emitter wideevent.Emitter, regist
 		return fmt.Errorf("register the runtime's gauge: %w", err)
 	}
 	return nil
+}
+
+// reportMirror checks once, at the start, whether the server's git can mirror an origin (B111)
+// and says so in a wide event, degraded when it cannot. Readiness does not fail for it: a server
+// that cannot mirror still serves every pushed run; it mirrors nothing and gives no trust.
+func reportMirror(remote *git.Repositories, emitter wideevent.Emitter) error {
+	ctx, cancel := context.WithTimeout(context.Background(), engineReadTimeout)
+	defer cancel()
+	err := remote.CheckMirrorPrerequisite(ctx)
+	we := wideevent.Begin(emitter, "startup.mirror")
+	we.Bool("mirror.available", err == nil)
+	if err != nil {
+		we.Err("mirror.error", err).Bool("degraded", true)
+	}
+	we.Success()
+	we.Emit()
+	return err
 }
 
 // installationFile holds the installation's id in the data directory.
@@ -232,6 +254,9 @@ type clients struct {
 	remote    *git.Repositories
 	sandboxes *docker.Sandboxes
 	logs      *runlog.Logs
+	// mirror is nil when the server's git can mirror an origin, model.ErrMirrorUnavailable with
+	// the reason otherwise (B111).
+	mirror error
 }
 
 // execution is the git remote, the executor, the log stream and housekeeping, wired.
@@ -273,6 +298,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
 		return nil, err
 	}
+	reached.mirror = reportMirror(reached.remote, options.Emitter)
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
 	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {

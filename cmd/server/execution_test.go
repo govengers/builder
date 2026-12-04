@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/docker"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/process"
 )
 
@@ -138,4 +139,32 @@ func gaugeValue(t *testing.T, registry *prometheus.Registry) float64 {
 	require.Len(t, families, 1)
 	require.Equal(t, "builder_runtime_memory_kills_reported", families[0].GetName())
 	return families[0].GetMetric()[0].GetGauge().GetValue()
+}
+
+// versionRunner answers git version --build-options.
+type versionRunner struct{ output string }
+
+func (r versionRunner) Run(context.Context, process.Invocation) (process.Result, error) {
+	return process.Result{Stdout: []byte(r.output)}, nil
+}
+
+func TestTheStartSaysWhetherTheServerCanMirror(t *testing.T) {
+	t.Parallel()
+	for output, available := range map[string]bool{
+		"git version 2.52.1\nSHA-1: SHA1_DC\n": true,
+		"git version 2.49.1\n":                 false,
+	} {
+		remote, err := git.New(&git.Options{Runner: versionRunner{output: output}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1})
+		require.NoError(t, err)
+		var events bytes.Buffer
+
+		err = reportMirror(remote, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}))
+
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(events.Bytes(), &event))
+		require.Equal(t, "startup.mirror", event["name"])
+		require.Equal(t, available, event["mirror"].(map[string]any)["available"])
+		require.Equal(t, !available, event["degraded"] == true)
+		require.Equal(t, available, err == nil)
+	}
 }

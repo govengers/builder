@@ -26,3 +26,23 @@ func (r *Repositories) WalkUncut(ctx context.Context, project uuid.UUID, revisio
 func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, base, tree string) (model.TreeTotals, error) {
 	return r.difference(ctx, project, base, tree, countLimit{})
 }
+
+// IsolatedEnvironment exposes the environment of every git process.
+func IsolatedEnvironment() []string {
+	return isolatedEnvironment()
+}
+
+// CreateScratch and ValidateScratch expose the two halves of FetchMirror around the fetch, so a
+// test can place what an origin would have sent.
+func (r *Repositories) CreateScratch(ctx context.Context, fetch MirrorFetch) (string, error) {
+	return r.createScratch(ctx, fetch)
+}
+
+func (r *Repositories) ValidateScratch(ctx context.Context, directory string, fetch MirrorFetch) (*MirrorFetched, error) {
+	return r.validate(ctx, directory, fetch)
+}
+
+// MirrorPrerequisite exposes the judgement of `git version --build-options`.
+func MirrorPrerequisite(output string) error {
+	return mirrorPrerequisite(output)
+}
