@@ -3251,7 +3251,7 @@
         }
       },
       "post": {
-        "description": "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it is queued at once.",
+        "description": "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
         "operationId": "requestRun",
         "parameters": [
           {

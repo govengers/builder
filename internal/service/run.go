@@ -1,9 +1,11 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,10 +20,36 @@ import (
 )
 
 // RunService requests, reads and moves runs. A move is legal only as model.RunState.CanBecome
-// says; the executor reports the moves of a run through Queue, Start and Finish.
+// says; the executor reports the moves of a run through Queue, Start and Finish. It counts a
+// run's tree once at its intake and judges it by B71's bounds (B92).
 type RunService struct {
-	runs *repository.RunRepository
-	pins Pins
+	runs   *repository.RunRepository
+	pins   Pins
+	trees  Trees
+	bounds model.TreeBounds
+	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
+	counts       chan struct{}
+	countTimeout time.Duration
+	// flights are the counts under way by project and tree: a second count of a tree waits for
+	// the first and takes its answer (B92).
+	mutex   sync.Mutex
+	flights map[flightKey]*flight
+}
+
+// flightKey names the count of one tree of one project.
+type flightKey struct {
+	project uuid.UUID
+	tree    string
+}
+
+// flight is one count under way; done closes once counted and err hold its answer. shared says the
+// answer is the tree's own, so the waiting callers take it; else each counts again.
+type flight struct {
+	done    chan struct{}
+	waiters int
+	counted TreeCount
+	err     error
+	shared  bool
 }
 
 // Pins hold the commit of a run with ref in its project's repository until housekeeping
@@ -31,18 +59,46 @@ type Pins interface {
 	Pin(ctx context.Context, project, run uuid.UUID, commit string) error
 }
 
-// RunServiceOptions are the dependencies of a RunService; both are required.
+// Trees counts the trees of the projects' repositories (internal/client/git, B92). Walk and
+// Difference stop where the count passes the bounds and answer the refusal of bounds.Cut.
+type Trees interface {
+	// TreeOf answers the tree of a commit, model.ErrCommitNotFound when the repository lacks the
+	// commit or the object is no commit.
+	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error)
+	ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error)
+}
+
+// The bounds of the counts at intake (B92): at most countsAtOnce of them, each within the count
+// timeout (defaultCountTimeout unless the options name another).
+const (
+	countsAtOnce        = 4
+	defaultCountTimeout = 20 * time.Second
+)
+
+// RunServiceOptions are the dependencies of a RunService: all are required but CountTimeout. The
+// bounds of a workspace are B71's (WORKSPACE_MAXIMUM_FILES, WORKSPACE_MAXIMUM_MEBIBYTES).
 type RunServiceOptions struct {
 	RunRepository *repository.RunRepository
 	Pins          Pins
+	Trees         Trees
+	TreeBounds    model.TreeBounds
+	// CountTimeout bounds one count at intake, 20 s when zero.
+	CountTimeout time.Duration
 }
 
-// NewRunService fails without the RunRepository or the Pins.
+// NewRunService fails without a dependency or with a bound below 1.
 func NewRunService(options *RunServiceOptions) (*RunService, error) {
-	if options == nil || options.RunRepository == nil || options.Pins == nil {
-		return nil, errors.New("run service: RunRepository and Pins are required")
+	if options == nil || options.RunRepository == nil || options.Pins == nil || options.Trees == nil ||
+		options.TreeBounds.MaximumFiles < 1 || options.TreeBounds.MaximumBytes < 1 {
+		return nil, errors.New("run service: RunRepository, Pins, Trees and positive TreeBounds are required")
 	}
-	return &RunService{runs: options.RunRepository, pins: options.Pins}, nil
+	return &RunService{
+		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
+		counts: make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
+		flights: map[flightKey]*flight{},
+	}, nil
 }
 
 // Fields are the fields a run read filters, sorts and searches by.
@@ -58,10 +114,11 @@ func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*mode
 	return s.runs.Get(ctx, listQuery)
 }
 
-// Request requests a run of a project's recipe for the caller: waiting for its push with a push
-// token shown this once, or queued at once when the caller names a commit on the project's
-// origin (B69), which needs no push and gets no token. The run copies the recipe and the image of
-// one version of the project (B61).
+// Request requests a run of a project's recipe for the caller. Every run starts waiting: for its
+// push, with a push token shown this once, or, when the caller names a commit on the project's
+// origin (B69), for its intake, which needs no push and gets no token. The request only inserts
+// the run (and pins its commit): the intake counts its tree after the commit, never inside the
+// request (B92). The run copies the recipe and the image of one version of the project (B61).
 func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.RequestedRun, error) {
 	caller, err := actor.Caller(ctx)
 	if err != nil {
@@ -72,7 +129,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		return nil, err
 	}
 	var token secret.Secret
-	if run.InitialState() == model.RunStateWaiting {
+	if run.Ref == nil {
 		if token, err = secret.Generate(secret.PrefixPushToken); err != nil {
 			return nil, err
 		}
@@ -90,7 +147,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			return repository.NewRunParameters{}, err
 		}
 		return repository.NewRunParameters{
-			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: run.InitialState(), Commit: run.Ref, PushTokenHash: token.Hash,
+			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID,
 		}, nil
 	})
@@ -105,7 +162,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 }
 
 // pin holds the commit of a run with ref before its row exists (B75); a commit the repository
-// lacks is no failure of the request: the run is errored when it checks it out (B69).
+// lacks is no failure of the request: its intake errors the run (B69, B92).
 func (s *RunService) pin(ctx context.Context, project, run uuid.UUID, ref *string) error {
 	if ref == nil {
 		return nil
@@ -118,6 +175,204 @@ func (s *RunService) pin(ctx context.Context, project, run uuid.UUID, ref *strin
 	return err
 }
 
+// TreeCount is a tree counted at intake (B92): its totals, nil when the count stopped at a bound
+// it passed (then they are unknown and nothing is stored); and Refusal, the reason a tree over the
+// bounds or with a submodule is errored, nil for a tree within them.
+type TreeCount struct {
+	Totals  *model.TreeTotals
+	Refusal error
+}
+
+// CountPushed counts a pushed snapshot's tree (B92): the totals a run stored for the very same tree
+// (equal trees have equal totals), else from the totals of its parent base's tree and the
+// difference of the two trees when a run counted that tree, else by one walk; a difference that
+// fails for another reason than the bounds (a base not within them) gives way to the walk. A
+// count that runs into its timeout answers model.ErrNotCounted.
+func (s *RunService) CountPushed(ctx context.Context, project uuid.UUID, snapshot model.Snapshot) (TreeCount, error) {
+	return s.counting(ctx, project, snapshot.Tree, func(ctx context.Context) (model.TreeTotals, error) {
+		parent, err := s.trees.ParentTree(ctx, project, snapshot.Commit)
+		if err != nil || parent == "" {
+			return s.walk(ctx, project, snapshot.Tree, err)
+		}
+		parentTotals, found, err := s.runs.TreeTotals(ctx, project, parent)
+		if err != nil || !found {
+			return s.walk(ctx, project, snapshot.Tree, err)
+		}
+		difference, err := s.trees.Difference(ctx, project, parent, snapshot.Tree, s.bounds)
+		if err != nil && !model.Refused(err) && ctx.Err() == nil {
+			wideevent.FromContext(ctx).Err("tree.difference_error", err)
+			return s.walk(ctx, project, snapshot.Tree, nil)
+		}
+		if err != nil {
+			return model.TreeTotals{}, err
+		}
+		totals := parentTotals.Plus(difference)
+		recordTotals(ctx, totals, "difference")
+		return totals, nil
+	})
+}
+
+// CountTree counts a tree (B92), the tree of a run with ref at its intake: the totals a run stored
+// for it, else by one walk.
+func (s *RunService) CountTree(ctx context.Context, project uuid.UUID, tree string) (TreeCount, error) {
+	return s.counting(ctx, project, tree, func(ctx context.Context) (model.TreeTotals, error) {
+		return s.walk(ctx, project, tree, nil)
+	})
+}
+
+// walk walks tree, unless failed is an error of what came before it.
+func (s *RunService) walk(ctx context.Context, project uuid.UUID, tree string, failed error) (model.TreeTotals, error) {
+	if failed != nil {
+		return model.TreeTotals{}, failed
+	}
+	totals, err := s.trees.Walk(ctx, project, tree, s.bounds)
+	if err == nil {
+		recordTotals(ctx, totals, "walk")
+	}
+	return totals, err
+}
+
+// ErrNoCount is a count that found no free count before its caller's context ended (B92): nothing
+// was counted, and the run's intake is to be taken again.
+var ErrNoCount = errors.New("no count was free")
+
+// counting counts tree: the totals a run stored for the same tree when there are any, which cost
+// no count; the answer of a count of the same tree under way, which it waits for; else count
+// within the bounds of counts at once, looking at the stored totals again once a count is free.
+// The wait for a free count is bounded by ctx alone (the caller's), the count itself by the count
+// timeout from its start, so others' slow counts never cut a small tree short. A count cut at a
+// bound is a refusal without totals, a complete one is judged by the bounds, and one that ran into
+// its timeout is model.ErrNotCounted; no free count is ErrNoCount.
+func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
+	for {
+		if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
+			return counted, err
+		}
+		if tree == "" {
+			return s.count(ctx, project, tree, count)
+		}
+		key := flightKey{project: project, tree: tree}
+		current, leads := s.join(key)
+		if leads {
+			return s.lead(ctx, key, current, count)
+		}
+		select {
+		case <-current.done:
+		case <-ctx.Done():
+			s.leave(current)
+			return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+		}
+		s.leave(current)
+		if current.shared {
+			wideevent.FromContext(ctx).String("tree.count", "shared")
+			return current.counted, current.err
+		}
+	}
+}
+
+// lead counts for every caller that waits for the count of key. Its answer is shared only when it
+// is the tree's own (totals, a refusal, a count out of time); any other end (the caller's
+// context, an error of its own commit, a panic) sends the waiters back to count themselves.
+func (s *RunService) lead(ctx context.Context, key flightKey, current *flight, count func(ctx context.Context) (model.TreeTotals, error)) (counted TreeCount, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("count of tree %s: panic: %v", key.tree, recovered)
+		}
+		shared := ctx.Err() == nil && (err == nil || errors.Is(err, model.ErrNotCounted))
+		s.land(key, current, counted, err, shared)
+	}()
+	return s.count(ctx, key.project, key.tree, count)
+}
+
+// join answers the count of key under way, or a new one the caller leads.
+func (s *RunService) join(key flightKey) (*flight, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.flights[key]; found {
+		current.waiters++
+		return current, false
+	}
+	current := &flight{done: make(chan struct{})}
+	s.flights[key] = current
+	return current, true
+}
+
+// leave ends a caller's wait for a count.
+func (s *RunService) leave(current *flight) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	current.waiters--
+}
+
+// land answers the callers that wait for a count.
+func (s *RunService) land(key flightKey, current *flight, counted TreeCount, err error, shared bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.flights, key)
+	current.counted, current.err, current.shared = counted, err, shared
+	close(current.done)
+}
+
+// stored answers the totals a run stored for tree, judged by the bounds of the moment.
+func (s *RunService) stored(ctx context.Context, project uuid.UUID, tree string) (TreeCount, bool, error) {
+	if tree == "" {
+		return TreeCount{}, false, nil
+	}
+	totals, found, err := s.runs.TreeTotals(ctx, project, tree)
+	if err != nil || !found {
+		return TreeCount{}, false, err
+	}
+	recordTotals(ctx, totals, "stored")
+	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, true, nil
+}
+
+// count counts tree in a free count: the stored totals again once one is free (a count that ended
+// meanwhile may have stored them), else count within the count timeout.
+func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
+	select {
+	case s.counts <- struct{}{}:
+		defer func() { <-s.counts }()
+	case <-ctx.Done():
+		return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+	}
+	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
+		return counted, err
+	}
+	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
+	defer cancel()
+	totals, err := count(bounded)
+	switch {
+	case model.Refused(err):
+		wideevent.FromContext(ctx).String("tree.count", "cut")
+		return TreeCount{Refusal: err}, nil
+	case err != nil && ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded):
+		wideevent.FromContext(ctx).String("tree.count", "timed out")
+		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
+	case err != nil:
+		return TreeCount{}, err
+	}
+	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, nil
+}
+
+// Bound answers nil for a run whose tree is within the bounds. A run counted at intake is judged
+// by its totals; a run without them (from before W8c) is walked once, the fallback of B92.
+func (s *RunService) Bound(ctx context.Context, run *model.Run) error {
+	if run.TreeTotals != nil {
+		return s.bounds.Check(*run.TreeTotals)
+	}
+	counted, err := s.counting(ctx, run.ProjectID, run.Tree, func(ctx context.Context) (model.TreeTotals, error) {
+		return s.walk(ctx, run.ProjectID, run.Commit, nil)
+	})
+	if err != nil {
+		return err
+	}
+	return counted.Refusal
+}
+
+func recordTotals(ctx context.Context, totals model.TreeTotals, method string) {
+	wideevent.FromContext(ctx).String("tree.count", method).Int64("tree.files", totals.Files).Int64("tree.bytes", totals.Bytes).Int64("tree.submodules", totals.Submodules)
+}
+
 // ByID answers one run, or model.ErrNotFound.
 func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
 	return s.runs.ByID(ctx, id)
@@ -126,6 +381,12 @@ func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error)
 // InStates answers the runs in the states, oldest first.
 func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
 	return s.runs.InStates(ctx, states...)
+}
+
+// InStatesEachPageWithin answers the runs in the states, oldest first, each page of the read
+// within perPage.
+func (s *RunService) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
+	return s.runs.InStatesEachPageWithin(ctx, perPage, states...)
 }
 
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an
@@ -141,11 +402,47 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 	})
 }
 
-// Queue queues a waiting run whose snapshot arrived (B10, B11).
-func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "queueRun", func(current model.Run) (model.Run, error) {
-		return current.Queued(snapshot)
+// Queue queues a waiting run whose snapshot arrived (B10, B11), or a run with ref with its
+// commit's tree, with the totals of its tree (B92).
+func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "queueRun", queuedWith(snapshot, &totals))
+}
+
+// QueueRefused queues a waiting run with its snapshot and the totals of its tree (nil for a count
+// cut at a bound) and, in the same transaction, finishes it with the refusal's outcome: a tree
+// over B71's bounds or with a submodule is errored before it is offered (B92). A run that no
+// longer waits is model.ErrConflict.
+func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount) (*model.Run, error) {
+	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, counted.Totals), func(current model.Run) (model.Run, error) {
+		return current.Finished(failureOutcome(counted.Refusal))
 	})
+}
+
+// Refuse finishes a waiting run errored at its intake before it has a tree to queue with: a
+// commit the repository lacks, a count that ran into its timeout (B69, B92). commit is the commit
+// the run was taken for, the pushed snapshot's or its ref: a finished run names its commit. A run
+// that no longer waits is model.ErrConflict.
+func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "refuseRun", func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run is refused at its intake: %w", id, current.State, model.ErrConflict)
+		}
+		current.Commit = commit
+		return current.Finished(failureOutcome(cause))
+	})
+}
+
+// queuedWith is the move to queued with a snapshot and its tree's totals, if known; a repeat of
+// the same snapshot keeps the run as it is (B66).
+func queuedWith(snapshot model.Snapshot, totals *model.TreeTotals) func(current model.Run) (model.Run, error) {
+	return func(current model.Run) (model.Run, error) {
+		next, err := current.Queued(snapshot)
+		if err != nil || next.State == current.State {
+			return next, err
+		}
+		next.TreeTotals = totals
+		return next, nil
+	}
 }
 
 // Start marks a queued run running: a sandbox took it as start says (model.Run.Started). A run
