@@ -22,7 +22,7 @@ import (
 type AgentRecords interface {
 	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (int64, error)
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
-	DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (int, error)
+	DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (marked int, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
 }
 
@@ -53,9 +53,10 @@ const (
 	DisconnectMalformed = "malformed" // a malformed frame (1007)
 	DisconnectClosed    = "closed"    // the agent closed it, or the network did
 	DisconnectShutdown  = "shutdown"  // the server stops
+	DisconnectUnchecked = "unchecked" // the agent's key could not be checked (1013)
 )
 
-var disconnectReasons = []string{DisconnectReplaced, DisconnectRevoked, DisconnectIdle, DisconnectMalformed, DisconnectClosed, DisconnectShutdown}
+var disconnectReasons = []string{DisconnectReplaced, DisconnectRevoked, DisconnectIdle, DisconnectMalformed, DisconnectClosed, DisconnectShutdown, DisconnectUnchecked}
 
 // The outcomes of a dial, the closed label set of builder_agent_connections_total.
 const (
@@ -339,6 +340,8 @@ func (h *AgentHub) Run(ctx context.Context) error {
 	go func() {
 		defer close(done)
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the checks
+		retry := newAgentRetry(func() { signal(reconcile) })
+		defer retry.stop()
 		for {
 			select {
 			case <-checking.Done():
@@ -348,7 +351,7 @@ func (h *AgentHub) Run(ctx context.Context) error {
 			case <-checkAll:
 				h.checkKeys(checking, h.connectedKeys())
 			case <-reconcile:
-				h.reconcile(checking)
+				retry.after(h.reconcile(checking))
 			}
 		}
 	}()
@@ -390,10 +393,58 @@ func signal(wake chan<- struct{}) {
 	}
 }
 
+// reconcileOutcome is how a pass of the reconciliation ended.
+type reconcileOutcome int
+
+const (
+	reconciled      reconcileOutcome = iota // every stale row is marked
+	reconcileMore                           // the pass marked its limit: the next goes at once
+	reconcileFailed                         // the next goes after a backoff
+)
+
+// agentRetry runs the reconciliation's next pass until one marks every stale row: at once after
+// a full pass, after a backoff from 1 s doubling up to 30 s after a failed one.
+type agentRetry struct {
+	wake     func()
+	failures int
+	timer    *time.Timer
+}
+
+// The backoff of a failed reconciliation, doubling from the first to the last.
+const (
+	agentRetryFirst = time.Second
+	agentRetryLast  = 30 * time.Second
+)
+
+func newAgentRetry(wake func()) *agentRetry { return &agentRetry{wake: wake} }
+
+// after schedules the pass that follows one that ended with outcome.
+func (r *agentRetry) after(outcome reconcileOutcome) {
+	switch outcome {
+	case reconciled:
+		r.failures = 0
+	case reconcileMore:
+		r.failures = 0
+		r.wake()
+	case reconcileFailed:
+		delay := min(agentRetryFirst<<min(r.failures, 5), agentRetryLast)
+		r.failures++
+		r.stop()
+		r.timer = time.AfterFunc(delay, r.wake)
+	}
+}
+
+func (r *agentRetry) stop() {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+}
+
 // reconcile marks every agent disconnected that the record shows connected but no connection of
 // this hub holds or is being made (B82): a disconnect a pause or the stop lost, a Connect the stop
-// refused after its write, the rows of a process that died. A unit of work of its own, fenced.
-func (h *AgentHub) reconcile(ctx context.Context) {
+// refused after its write, the rows of a process that died. A unit of work of its own, fenced; a
+// pass marks a bounded number, and says whether another must follow.
+func (h *AgentHub) reconcile(ctx context.Context) reconcileOutcome {
 	we := wideevent.Begin(h.emitter, "agent.reconcile")
 	defer we.Emit()
 	h.rows.Lock() // no connect writes or registers meanwhile
@@ -408,13 +459,17 @@ func (h *AgentHub) reconcile(ctx context.Context) {
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
 	defer cancel()
-	marked, err := h.records.DisconnectAllBut(bounded, kept)
-	we.Int("agents.connected", len(kept)).Int("agents.marked_disconnected", marked)
+	marked, more, err := h.records.DisconnectAllBut(bounded, kept)
+	we.Int("agents.connected", len(kept)).Int("agents.marked_disconnected", marked).Bool("agents.more", more)
 	if err != nil {
 		we.Failure(err)
-		return
+		return reconcileFailed
 	}
 	we.Success()
+	if more {
+		return reconcileMore
+	}
+	return reconciled
 }
 
 // checkKeys closes the connection of every key among keys that is no active agent key any more,
@@ -425,14 +480,15 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 	}
 	we := wideevent.Begin(h.emitter, "agent.keys")
 	defer we.Emit()
-	reading, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), agentWriteTimeout)
-	defer cancel()
+	unit := wideevent.NewContext(ctx, we)
 	closed := 0
 	var failures []error
 	for _, id := range keys {
 		revoked, err := func() (bool, error) {
 			unlockKey := h.lockKey(id)
 			defer unlockKey()
+			reading, cancel := context.WithTimeout(unit, agentWriteTimeout) // its own, from the lock on
+			defer cancel()
 			return h.checkKey(reading, id)
 		}()
 		if err != nil {
@@ -451,7 +507,7 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 }
 
 // checkKeyLocked closes the agent's connection unless its key is an active agent key; the caller
-// holds the key's lock. A failed read leaves it to the next change or resynchronisation.
+// holds the key's lock. A failed read closes it too (checkKey).
 func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) {
 	reading, cancel := context.WithTimeout(ctx, agentWriteTimeout)
 	defer cancel()
@@ -461,27 +517,30 @@ func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) {
 }
 
 // checkKey closes the agent's current connection with 4401 unless its key is an active agent key
-// and says whether it closed one; the caller holds the key's lock.
+// and says whether it closed one; the caller holds the key's lock. A key it cannot read closes
+// the connection with 1013 (B82): a check fails closed, and the agent dials again, its key read
+// at the handshake.
 func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (bool, error) {
 	key, err := h.keys.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
+		h.closeCurrent(id, protocol.CloseTryAgain, "the agent's key could not be checked; dial again")
 		return false, err
 	}
 	if err == nil && key.Active() && key.Role == model.RoleAgent {
 		return false, nil
 	}
-	return h.revoke(id), nil
+	return h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked"), nil
 }
 
-// revoke closes the agent's current connection with 4401.
-func (h *AgentHub) revoke(key uuid.UUID) bool {
+// closeCurrent closes the agent's current connection with code and says whether it had one.
+func (h *AgentHub) closeCurrent(key uuid.UUID, code int, reason string) bool {
 	h.mutex.Lock()
 	link, found := h.current[key]
 	h.mutex.Unlock()
 	if !found {
 		return false
 	}
-	link.connection.Close(protocol.CloseUnauthorized, "the agent's key was revoked")
+	link.connection.Close(code, reason)
 	return true
 }
 

@@ -98,7 +98,7 @@ type DisconnectAgentsButRow struct {
 // Every agent marked connected but the connections a server holds or is making, each by its key
 // and generation: a disconnect a pause or a stop lost, a process that died (B82). A connection of
 // a later generation than the one kept is marked too: none of this server holds it.
-// At most 1000 a pass; the next resynchronisation takes the rest.
+// At most 1000 a pass (disconnectAgentsAPass); the hub runs passes until one marks fewer.
 func (q *Queries) DisconnectAgentsBut(ctx context.Context, arg DisconnectAgentsButParams) ([]DisconnectAgentsButRow, error) {
 	rows, err := q.db.Query(ctx, disconnectAgentsBut, arg.KeptGenerations, arg.KeptKeys)
 	if err != nil {
