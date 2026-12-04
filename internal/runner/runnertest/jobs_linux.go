@@ -45,6 +45,12 @@ func TraceMeAndStop() int {
 // traced.
 func TraceMeIsAllowed() int {
 	runtime.LockOSThread()
+	if syscall.Gettid() != os.Getpid() {
+		// A traced thread that is not the leader leaves a zombie only its tracer reaps: the
+		// caller must keep the main goroutine on the main thread (runtime.LockOSThread in init).
+		_, _ = fmt.Fprintln(os.Stderr, "traceme: not on the leader thread, refusing to trace this one")
+		return 2
+	}
 	all := ^uint64(0)
 	if _, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, uintptr(unsafe.Pointer(&all)), 0, 8, 0, 0); errno != 0 { //nolint:gosec // G103: the kernel's sigset_t
 		_, _ = fmt.Fprintln(os.Stderr, "block signals:", errno)
