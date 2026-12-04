@@ -25,6 +25,7 @@ type Remote interface {
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error
+	RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context) (map[uuid.UUID]bool, error)) error
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
@@ -618,13 +619,8 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	// its count. It is tried again with backoff for as long as this taking may take (it is safe
 	// to repeat); one that keeps failing leaves the run waiting with its pushed ref, for the
 	// deadline's recovery.
-	base := counted.Refusal == nil
-	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, push.Project, push.Run, snapshot, base) }, func(error) bool { return false })
-	if attempts > 1 {
-		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
-	}
-	if err != nil {
-		return nil, errors.Join(ErrNotAccepted, err)
+	if err := s.accept(ctx, push, snapshot, counted.Refusal == nil); err != nil {
+		return nil, err
 	}
 	if err := leading(); err != nil { // the count and the accept may have run into a pause
 		return nil, err
@@ -648,11 +644,11 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 }
 
 // takeRef is the intake of a run with ref (B69, B92), the same step a push takes, started by the
-// change of its request's commit (the dispatcher's feed), never inside the request: it resolves
-// the commit's tree, counts it by one walk within the bounds of counts, and queues the run with
-// its tree and totals, or finishes it errored: a commit the repository lacks or an object that is
-// no commit, a tree over the bounds or with a submodule, a count that ran into its timeout. It
-// pins nothing new: the request pinned the commit. A run that no longer waits is
+// change of its request's commit (the dispatcher's feed), never inside the request: it pins the
+// commit (B75, B117: the request writes no ref), resolves the commit's tree, counts it by one walk
+// within the bounds of counts, and queues the run with its tree and totals, or finishes it
+// errored: a commit the repository lacks or an object that is no commit, a tree over the bounds or
+// with a submodule, a count that ran into its timeout. A run that no longer waits is
 // model.ErrConflict.
 func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run, error) {
 	current, err := s.runs.ByID(ctx, run.ID)
@@ -662,7 +658,12 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	if current.State != model.RunStateWaiting {
 		return nil, fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict)
 	}
-	tree, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
+	// The pin first (B75, B117): a commit gone since the request is not in the repository.
+	err = s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit)
+	var tree string
+	if err == nil {
+		tree, err = s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
+	}
 	if errors.Is(err, model.ErrCommitNotFound) {
 		wideevent.FromContext(ctx).String("tree.refused", err.Error())
 		refused, refusal := s.runs.Refuse(ctx, run.ID, run.Commit, err, model.Stages{})
@@ -817,5 +818,47 @@ func (s *IntakeService) Reaccept(ctx context.Context, run model.Run) error {
 	if !run.Pushed || run.Commit == "" || run.Tree == "" {
 		return nil
 	}
-	return s.remote.Accept(ctx, run.ProjectID, run.ID, model.Snapshot{Commit: run.Commit, Tree: run.Tree}, true)
+	if err := s.remote.Accept(ctx, run.ProjectID, run.ID, model.Snapshot{Commit: run.Commit, Tree: run.Tree}, true); err != nil {
+		return err
+	}
+	s.retireBases(ctx, run.ProjectID)
+	return nil
+}
+
+// accept accepts a counted push, with its base for a tree within the bounds, tried again with
+// backoff for as long as its taking may take, then keeps the bases bounded (B68, B92).
+func (s *IntakeService) accept(ctx context.Context, push Push, snapshot model.Snapshot, base bool) error {
+	attempts, err := retry(ctx, func() error { return s.remote.Accept(ctx, push.Project, push.Run, snapshot, base) }, func(error) bool { return false })
+	if attempts > 1 {
+		wideevent.FromContext(ctx).Int("git.accept_attempts", attempts)
+	}
+	if err != nil {
+		return errors.Join(ErrNotAccepted, err)
+	}
+	if base {
+		s.retireBases(ctx, push.Project)
+	}
+	return nil
+}
+
+// retireBases keeps the project's bases bounded once a new one was written (B68), keeping the base
+// of every open run, its P(T) (B117). A failure leaves more bases than the bound until the next
+// accept; it is recorded, never the push's failure.
+func (s *IntakeService) retireBases(ctx context.Context, project uuid.UUID) {
+	err := s.remote.RetireBases(ctx, project, func(ctx context.Context) (map[uuid.UUID]bool, error) {
+		open, err := s.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+		if err != nil {
+			return nil, err
+		}
+		ids := map[uuid.UUID]bool{}
+		for _, run := range open {
+			if run.ProjectID == project {
+				ids[run.ID] = true
+			}
+		}
+		return ids, nil
+	})
+	if err != nil {
+		wideevent.FromContext(ctx).Err("git.retire_error", err).Bool("degraded", true)
+	}
 }

@@ -124,8 +124,8 @@ func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*mode
 // Request requests a run of a project's recipe for the caller. Every run starts waiting: for its
 // push, with a push token shown this once, or, when the caller names a commit on the project's
 // origin (B69), for its intake, which needs no push and gets no token. The request only inserts
-// the run (and pins its commit): the intake counts its tree after the commit, never inside the
-// request (B92). The run copies the recipe and the image of one version of the project (B61).
+// the run: the intake pins its commit and counts its tree after the commit, never inside the
+// request, which writes no ref and never waits (B92, B117). The run copies the recipe and the image of one version of the project (B61).
 func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.RequestedRun, error) {
 	caller, err := actor.Caller(ctx)
 	if err != nil {
@@ -150,9 +150,6 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
-		if err := s.pin(ctx, project.ID, id, run.Ref); err != nil {
-			return repository.NewRunParameters{}, err
-		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID,
@@ -168,18 +165,10 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
 }
 
-// pin holds the commit of a run with ref before its row exists (B75); a commit the repository
-// lacks is no failure of the request: its intake errors the run (B69, B92).
-func (s *RunService) pin(ctx context.Context, project, run uuid.UUID, ref *string) error {
-	if ref == nil {
-		return nil
-	}
-	err := s.pins.Pin(ctx, project, run, *ref)
-	if errors.Is(err, model.ErrCommitNotFound) {
-		wideevent.FromContext(ctx).Bool("run.commit_missing", true)
-		return nil
-	}
-	return err
+// Pin holds the commit of a run with ref by its intake (B75, B117): model.ErrCommitNotFound when
+// the repository has no such commit, which errors the run (B69).
+func (s *RunService) Pin(ctx context.Context, project, run uuid.UUID, commit string) error {
+	return s.pins.Pin(ctx, project, run, commit)
 }
 
 // TreeCount is a tree counted at intake (B92): its totals, nil when the count stopped at a bound

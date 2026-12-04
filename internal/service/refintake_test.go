@@ -894,3 +894,21 @@ func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 		}
 	}
 }
+
+// The request of a run with ref writes no ref and never waits; its intake pins the commit (B75,
+// B117).
+func TestTheIntakeOfARunWithARefPinsItsCommit(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, commit := project(t, application)
+	pinned := func(run uuid.UUID) bool {
+		caller := testapplication.NewCheckout(t)
+		_, err := caller.Run(nil, "-C", application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", "refs/pins/"+run.String())
+		return err == nil
+	}
+	run := requestWaiting(t, application, commit)
+	require.False(t, pinned(run.ID), "the request wrote no ref")
+	queued := application.AwaitIntake(t, run.ID)
+	require.Equal(t, model.RunStateQueued, queued.State)
+	require.True(t, pinned(run.ID), "the intake pinned its commit")
+}
