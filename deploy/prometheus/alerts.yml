@@ -34,3 +34,11 @@ groups:
           severity: critical
         annotations:
           summary: "the change feed failed {{ $value }} times in 10 minutes"
+      - alert: BuilderCollectionFailing
+        # A repository whose object collection failed (busy past every bound, no room, a dangling
+        # ref, a window over its bound) for 3 days; the pass's wide event names it (design B117).
+        expr: builder_git_collection_oldest_failing_seconds > 3 * 86400
+        labels:
+          severity: warning
+        annotations:
+          summary: "a repository's object collection has failed for {{ $value | humanizeDuration }}"

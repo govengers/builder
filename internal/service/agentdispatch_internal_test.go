@@ -183,3 +183,16 @@ func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
 	armed[1]()
 	require.Len(t, armed, 2, "nothing after the stop")
 }
+
+// A revocation a check finds before the dispatch serves is kept until it does (B82).
+func TestARevocationBeforeTheDispatchServesIsKept(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch.revoking = map[uuid.UUID]bool{}
+	dispatch.graces = map[uuid.UUID]*deadline{agent.key: {stop: func() bool { return true }}}
+
+	dispatch.Revoked(agent.key)
+
+	require.True(t, dispatch.revoking[agent.key], "kept for Run")
+	require.Empty(t, dispatch.graces, "no grace: the revocation ends the runs")
+}

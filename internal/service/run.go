@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,6 +37,9 @@ type RunService struct {
 	// the first and takes its answer (B92).
 	mutex   sync.Mutex
 	flights map[flightKey]*flight
+	// windowWaits counts the counts waiting, without a slot, for a collection's window to end
+	// (B117).
+	windowWaits atomic.Int32
 }
 
 // flightKey names the count of one tree of one project.
@@ -380,8 +384,12 @@ func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree st
 			return countSlot{}, holdFailure(tree, err)
 		}
 		// The window's end, waited for without a slot; the hold is given back at once and taken
-		// again with the slot.
+		// again with the slot. There is no fairness: a gate closed again before the slot is
+		// retaken sends the count round once more, so windows back to back could keep it waiting
+		// until its context ends; B117 gives a repository one window per pass, so they never are.
+		s.windowWaits.Add(1)
 		_, waited, err := s.trees.Hold(ctx, project)
+		s.windowWaits.Add(-1)
 		if err != nil {
 			return countSlot{}, holdFailure(tree, err)
 		}
@@ -571,6 +579,16 @@ func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict mo
 		finished, err := current.FinishedOn(verdict)
 		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return finished, err
+	})
+}
+
+// GiveUpOnAgent finishes the run of agent's assignment of fence errored with summary (B85, B86):
+// guarded by state, agent and fence.
+func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "giveUpRun", func(current model.Run) (model.Run, error) {
+		given, err := current.GivenUpOn(agent, fence, summary)
+		given.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return given, err
 	})
 }
 
