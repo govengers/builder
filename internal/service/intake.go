@@ -29,6 +29,8 @@ type Remote interface {
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
+	// SnapshotCommitID is the id SnapshotCommit answers, computed without writing anything.
+	SnapshotCommitID(tree string) (string, error)
 	PackCount(project uuid.UUID) (int, error)
 }
 

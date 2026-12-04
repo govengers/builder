@@ -607,3 +607,38 @@ func TestAcceptStopsWaitingForTheProjectWithItsContext(t *testing.T) {
 	release()
 	require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: commit, Tree: tree}, true), "the released lock is taken")
 }
+
+// The id of P(T) computed without git is the id git gives the commit it writes, in either object
+// format a repository can have (B67, B99).
+func TestTheSnapshotCommitsIDIsTheOneGitWrites(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	caller.git("add", "-A")
+	tree := caller.git("write-tree")
+	written, err := served.repositories.SnapshotCommit(t.Context(), served.project, tree)
+	require.NoError(t, err)
+	computed, err := served.repositories.SnapshotCommitID(tree)
+	require.NoError(t, err)
+	require.Equal(t, written, computed, "SHA-1")
+
+	repository := t.TempDir()
+	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", "--bare", "--object-format=sha256", repository).CombinedOutput()
+	require.NoError(t, err, string(output))
+	hashTree := exec.CommandContext(t.Context(), "git", "-C", repository, "mktree")
+	hashTree.Stdin = strings.NewReader("")
+	emptyTree, err := hashTree.Output()
+	require.NoError(t, err)
+	tree256 := strings.TrimSpace(string(emptyTree))
+	hashCommit := exec.CommandContext(t.Context(), "git", "-C", repository, "hash-object", "-t", "commit", "--stdin")
+	hashCommit.Stdin = bytes.NewReader(git.BaseCommit(tree256))
+	expected, err := hashCommit.Output()
+	require.NoError(t, err)
+	computed, err = served.repositories.SnapshotCommitID(tree256)
+	require.NoError(t, err)
+	require.Equal(t, strings.TrimSpace(string(expected)), computed, "SHA-256")
+
+	_, err = served.repositories.SnapshotCommitID("not an id")
+	require.Error(t, err)
+}

@@ -15,7 +15,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha1" //nolint:gosec // G505: git's object format, not a protection
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -220,6 +223,25 @@ func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (mo
 func BaseCommit(tree string) []byte {
 	return []byte("tree " + tree + "\nauthor builder <snapshot@builder.invalid> 946684800 +0000\n" +
 		"committer builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n")
+}
+
+// SnapshotCommitID is the id of P(T) for tree, the commit BaseCommit is, without writing it or
+// starting git: git's object id of its bytes, "commit <size>\x00" and the content, in the object
+// format tree's id is in (SHA-1 for 40 hex digits, SHA-256 for 64). It is the id SnapshotCommit
+// answers once it wrote the commit (B67).
+func (r *Repositories) SnapshotCommitID(tree string) (string, error) {
+	content := BaseCommit(tree)
+	object := append([]byte("commit "+strconv.Itoa(len(content))+"\x00"), content...)
+	switch len(tree) {
+	case sha1.Size * 2:
+		sum := sha1.Sum(object) //nolint:gosec // G401: git's object format, not a protection
+		return hex.EncodeToString(sum[:]), nil
+	case sha256.Size * 2:
+		sum := sha256.Sum256(object)
+		return hex.EncodeToString(sum[:]), nil
+	default:
+		return "", fmt.Errorf("the id of P(T) of %q: no object id of git", tree)
+	}
 }
 
 // Accept moves an accepted push out of the advertisement into refs/accepted, where receive-pack

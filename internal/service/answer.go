@@ -174,9 +174,15 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 		}
 		tree = read
 	}
-	commit, err := workspaceCommitOf(ctx, s.remote, run)
-	if err != nil {
-		return model.AnswerKey{}, err
+	// A pushed snapshot's workspace commit is P(T), a function of its tree: its id is computed,
+	// no git process on the way to the slot (B99).
+	commit := run.Commit
+	if run.Pushed {
+		var err error
+		commit, err = s.remote.SnapshotCommitID(tree)
+		if err != nil {
+			return model.AnswerKey{}, err
+		}
 	}
 	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
 	if err != nil {
