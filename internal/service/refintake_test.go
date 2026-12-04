@@ -828,6 +828,48 @@ func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, late.State)
 }
 
+// slowSnapshots is the git remote whose first snapshot read takes delay, as a loaded host's git
+// would.
+type slowSnapshots struct {
+	*git.Repositories
+	delay time.Duration
+	slow  *atomic.Bool
+}
+
+func (s slowSnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if s.slow.CompareAndSwap(true, false) {
+		time.Sleep(s.delay)
+	}
+	return s.Repositories.Snapshot(ctx, project, run)
+}
+
+// A push whose taking spent the count's part of its window before the count began (a slow read
+// of its snapshot on a loaded host) is kept for a later count like one that found no free count,
+// never failed: the window's end, not the push, cut its count (B92). Before, the count's first
+// read of the record ran on the spent window, failed, and the push was neither taken nor kept.
+func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
+	t.Parallel()
+	slow := &atomic.Bool{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return slowSnapshots{Repositories: remote, delay: keepingWindow - keepingReserve + 500*time.Millisecond, slow: slow}
+		},
+	})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	slow.Store(true)
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+
+	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Equal(t, "waiting for a count", pushed["git"].(map[string]any)["push"], "kept, not failed: %v", pushed)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
+}
+
 // A landed push kept for a later count is forgotten once its run leaves `waiting`, whichever way:
 // cancelled by its user while it waits, or queued by a retried push (review of W8c).
 func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
