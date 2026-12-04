@@ -11,7 +11,7 @@ ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
     connected_at = EXCLUDED.connected_at, disconnected_at = NULL
-RETURNING generation, forgotten_session;
+RETURNING generation, forgotten_session, forgotten_at;
 
 -- name: DisconnectAgent :execrows
 -- The end of the connection of a generation; a newer one's row stays as it is.
@@ -39,9 +39,10 @@ WHERE key_id = @key_id;
 
 -- name: ClearForgottenSession :execrows
 -- The forgotten session's hello was reconciled (B85): its runs were given up, and the session is
--- an ordinary one from now on. A newer forget of another session stays.
+-- an ordinary one from now on. Only the forget the reconciliation answered (its time): a newer
+-- forget, of this session or another, stays.
 UPDATE agents SET forgotten_session = NULL
-WHERE key_id = @key_id AND forgotten_session = @session;
+WHERE key_id = @key_id AND forgotten_session = @session AND forgotten_at = @forgotten_at;
 
 -- name: ListStaleAgents :many
 -- Every agent marked connected but the connections a server holds, each by its key and
