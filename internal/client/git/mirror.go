@@ -336,10 +336,12 @@ func diedOfSignal(signal syscall.Signal) string {
 }
 
 // gitSays answers whether one of git's own lines of text holds the phrase: the lines the origin
-// sends through the sideband begin with "remote:" and say nothing of this server's processes.
+// sends through the sideband begin with "remote:", its error packets come out as "fatal: remote
+// error: <the origin's text>", and neither says anything of this server's processes.
 func gitSays(text, phrase string) bool {
 	for line := range strings.Lines(text) {
-		if !strings.HasPrefix(strings.TrimLeft(line, " \r"), "remote:") && strings.Contains(line, phrase) {
+		trimmed := strings.TrimLeft(line, " \r")
+		if !strings.HasPrefix(trimmed, "remote:") && !strings.Contains(line, "remote error:") && strings.Contains(line, phrase) {
 			return true
 		}
 	}
