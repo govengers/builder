@@ -379,6 +379,47 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	require.Contains(t, advertised.String(), "refs/bases/"+requested.ID.String(), "its base is written with its count")
 }
 
+// failingKeeps is a remote whose keep of a push without a base never succeeds.
+type failingKeeps struct{ *git.Repositories }
+
+func (f failingKeeps) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
+	if !base {
+		return errors.New("git update-ref: a lasting trouble")
+	}
+	return f.Repositories.Accept(ctx, project, run, snapshot, base)
+}
+
+// After receive-pack's report the server cannot send a keepalive, so a push's taking, its wait for
+// a free count and the keep of a push that found none together, stays within one recovery window:
+// the CLI's stall bound (60 s of no byte, docs/cli.md) lies above it (review of PR #30).
+func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
+	t.Parallel()
+	const window = 2 * time.Second
+	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
+	defer close(trees.release)
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		RecoveryTimeout: window,
+		IntakeRemote:    func(remote *git.Repositories) service.Remote { return failingKeeps{Repositories: remote} },
+	}))
+	projectID, _ := project(t, application)
+	for index := range service.CountsAtOnce {
+		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond, "every count held")
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+
+	began := time.Now()
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	took := time.Since(began)
+	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended")
+	require.Less(t, took, window+time.Second, "count wait and keep share one window, not one each")
+}
+
 // A count of a tree that ends with an error of its own (not the tree's answer) or a panic is no
 // answer for the runs that waited for it: they count themselves, and the panic leaves no count of
 // the tree behind that later counts would wait for (review of W8c).

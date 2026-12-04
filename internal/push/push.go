@@ -346,8 +346,13 @@ func pushEnvironment(scratch string, target Target) []string {
 		{"http.followRedirects", "false"},
 		// A connection that moves no byte for 60 s is given up instead of hanging. The server's
 		// silent work counts as no stall: receive-pack sends a keepalive every second while it
-		// checks the pack and runs the hook, and the taking of the push after it is bounded by
-		// 30 s (B66, B68). A rate in KiB/s would end a push a busy server is still working on.
+		// checks the pack and runs the hook; after its report the server cannot send one, and
+		// what follows (the count of the tree, its accept or the keep of a push that found no
+		// free count, the queuing) shares one recovery window of 30 s, so that tail is at most
+		// 30 s plus milliseconds (B66, B68, B92). Not covered: a retried push that waits behind
+		// the same run's earlier push before receive-pack starts is bounded only by the push
+		// duration (30 min), so such a retry ends after 60 s without a byte. A rate in KiB/s would
+		// end a push a busy server is still working on.
 		{"http.lowSpeedLimit", "1"},
 		{"http.lowSpeedTime", "60"},
 	}

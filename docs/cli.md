@@ -102,8 +102,12 @@ sandbox, and the summary names the run that answered it and the time it saved. A
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
-up to three times with backoff; a transfer that moves no byte for 60 s is given up (the server sends
-a keepalive every second while it checks the pack and runs its hook, so a busy server is no stall). If the
+up to three times with backoff; a transfer that moves no byte for 60 s is given up. The server
+sends a keepalive every second while it checks the pack and runs its hook; after its report it
+stays silent while it counts, accepts and queues the push, at most 30 s plus milliseconds (one
+recovery window, B66), so a busy server is no stall. A retried push that waits behind the same
+run's earlier push before the server reads it is bounded only by the push duration (30 min) and
+is given up after 60 s without a byte. If the
 snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
 the server's references (the pre-flight); if that fails (the server cannot be reached or refuses
 the push token), git push is not started, and the CLI cancels the run and exits 4. Once git push
