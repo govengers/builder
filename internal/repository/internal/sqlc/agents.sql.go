@@ -73,9 +73,15 @@ func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams
 }
 
 const disconnectAgentsBut = `-- name: DisconnectAgentsBut :many
+WITH stale AS (
+    SELECT key_id FROM agents
+    WHERE disconnected_at IS NULL
+      AND coalesce(($1::bigint[])[array_position($2::uuid[], key_id)], 0) <> generation
+    ORDER BY key_id LIMIT 1000
+    FOR UPDATE
+)
 UPDATE agents a SET disconnected_at = now()
-WHERE a.disconnected_at IS NULL
-  AND coalesce(($1::bigint[])[array_position($2::uuid[], a.key_id)], 0) <> a.generation
+FROM stale WHERE a.key_id = stale.key_id
 RETURNING a.key_id, a.generation
 `
 
@@ -92,6 +98,7 @@ type DisconnectAgentsButRow struct {
 // Every agent marked connected but the connections a server holds or is making, each by its key
 // and generation: a disconnect a pause or a stop lost, a process that died (B82). A connection of
 // a later generation than the one kept is marked too: none of this server holds it.
+// At most 1000 a pass; the next resynchronisation takes the rest.
 func (q *Queries) DisconnectAgentsBut(ctx context.Context, arg DisconnectAgentsButParams) ([]DisconnectAgentsButRow, error) {
 	rows, err := q.db.Query(ctx, disconnectAgentsBut, arg.KeptGenerations, arg.KeptKeys)
 	if err != nil {
