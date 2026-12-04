@@ -1,0 +1,47 @@
+package model
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Agent is an agent as the record knows it (B82): its key, the session and version of its
+// process, its limits and slots as its hello declared them, the generation of its current
+// connection and when that connected and, once it ended, disconnected. Written on connect and
+// disconnect only; the free slots and the pool live in the agent's metrics.
+type Agent struct {
+	KeyID          uuid.UUID
+	Name           string // the key's
+	Session        uuid.UUID
+	Version        string
+	Limits         AgentLimits
+	Capacity       int
+	Generation     int64
+	ConnectedAt    time.Time
+	DisconnectedAt *time.Time
+}
+
+// Connected says whether the agent's current connection has not ended.
+func (a Agent) Connected() bool { return a.DisconnectedAt == nil }
+
+// AgentLimits are an agent's sandbox limits from its hello (B83: part of the execution policy).
+type AgentLimits struct {
+	CPUs        float64
+	MemoryBytes int64
+	Processes   int
+}
+
+// AgentConnection is what a hello declares about the agent's process.
+type AgentConnection struct {
+	Session  uuid.UUID
+	Version  string
+	Limits   AgentLimits
+	Capacity int
+}
+
+// AgentGeneration is one connection of an agent in the record: its key and generation.
+type AgentGeneration struct {
+	Key        uuid.UUID
+	Generation int64
+}

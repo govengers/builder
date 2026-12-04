@@ -81,6 +81,11 @@ func (a *Authentication) resolve(ctx context.Context, key string) (*auth.Identit
 	if err != nil {
 		return nil, err
 	}
+	if found.Role == model.RoleAgent {
+		// An agent key may do nothing but dial the agents' socket (B82), which authenticates it
+		// itself: on every other route it authenticates nothing.
+		return nil, auth.ErrUnauthenticated
+	}
 	return actor.IdentityOf(*found), nil
 }
 

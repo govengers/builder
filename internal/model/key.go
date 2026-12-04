@@ -7,20 +7,22 @@ import (
 	"github.com/google/uuid"
 )
 
-// Role is what an API key may do: an admin manages projects and keys, a member requests runs.
+// Role is what an API key may do: an admin manages projects and keys, a member requests runs, an
+// agent runs them and may do nothing else (B82).
 type Role string
 
 // The roles of an API key.
 const (
 	RoleAdmin  Role = "admin"
 	RoleMember Role = "member"
+	RoleAgent  Role = "agent"
 )
 
 // Roles are every role, in the order the generated clients list them.
-func Roles() []Role { return []Role{RoleAdmin, RoleMember} }
+func Roles() []Role { return []Role{RoleAdmin, RoleMember, RoleAgent} }
 
 // Valid says whether the role is one of Roles.
-func (r Role) Valid() bool { return r == RoleAdmin || r == RoleMember }
+func (r Role) Valid() bool { return r == RoleAdmin || r == RoleMember || r == RoleAgent }
 
 // maximumKeyNameLength bounds a key's name, as the database does.
 const maximumKeyNameLength = 100
@@ -65,7 +67,7 @@ func (k NewAPIKey) Validate() error {
 		broken.add("name", "1 to 100 characters of valid UTF-8 without NUL")
 	}
 	if !k.Role.Valid() {
-		broken.add("role", "admin or member")
+		broken.add("role", "admin, member or agent")
 	}
 	return broken.err()
 }
