@@ -175,3 +175,8 @@ func (s *RunService) CountsWaitingForAWindow() int { return int(s.windowWaits.Lo
 
 // CountSlotsInUse is how many of the counts' slots are taken.
 func (s *RunService) CountSlotsInUse() int { return len(s.counts) }
+
+// ReadChange reads a run as a change of the feed is read: one unit of work, run.change.
+func (d *Dispatcher) ReadChange(ctx context.Context, id uuid.UUID) (model.Run, error) {
+	return d.read(ctx, id)
+}

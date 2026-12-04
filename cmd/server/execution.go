@@ -92,12 +92,16 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	return &created, err
 }
 
-// engineSocket is the Engine API's socket of DOCKER_ENGINE_API: the engine the command line talks
-// to in the server's environment, which the command line inherits; a configuration it cannot follow
-// refuses the start (B74). Empty without DOCKER_ENGINE_API: the command line only.
+// engineSocket is the one engine of DOCKER_ENGINE_API, resolved at the start (docker.EngineSocket)
+// and pinned for the Engine API and every command line alike (B74). Only Docker's command line is
+// pinned by DOCKER_HOST: another (Podman follows its own connections) refuses the start. Empty
+// without DOCKER_ENGINE_API: the command line only.
 func engineSocket(values executionConfiguration) (string, error) {
 	if !values.dockerEngineAPI {
 		return "", nil
+	}
+	if filepath.Base(values.dockerProgram) != "docker" {
+		return "", fmt.Errorf("DOCKER_ENGINE_API: %w: DOCKER_BINARY %s is not Docker's command line", docker.ErrEngineUnreachable, values.dockerProgram)
 	}
 	socket, err := docker.EngineSocket(os.Environ())
 	if err != nil {

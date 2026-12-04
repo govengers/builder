@@ -58,8 +58,10 @@ type Dispatcher struct {
 	lookingUp   int
 	offered     map[uuid.UUID]bool
 	// timedQueues are the queued runs whose first read after their queue recorded how long it
-	// came after it (run.since_queued), until they end.
+	// came after it (run.since_queued), until they end; only runs queued after createdAt are
+	// timed, so a restart never reports the wait of a run an earlier process queued.
 	timedQueues map[uuid.UUID]bool
+	createdAt   time.Time
 	// toOffer are the runs released for their offer, in order; offering says one caller drains it.
 	toOffer  []model.Run
 	offering bool
@@ -157,6 +159,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
 	}
+	dispatcher.createdAt = dispatcher.now()
 	dispatcher.leader, dispatcher.led = options.Leadership, options.Leadership != nil
 	dispatcher.paused = dispatcher.led
 	dispatcher.lookupDeadline = options.LookupDeadline
@@ -870,9 +873,10 @@ func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, error) 
 		return model.Run{}, err
 	}
 	we.String("run.state", string(run.State))
-	if run.State == model.RunStateQueued && run.QueuedAt != nil && d.firstReadOfQueue(run.ID) {
+	if run.State == model.RunStateQueued && run.QueuedAt != nil && run.QueuedAt.After(d.createdAt) && d.firstReadOfQueue(run.ID) {
 		// The change feed's delivery and this read, from the queue's commit to the read, both by
-		// the database's clock: B99's queue stage before the answer lookup, once per run.
+		// the database's clock: B99's queue stage before the answer lookup, once per run. Which
+		// runs are timed compares the database's clock with the server's start, both the host's.
 		we.Duration("run.since_queued", readAt.Sub(*run.QueuedAt))
 	}
 	we.Success()

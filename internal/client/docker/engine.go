@@ -6,17 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
+
+	"github.com/govengers/builder/internal/process"
 )
 
-// engine asks the runtime's Engine API on its unix socket (EngineSocket: the engine the command
-// line talks to; DOCKER_ENGINE_API turns it on) where one round trip
+// engine asks the runtime's Engine API on its unix socket (EngineSocket, the one engine every
+// command line is pinned to; DOCKER_ENGINE_API turns it on) where one round trip
 // replaces a command-line process: the image's digest on a queued run's way to its slot (B74,
 // B99), measured at about 60 ms per process of the command line on the deployed host. Every
 // other step keeps the command line.
@@ -90,16 +89,16 @@ func (e *engine) imageID(ctx context.Context, name string) (string, error) {
 // defaultEngineSocket is where the command line finds the engine when nothing names another.
 const defaultEngineSocket = "/var/run/docker.sock"
 
-// ErrEngineUnreachable is a runtime configuration the Engine API path cannot follow as the
-// command line does: asking another engine than the one that runs the sandboxes would let an
-// answer lookup read one image's digest while the execution runs another (B74).
-var ErrEngineUnreachable = errors.New("the Engine API cannot follow the command line's runtime configuration")
+// ErrEngineUnreachable is a runtime configuration the Engine API path cannot ask as the command
+// line does: a host that is no unix socket, or TLS.
+var ErrEngineUnreachable = errors.New("the Engine API cannot reach the command line's engine")
 
-// EngineSocket answers the unix socket of the engine the command line talks to in environment
-// (KEY=value entries, the server's own), resolved as `docker` resolves it: DOCKER_HOST's unix://
-// path, else the default socket. A context (DOCKER_CONTEXT, or the current context of the command
-// line's configuration file), TLS (DOCKER_TLS_VERIFY, DOCKER_CERT_PATH, DOCKER_TLS) or a host that
-// is no unix socket is ErrEngineUnreachable.
+// EngineSocket answers the one engine the server talks to with the Engine API on, resolved once at
+// its start from environment (KEY=value entries, the server's own): DOCKER_HOST's unix:// path,
+// else the default socket. A host that is no unix socket or a TLS setting (DOCKER_TLS_VERIFY,
+// DOCKER_CERT_PATH, DOCKER_TLS) is ErrEngineUnreachable. Every command line the server then runs
+// is pinned to the same socket (Options.Socket), so no context of the command line's, set now or
+// later, can send a call elsewhere (B74).
 func EngineSocket(environment []string) (string, error) {
 	variables := map[string]string{}
 	for _, entry := range environment {
@@ -112,48 +111,40 @@ func EngineSocket(environment []string) (string, error) {
 			return "", fmt.Errorf("%w: %s is set", ErrEngineUnreachable, tls)
 		}
 	}
-	if context := variables["DOCKER_CONTEXT"]; context != "" && context != "default" {
-		return "", fmt.Errorf("%w: DOCKER_CONTEXT names the context %s", ErrEngineUnreachable, context)
+	host := variables["DOCKER_HOST"]
+	if host == "" {
+		return defaultEngineSocket, nil
 	}
-	if host := variables["DOCKER_HOST"]; host != "" {
-		socket, unix := strings.CutPrefix(host, "unix://")
-		if !unix || socket == "" {
-			return "", fmt.Errorf("%w: DOCKER_HOST %s is no unix socket", ErrEngineUnreachable, host)
-		}
-		return socket, nil
+	socket, unix := strings.CutPrefix(host, "unix://")
+	if !unix || socket == "" {
+		return "", fmt.Errorf("%w: DOCKER_HOST %s is no unix socket", ErrEngineUnreachable, host)
 	}
-	context, err := currentContext(variables)
-	if err != nil {
-		return "", err
-	}
-	if context != "" && context != "default" {
-		return "", fmt.Errorf("%w: the command line's configuration names the current context %s", ErrEngineUnreachable, context)
-	}
-	return defaultEngineSocket, nil
+	return socket, nil
 }
 
-// currentContext is the context the command line's configuration file names (its directory is
-// DOCKER_CONFIG, else ~/.docker); none without the file.
-func currentContext(variables map[string]string) (string, error) {
-	directory := variables["DOCKER_CONFIG"]
-	if directory == "" {
-		if variables["HOME"] == "" {
-			return "", nil
+// pinnedEnvironment is the server's environment for every command line it runs with the engine
+// pinned to socket: DOCKER_HOST names it, and DOCKER_CONTEXT is gone, so the command line follows
+// neither a context variable nor its configuration file's current context (DOCKER_HOST overrides
+// it), whatever either says now or later.
+func pinnedEnvironment(environment []string, socket string) []string {
+	pinned := make([]string, 0, len(environment)+1)
+	for _, entry := range environment {
+		if name, _, _ := strings.Cut(entry, "="); name != "DOCKER_HOST" && name != "DOCKER_CONTEXT" {
+			pinned = append(pinned, entry)
 		}
-		directory = filepath.Join(variables["HOME"], ".docker")
 	}
-	encoded, err := os.ReadFile(filepath.Join(directory, "config.json")) //nolint:gosec // G304: the command line's own configuration
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
+	return append(pinned, "DOCKER_HOST=unix://"+socket)
+}
+
+// pinnedRunner runs every command line of the Sandboxes in the pinned environment.
+type pinnedRunner struct {
+	process.Runner
+	environment []string
+}
+
+func (p pinnedRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if invocation.Environment == nil {
+		invocation.Environment = p.environment
 	}
-	if err != nil {
-		return "", fmt.Errorf("read the command line's configuration: %w", err)
-	}
-	var configuration struct {
-		CurrentContext string `json:"currentContext"`
-	}
-	if err := json.Unmarshal(encoded, &configuration); err != nil {
-		return "", fmt.Errorf("read the command line's configuration: %w", err)
-	}
-	return configuration.CurrentContext, nil
+	return p.Runner.Run(ctx, invocation)
 }

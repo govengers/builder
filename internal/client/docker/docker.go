@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -63,8 +64,9 @@ type Options struct {
 	Labels      map[string]string
 	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
 	ExitBound   time.Duration
-	// Socket is the runtime's Engine API (a unix socket's path): the image's digest of an answer
-	// (B74) is asked there in one round trip; empty asks the command line.
+	// Socket is the runtime's Engine API (a unix socket's path, EngineSocket): the image's digest
+	// of an answer (B74) is asked there in one round trip, and every command line runs pinned to
+	// it; empty asks the command line, as its environment and configuration say.
 	Socket string
 }
 
@@ -88,6 +90,10 @@ func New(options *Options) (*Sandboxes, error) {
 	}
 	if resolved.ExitBound <= 0 {
 		resolved.ExitBound = eventsBound
+	}
+	if resolved.Socket != "" {
+		// One engine for both paths: the Engine API's lookups and every command line (B74).
+		resolved.Runner = pinnedRunner{Runner: resolved.Runner, environment: pinnedEnvironment(os.Environ(), resolved.Socket)}
 	}
 	return &Sandboxes{options: resolved, engine: newEngine(resolved.Socket), watches: map[uuid.UUID]*eventWatch{}}, nil
 }

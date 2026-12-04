@@ -140,22 +140,22 @@ func gaugeValue(t *testing.T, registry *prometheus.Registry) float64 {
 	return families[0].GetMetric()[0].GetGauge().GetValue()
 }
 
-// DOCKER_ENGINE_API with a runtime configuration the Engine API cannot follow refuses the start:
-// the answer lookup would read another engine's image than the one that runs the sandboxes (B74).
+// DOCKER_ENGINE_API with an engine the Engine API cannot pin refuses the start: a host that is no
+// unix socket, or a command line other than Docker's, which DOCKER_HOST does not pin (B74).
 // Without DOCKER_ENGINE_API the command line alone is asked, whatever it is configured to.
-func TestTheEngineAPIRefusesARuntimeItCannotFollow(t *testing.T) { //nolint:paralleltest // t.Setenv
-	t.Setenv("DOCKER_CONTEXT", "remote")
-	_, err := engineSocket(executionConfiguration{dockerEngineAPI: true})
+func TestTheEngineAPIRefusesAnEngineItCannotPin(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DOCKER_HOST", "tcp://engine.example.com:2376")
+	_, err := engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "docker"})
 	require.ErrorIs(t, err, docker.ErrEngineUnreachable)
 	require.ErrorContains(t, err, "DOCKER_ENGINE_API")
-
-	socket, err := engineSocket(executionConfiguration{})
+	socket, err := engineSocket(executionConfiguration{dockerProgram: "docker"})
 	require.NoError(t, err)
 	require.Empty(t, socket, "the command line only")
 
-	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix:///run/builder-test.sock")
-	socket, err = engineSocket(executionConfiguration{dockerEngineAPI: true})
+	_, err = engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "/usr/bin/podman"})
+	require.ErrorIs(t, err, docker.ErrEngineUnreachable, "podman follows its own connections")
+	socket, err = engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "/usr/local/bin/docker"})
 	require.NoError(t, err)
 	require.Equal(t, "/run/builder-test.sock", socket)
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/docker"
+	"github.com/govengers/builder/internal/process"
 )
 
 // engineAt serves handler as the runtime's Engine API on a unix socket and answers its path and
@@ -94,28 +95,22 @@ func TestAFailingEngineAPILeavesTheDigestToTheCommandLine(t *testing.T) {
 	}
 }
 
-// The Engine API asks the engine the command line talks to, or none: a configuration it cannot
-// follow is refused, never another engine than the one that runs the sandboxes (B74).
-func TestTheEngineAPIFollowsTheCommandLinesEngine(t *testing.T) {
+// The one engine is DOCKER_HOST's unix socket, else the default; a host that is no unix socket or
+// TLS cannot be asked over the socket and is refused. A context is no matter: every command line
+// runs with it removed (TestEveryCommandLineIsPinnedToTheEngine).
+func TestTheEngineIsDockerHostsSocketOrTheDefault(t *testing.T) {
 	t.Parallel()
-	withContext := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(withContext, "config.json"), []byte(`{"currentContext":"remote"}`), 0o600))
-	withDefault := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(withDefault, "config.json"), []byte(`{"currentContext":"default","auths":{}}`), 0o600))
 	for name, testCase := range map[string]struct {
 		environment []string
 		socket      string
 	}{
-		"nothing set":                    {environment: []string{"HOME=" + t.TempDir()}, socket: "/var/run/docker.sock"},
-		"DOCKER_HOST a unix socket":      {environment: []string{"DOCKER_HOST=unix:///run/user/1000/docker.sock"}, socket: "/run/user/1000/docker.sock"},
-		"the default context":            {environment: []string{"DOCKER_CONTEXT=default", "DOCKER_CONFIG=" + withDefault}, socket: "/var/run/docker.sock"},
-		"DOCKER_HOST over a context":     {environment: []string{"DOCKER_HOST=unix:///other.sock", "DOCKER_CONFIG=" + withContext}, socket: "/other.sock"},
-		"DOCKER_HOST over TCP":           {environment: []string{"DOCKER_HOST=tcp://engine.example.com:2376"}},
-		"DOCKER_HOST over SSH":           {environment: []string{"DOCKER_HOST=ssh://builder@engine.example.com"}},
-		"DOCKER_CONTEXT":                 {environment: []string{"DOCKER_CONTEXT=remote"}},
-		"a context in the configuration": {environment: []string{"DOCKER_CONFIG=" + withContext}},
-		"TLS":                            {environment: []string{"DOCKER_HOST=unix:///var/run/docker.sock", "DOCKER_TLS_VERIFY=1"}},
-		"a certificate path":             {environment: []string{"DOCKER_CERT_PATH=/certs"}},
+		"nothing set":               {environment: nil, socket: "/var/run/docker.sock"},
+		"DOCKER_HOST a unix socket": {environment: []string{"DOCKER_HOST=unix:///run/user/1000/docker.sock"}, socket: "/run/user/1000/docker.sock"},
+		"a context":                 {environment: []string{"DOCKER_CONTEXT=remote"}, socket: "/var/run/docker.sock"},
+		"DOCKER_HOST over TCP":      {environment: []string{"DOCKER_HOST=tcp://engine.example.com:2376"}},
+		"DOCKER_HOST over SSH":      {environment: []string{"DOCKER_HOST=ssh://builder@engine.example.com"}},
+		"TLS":                       {environment: []string{"DOCKER_HOST=unix:///var/run/docker.sock", "DOCKER_TLS_VERIFY=1"}},
+		"a certificate path":        {environment: []string{"DOCKER_CERT_PATH=/certs"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -128,6 +123,38 @@ func TestTheEngineAPIFollowsTheCommandLinesEngine(t *testing.T) {
 			require.Equal(t, testCase.socket, socket)
 		})
 	}
+}
+
+// With the Engine API on, every command line runs pinned to its engine: DOCKER_HOST names the
+// socket and DOCKER_CONTEXT is gone, so neither a context variable nor a configuration whose
+// current context points elsewhere redirects a call, at the start or set later (B74). The stand-in
+// command line answers an inspection with the engine it was sent to.
+func TestEveryCommandLineIsPinnedToTheEngine(t *testing.T) { //nolint:paralleltest // t.Setenv
+	configuration := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(configuration, "config.json"), []byte(`{"currentContext":"remote"}`), 0o600))
+	t.Setenv("DOCKER_CONFIG", configuration)
+	t.Setenv("DOCKER_CONTEXT", "remote")
+	t.Setenv("DOCKER_HOST", "")
+	standIn := filepath.Join(t.TempDir(), "docker")
+	require.NoError(t, os.WriteFile(standIn, []byte(`#!/bin/sh
+if [ "$1" = image ] && [ "$2" = inspect ]; then printf '[{"Id":"%s|%s"}]\n' "$DOCKER_HOST" "$DOCKER_CONTEXT"; fi
+`), 0o700)) //nolint:gosec // G306: the stand-in runs
+	socket, _ := engineAt(t, func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "busy", http.StatusInternalServerError) // every lookup goes to the command line
+	})
+	sandboxes, err := docker.New(&docker.Options{Runner: process.Exec{}, Program: standIn, Socket: socket, Instance: "test", CPUs: 1, MemoryBytes: 1 << 20, Processes: 1})
+	require.NoError(t, err)
+
+	sentTo, _, err := sandboxes.LocalImageDigest(t.Context(), "example.com/sandbox:1")
+	require.NoError(t, err)
+	require.Equal(t, "unix://"+socket+"|", sentTo, "DOCKER_HOST pinned, no context")
+
+	t.Setenv("DOCKER_CONTEXT", "elsewhere") // set after the start
+	t.Setenv("DOCKER_HOST", "unix:///elsewhere.sock")
+	require.NoError(t, os.WriteFile(filepath.Join(configuration, "config.json"), []byte(`{"currentContext":"elsewhere"}`), 0o600))
+	sentTo, _, err = sandboxes.LocalImageDigest(t.Context(), "example.com/sandbox:1")
+	require.NoError(t, err)
+	require.Equal(t, "unix://"+socket+"|", sentTo, "nothing set later redirects a call")
 }
 
 // A 404 is an image the runtime does not hold only by the engine's own "No such image"; any other

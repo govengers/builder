@@ -9,9 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -92,4 +95,28 @@ func TestTheReadOfAQueuedRunSaysHowLongAfterItsQueue(t *testing.T) {
 	since, ok := timed[0].(time.Duration)
 	require.True(t, ok, "%T", timed[0])
 	require.GreaterOrEqual(t, since, time.Duration(0), "both ends by the database's clock")
+}
+
+// A dispatcher that starts while a run is queued already (a restart) does not report how long
+// after its queue it read the run: that wait is not the change feed's (B99).
+func TestARunQueuedBeforeTheDispatcherStartedIsNotTimed(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	before := requestRef(t, application, commit)
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
+		ChangeFeed: silentFeed{}, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	after := requestRef(t, application, commit)
+
+	for run, timed := range map[uuid.UUID]bool{before: false, after: true} {
+		_, err := restarted.ReadChange(t.Context(), run)
+		require.NoError(t, err)
+		read := application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "run.state": "queued"})
+		_, found := read["run"].(map[string]any)["since_queued"]
+		require.Equal(t, timed, found, "%v", read)
+	}
 }
