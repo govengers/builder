@@ -14,5 +14,9 @@ SET lock_timeout = '5s';
 SET statement_timeout = 0;
 DROP INDEX CONCURRENTLY IF EXISTS runs_ended_at;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS runs_ended_at ON runs ((coalesce(finished_at, cancelled_at)) DESC NULLS LAST, id);
+-- A new expression index has no statistics until runs is analyzed again: until autovacuum gets to
+-- it the count would still estimate a third of the table. ANALYZE reads a sample, not the table,
+-- and takes no lock that blocks writes.
+ANALYZE runs;
 RESET lock_timeout;
 RESET statement_timeout;
