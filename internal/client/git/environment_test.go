@@ -14,7 +14,7 @@ func TestGitGetsNoSettingOfTheServer(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://example.com")
 	t.Setenv("GIT_DIR", "/elsewhere")
 
-	environment := git.IsolatedEnvironment()
+	environment := git.IsolatedEnvironment("/data/home")
 
 	names := make([]string, 0, len(environment))
 	for _, entry := range environment {
@@ -22,6 +22,7 @@ func TestGitGetsNoSettingOfTheServer(t *testing.T) {
 		names = append(names, name)
 	}
 	require.ElementsMatch(t, []string{
-		"PATH", "HOME", "LANG", "TZ", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_ATTR_NOSYSTEM", "GIT_TERMINAL_PROMPT",
+		"PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "TZ", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_ATTR_NOSYSTEM", "GIT_TERMINAL_PROMPT",
 	}, names)
+	require.Contains(t, environment, "HOME=/data/home", "an empty home of the server's, never the server's own")
 }

@@ -29,8 +29,8 @@ func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, b
 }
 
 // IsolatedEnvironment exposes the environment of every git process.
-func IsolatedEnvironment() []string {
-	return isolatedEnvironment()
+func IsolatedEnvironment(home string) []string {
+	return isolatedEnvironment(home)
 }
 
 // CreateScratch and ValidateScratch expose the two halves of FetchMirror around the fetch, so a

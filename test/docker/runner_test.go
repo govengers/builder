@@ -187,7 +187,7 @@ func startSandbox(t *testing.T, binaries runnerBinaries) (*runnertest.Agent, san
 	agent := runnertest.Listen(t, filepath.Join(socketDirectory, "agent.sock"))
 	created := sandbox{name: "builder-runner-test-" + uuid.NewString()}
 	t.Cleanup(func() { _ = exec.CommandContext(context.Background(), "docker", "rm", "--force", created.name).Run() }) // gone already after a release
-	t.Cleanup(func() { created.report(t) }) // runs before the removal above
+	t.Cleanup(func() { created.report(t) })                                                                            // runs before the removal above
 	run := exec.CommandContext(t.Context(), "docker", "run", "--detach", "--name", created.name, "--label", "builder.test=1",
 		"--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--pids-limit", "256", "--cpus", "1", "--memory", "256m", "--memory-swap", "256m", "--no-healthcheck", "--network", "none",

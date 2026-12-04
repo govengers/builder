@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -131,21 +132,44 @@ func (r *Repositories) FetchMirror(ctx context.Context, fetch MirrorFetch) (*Mir
 	return fetched, nil
 }
 
-// RemoveScratch removes a step's scratch repository.
+// RemoveScratch removes a step's scratch repository the way B75's housekeeping removes: through
+// a handle of the data directory (os.Root, which follows no link out of it), first moved into its
+// trash under a removable name, then removed there; what a failed removal leaves in the trash,
+// housekeeping removes.
 func (r *Repositories) RemoveScratch(directory string) error {
 	if filepath.Dir(directory) != r.staging {
 		return fmt.Errorf("git: %s is no scratch repository", directory)
 	}
-	if err := os.RemoveAll(directory); err != nil {
-		return fmt.Errorf("git: remove %s: %w", directory, err)
-	}
-	return nil
+	return r.trash(filepath.Join(stagingDirectory, filepath.Base(directory)))
 }
 
 // CleanStaging removes every scratch repository, the leftovers of a former server (B111).
 func (r *Repositories) CleanStaging() error {
-	if err := os.RemoveAll(r.staging); err != nil {
-		return fmt.Errorf("git: remove %s: %w", r.staging, err)
+	if _, err := os.Lstat(r.staging); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return r.trash(stagingDirectory)
+}
+
+// trashDirectory is B75's trash below the data directory; an entry named by a UUID is removable.
+const trashDirectory = "trash"
+
+// trash moves a path of the data directory into the trash and removes it there.
+func (r *Repositories) trash(path string) error {
+	data, err := os.OpenRoot(r.dataDirectory)
+	if err != nil {
+		return fmt.Errorf("git: open the data directory: %w", err)
+	}
+	defer func() { _ = data.Close() }() // a directory handle
+	if err := data.MkdirAll(trashDirectory, 0o750); err != nil {
+		return fmt.Errorf("git: create the trash: %w", err)
+	}
+	trashed := filepath.Join(trashDirectory, uuid.NewString())
+	if err := data.Rename(path, trashed); err != nil {
+		return fmt.Errorf("git: move %s into the trash: %w", path, err)
+	}
+	if err := data.RemoveAll(trashed); err != nil {
+		return fmt.Errorf("git: remove %s: %w", trashed, err)
 	}
 	return nil
 }
@@ -168,7 +192,7 @@ func (r *Repositories) createScratch(ctx context.Context, fetch MirrorFetch) (st
 	}
 	if _, err := r.git(ctx, "", gitCall{arguments: []string{
 		"init", "--quiet", "--bare", "--template=", "--ref-format=reftable", "--object-format=sha1", directory,
-	}}); err != nil {
+	}, limits: &fetch.Limits}); err != nil {
 		return "", err
 	}
 	if err := r.prepareScratch(ctx, directory, fetch); err != nil {
@@ -194,6 +218,7 @@ func (r *Repositories) prepareScratch(ctx context.Context, directory string, fet
 	}
 	_, err := r.git(ctx, directory, gitCall{
 		configuration: scratchConfiguration, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(seeds.String()),
+		limits: &fetch.Limits,
 	})
 	return err
 }
@@ -231,9 +256,9 @@ func (r *Repositories) fetchIntoScratch(ctx context.Context, directory string, f
 
 // fetchBranches runs git fetch with one exact refspec per branch on its standard input.
 func (r *Repositories) fetchBranches(ctx context.Context, directory string, fetch MirrorFetch) error {
-	arguments := []string{
-		"fetch", "--quiet", "--atomic", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-		"--negotiation-tip=" + seedRefs + "*",
+	arguments := []string{"fetch", "--quiet", "--atomic", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules"}
+	if len(fetch.Seeds) > 0 { // without seeds git would only warn that the tip matches no ref
+		arguments = append(arguments, "--negotiation-tip="+seedRefs+"*")
 	}
 	if fetch.Refetch {
 		arguments = append(arguments, "--refetch")
@@ -246,7 +271,7 @@ func (r *Repositories) fetchBranches(ctx context.Context, directory string, fetc
 		configuration: scratchConfiguration, arguments: append(arguments, "--stdin", fetch.URL),
 		stdin: strings.NewReader(refspecs.String()), ownGroup: true, limits: &fetch.Limits,
 	})
-	return fetchFailure(ctx, withoutRelayURL(err, fetch.URL))
+	return stepProcess{subcommand: "fetch", directory: directory, limits: fetch.Limits}.failure(ctx, withoutRelayURL(err, fetch.URL))
 }
 
 // relayPlaceholder stands for the relay session's URL in git's text: its token dies with the
@@ -264,30 +289,64 @@ func withoutRelayURL(err error, relayURL string) error {
 	return &stripped
 }
 
-// fetchFailure classifies a git process of a step that failed.
-func fetchFailure(ctx context.Context, err error) error {
+// stepProcess is a git process of a step, for the classification of its failure.
+type stepProcess struct {
+	subcommand string
+	directory  string
+	limits     model.FetchLimits
+}
+
+// cpuMargin is how close to its CPU limit a failed process must have come for the limit to have
+// ended it: a child the limit killed (index-pack under git fetch) leaves only its time behind.
+const cpuMargin = time.Second
+
+// failure classifies a git process of a step that failed: the budget's own deadline and the
+// limits as a *model.FetchBoundedError, a cancel (a pause, a shutdown) as itself, a name gone
+// since the listing as model.ErrOriginRefGone.
+func (p stepProcess) failure(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	if ctx.Err() != nil {
-		return &model.FetchBoundedError{Limit: model.LimitBudget, Detail: ctx.Err().Error()}
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return &model.FetchBoundedError{Limit: model.LimitBudget, Detail: "git " + p.subcommand}
+	case ctx.Err() != nil:
+		return fmt.Errorf("git %s: %w", p.subcommand, ctx.Err())
 	}
 	var exitError *process.ExitError
 	if !errors.As(err, &exitError) {
-		return err
+		return fmt.Errorf("git %s: %w", p.subcommand, err)
 	}
 	switch {
-	case exitError.Signal == syscall.SIGXCPU:
-		return &model.FetchBoundedError{Limit: model.LimitCPU, Detail: "git " + exitError.Argument}
-	case exitError.Signal == syscall.SIGXFSZ:
-		return &model.FetchBoundedError{Limit: model.LimitFile, Detail: "git " + exitError.Argument}
+	case exitError.Signal == syscall.SIGXCPU || p.limits.CPU > 0 && exitError.CPU >= p.limits.CPU-cpuMargin:
+		return &model.FetchBoundedError{Limit: model.LimitCPU, Detail: fmt.Sprintf("git %s used %s of CPU", p.subcommand, exitError.CPU.Round(time.Second))}
+	case exitError.Signal == syscall.SIGXFSZ || p.wroteFileAtLimit():
+		return &model.FetchBoundedError{Limit: model.LimitFile, Detail: fmt.Sprintf("git %s wrote a file of %d bytes", p.subcommand, p.limits.PackBytes)}
 	// git's own words are the only way to tell these; its messages are stable since 2.0.
 	case strings.Contains(exitError.Stderr, "couldn't find remote ref"):
 		return fmt.Errorf("%w: %s", model.ErrOriginRefGone, model.OriginExcerpt(exitError.Stderr))
 	case strings.Contains(exitError.Stderr, "Out of memory") || strings.Contains(exitError.Stderr, "Cannot allocate memory"):
 		return &model.FetchBoundedError{Limit: model.LimitMemory, Detail: model.OriginExcerpt(exitError.Stderr)}
 	}
-	return fmt.Errorf("git %s: exit status %d: %s", exitError.Argument, exitError.Code, model.OriginExcerpt(exitError.Stderr))
+	return fmt.Errorf("git %s: exit status %d: %s", p.subcommand, exitError.Code, model.OriginExcerpt(exitError.Stderr))
+}
+
+// wroteFileAtLimit says whether a file of the scratch repository reached the file limit: a child
+// the limit ended (index-pack's pack under git fetch) leaves that file behind.
+func (p stepProcess) wroteFileAtLimit() bool {
+	if p.limits.PackBytes <= 0 || p.directory == "" {
+		return false
+	}
+	reached := false
+	_ = filepath.WalkDir(p.directory, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr == nil && !reached && !entry.IsDir() {
+			if information, err := entry.Info(); err == nil && information.Size() >= p.limits.PackBytes {
+				reached = true
+			}
+		}
+		return nil // a part the walk cannot read tells nothing either way
+	})
+	return reached
 }
 
 // validate runs B111's checks in the scratch repository, all of them before anything is imported.
@@ -296,12 +355,15 @@ func (r *Repositories) validate(ctx context.Context, directory string, fetch Mir
 	if err != nil {
 		return nil, err
 	}
-	heads, err := r.scratchHeads(ctx, directory, fetch.Branches)
+	heads, err := r.scratchHeads(ctx, directory, fetch)
 	if err != nil {
 		return nil, err
 	}
 	fetched := &MirrorFetched{Directory: directory, Heads: heads}
 	if pack != "" {
+		if err := checkObjectCount(pack, fetch.Limits); err != nil {
+			return nil, err
+		}
 		if err := r.checkPack(ctx, directory, pack, fetch.Limits); err != nil {
 			return nil, err
 		}
@@ -318,6 +380,20 @@ func (r *Repositories) validate(ctx context.Context, directory string, fetch Mir
 		return nil, err
 	}
 	return fetched, nil
+}
+
+// checkObjectCount bounds the pack's objects by its index's fan-out before any of them is read:
+// the server's own check holds a bit per object, and a pack of many tiny objects must not make the
+// leader hold more (B111).
+func checkObjectCount(pack string, limits model.FetchLimits) error {
+	count, err := indexObjectCount(indexOf(pack))
+	if err != nil {
+		return &model.FetchRejectedError{Check: model.RejectionIndex, Detail: err.Error()}
+	}
+	if int64(count) > limits.PackObjects {
+		return &model.FetchBoundedError{Limit: model.LimitObjects, Detail: fmt.Sprintf("the pack holds %d objects, the bound is %d", count, limits.PackObjects)}
+	}
+	return nil
 }
 
 // soleObjectStore checks that the scratch repository holds no loose object and at most one pack,
@@ -350,9 +426,11 @@ func soleObjectStore(directory string) (string, error) {
 
 // scratchHeads reads the fetched branches; they must be exactly the ones the step asked for,
 // each a valid branch name.
-func (r *Repositories) scratchHeads(ctx context.Context, directory string, branches []string) (map[string]string, error) {
+func (r *Repositories) scratchHeads(ctx context.Context, directory string, fetch MirrorFetch) (map[string]string, error) {
+	branches := fetch.Branches
 	output, err := r.git(ctx, directory, gitCall{
 		configuration: scratchConfiguration, arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)", headRefs},
+		limits: &fetch.Limits,
 	})
 	if err != nil {
 		return nil, err
@@ -378,12 +456,13 @@ func (r *Repositories) checkPack(ctx context.Context, directory, pack string, li
 	index := filepath.Join(directory, "check.idx")
 	defer func() { _ = os.Remove(index) }() // only a check's output
 	_, err := r.git(ctx, directory, gitCall{
-		configuration: scratchConfiguration, arguments: []string{"index-pack", "--strict", "--threads=1", "-o", index, pack},
-		ownGroup: true, limits: &limits,
+		configuration: append(slices.Clone(scratchConfiguration), "pack.writeReverseIndex=false"),
+		arguments:     []string{"index-pack", "--strict", "--threads=1", "-o", index, pack},
+		ownGroup:      true, limits: &limits,
 	})
-	if err := fetchFailure(ctx, err); err != nil {
+	if err := (stepProcess{subcommand: "index-pack", directory: directory, limits: limits}).failure(ctx, err); err != nil {
 		var bounded *model.FetchBoundedError
-		if errors.As(err, &bounded) {
+		if errors.As(err, &bounded) || ctx.Err() != nil {
 			return err
 		}
 		return &model.FetchRejectedError{Check: model.RejectionIndex, Detail: err.Error()}
@@ -394,48 +473,113 @@ func (r *Repositories) checkPack(ctx context.Context, directory, pack string, li
 // checkObjects: every object the new heads need is in the pack or reachable from the seeds, and
 // every object of the pack is needed by a new head or reachable from the seeds (a thin pack's
 // base, or what a negotiation that ended early sent again). So no head is accepted on objects only
-// the borrowed store holds, and nothing no head needs is imported (B111).
+// the borrowed store holds, and nothing no head needs is imported (B111). The pack's objects are
+// looked up in its mapped index and marked in a bit set; only the needed objects missing from the
+// pack are held, at most as many as a pack may carry.
 func (r *Repositories) checkObjects(ctx context.Context, directory string, fetched *MirrorFetched, fetch MirrorFetch) error {
-	inPack, err := r.packObjects(ctx, directory, fetched.Pack)
-	if err != nil {
-		return err
+	var index *packIndex
+	if fetched.Pack != "" {
+		opened, err := openPackIndex(indexOf(fetched.Pack))
+		if err != nil {
+			return err
+		}
+		defer opened.close()
+		index = opened
 	}
-	missing := objectSet{}
+	missing := &missingObjects{maximum: int(fetch.Limits.PackObjects)}
 	walk := revisionsInput(slices.Collect(maps.Values(fetched.Heads)), slices.Collect(maps.Values(fetch.Seeds)))
 	if err := r.walkObjects(ctx, directory, walk, fetch.Limits, func(id objectID) {
-		if _, found := inPack[id]; found {
-			delete(inPack, id) // what is left at the end is in the pack and needed by no head
+		if position, found := index.lookup(id); found {
+			index.mark(position)
 			return
 		}
-		missing[id] = struct{}{}
+		missing.add(id)
 	}); err != nil {
 		return err
 	}
-	if len(missing) == 0 && len(inPack) == 0 {
-		return nil
+	if missing.overflowed || missing.count() == 0 && index.unmarked() == 0 {
+		return missing.verdict(fetched)
 	}
+	missing.sort()
 	if len(fetch.Seeds) > 0 {
 		seeds := revisionsInput(slices.Collect(maps.Values(fetch.Seeds)), nil)
 		if err := r.walkObjects(ctx, directory, seeds, fetch.Limits, func(id objectID) {
-			delete(missing, id)
-			delete(inPack, id)
+			missing.found(id)
+			if position, found := index.lookup(id); found {
+				index.mark(position)
+			}
 		}); err != nil {
 			return err
 		}
 	}
-	switch {
-	case len(missing) > 0:
-		return &model.FetchRejectedError{
-			Check: model.RejectionMissing, WithoutPack: fetched.Pack == "",
-			Detail: fmt.Sprintf("%d objects the heads need came neither from the origin nor from the mirror", len(missing)),
-		}
-	case len(inPack) > 0:
-		return &model.FetchRejectedError{Check: model.RejectionExtra, Detail: fmt.Sprintf("%d objects of the pack no head needs", len(inPack))}
+	if err := missing.verdict(fetched); err != nil {
+		return err
+	}
+	if extra := index.unmarked(); extra > 0 {
+		return &model.FetchRejectedError{Check: model.RejectionExtra, Detail: fmt.Sprintf("%d objects of the pack no head needs", extra)}
 	}
 	return nil
 }
 
-type objectSet = map[objectID]struct{}
+// indexOf is a pack's index.
+func indexOf(pack string) string {
+	return strings.TrimSuffix(pack, ".pack") + ".idx"
+}
+
+// missingObjects are the needed objects a pack lacks: sorted ids, and which of them the seeds'
+// walk found. More than maximum is a pack the validation rejects without holding them.
+type missingObjects struct {
+	maximum    int
+	ids        [][indexNameLength]byte
+	met        []bool
+	overflowed bool
+}
+
+func (m *missingObjects) add(id objectID) {
+	if len(m.ids) >= m.maximum {
+		m.overflowed = true
+		return
+	}
+	m.ids = append(m.ids, [indexNameLength]byte(id.bytes[:indexNameLength]))
+}
+
+func (m *missingObjects) sort() {
+	slices.SortFunc(m.ids, func(left, right [indexNameLength]byte) int { return bytes.Compare(left[:], right[:]) })
+	m.ids = slices.Compact(m.ids)
+	m.met = make([]bool, len(m.ids))
+}
+
+// found marks a missing object the seeds reach.
+func (m *missingObjects) found(id objectID) {
+	position, found := slices.BinarySearchFunc(m.ids, id.bytes[:indexNameLength], func(entry [indexNameLength]byte, wanted []byte) int {
+		return bytes.Compare(entry[:], wanted)
+	})
+	if found {
+		m.met[position] = true
+	}
+}
+
+func (m *missingObjects) count() int {
+	unmet := 0
+	for position := range m.ids {
+		if m.met == nil || !m.met[position] {
+			unmet++
+		}
+	}
+	return unmet
+}
+
+// verdict rejects a step with needed objects that came neither from the origin nor from the mirror.
+func (m *missingObjects) verdict(fetched *MirrorFetched) error {
+	if !m.overflowed && m.count() == 0 {
+		return nil
+	}
+	detail := fmt.Sprintf("%d objects the heads need came neither from the origin nor from the mirror", m.count())
+	if m.overflowed {
+		detail = fmt.Sprintf("more than %d objects the heads need are not in the pack", m.maximum)
+	}
+	return &model.FetchRejectedError{Check: model.RejectionMissing, WithoutPack: fetched.Pack == "", Detail: detail}
+}
 
 // firstID parses the object id a line of git's output begins with.
 func firstID(line []byte) (objectID, error) {
@@ -455,37 +599,6 @@ func revisionsInput(wanted, excluded []string) string {
 	return input.String()
 }
 
-// packObjects reads the ids of the pack's index; no pack holds none.
-func (r *Repositories) packObjects(ctx context.Context, directory, pack string) (objectSet, error) {
-	objects := objectSet{}
-	if pack == "" {
-		return objects, nil
-	}
-	index, err := os.Open(strings.TrimSuffix(pack, ".pack") + ".idx")
-	if err != nil {
-		return nil, fmt.Errorf("git: open the pack's index: %w", err)
-	}
-	defer func() { _ = index.Close() }() // read only
-	lines := &lineWriter{line: func(line []byte) error {
-		fields := bytes.Fields(line) // offset, id, crc
-		if len(fields) < 2 {
-			return fmt.Errorf("git: show-index line %q", line)
-		}
-		id, err := parseID(string(fields[1]))
-		if err != nil {
-			return fmt.Errorf("git: show-index: %w", err)
-		}
-		objects[id] = struct{}{}
-		return nil
-	}}
-	if _, err := r.git(ctx, directory, gitCall{
-		configuration: scratchConfiguration, arguments: []string{"show-index"}, stdin: index, stdout: lines,
-	}); err != nil {
-		return nil, err
-	}
-	return objects, lines.close()
-}
-
 // walkObjects runs rev-list --objects on input and hands every object's id to visit.
 func (r *Repositories) walkObjects(ctx context.Context, directory, input string, limits model.FetchLimits, visit func(objectID)) error {
 	if input == "" {
@@ -503,7 +616,7 @@ func (r *Repositories) walkObjects(ctx context.Context, directory, input string,
 		configuration: scratchConfiguration, arguments: []string{"rev-list", "--objects", "--stdin"},
 		stdin: strings.NewReader(input), stdout: lines, ownGroup: true, limits: &limits,
 	})
-	if err := fetchFailure(ctx, err); err != nil {
+	if err := (stepProcess{subcommand: "rev-list", limits: limits}).failure(ctx, err); err != nil { // writes no file
 		return err
 	}
 	return lines.close()

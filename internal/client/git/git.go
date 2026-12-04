@@ -84,6 +84,8 @@ type Repositories struct {
 	maximumBases     int
 	staging          string
 	limitExecutable  string
+	dataDirectory    string
+	home             string
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
@@ -99,6 +101,7 @@ func New(options *Options) (*Repositories, error) {
 		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs),
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
+		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory),
 	}, nil
 }
 
@@ -110,6 +113,9 @@ func (r *Repositories) Prepare() error {
 	}
 	if err := os.MkdirAll(r.hooks, 0o750); err != nil {
 		return fmt.Errorf("git: create %s: %w", r.hooks, err)
+	}
+	if err := os.MkdirAll(r.home, 0o750); err != nil {
+		return fmt.Errorf("git: create %s: %w", r.home, err)
 	}
 	hook := filepath.Join(r.hooks, "pre-receive")
 	staged := hook + ".new"
@@ -534,7 +540,7 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 		arguments = append(arguments, "-C", directory)
 	}
 	invocation := process.Invocation{
-		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(), call.environment...),
+		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(r.home), call.environment...),
 		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
 	}
 	if call.limits != nil && r.limitExecutable != "" {
@@ -549,12 +555,16 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	return result.Stdout, nil
 }
 
-// isolatedEnvironment is built from nothing (B111): the path, the home git writes nothing to,
-// the C locale and UTC, neither system nor global configuration and no prompts. No setting of the
-// server (SEAL_KEYS, DATABASE_URL, ...) reaches a git process.
-func isolatedEnvironment() []string {
+// isolatedEnvironment is built from nothing (B111): the path, an empty home of the server's own,
+// so that nothing in a user's home (~/.config/git/attributes, ignore) reaches git, the C locale and
+// UTC, neither system nor global configuration and no prompts. No setting of the server
+// (SEAL_KEYS, DATABASE_URL, ...) reaches a git process.
+func isolatedEnvironment(home string) []string {
 	return []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "LANG=C", "TZ=UTC",
+		"PATH=" + os.Getenv("PATH"), "HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "LANG=C", "TZ=UTC",
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
 	}
 }
+
+// homeDirectory is the empty home of every git process, below the data directory.
+const homeDirectory = "home"
