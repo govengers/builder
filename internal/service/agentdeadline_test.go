@@ -221,7 +221,11 @@ func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
 	hello := testapplication.NewHello()
 	agent, assign := assigned(t, application, key, hello)
 	require.NoError(t, agent.Connection.Close())
-	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { // the record shows the disconnect after the hub ended the connection
+		listed, err := application.Agents.List(t.Context())
+		require.NoError(t, err)
+		return listed[0].DisconnectedAt != nil
+	}, 5*time.Second, 10*time.Millisecond)
 	_, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
 	require.NoError(t, err)
 

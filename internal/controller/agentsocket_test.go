@@ -251,7 +251,8 @@ func TestAnAgentIsForgottenOnlyWithoutAConnection(t *testing.T) {
 	requireRefusal(t, err, http.StatusNotFound)
 
 	require.NoError(t, agent.Connection.Close())
-	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+	// The record shows the disconnect after the hub ended the connection.
+	require.Eventually(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 5*time.Second, 10*time.Millisecond)
 	forgotten, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, forgotten.ForgottenAt)
