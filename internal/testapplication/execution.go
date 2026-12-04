@@ -319,6 +319,8 @@ type ExecutionOptions struct {
 	// DataDirectory is the data directory of a test that starts a second server on the first
 	// one's (a restart); empty for one of the test's own.
 	DataDirectory string
+	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
+	AgentRhythm controller.AgentRhythm
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
@@ -912,4 +913,30 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 	awaitFilters(t, observer, 1)
 	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
 	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}
+
+// A paused leader keeps its agents' connections (B81) and closes a new dial with 4503: it is not
+// the leader now (B82).
+func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := agent.Hello(testapplication.NewHello())
+	require.Equal(t, application.Leader.Epoch(), welcome.Epoch)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: key}).AwaitClose())
+	require.True(t, application.Agents.Current(keyID, welcome.Generation), "the connection stays through the pause")
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Equal(t, welcome.Generation+1, again.Hello(testapplication.NewHello()).Generation, "admitted again once the server leads")
 }

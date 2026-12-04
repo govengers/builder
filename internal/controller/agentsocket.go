@@ -1,0 +1,378 @@
+package controller
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+)
+
+// AgentSocketRoute is the agents' WebSocket (design B82), outside the livewire registry and the
+// OpenAPI document: an agent key authenticates it, and the protocol is versioned by its
+// subprotocol.
+const AgentSocketRoute = BasePath + "/agents/socket"
+
+// The rhythm of an agent socket (B82, RT-005): a ping every 5 s from both sides, a connection
+// without any frame for 15 s ends, a hello within 10 s.
+const (
+	agentPingInterval = 5 * time.Second
+	agentIdleTimeout  = 15 * time.Second
+	agentHelloTimeout = 10 * time.Second
+	agentWriteTimeout = 5 * time.Second
+	agentReadLimit    = 4 << 20
+)
+
+// AgentSocketController serves the agents' socket (B82): it authenticates an agent key, reads
+// the hello, has the hub record the connection and answers welcome, then pings and reads frames
+// until the connection ends. Close waits for every connection's end at the server's stop.
+type AgentSocketController struct {
+	hub      *service.AgentHub
+	keys     *service.KeyService
+	rhythm   AgentRhythm
+	upgrader websocket.Upgrader
+	mutex    sync.Mutex
+	closed   bool
+	sockets  sync.WaitGroup
+}
+
+// AgentSocketControllerOptions configures the controller; AgentHub and KeyService are required,
+// Rhythm's zero fields take B82's values.
+type AgentSocketControllerOptions struct {
+	AgentHub   *service.AgentHub
+	KeyService *service.KeyService
+	Rhythm     AgentRhythm
+}
+
+// AgentRhythm is an agent socket's timing (B82, RT-005): a ping every PingInterval (5 s), the end
+// of a connection without any frame for IdleTimeout (15 s), a hello within HelloTimeout (10 s).
+type AgentRhythm struct {
+	PingInterval, IdleTimeout, HelloTimeout time.Duration
+}
+
+// NewAgentSocketController checks the options.
+func NewAgentSocketController(options *AgentSocketControllerOptions) (*AgentSocketController, error) {
+	if options == nil || options.AgentHub == nil || options.KeyService == nil {
+		return nil, errors.New("controller: AgentSocketControllerOptions needs the AgentHub and the KeyService")
+	}
+	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, rhythm: AgentRhythm{
+		PingInterval: cmp.Or(options.Rhythm.PingInterval, agentPingInterval),
+		IdleTimeout:  cmp.Or(options.Rhythm.IdleTimeout, agentIdleTimeout),
+		HelloTimeout: cmp.Or(options.Rhythm.HelloTimeout, agentHelloTimeout),
+	}}
+	controller.upgrader = websocket.Upgrader{
+		Subprotocols: []string{protocol.Subprotocol},
+		// An agent is no browser: a dial that carries an Origin is a browser's, refused.
+		CheckOrigin: func(request *http.Request) bool { return request.Header.Get("Origin") == "" },
+	}
+	return controller, nil
+}
+
+// Register adds the agents' socket to the router, outside the API key's middleware and before
+// the check of the leadership: a server that does not lead closes the dial with 4503.
+func (c *AgentSocketController) Register(router gin.IRouter) {
+	router.GET(AgentSocketRoute, c.serve)
+}
+
+// RefuseAgent upgrades an agent's dial and closes it with 4503: a standby's answer (B81, B82).
+func RefuseAgent(writer http.ResponseWriter, request *http.Request) {
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{protocol.Subprotocol},
+		CheckOrigin:  func(request *http.Request) bool { return request.Header.Get("Origin") == "" },
+	}
+	connection, err := upgrader.Upgrade(writer, request, nil)
+	if err != nil {
+		return // the upgrader answered the request
+	}
+	newAgentSocket(connection).Close(protocol.CloseNotLeader, "not the leader")
+}
+
+func (c *AgentSocketController) serve(ginContext *gin.Context) {
+	ctx := ginContext.Request.Context()
+	we := wideevent.FromContext(ctx)
+	if !c.begin() {
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable) // the server is stopping
+		return
+	}
+	defer c.sockets.Done()
+	connection, err := c.upgrader.Upgrade(ginContext.Writer, ginContext.Request, nil)
+	if err != nil {
+		we.Err("agent.upgrade_error", err)
+		return // the upgrader answered the request
+	}
+	socket := newAgentSocket(connection)
+	defer socket.Close(websocket.CloseNormalClosure, "")
+	key, generation, outcome := c.open(ctx, ginContext.Request, socket)
+	we.String("agent.connection", outcome)
+	if outcome != service.ConnectionAccepted {
+		c.hub.Counted(outcome)
+		we.Success()
+		return
+	}
+	we.UUID("agent.key", key).Int64("agent.generation", generation)
+	reason := c.follow(socket)
+	c.hub.Disconnect(ctx, key, generation, reason)
+	we.String("agent.disconnect", reason).Int("agent.close_code", socket.closeCode()).Success()
+}
+
+// open runs the handshake (B82): the subprotocol, an active agent key, the leadership, the hello
+// within 10 s, the hub's record of the connection and welcome. It answers the dial's outcome;
+// a refused dial is closed with its code.
+func (c *AgentSocketController) open(ctx context.Context, request *http.Request, socket *agentSocket) (uuid.UUID, int64, string) {
+	if socket.connection.Subprotocol() != protocol.Subprotocol {
+		socket.Close(protocol.CloseVersion, "the server speaks "+protocol.Subprotocol)
+		return uuid.Nil, 0, service.ConnectionVersion
+	}
+	// The leadership first: a paused server reads no key (B81).
+	if err := c.hub.Admit(); err != nil {
+		socket.Close(protocol.CloseNotLeader, "not the leader")
+		return uuid.Nil, 0, service.ConnectionNotLeader
+	}
+	key, err := c.agentKey(ctx, request)
+	switch {
+	case errors.Is(err, errNotAnAgentKey) || errors.Is(err, model.ErrNotFound):
+		wideevent.FromContext(ctx).Err("agent.key_error", err)
+		socket.Close(protocol.CloseUnauthorized, "not an active agent key")
+		return uuid.Nil, 0, service.ConnectionUnauthorized
+	case err != nil:
+		wideevent.FromContext(ctx).Err("agent.key_error", err)
+		socket.Close(websocket.CloseTryAgainLater, "the key could not be read")
+		return uuid.Nil, 0, service.ConnectionFailed
+	}
+	hello, outcome := readHello(socket, c.rhythm.HelloTimeout)
+	if outcome != "" {
+		return uuid.Nil, 0, outcome
+	}
+	generation, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs,
+		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
+	}, socket)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("agent.connect_error", err)
+		if errors.Is(err, leadership.ErrNotLeading) || errors.Is(context.Cause(ctx), leadership.ErrNotLeading) {
+			socket.Close(protocol.CloseNotLeader, "not the leader")
+			return uuid.Nil, 0, service.ConnectionNotLeader
+		}
+		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
+		return uuid.Nil, 0, service.ConnectionFailed
+	}
+	welcome := protocol.Welcome{
+		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
+		Assignments: []json.RawMessage{}, PoolTargets: []json.RawMessage{},
+	}
+	if err := socket.send(welcome); err != nil {
+		socket.Close(websocket.CloseAbnormalClosure, "")
+	}
+	return key.ID, generation, service.ConnectionAccepted
+}
+
+// agentKey is the active agent key of the dial's `Authorization: Bearer`.
+func (c *AgentSocketController) agentKey(ctx context.Context, request *http.Request) (*model.APIKey, error) {
+	presented, found := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer ")
+	if !found || strings.TrimSpace(presented) == "" {
+		return nil, fmt.Errorf("no bearer key: %w", errNotAnAgentKey)
+	}
+	key, err := c.keys.Authenticate(ctx, strings.TrimSpace(presented))
+	if err != nil {
+		return nil, err
+	}
+	if key.Role != model.RoleAgent {
+		return nil, fmt.Errorf("a key of role %s: %w", key.Role, errNotAnAgentKey)
+	}
+	return key, nil
+}
+
+// errNotAnAgentKey is a dial without an active agent key: 4401.
+var errNotAnAgentKey = errors.New("not an active agent key")
+
+// readHello reads the first frame within timeout; an empty outcome is a valid hello.
+func readHello(socket *agentSocket, timeout time.Duration) (*protocol.Hello, string) {
+	_ = socket.connection.SetReadDeadline(time.Now().Add(timeout))
+	kind, data, err := socket.connection.ReadMessage()
+	var timedOut net.Error
+	switch {
+	case errors.As(err, &timedOut) && timedOut.Timeout():
+		socket.Close(protocol.CloseNoHello, "no hello in time")
+		return nil, service.ConnectionNoHello
+	case err != nil:
+		socket.Close(websocket.CloseAbnormalClosure, "")
+		return nil, service.ConnectionNoHello
+	case kind != websocket.TextMessage:
+		socket.Close(websocket.CloseInvalidFramePayloadData, "the first frame is a hello")
+		return nil, service.ConnectionMalformed
+	}
+	var hello protocol.Hello
+	if err := protocol.Decode(data, &hello); err != nil {
+		socket.Close(websocket.CloseInvalidFramePayloadData, truncate(err.Error()))
+		return nil, service.ConnectionMalformed
+	}
+	return &hello, ""
+}
+
+// follow pings and reads the connection's frames until it ends, and answers why it ended.
+// Frames of a type this version does not handle are ignored (B82).
+func (c *AgentSocketController) follow(socket *agentSocket) string {
+	alive := func() { _ = socket.connection.SetReadDeadline(time.Now().Add(c.rhythm.IdleTimeout)) }
+	alive()
+	socket.connection.SetReadLimit(agentReadLimit)
+	socket.connection.SetPongHandler(func(string) error { alive(); return nil })
+	socket.connection.SetPingHandler(func(data string) error {
+		alive()
+		return socket.connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(agentWriteTimeout))
+	})
+	stopPinging := socket.ping(c.rhythm.PingInterval)
+	defer stopPinging()
+	for {
+		kind, data, err := socket.connection.ReadMessage()
+		if err != nil {
+			return socket.endReason(err)
+		}
+		alive()
+		if kind != websocket.TextMessage {
+			continue // log bytes (B89) arrive with the assignments
+		}
+		if _, err := protocol.TypeOf(data); err != nil {
+			socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
+			return service.DisconnectMalformed
+		}
+	}
+}
+
+func (c *AgentSocketController) begin() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.closed {
+		return false
+	}
+	c.sockets.Add(1)
+	return true
+}
+
+// Close closes every agent connection (1001) and waits for their ends within ctx (LAY-003).
+func (c *AgentSocketController) Close(ctx context.Context) error {
+	c.mutex.Lock()
+	c.closed = true
+	c.mutex.Unlock()
+	if err := c.hub.Close(ctx); err != nil {
+		return err
+	}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the wait
+		c.sockets.Wait()
+	}()
+	select {
+	case <-ended:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("close the agent sockets: %w", ctx.Err())
+	}
+}
+
+// truncate keeps a close reason within the 123 bytes a close frame carries.
+func truncate(reason string) string {
+	const maximum = 120
+	if len(reason) <= maximum {
+		return reason
+	}
+	return reason[:maximum]
+}
+
+// agentSocket is one agent connection: its writes serialised, closed once with the first code.
+type agentSocket struct {
+	connection *websocket.Conn
+	writes     sync.Mutex
+	once       sync.Once
+	mutex      sync.Mutex
+	code       int
+}
+
+func newAgentSocket(connection *websocket.Conn) *agentSocket {
+	return &agentSocket{connection: connection}
+}
+
+// Close sends the close frame with code and reason and closes the connection, once.
+func (s *agentSocket) Close(code int, reason string) {
+	s.once.Do(func() {
+		s.mutex.Lock()
+		s.code = code
+		s.mutex.Unlock()
+		if code != websocket.CloseAbnormalClosure {
+			_ = s.connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(agentWriteTimeout))
+		}
+		_ = s.connection.Close()
+	})
+}
+
+func (s *agentSocket) closeCode() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.code
+}
+
+// send writes one text frame within the write timeout.
+func (s *agentSocket) send(frame any) error {
+	s.writes.Lock()
+	defer s.writes.Unlock()
+	_ = s.connection.SetWriteDeadline(time.Now().Add(agentWriteTimeout))
+	return s.connection.WriteJSON(frame)
+}
+
+// ping pings every interval until the returned function stops it or a ping fails.
+func (s *agentSocket) ping(interval time.Duration) func() {
+	done := make(chan struct{})
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the pings
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if s.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(agentWriteTimeout)) != nil {
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// endReason says why the reading ended: the hub's close (its code), the idle bound, or the
+// agent or the network.
+func (s *agentSocket) endReason(err error) string {
+	switch s.closeCode() {
+	case protocol.CloseReplaced:
+		return service.DisconnectReplaced
+	case protocol.CloseUnauthorized:
+		return service.DisconnectRevoked
+	case closeGoingAway:
+		return service.DisconnectShutdown
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		s.Close(websocket.CloseAbnormalClosure, "")
+		return service.DisconnectIdle
+	}
+	return service.DisconnectClosed
+}
+
+// closeGoingAway is the hub's close at the server's stop.
+const closeGoingAway = 1001

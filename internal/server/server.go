@@ -39,7 +39,7 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required but Public, Authenticated and Available. Public
+// Options configures the router; every field is required but Public, Agents, Authenticated and Available. Public
 // mounts routes on the router's root outside the API key, with the wide events and the request
 // metrics of every route: the git remote, which takes HTTP basic authentication with a run's push
 // token (design B64). Authenticated mounts routes beside livewire's, behind the API key: the log
@@ -54,8 +54,11 @@ type Options struct {
 	Health         *health.Health
 	Version        string
 	Public         func(router gin.IRouter)
-	Authenticated  func(router gin.IRouter)
-	Available      func() error
+	// Agents mounts the agents' socket (B82) before the check of the leadership: a server that
+	// does not lead closes an agent's dial with 4503 instead of answering 503.
+	Agents        func(router gin.IRouter)
+	Authenticated func(router gin.IRouter)
+	Available     func() error
 	// Fence, when set, bounds a request's database work by the leadership (B81): a pause ends
 	// its context. A socket's upgrade is not fenced: the socket outlives a pause, its units are
 	// fenced one by one (NewUnitStarter).
@@ -97,6 +100,9 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	router.NoRoute(func(ginContext *gin.Context) { writeError(ginContext, livewire.NotFound()) })
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
+	if options.Agents != nil {
+		options.Agents(router)
+	}
 	if options.Available != nil {
 		router.Use(available(options.Available, options.Fence))
 	}

@@ -1,0 +1,155 @@
+package controller_test
+
+import (
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// The agents' socket (design B82) is driven by a fake agent over a real socket.
+
+func agentApplication(t *testing.T) *testapplication.Application {
+	t.Helper()
+	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 300 * time.Millisecond, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
+	})
+}
+
+// agents is the live resource agents as an admin reads it.
+func agents(t *testing.T, application *testapplication.Application) []api.AgentItem {
+	t.Helper()
+	list, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
+	require.NoError(t, err)
+	return list.Items
+}
+
+func connections(t *testing.T, application *testapplication.Application, outcome string) float64 {
+	t.Helper()
+	return testutil.ToFloat64(application.Agents.Dials().WithLabelValues(outcome))
+}
+
+func TestAnAgentSaysHelloAndIsWelcomedWithItsGeneration(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := first.Hello(hello)
+	require.Equal(t, int64(1), welcome.Generation)
+	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
+	require.Empty(t, welcome.Assignments)
+	listed := agents(t, application)
+	require.Len(t, listed, 1)
+	require.Equal(t, keyID, listed[0].ID)
+	require.Equal(t, hello.Session, listed[0].Session)
+	require.Equal(t, 2, listed[0].Capacity)
+	require.Nil(t, listed[0].DisconnectedAt, "connected")
+
+	// A newer hello of the agent replaces the connection without ending the agent's.
+	second := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Equal(t, int64(2), second.Hello(testapplication.NewHello()).Generation)
+	require.Equal(t, protocol.CloseReplaced, first.AwaitClose(), "the older connection is replaced")
+	require.True(t, application.Agents.Current(keyID, 2))
+	listed = agents(t, application)
+	require.Equal(t, int64(2), listed[0].Generation)
+	require.Nil(t, listed[0].DisconnectedAt, "the replaced connection's end records nothing")
+
+	require.NoError(t, second.Connection.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")))
+	require.Eventually(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 10*time.Second, 20*time.Millisecond,
+		"the current connection's end is recorded")
+	require.Equal(t, float64(2), connections(t, application, "accepted"))
+}
+
+func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, agentKey := application.IssueAgentKey(t, "agent-1")
+	_, memberKey := application.IssueKey(t, "member", model.RoleMember)
+	cases := map[string]struct {
+		dial  testapplication.AgentDial
+		hello string // a first frame; none when empty
+		code  int
+	}{
+		"no key":                        {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
+		"an unknown key":                {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
+		"a member's key":                {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
+		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseVersion},
+		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
+		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
+		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
+		"a hello with free slots": {
+			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
+			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":2}}`,
+		},
+	}
+	for name, testCase := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			agent := application.DialAgent(t, testCase.dial)
+			if testCase.hello != "" {
+				agent.SendRaw(testCase.hello)
+			}
+			require.Equal(t, testCase.code, agent.AwaitClose())
+		})
+	}
+}
+
+func TestAFrameOfAnUnknownTypeIsIgnoredAndAMalformedOneCloses(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+
+	agent.SendRaw(`{"type":"a frame of a later version","x":1}`)
+	agent.SendRaw(`[1, 2]`)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose(), "the unknown frame passed; the malformed one closed")
+}
+
+func TestAnAgentWithoutAFrameForTheIdleBoundIsDisconnected(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	// The fake agent reads nothing, so it answers no ping: the server hears nothing.
+	require.Eventually(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 10*time.Second, 50*time.Millisecond)
+	require.Equal(t, float64(1), testutil.ToFloat64(application.Agents.Disconnects().WithLabelValues("idle")))
+}
+
+func TestARevokedKeyClosesItsAgentsConnection(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+
+	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	require.Equal(t, protocol.CloseUnauthorized, agent.AwaitClose(), "at once, through the keys' change feed (B82)")
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Equal(t, protocol.CloseUnauthorized, again.AwaitClose(), "its later dials are refused")
+}
+
+func TestAnAgentKeyMayDoNothingButDialTheAgentsSocket(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, err := application.Client(t, key).GetRuns(t.Context(), apiclient.RunsListQuery{})
+	requireRefusal(t, err, http.StatusUnauthorized)
+	_, err = application.Client(t, key).GetAgents(t.Context())
+	requireRefusal(t, err, http.StatusUnauthorized)
+}
