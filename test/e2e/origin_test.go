@@ -3,7 +3,14 @@
 package e2e
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http/cgi" //nolint:gosec // G504 is about Go before 1.6.3; the test serves git's http-backend with it
 	"net/http/httptest"
@@ -54,13 +61,13 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	origin := httptest.NewUnstartedServer(&cgi.Handler{Path: program, Args: []string{"http-backend"}, Env: []string{
 		"GIT_PROJECT_ROOT=" + work, "GIT_HTTP_EXPORT_ALL=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "HOME=" + t.TempDir(),
 	}})
-	origin.Listener = listener
-	origin.StartTLS()
-	defer origin.Close()
-	certificates := filepath.Join(t.TempDir(), "origin.pem")
-	require.NoError(t, os.WriteFile(certificates, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw}), 0o600))
 	host, _, err := net.SplitHostPort(listener.Addr().String())
 	require.NoError(t, err)
+	certificate, certificates := selfSigned(t, net.ParseIP(host))
+	origin.Listener = listener
+	origin.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+	origin.StartTLS()
+	defer origin.Close()
 	// A small pack limit: its scratch quota, which a fetch reserves on the data volume, fits a runner.
 	server := start(t, "ORIGIN_ALLOWED_NETWORKS="+host+"/32", "SSL_CERT_FILE="+certificates,
 		"ORIGIN_PACK_MAXIMUM_MEBIBYTES=16", "ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES=64")
@@ -87,6 +94,25 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 
 	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
 	require.NoError(t, err)
+}
+
+// selfSigned makes a certificate for address and answers it with the path of its PEM file, which
+// the server trusts through SSL_CERT_FILE.
+func selfSigned(t *testing.T, address net.IP) (tls.Certificate, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "origin"}, IPAddresses: []net.IP{address},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true, IsCA: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "origin.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, path
 }
 
 func runCommand(t *testing.T, directory string, arguments ...string) string {
