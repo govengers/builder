@@ -341,6 +341,10 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
-	require.Never(t, func() bool { return mustRun(t, application, requested.ID).State != model.RunStateWaiting },
-		500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
+	ctx := context.WithoutCancel(t.Context()) // the check may outlive the test by one tick
+	require.Never(t, func() bool {
+		run, err := application.Runs.ByID(ctx, requested.ID)
+		return err == nil && run.State != model.RunStateWaiting
+	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
+	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)
 }
