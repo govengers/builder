@@ -2,6 +2,7 @@
 // today (its newest page). Every figure the page shows as a number is the server's live object
 // runFigures (design B43, docs/ui.md); these series only draw the shape of the day behind them.
 import type { RunItem, Verdict } from '@/api/types'
+import { formatClockTime } from '@/datetime'
 import { endedAt, startOfNextDay, timeToVerdict } from './time'
 
 export interface DaySeries {
@@ -30,7 +31,7 @@ export function daySeries(ended: readonly RunItem[], dayStart: number, now: numb
     if (hour !== -1) endedPerHour[hour]!++
   }
   const nextDay = startOfNextDay(dayStart)
-  const hourLabels = starts.map((start, index) => `${clockTime(start)} to ${clockTime(starts[index + 1] ?? Math.min(nextDay, nextClockHour(start)))}`)
+  const hourLabels = starts.map((start, index) => `${formatClockTime(start)} to ${formatClockTime(starts[index + 1] ?? Math.min(nextDay, nextClockHour(start)))}`)
   const verdicts = finished
     .map((run) => ({ run, milliseconds: timeToVerdict(run)! }))
     .sort((a, b) => Date.parse(a.run.finishedAt!) - Date.parse(b.run.finishedAt!))
@@ -59,11 +60,6 @@ function nextClockHour(at: number): number {
   return next
 }
 
-/** The local clock time of an instant, "03:00" or "02:30". */
-function clockTime(at: number): string {
-  const date = new Date(at)
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-}
 
 /** The verdicts in the order the Live page lists them. */
 export const verdicts = ['green', 'red', 'errored'] as const satisfies readonly Verdict[]

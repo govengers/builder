@@ -1,39 +1,7 @@
-// govengers/ui format @ 9fe8ba1
-// The formatting helpers every page uses (D34): Intl for display, date-fns for arithmetic (D20).
+// govengers/ui format @ 9fe8ba1, without its date functions: builder writes every date and time
+// through ui/src/datetime.ts only (docs/ui.md).
+// The formatting helpers every page uses (D34): Intl for numbers and sizes.
 // Pass the app locale; never format in a component with a hard-coded locale.
-import { differenceInSeconds, parseISO } from 'date-fns'
-
-export type DateInput = Date | string | number
-
-function toDate(value: DateInput): Date {
-  if (value instanceof Date) return value
-  if (typeof value === 'string') return parseISO(value)
-  return new Date(value)
-}
-
-export function formatDateTime(value: DateInput, locale: string, options: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeStyle: 'short' }): string {
-  return new Intl.DateTimeFormat(locale, options).format(toDate(value))
-}
-
-export function formatDate(value: DateInput, locale: string): string {
-  return new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(toDate(value))
-}
-
-export function formatTime(value: DateInput, locale: string): string {
-  return new Intl.DateTimeFormat(locale, { timeStyle: 'short' }).format(toDate(value))
-}
-
-/** "3 minutes ago", "in 2 days": the age of a moment relative to now. */
-export function formatAge(value: DateInput, locale: string, now: Date = new Date()): string {
-  const seconds = differenceInSeconds(toDate(value), now)
-  const units: [Intl.RelativeTimeFormatUnit, number][] = [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1]]
-  const format = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
-  for (const [unit, size] of units) {
-    if (Math.abs(seconds) >= size || unit === 'second') return format.format(Math.round(seconds / size), unit)
-  }
-  return format.format(0, 'second')
-}
-
 /** "1h 05m", "12s": a duration in seconds, compact. */
 export function formatSpan(seconds: number): string {
   const total = Math.max(0, Math.round(seconds))

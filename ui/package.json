@@ -10,7 +10,6 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "date-fns": "^4.4.0",
     "vue": "^3.5.44",
     "vue-i18n": "^11.4.17",
     "vue-router": "^5.4.0"

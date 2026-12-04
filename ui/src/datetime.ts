@@ -24,3 +24,10 @@ export function formatDateTime(value: DateInput): string {
   if (date === undefined) return '-'
   return `${formatDate(date)} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
+
+/** `HH:mm` of an instant in the browser's time zone; an invalid input is `-`. */
+export function formatClockTime(value: DateInput): string {
+  const date = toDate(value)
+  if (date === undefined) return '-'
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
