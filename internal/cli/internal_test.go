@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,7 +177,7 @@ func TestLogLinesCutsAtACharacterBoundary(t *testing.T) {
 func TestJSONReporterRecordsAnEventItCannotEncode(t *testing.T) {
 	failures := &outputFailures{}
 	var stdout strings.Builder
-	reporter := newJSONReporter(&stdout, failures)
+	reporter := newJSONReporter(&stdout, io.Discard, failures)
 
 	reporter.emit(unencodable{})
 	log := reporter.log("run-1")

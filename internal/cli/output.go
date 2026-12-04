@@ -158,15 +158,19 @@ type nopCloser struct{ io.Writer }
 func (nopCloser) Close() error { return nil }
 
 // jsonReporter writes one JSON object per line, each with its kind in "event" (docs/cli.md).
+// Whatever ends the CLI with exit 4 (an error, a detach, a run whose end gives no verdict) is
+// also said in one line of text on standard error, so a caller that reads only the exit code
+// and standard error learns why.
 type jsonReporter struct {
 	encoder  *json.Encoder
 	failures *outputFailures
+	stderr   *humanReporter
 }
 
-func newJSONReporter(stdout io.Writer, failures *outputFailures) *jsonReporter {
+func newJSONReporter(stdout, stderr io.Writer, failures *outputFailures) *jsonReporter {
 	encoder := json.NewEncoder(stdout)
 	encoder.SetEscapeHTML(false)
-	return &jsonReporter{encoder: encoder, failures: failures}
+	return &jsonReporter{encoder: encoder, failures: failures, stderr: &humanReporter{stdout: io.Discard, stderr: stderr}}
 }
 
 func (j *jsonReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
@@ -196,10 +200,14 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	j.emit(event)
+	if outcome.Exit == ExitFailure {
+		j.stderr.ended(outcome)
+	}
 }
 
 func (j *jsonReporter) detached(runID string) {
 	j.emit(map[string]any{"event": "detached", "run": runID, "reattach": reattachCommand(runID)})
+	j.stderr.detached(runID)
 }
 
 func (j *jsonReporter) cancelled(run Run) {
@@ -219,6 +227,7 @@ func (j *jsonReporter) version(version string) {
 
 func (j *jsonReporter) failed(err error) {
 	j.emit(map[string]any{"event": "error", "message": err.Error(), "exit": ExitFailure})
+	j.stderr.failed(err)
 }
 
 // emit writes one event. A failure, of the encoding or of the write, is recorded for CLI.Run,

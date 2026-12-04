@@ -161,6 +161,9 @@ to start as any other pid and on any system but Linux.
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else
 is written to standard output. A command line the CLI cannot parse is an `error` event when
 `--json` stands before the fault, and text on standard error otherwise (exit 4 either way).
+Whatever ends the CLI with exit 4 also gives one line of text on standard error, as without
+`--json`: the `error` event's message, the `detached` event's re-attach command, or the summary of
+an `end` event whose `exit` is 4.
 
 | `event` | Fields | When |
 |---------|--------|------|
