@@ -3,16 +3,22 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -163,7 +169,7 @@ func TestACountThatRunsOutOfTimeEndsTheRunErrored(t *testing.T) {
 // errored with B92's summary, never waiting for its deadline and never "no push received"
 // (review of PR #30). The 2 s timeout ends well inside the default 30 s window's 27 s for the
 // count, so a slow runner cannot turn it into a cut by the window (TestACountTheWindowCutsIsCountedLater).
-func TestACountTheTakingsWindowEndsIsACountOutOfTime(t *testing.T) {
+func TestACountThatNeverReturnsEndsAtItsOwnTimeout(t *testing.T) {
 	t.Parallel()
 	trees := &windowTrees{holdFirst: true, deadline: make(chan time.Time, 1)}
 	application := testapplication.NewWithExecution(t, postgres, windowed(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: 2 * time.Second}))
@@ -263,6 +269,112 @@ func TestACountTheWindowCutsIsCountedLater(t *testing.T) {
 	require.NotEqual(t, model.RunStateWaiting, taken.State)
 	require.Empty(t, taken.Summary, "counted later, never errored for the server's load")
 	require.NotNil(t, taken.TreeTotals)
+}
+
+// cutTrees scripts the counts of one tree: the first walk says it began and answers what cut
+// says; every later walk walks.
+type cutTrees struct {
+	*git.Repositories
+	walks atomic.Int32
+	began chan struct{}
+	cut   chan error
+}
+
+func (c *cutTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
+	if c.walks.Add(1) == 1 {
+		c.began <- struct{}{}
+		return model.TreeTotals{}, <-c.cut
+	}
+	return c.Repositories.Walk(ctx, project, revision, bounds)
+}
+
+func newCutTrees() *cutTrees {
+	return &cutTrees{began: make(chan struct{}, 1), cut: make(chan error, 1)}
+}
+
+func cutting(trees *cutTrees, options testapplication.ExecutionOptions) testapplication.ExecutionOptions {
+	options.Trees = func(remote *git.Repositories) service.Trees {
+		trees.Repositories = remote
+		return trees
+	}
+	return options
+}
+
+// A count its caller's deadline cut (ErrCountCut) is that caller's time, never another run's
+// answer: the run that led it ends errored, but a run waiting for the same tree's count counts
+// again and is taken (B92; review of PR #22, Codex: a rounded deadline cut a count while its
+// caller still lived, and the cut was shared). The leader's count here answers such a cut while
+// its caller lives.
+func TestACountItsCallersDeadlineCutIsNotAnotherRunsAnswer(t *testing.T) {
+	t.Parallel()
+	trees := newCutTrees()
+	application := testapplication.NewWithExecution(t, postgres, cutting(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: heldCountTimeout}))
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	leading, waiting := requestWaiting(t, application, commit), requestWaiting(t, application, commit)
+	led := make(chan error, 1)
+	go func() {
+		_, err := application.Execution.Intake.Reconcile(t.Context(), leading)
+		led <- err
+	}()
+	<-trees.began
+	waited := make(chan error, 1)
+	go func() {
+		_, err := application.Execution.Intake.Reconcile(t.Context(), waiting)
+		waited <- err
+	}()
+	require.Eventually(t, func() bool { return application.Runs.CountWaiters(projectID, tree) == 1 }, 10*time.Second, time.Millisecond,
+		"the second run waits for the leader's count")
+
+	trees.cut <- fmt.Errorf("%w: %w: not within 1s", model.ErrNotCounted, service.ErrCountCut)
+	require.NoError(t, <-led)
+	require.NoError(t, <-waited)
+	cut, err := application.Runs.ByID(t.Context(), leading.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, cut.Verdict, "the leader's count was cut")
+	taken, err := application.Runs.ByID(t.Context(), waiting.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, taken.State, "the waiter counted again, never errored by the leader's cut")
+	require.NotNil(t, taken.TreeTotals)
+}
+
+// deadlineTrees answers every walk at once, with no files, and hands over its context's deadline.
+type deadlineTrees struct {
+	*git.Repositories
+	deadlines chan time.Time
+}
+
+func (d *deadlineTrees) Walk(ctx context.Context, _ uuid.UUID, _ string, _ model.TreeBounds) (model.TreeTotals, error) {
+	deadline, _ := ctx.Deadline()
+	d.deadlines <- deadline
+	return model.TreeTotals{}, nil
+}
+
+// A count ends exactly at its caller's deadline when that comes before its own timeout: its
+// context's deadline is the caller's, never a rounded one that could end it while the caller
+// still lives (review of PR #22, Codex). Ten counts with deadlines spread over a millisecond, so
+// rounding to milliseconds would move most of them.
+func TestACountEndsExactlyAtItsCallersDeadline(t *testing.T) {
+	t.Parallel()
+	trees := &deadlineTrees{deadlines: make(chan time.Time, 1)}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: heldCountTimeout,
+		Trees: func(remote *git.Repositories) service.Trees {
+			trees.Repositories = remote
+			return trees
+		},
+	})
+	projectID, _ := project(t, application)
+	for index := range 10 {
+		waiting := requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+		deadline := time.Now().Add(time.Minute + time.Duration(index)*100*time.Microsecond)
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		_, err := application.Execution.Intake.Reconcile(ctx, waiting)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, deadline, <-trees.deadlines, "count %d", index)
+	}
 }
 
 // The intake at a run's deadline or the next start keeps nothing for later: a count that its
@@ -880,4 +992,158 @@ func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
 	}
+}
+
+// The request of a run with ref writes no ref and never waits; its intake pins the commit (B75,
+// B117).
+func TestTheIntakeOfARunWithARefPinsItsCommit(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, commit := project(t, application)
+	pinned := func(run uuid.UUID) bool {
+		caller := testapplication.NewCheckout(t)
+		_, err := caller.Run(nil, "-C", application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", "refs/pins/"+run.String())
+		return err == nil
+	}
+	run := requestWaiting(t, application, commit)
+	require.False(t, pinned(run.ID), "the request wrote no ref")
+	queued := application.AwaitIntake(t, run.ID)
+	require.Equal(t, model.RunStateQueued, queued.State)
+	require.True(t, pinned(run.ID), "the intake pinned its commit")
+}
+
+// A count that waits for a collection's window is no count that ran out of time: its end is
+// ErrNoCount, which the intake takes again, never ErrNotCounted, which errors the run (B117).
+func TestACountWaitingForAWindowIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, CountTimeout: 100 * time.Millisecond})
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	gate, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(projectID), "builder-collection.gate"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, gate.Close()) }()
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX), "a window closed the gate")
+
+	waiting, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, err = application.Runs.CountTree(waiting, projectID, tree)
+
+	require.ErrorIs(t, err, service.ErrNoCount, "taken again")
+	require.NotErrorIs(t, err, model.ErrNotCounted, "the count's own 100 ms never started")
+}
+
+// closeGate holds the project's gate exclusive, as a collection's window does, until the returned
+// function opens it.
+func closeGate(t *testing.T, application *testapplication.Application, project uuid.UUID) func() {
+	t.Helper()
+	gate, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(project), "builder-collection.gate"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX))
+	var once sync.Once
+	open := func() { once.Do(func() { require.NoError(t, gate.Close()) }) }
+	t.Cleanup(open)
+	return open
+}
+
+// A window of one project keeps no count slot: counts of its trees wait for the gate without a
+// slot, and another project's count runs meanwhile (B117).
+func TestAWindowOfOneProjectHoldsUpNoOtherProjectsCount(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	first, _ := project(t, application)
+	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "other", Image: "example.com/sandbox:1",
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))
+	second := created.ID
+	treeOf := func(project uuid.UUID, content string) string {
+		tree, err := application.Execution.Remote.TreeOf(t.Context(), project, newCommit(t, application, project, content))
+		require.NoError(t, err)
+		return tree
+	}
+	waitingTrees := make([]string, service.CountsAtOnce+1)
+	for index := range waitingTrees {
+		waitingTrees[index] = treeOf(first, strconv.Itoa(index))
+	}
+	other := treeOf(second, "other")
+	open := closeGate(t, application, first)
+
+	var waiting sync.WaitGroup
+	for _, tree := range waitingTrees {
+		waiting.Go(func() {
+			counted, err := application.Runs.CountTree(t.Context(), first, tree)
+			assert.NoError(t, err)
+			assert.NotNil(t, counted.Totals, "counted once the window ended")
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	counted, err := application.Runs.CountTree(ctx, second, other)
+	require.NoError(t, err, "the other project's count got a slot during the window")
+	require.NotNil(t, counted.Totals)
+	open()
+	waiting.Wait()
+}
+
+// A hold that fails for another reason than its context (a lock file it may not open) is no
+// count to try again: it fails at once (B117).
+func TestAHoldThatCannotBeTakenFailsTheCount(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a file of mode 000")
+	}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	gate := filepath.Join(application.Execution.Remote.Path(projectID), "builder-collection.gate")
+	require.NoError(t, os.Chmod(gate, 0))
+	defer func() { require.NoError(t, os.Chmod(gate, 0o644)) }() //nolint:gosec // G302: the mode the server gives it, readable by the agent (B117)
+
+	_, err = application.Runs.CountTree(t.Context(), projectID, tree)
+
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrNoCount, "not a wait to try again")
+	require.ErrorIs(t, err, fs.ErrPermission)
+}
+
+// cancellingTrees is the git remote whose resolution of a commit first cancels the run, then
+// fails for a moment: a run cancelled after its pin whose intake then failed.
+type cancellingTrees struct {
+	*git.Repositories
+	cancel func()
+}
+
+func (c cancellingTrees) TreeOf(context.Context, uuid.UUID, string) (string, error) {
+	c.cancel()
+	return "", errors.New("git cat-file: a moment's trouble")
+}
+
+// A run with ref cancelled after its intake pinned it keeps no pin, whichever step then failed
+// (B117).
+func TestARunCancelledAfterItsPinKeepsNoPin(t *testing.T) {
+	t.Parallel()
+	var cancel func()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return cancellingTrees{Repositories: remote, cancel: func() { cancel() }}
+		},
+	})
+	projectID, commit := project(t, application)
+	run := requestWaiting(t, application, commit)
+	cancel = func() {
+		_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: run.ID}, nil)
+		require.NoError(t, err)
+	}
+
+	_, err := application.Execution.Intake.Reconcile(t.Context(), run)
+
+	require.ErrorContains(t, err, "a moment's trouble")
+	caller := testapplication.NewCheckout(t)
+	_, shown := caller.Run(nil, "-C", application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", "refs/pins/"+run.ID.String())
+	require.Error(t, shown, "the cancelled run's pin went")
 }

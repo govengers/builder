@@ -70,6 +70,10 @@ type Trees interface {
 	Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error)
 	ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error)
+	// Hold takes a shared hold of the project's objects for a count's git work (B117); TryHold
+	// takes it only when no collection holds them, else answers model.ErrObjectsCollected.
+	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
+	TryHold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
 }
 
 // The bounds of the counts at intake (B92): at most countsAtOnce of them, each within the count
@@ -124,8 +128,8 @@ func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*mode
 // Request requests a run of a project's recipe for the caller. Every run starts waiting: for its
 // push, with a push token shown this once, or, when the caller names a commit on the project's
 // origin (B69), for its intake, which needs no push and gets no token. The request only inserts
-// the run (and pins its commit): the intake counts its tree after the commit, never inside the
-// request (B92). The run copies the recipe and the image of one version of the project (B61).
+// the run: the intake pins its commit and counts its tree after the commit, never inside the
+// request, which writes no ref and never waits (B92, B117). The run copies the recipe and the image of one version of the project (B61).
 func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.RequestedRun, error) {
 	caller, err := actor.Caller(ctx)
 	if err != nil {
@@ -150,9 +154,6 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
-		if err := s.pin(ctx, project.ID, id, run.Ref); err != nil {
-			return repository.NewRunParameters{}, err
-		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID,
@@ -168,18 +169,15 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
 }
 
-// pin holds the commit of a run with ref before its row exists (B75); a commit the repository
-// lacks is no failure of the request: its intake errors the run (B69, B92).
-func (s *RunService) pin(ctx context.Context, project, run uuid.UUID, ref *string) error {
-	if ref == nil {
-		return nil
-	}
-	err := s.pins.Pin(ctx, project, run, *ref)
-	if errors.Is(err, model.ErrCommitNotFound) {
-		wideevent.FromContext(ctx).Bool("run.commit_missing", true)
-		return nil
-	}
-	return err
+// OpenRunsAmong answers which of the project's runs ids are still open (B68, B117).
+func (s *RunService) OpenRunsAmong(ctx context.Context, project uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	return s.runs.OpenRunsAmong(ctx, project, ids)
+}
+
+// Pin holds the commit of a run with ref by its intake (B75, B117): model.ErrCommitNotFound when
+// the repository has no such commit, which errors the run (B69).
+func (s *RunService) Pin(ctx context.Context, project, run uuid.UUID, commit string) error {
+	return s.pins.Pin(ctx, project, run, commit)
 }
 
 // TreeCount is a tree counted at intake (B92): its totals, nil when the count stopped at a bound
@@ -283,14 +281,17 @@ func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree strin
 }
 
 // lead counts for every caller that waits for the count of key. Its answer is shared only when it
-// is the tree's own (totals, a refusal, a count out of time); any other end (the caller's
-// context, an error of its own commit, a panic) sends the waiters back to count themselves.
+// is the tree's own (totals, a refusal, a count out of its own time); any other end (the caller's
+// context or deadline, an error of its own commit, a panic) sends the waiters back to count
+// themselves.
 func (s *RunService) lead(ctx context.Context, key flightKey, current *flight, count func(ctx context.Context) (model.TreeTotals, error)) (counted TreeCount, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("count of tree %s: panic: %v", key.tree, recovered)
 		}
-		shared := ctx.Err() == nil && (err == nil || errors.Is(err, model.ErrNotCounted))
+		// A count its caller's deadline cut (ErrCountCut) is that caller's time, not the tree's
+		// answer: the waiters count again.
+		shared := ctx.Err() == nil && (err == nil || errors.Is(err, model.ErrNotCounted) && !errors.Is(err, ErrCountCut))
 		s.land(key, current, counted, err, shared)
 	}()
 	return s.count(ctx, key.project, key.tree, count)
@@ -338,28 +339,88 @@ func (s *RunService) stored(ctx context.Context, project uuid.UUID, tree string)
 	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, true, nil
 }
 
+// countSlot is a count's slot with its hold: the hold's context and the release of both; or the
+// stored totals, when a count that ended meanwhile stored them.
+type countSlot struct {
+	ctx     context.Context //nolint:containedctx // the hold's context, handed from slotAndHold to its caller
+	release func()
+	stored  *TreeCount
+}
+
+// valueOr is the count stored, or none.
+func valueOr(stored *TreeCount) TreeCount {
+	if stored == nil {
+		return TreeCount{}
+	}
+	return *stored
+}
+
+// slotAndHold takes a count's slot and then a hold of the project's objects (B117). A collection's window never keeps a slot: on a closed gate the slot goes
+// back, the hold is waited for alone, and both are taken again, so one project's window holds up
+// no other project's counts. A wait that ctx ends is ErrNoCount, tried again; any other failure is
+// the infrastructure's.
+func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree string) (countSlot, error) {
+	for {
+		select {
+		case s.counts <- struct{}{}:
+		case <-ctx.Done():
+			return countSlot{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+		}
+		free := func() { <-s.counts }
+		if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
+			free()
+			return countSlot{stored: &counted}, err
+		}
+		held, release, err := s.trees.TryHold(ctx, project)
+		if err == nil {
+			return countSlot{ctx: held, release: func() { release(); free() }}, nil
+		}
+		free()
+		if !errors.Is(err, model.ErrObjectsCollected) {
+			return countSlot{}, holdFailure(tree, err)
+		}
+		// The window's end, waited for without a slot; the hold is given back at once and taken
+		// again with the slot.
+		_, waited, err := s.trees.Hold(ctx, project)
+		if err != nil {
+			return countSlot{}, holdFailure(tree, err)
+		}
+		waited()
+	}
+}
+
+// holdFailure is a count's failed hold: ErrNoCount, tried again, for a wait that its context
+// ended; any other failure (a lock file that cannot be opened) as it is.
+func holdFailure(tree string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("hold the objects of %s: %w: %w", tree, ErrNoCount, err)
+	}
+	return fmt.Errorf("hold the objects of %s: %w", tree, err)
+}
+
 // count counts tree in a free count: the stored totals again once one is free (a count that ended
 // meanwhile may have stored them), else count within the count timeout.
 func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
-	select {
-	case s.counts <- struct{}{}:
-		defer func() { <-s.counts }()
-	case <-ctx.Done():
-		return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+	slot, err := s.slotAndHold(ctx, project, tree)
+	if err != nil || slot.stored != nil {
+		return valueOr(slot.stored), err
 	}
-	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
-		return counted, err
-	}
+	defer slot.release()
+	ctx = slot.ctx
 	// The count's time is its timeout, or less when the caller's deadline comes first (a push's
 	// taking keeps part of its window for keeping the push, B66): either one passing is a count
 	// that ran out of time, B92's errored run, never a failed taking that leaves the run waiting.
 	// Only a cancel of the caller (the server's stop) is no answer.
-	limit := s.countTimeout
-	if deadline, bounded := ctx.Deadline(); bounded {
-		limit = min(limit, max(0, time.Until(deadline)).Round(time.Millisecond))
-	}
-	bounded, cancel := context.WithTimeout(ctx, limit)
+	// The caller's own deadline stays exact: the count's context ends with the caller's, never
+	// before it, so a count the caller's deadline cut is always one whose caller ran out of time.
+	started := time.Now()
+	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
 	defer cancel()
+	// The count's context keeps the caller's deadline when that comes first: comparing the two
+	// says which one bounds the count, with no clock read of its own between them.
+	own, _ := bounded.Deadline()
+	caller, hasCaller := ctx.Deadline()
+	callerFirst := hasCaller && own.Equal(caller)
 	totals, err := count(bounded)
 	switch {
 	case model.Refused(err):
@@ -367,12 +428,13 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 		return TreeCount{Refusal: err}, nil
 	case err != nil && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(bounded.Err(), context.DeadlineExceeded):
 		wideevent.FromContext(ctx).String("tree.count", "timed out")
-		if limit < s.countTimeout {
+		if callerFirst {
 			// The caller's deadline, not the count's own timeout, ended it: the caller says
-			// whether that is the tree's (ErrCountCut, see IntakeService.take).
-			return TreeCount{}, fmt.Errorf("%w: %w: not within %s", model.ErrNotCounted, ErrCountCut, limit)
+			// whether that is the tree's (ErrCountCut, see IntakeService.take); it is never
+			// another caller's answer (lead).
+			return TreeCount{}, fmt.Errorf("%w: %w: not within %s", model.ErrNotCounted, ErrCountCut, time.Since(started).Round(time.Millisecond))
 		}
-		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, limit)
+		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
 	case err != nil:
 		return TreeCount{}, err
 	}

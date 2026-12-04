@@ -67,6 +67,11 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.TreeTotals{}, err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	defer release()
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", revision + "^{tree}"}})
 	if process.ExitCode(err) > 0 {
 		return model.TreeTotals{}, fmt.Errorf("count %s: %w", revision, model.ErrCommitNotFound)
@@ -96,6 +101,11 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 // ParentTree answers the tree of commit's first parent, or "" for a commit without one: a pushed
 // snapshot's parent is a base P(B) of a tree B (B67, B68).
 func (r *Repositories) ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", commit + "^1^{tree}"}})
 	if process.ExitCode(err) == 1 {
 		return "", nil // no parent
@@ -135,6 +145,14 @@ func (r *Repositories) difference(ctx context.Context, project uuid.UUID, base, 
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
+	if err := r.Ensure(ctx, project); err != nil {
+		return model.TreeTotals{}, err
+	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	defer release()
 	counting, err := r.openCounter(ctx, project, limit, true)
 	if err != nil {
 		return model.TreeTotals{}, err

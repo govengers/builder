@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,4 +294,86 @@ func TestTheReconciliationRunsUntilAPassMarksEveryStaleRow(t *testing.T) {
 	}
 	cancel()
 	require.NoError(t, <-stopped)
+}
+
+// revocableKeys answer an active agent key until revoke.
+type revocableKeys struct{ revoked atomic.Bool }
+
+func (k *revocableKeys) ByID(_ context.Context, id uuid.UUID) (*model.APIKey, error) {
+	if k.revoked.Load() {
+		return nil, model.ErrNotFound
+	}
+	return &model.APIKey{ID: id, Role: model.RoleAgent}, nil
+}
+
+// changingFeed resynchronises once, then delivers the changes a test sends.
+type changingFeed struct{ changes chan livewire.Change }
+
+func (f changingFeed) Run(ctx context.Context, onChange func(livewire.Change), resync func()) error {
+	resync()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case change := <-f.changes:
+			onChange(change)
+		}
+	}
+}
+
+// A revocation is not queued behind a reconciliation: a reconciliation stalled on the database
+// does not delay the revoked agent's 4401 (B82).
+func TestARevocationDoesNotWaitForAReconciliation(t *testing.T) {
+	t.Parallel()
+	records := &blockedRecords{listing: make(chan struct{}), released: make(chan struct{})}
+	defer close(records.released)
+	keys := &revocableKeys{}
+	feed := changingFeed{changes: make(chan livewire.Change, 1)}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: keys, ChangeFeed: feed,
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	key, connection := uuid.New(), &recordedConnection{}
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = hub.Run(ctx) }()
+	<-records.listing // the reconciliation waits on the database
+
+	keys.revoked.Store(true)
+	feed.changes <- livewire.Change{Table: "api_keys", ID: key.String()}
+	require.Eventually(t, func() bool { return connection.closed() == protocol.CloseUnauthorized }, 5*time.Second, 10*time.Millisecond)
+}
+
+// leadingAgain does not lead at its first check and leads from then on: a resume in the middle
+// of a key check.
+type leadingAgain struct{ checked atomic.Int32 }
+
+func (l *leadingAgain) Available() error {
+	if l.checked.Add(1) == 1 {
+		return leadership.ErrNotLeading
+	}
+	return nil
+}
+func (*leadingAgain) Epoch() int64 { return 1 }
+func (*leadingAgain) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
+
+// A final key read that failed while the server did not lead refuses the dial with 4503, even
+// when the server leads again a moment later.
+func TestAKeyReadThatFailedInAPauseRefusesTheDialAsNotTheLeader(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: unreadableKeys{}, Leadership: &leadingAgain{},
+		ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
+	require.ErrorIs(t, err, leadership.ErrNotLeading)
+	require.Equal(t, protocol.CloseNotLeader, connection.closed())
 }

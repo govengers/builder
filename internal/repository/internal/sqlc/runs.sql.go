@@ -900,6 +900,38 @@ func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams
 	return i, err
 }
 
+const openRunsAmong = `-- name: OpenRunsAmong :many
+SELECT id FROM runs
+WHERE project_id = $1 AND id = ANY($2::uuid[]) AND state IN ('waiting', 'queued', 'running')
+`
+
+type OpenRunsAmongParams struct {
+	ProjectID uuid.UUID
+	Ids       []uuid.UUID
+}
+
+// The runs among ids of the project that are still open (design B68, B117: their base is their
+// workspace commit and is never retired): one indexed read of the few ids beyond the newest bases.
+func (q *Queries) OpenRunsAmong(ctx context.Context, arg OpenRunsAmongParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, openRunsAmong, arg.ProjectID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const recordCancelledRunStages = `-- name: RecordCancelledRunStages :execrows
 UPDATE runs SET
     slot_granted_at = COALESCE(slot_granted_at, $1),

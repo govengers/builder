@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/google/uuid"
 
@@ -25,4 +26,9 @@ func (r *Repositories) WalkUncut(ctx context.Context, project uuid.UUID, revisio
 // DifferenceUncut is Difference without a bound.
 func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, base, tree string) (model.TreeTotals, error) {
 	return r.difference(ctx, project, base, tree, countLimit{})
+}
+
+// CollectionFiles are the gate and the lock of the project's object collection (B117).
+func (r *Repositories) CollectionFiles(project uuid.UUID) (gate, lock string) {
+	return filepath.Join(r.Path(project), collectionGate), filepath.Join(r.Path(project), collectionLock)
 }
