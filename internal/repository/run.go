@@ -184,7 +184,7 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 			moved = current // a repeated move, idempotent where the model allows it (B66)
 			return errNoChange
 		}
-		parameters := toMoveRunParameters(next, current.State)
+		parameters := toMoveRunParameters(next, *current)
 		parameters.Judged = judgesItsKey(*current, next)
 		if guard != nil {
 			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, guard.until
@@ -237,7 +237,7 @@ func moveWithin(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move f
 	if err != nil {
 		return nil, err
 	}
-	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, *current))
 	if err != nil {
 		return nil, err
 	}
@@ -468,7 +468,8 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	return toRun(row.Run, row.Project, row.FilesPrunedAt), nil
 }
 
-func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
+func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
+	expected := current.State
 	stages := run.Stages
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
@@ -482,6 +483,7 @@ func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunPar
 		LogBytes:        stages.LogBytes,
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
+		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
 	}
 	if run.SavedSeconds != nil {
 		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
@@ -549,6 +551,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	if row.ImageDigest != nil {
 		run.ImageDigest = *row.ImageDigest
 	}
+	run.AgentID, run.AgentSession, run.AssignmentFence = row.AgentID, row.AgentSession, row.AssignmentFence
 	if row.TreeHash != nil {
 		run.Tree = *row.TreeHash
 	}
@@ -668,4 +671,17 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
 	}
 	return written, nil
+}
+
+// RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
+func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunningOfAgent(ctx, &agent)
+	if err != nil {
+		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, mapError(err))
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
+	}
+	return runs, nil
 }

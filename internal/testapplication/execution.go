@@ -323,6 +323,8 @@ type ExecutionOptions struct {
 	DataDirectory string
 	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
 	AgentRhythm controller.AgentRhythm
+	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor.
+	OnAgents bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
@@ -401,7 +403,8 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Disabled: options.OnAgents,
+		Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 }
@@ -443,7 +446,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
-		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
+		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options),
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
 			application.Figures.SlotsChanged()
 			if options.SlotsChanged != nil {

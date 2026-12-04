@@ -35,6 +35,9 @@ const (
 
 // validate refuses values the execution cannot work with, at startup (CFG-003).
 func (c executionConfiguration) validate() error {
+	if c.executionMode != executionServer && c.executionMode != executionAgent {
+		return fmt.Errorf("EXECUTION must be %s or %s", executionServer, executionAgent)
+	}
 	if !filepath.IsAbs(c.dataDirectory) || c.dockerProgram == "" {
 		return errors.New("DATA_DIRECTORY must be an absolute path and DOCKER_BINARY not empty")
 	}
@@ -250,6 +253,58 @@ type execution struct {
 	housekeeping *service.HousekeepingService
 }
 
+// The executions of EXECUTION (B80): M1's executor in the server's process until W8g, or the
+// agents.
+const (
+	executionServer = "server"
+	executionAgent  = "agent"
+)
+
+// dispatching are the services the dispatcher dispatches through.
+type dispatching struct {
+	intake     *service.IntakeService
+	executions *service.ExecutionService
+	answers    *service.AnswerService
+	reached    *clients
+}
+
+// newDispatcher wires the dispatcher on a LISTEN connection of its own (livewire's engine owns
+// the other, design B1; its failures are recorded and counted with the engine's, LOG-002) and the
+// Agents of EXECUTION.
+func newDispatcher(options *applicationOptions, businessServices *services, with *dispatching, feedErrors func(err error)) (*service.Dispatcher, error) {
+	values := options.Execution
+	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
+		Connect: func(ctx context.Context) (*pgx.Conn, error) {
+			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
+		},
+		OnError: feedErrors,
+	})
+	if err != nil {
+		return nil, err
+	}
+	onAgents, err := agentsOf(options, businessServices)
+	if err != nil {
+		return nil, err
+	}
+	return service.NewDispatcher(&service.DispatcherOptions{
+		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
+		Sandboxes: with.reached.sandboxes, Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
+		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
+		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
+	})
+}
+
+// agentsOf are the dispatcher's Agents of EXECUTION=agent, nil for M1's executor (B80).
+func agentsOf(options *applicationOptions, businessServices *services) (service.Agents, error) {
+	if options.Execution.executionMode != executionAgent {
+		return nil, nil //nolint:nilnil // nil Agents: M1's executor
+	}
+	return service.NewAgentDispatch(&service.AgentDispatchOptions{
+		AgentHub: businessServices.agents, RunService: businessServices.runs, Emitter: options.Emitter,
+	})
+}
+
 // newExecutors wires the services that execute a run and that answer one from the record, both
 // under one execution policy (B74).
 func newExecutors(options *applicationOptions, businessServices *services, reached *clients) (*service.ExecutionService, *service.AnswerService, error) {
@@ -269,7 +324,7 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
 		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
-		Registerer: options.Metrics, Namespace: server.Namespace,
+		Disabled: values.executionMode == executionAgent, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	return executions, answers, err
 }
@@ -300,23 +355,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	// The dispatcher's own LISTEN connection: livewire's engine owns the other (design B1). Its
-	// failures are recorded and counted with the engine's (LOG-002).
-	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
-		},
-		OnError: feedErrors,
-	})
-	if err != nil {
-		return nil, err
-	}
-	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
-		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, AnswerService: answers, Sandboxes: sandboxes,
-		Logs: logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
-		Registerer: options.Metrics, Namespace: server.Namespace,
-		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
-	})
+	dispatcher, err := newDispatcher(options, businessServices, &dispatching{intake: intake, executions: executions, answers: answers, reached: reached}, feedErrors)
 	if err != nil {
 		return nil, err
 	}
