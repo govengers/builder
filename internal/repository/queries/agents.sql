@@ -24,8 +24,11 @@ SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.process
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000;
 
--- name: DisconnectAgentsBut :execrows
--- Every agent marked connected but those of keys a current connection of this server holds or
--- is being made: a disconnect a pause or a stop lost, a process that died (B82).
-UPDATE agents SET disconnected_at = now()
-WHERE disconnected_at IS NULL AND key_id <> ALL(@kept::uuid[]);
+-- name: DisconnectAgentsBut :many
+-- Every agent marked connected but the connections a server holds or is making, each by its key
+-- and generation: a disconnect a pause or a stop lost, a process that died (B82). A connection of
+-- a later generation than the one kept is marked too: none of this server holds it.
+UPDATE agents a SET disconnected_at = now()
+WHERE a.disconnected_at IS NULL
+  AND coalesce((@kept_generations::bigint[])[array_position(@kept_keys::uuid[], a.key_id)], 0) <> a.generation
+RETURNING a.key_id, a.generation;

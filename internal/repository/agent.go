@@ -73,24 +73,38 @@ func (r *AgentRepository) Disconnect(ctx context.Context, key uuid.UUID, generat
 	return nil
 }
 
-// DisconnectAllBut marks every agent disconnected that is marked connected, but the agents of
-// kept, and answers how many it marked: the disconnects a pause or a stop lost, and the rows of a
-// process that died (B82).
-func (r *AgentRepository) DisconnectAllBut(ctx context.Context, kept []uuid.UUID) (int, error) {
-	var marked int64
+// DisconnectAllBut marks every agent disconnected that is marked connected, but the connections
+// of kept (key and generation), and answers how many it marked: the disconnects a pause or a stop
+// lost, and the rows of a process that died (B82). Each marked agent gets its audit row.
+func (r *AgentRepository) DisconnectAllBut(ctx context.Context, kept map[uuid.UUID]int64) (int, error) {
+	keys, generations := make([]uuid.UUID, 0, len(kept)), make([]int64, 0, len(kept))
+	for key, generation := range kept {
+		keys, generations = append(keys, key), append(generations, generation)
+	}
+	marked := 0
 	change := Change{Operation: "disconnectAgents", Parameters: map[string]any{"kept": len(kept)}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		var err error
-		marked, err = queries.DisconnectAgentsBut(ctx, kept)
-		if err == nil && marked == 0 {
+		rows, err := queries.DisconnectAgentsBut(ctx, sqlc.DisconnectAgentsButParams{KeptKeys: keys, KeptGenerations: generations})
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
 			return errNoChange
 		}
-		return err
+		for _, row := range rows {
+			if err := r.transactions.record(ctx, "disconnectAgent", map[string]any{
+				"agent": row.KeyID, "generation": row.Generation, "reason": "no connection of the leader holds it",
+			}); err != nil {
+				return err
+			}
+		}
+		marked = len(rows)
+		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("disconnect the agents without a connection: %w", mapError(err))
 	}
-	return int(marked), nil
+	return marked, nil
 }
 
 // List answers the agents, the most recently connected first, at most 1000.
