@@ -50,7 +50,7 @@ func TestAMemberRequestsFollowsAndCancelsARun(t *testing.T) {
 	_, err = member.CreateProject(ctx, api.CreateProjectRequest{Name: "builder", Image: "sandbox:1"}, nil)
 	requireStatus(t, err, http.StatusForbidden)
 	project, err := admin.CreateProject(ctx, api.CreateProjectRequest{
-		Name: "builder", Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/builder.git"),
+		Name: "builder", Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/builder.git"), DefaultBranch: new("main"),
 		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
 	}, nil)
 	require.NoError(t, err)

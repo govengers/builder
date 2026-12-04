@@ -49,6 +49,11 @@ func (s *mirrorStore) ImportMirror(context.Context, uuid.UUID, *git.MirrorFetche
 
 func (s *mirrorStore) RepositoryBytes(uuid.UUID) (int64, error) { return s.bytes, nil }
 
+func (s *mirrorStore) ResetMirror(context.Context, uuid.UUID, int64) error {
+	s.events = append(s.events, "reset")
+	return nil
+}
+
 func (s *mirrorStore) FirstParentForward(_ context.Context, _, old, new string) (bool, error) {
 	return !s.rewrites[old+new], nil
 }

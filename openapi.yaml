@@ -70,6 +70,9 @@
       },
       "CreateProjectRequest": {
         "properties": {
+          "defaultBranch": {
+            "type": "string"
+          },
           "image": {
             "type": "string"
           },
@@ -79,9 +82,21 @@
           "originUrl": {
             "type": "string"
           },
+          "protectedBranches": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "recipes": {
             "items": {
               "$ref": "#/components/schemas/Recipe"
+            },
+            "type": "array"
+          },
+          "warmRecipes": {
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -367,6 +382,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "defaultBranch": {
+            "nullable": true,
+            "type": "string"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -380,6 +399,13 @@
           "originUrl": {
             "nullable": true,
             "type": "string"
+          },
+          "protectedBranches": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "recipes": {
             "items": {
@@ -395,6 +421,13 @@
           "updatedBy": {
             "format": "uuid",
             "type": "string"
+          },
+          "warmRecipes": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           }
         },
         "required": [
@@ -403,6 +436,9 @@
           "image",
           "originUrl",
           "recipes",
+          "defaultBranch",
+          "protectedBranches",
+          "warmRecipes",
           "createdBy",
           "updatedBy",
           "createdAt",
@@ -2654,15 +2690,30 @@
           "clearOriginUrl": {
             "type": "boolean"
           },
+          "defaultBranch": {
+            "type": "string"
+          },
           "image": {
             "type": "string"
           },
           "originUrl": {
             "type": "string"
           },
+          "protectedBranches": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "recipes": {
             "items": {
               "$ref": "#/components/schemas/Recipe"
+            },
+            "type": "array"
+          },
+          "warmRecipes": {
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -3218,7 +3269,7 @@
         }
       },
       "post": {
-        "description": "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/\u003cname\u003e.git and in the API.",
+        "description": "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/\u003cname\u003e.git and in the API. An https origin needs its defaultBranch (design B110).",
         "operationId": "createProject",
         "parameters": [
           {
@@ -3335,7 +3386,7 @@
         }
       },
       "patch": {
-        "description": "Changes the image, the origin or the recipes of a project that the body carries; recipes replaces every recipe, clearOriginUrl removes the origin.",
+        "description": "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
         "operationId": "updateProject",
         "parameters": [
           {

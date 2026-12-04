@@ -22,6 +22,7 @@ type publishingRepositories interface {
 	ImportMirror(ctx context.Context, project uuid.UUID, fetched *git.MirrorFetched) (bool, error)
 	RepositoryBytes(project uuid.UUID) (int64, error)
 	FirstParentForward(ctx context.Context, directory, old, new string) (bool, error)
+	ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error
 }
 
 // TrustWithdrawal is told which protected branches lose their trust before the refs move, the
@@ -94,6 +95,18 @@ func (p *MirrorPublisher) lock(project uuid.UUID) func() {
 	mutex := held.(*sync.Mutex) //nolint:forcetypeassert // the map holds these only
 	mutex.Lock()
 	return mutex.Unlock
+}
+
+// Hold takes the project's admission boundary for a change of its origin (B110); release gives
+// it back.
+func (p *MirrorPublisher) Hold(project uuid.UUID) (release func()) {
+	return p.lock(project)
+}
+
+// ResetMirror empties the project's mirror and marks it with the new URL generation; the caller
+// holds the project's boundary (Hold).
+func (p *MirrorPublisher) ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
+	return p.repositories.ResetMirror(ctx, project, urlGeneration)
 }
 
 // PublishDeletions publishes, before the step's fetch, the deletion of every mirror branch of the
