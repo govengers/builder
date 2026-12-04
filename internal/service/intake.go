@@ -704,11 +704,12 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	counted, err := s.runs.CountPushed(counting, push.Project, snapshot)
 	windowEnded := counting.Err() != nil && ctx.Err() == nil // read before the stop cancels it
 	stopCounting()
-	if keepReserve > 0 && (errors.Is(err, ErrCountCut) || windowEnded && err != nil && !errors.Is(err, model.ErrNotCounted)) {
+	if keepReserve > 0 && (errors.Is(err, ErrCountCut) || windowEnded && errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, model.ErrNotCounted)) {
 		// The taking's window, not the count's own timeout, ended a count that got its slot late,
-		// or the count's part of it was spent before the count began (a slow snapshot read): that
+		// or the count's part of it ran out before the count answered (a slow snapshot read): that
 		// is the server's load, not the tree's size. The push is kept and counted later with its
-		// whole timeout, as when no count was free (B92).
+		// whole timeout, as when no count was free (B92); the cut stays on the push's event.
+		wideevent.FromContext(ctx).Err("git.count_error", err)
 		return nil, fmt.Errorf("%w: %w", ErrNoCount, err)
 	}
 	if errors.Is(err, model.ErrNotCounted) {

@@ -876,7 +876,30 @@ func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
 
 	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
 	require.Equal(t, "waiting for a count", pushed["git"].(map[string]any)["push"], "kept, not failed: %v", pushed)
+	require.Contains(t, pushed["git"].(map[string]any)["count_error"], "context deadline exceeded", "the cut is on the push's event (LOG-002)")
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
+}
+
+// A count that fails within its part of the window for a reason of its own (here its walk of the
+// tree) still fails the push: only the window's end keeps a push for a later count (B92).
+func TestACountThatFailsWithinItsWindowFailsThePush(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{failing: 1}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
+	}))
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+
+	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Equal(t, "failure", pushed["outcome"], "failed, not kept: %v", pushed)
+	require.Contains(t, pushed["error"], "a moment's trouble")
+	require.Zero(t, application.Execution.Intake.WaitingCounts(), "not kept for a later count")
 }
 
 // A landed push kept for a later count is forgotten once its run leaves `waiting`, whichever way:
