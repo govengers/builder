@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -298,13 +297,12 @@ type stepProcess struct {
 	limits     model.FetchLimits
 }
 
-// cpuMargin is how close to its CPU limit a failed process must have come for the limit to have
-// ended it: a child the limit killed (index-pack under git fetch) leaves only its time behind.
-const cpuMargin = time.Second
-
 // failure classifies a git process of a step that failed: the budget's own deadline and the
 // limits as a *model.FetchBoundedError, a cancel (a pause, a shutdown) as itself, a name gone
-// since the listing as model.ErrOriginRefGone.
+// since the listing as model.ErrOriginRefGone. The limits are read from limit-exec's report first
+// (its exit status names a limit that ended any process of the fetch, B111), then from git's own
+// words: a child git reaped itself after a limit ended it is "died of signal N", a file a limit cut
+// is left at the limit's size. Only git's own lines count, never the origin's (`remote:`).
 func (p stepProcess) failure(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
@@ -319,18 +317,35 @@ func (p stepProcess) failure(ctx context.Context, err error) error {
 	if !errors.As(err, &exitError) {
 		return fmt.Errorf("git %s: %w", p.subcommand, err)
 	}
+	said := func(phrase string) bool { return gitSays(exitError.Stderr, phrase) }
 	switch {
-	case exitError.Signal == syscall.SIGXCPU || p.limits.CPU > 0 && exitError.CPU >= p.limits.CPU-cpuMargin:
-		return &model.FetchBoundedError{Limit: model.LimitCPU, Detail: fmt.Sprintf("git %s used %s of CPU", p.subcommand, exitError.CPU.Round(time.Second))}
-	case exitError.Signal == syscall.SIGXFSZ || p.wroteFileAtLimit():
+	case exitError.Code == process.ExitCPULimit || said(diedOfSignal(syscall.SIGXCPU)):
+		return &model.FetchBoundedError{Limit: model.LimitCPU, Detail: fmt.Sprintf("a process of git %s passed %s of CPU", p.subcommand, p.limits.CPU)}
+	case exitError.Code == process.ExitFileLimit || said(diedOfSignal(syscall.SIGXFSZ)) || p.wroteFileAtLimit():
 		return &model.FetchBoundedError{Limit: model.LimitFile, Detail: fmt.Sprintf("git %s wrote a file of %d bytes", p.subcommand, p.limits.PackBytes)}
 	// git's own words are the only way to tell these; its messages are stable since 2.0.
-	case strings.Contains(exitError.Stderr, "couldn't find remote ref"):
+	case said("couldn't find remote ref"):
 		return fmt.Errorf("%w: %s", model.ErrOriginRefGone, model.OriginExcerpt(exitError.Stderr))
-	case strings.Contains(exitError.Stderr, "Out of memory") || strings.Contains(exitError.Stderr, "Cannot allocate memory"):
+	case said("Out of memory") || said("Cannot allocate memory"):
 		return &model.FetchBoundedError{Limit: model.LimitMemory, Detail: model.OriginExcerpt(exitError.Stderr)}
 	}
 	return fmt.Errorf("git %s: exit status %d: %s", p.subcommand, exitError.Code, model.OriginExcerpt(exitError.Stderr))
+}
+
+// diedOfSignal is what git's run-command says of a child a signal ended.
+func diedOfSignal(signal syscall.Signal) string {
+	return fmt.Sprintf("died of signal %d", int(signal))
+}
+
+// gitSays answers whether one of git's own lines of text holds the phrase: the lines the origin
+// sends through the sideband begin with "remote:" and say nothing of this server's processes.
+func gitSays(text, phrase string) bool {
+	for line := range strings.Lines(text) {
+		if !strings.HasPrefix(strings.TrimLeft(line, " \r"), "remote:") && strings.Contains(line, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // wroteFileAtLimit says whether a file of the scratch repository reached the file limit: a child
@@ -576,10 +591,17 @@ func (m *missingObjects) verdict(fetched *MirrorFetched) error {
 	if !m.overflowed && m.count() == 0 {
 		return nil
 	}
+	if m.overflowed && fetched.Pack != "" {
+		// A bound passed, not a proof that the objects came from nowhere: the seeds' walk that
+		// might find them in the mirror was not run, so the status tells the admin to raise P.
+		return &model.FetchBoundedError{Limit: model.LimitObjects, Detail: fmt.Sprintf("more than %d objects the heads need are not in the pack", m.maximum)}
+	}
 	detail := fmt.Sprintf("%d objects the heads need came neither from the origin nor from the mirror", m.count())
 	if m.overflowed {
-		detail = fmt.Sprintf("more than %d objects the heads need are not in the pack", m.maximum)
+		detail = fmt.Sprintf("more than %d objects the heads need are not in the scratch repository", m.maximum)
 	}
+	// Without a pack, git's quick check found every object in the alternates; the step fetches
+	// once more with --refetch (B111).
 	return &model.FetchRejectedError{Check: model.RejectionMissing, WithoutPack: fetched.Pack == "", Detail: detail}
 }
 

@@ -65,7 +65,8 @@ const (
 	LimitCount  FetchLimit = "branches"
 	// LimitRepository: the project's repository would pass ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES.
 	LimitRepository FetchLimit = "repository"
-	// LimitObjects: a pack with more objects than PackObjects.
+	// LimitObjects: a pack with more objects than PackObjects, or more objects the heads need
+	// missing from the pack than that.
 	LimitObjects FetchLimit = "objects"
 )
 
