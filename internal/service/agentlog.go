@@ -167,6 +167,9 @@ func (d *AgentDispatch) endCopy(run uuid.UUID, owner assignment) {
 			current.copier = copier // the followers wait for its end, not for none
 		}
 	}
+	if d.stopped {
+		return // the server stops: nothing is armed after
+	}
 	current.stop = d.afterFunc(logCompletion, func() {
 		d.mutex.Lock()
 		defer d.mutex.Unlock()
