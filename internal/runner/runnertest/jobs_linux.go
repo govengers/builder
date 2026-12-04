@@ -1,0 +1,63 @@
+//go:build linux
+
+package runnertest
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+	"time"
+)
+
+// TraceMeAndStop is a job that makes itself the runner's tracee (PTRACE_TRACEME) and stops
+// itself, so the runner's wait4 reports a trace stop instead of an end. Once continued it waits
+// for SIGUSR1, then prints "continued" and exits 3; SIGTERM ends it before that. Without the
+// wait, a SIGTERM sent before the continue could be taken by another thread of the Go runtime
+// while this one returns from its stop and exits 3 first.
+func TraceMeAndStop() int {
+	runtime.LockOSThread() // the trace and the stop belong to this one thread
+	proceed := make(chan os.Signal, 1)
+	signal.Notify(proceed, syscall.SIGUSR1)
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_PTRACE, syscall.PTRACE_TRACEME, 0, 0); errno != 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "traceme:", errno)
+		return 1
+	}
+	if err := syscall.Tgkill(os.Getpid(), syscall.Gettid(), syscall.SIGSTOP); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "stop:", err)
+		return 1
+	}
+	<-proceed
+	fmt.Println("continued")
+	return 3
+}
+
+// TraceMeIsAllowed is a job that only asks for PTRACE_TRACEME: a kernel or a seccomp profile
+// that refuses it (Yama's ptrace_scope 3, a profile without ptrace) leaves a job no way to stop
+// as the runner's tracee.
+func TraceMeIsAllowed() int {
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_PTRACE, syscall.PTRACE_TRACEME, 0, 0); errno != 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "traceme:", errno)
+		return 1
+	}
+	return 0
+}
+
+// Sleep is a job that sleeps for 3 s, a sleeper of a single binary: busybox's sleep is a
+// multi-call binary that knows no applet under another name.
+func Sleep() int {
+	time.Sleep(3 * time.Second)
+	return 0
+}
+
+// WriteForever is a job that writes zeros to its standard output until a write fails; it never
+// ends on its own, so a reader that stops reading always fills every buffer before it.
+func WriteForever() int {
+	zeros := make([]byte, 64<<10)
+	for {
+		if _, err := os.Stdout.Write(zeros); err != nil {
+			return 1
+		}
+	}
+}
