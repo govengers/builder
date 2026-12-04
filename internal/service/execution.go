@@ -390,33 +390,40 @@ func (s *ExecutionService) removeSandbox(server context.Context, run uuid.UUID) 
 	}
 }
 
+// checkout bounds the run's tree and checks out its workspace (B69, B92), and answers the commit
+// it sits at and its tree. A partial checkout an earlier attempt left goes first. The checkout's
+// stage runs from the bound to the checkout's end, a failed one's too, and holds the files and
+// bytes of the tree as they were counted (B8).
+func (s *ExecutionService) checkout(ctx context.Context, run *model.Run, workspace string, stages *model.Stages) (commit, tree string, err error) {
+	if err := removeTree(workspace); err != nil {
+		return "", "", err
+	}
+	stages.CheckoutBegan = now()
+	defer func() { stages.CheckoutEnded = now() }()
+	// The tree was counted at intake (B92): only a run without totals is walked here.
+	totals, err := s.runs.Bound(ctx, run)
+	if err != nil {
+		return "", "", err
+	}
+	if commit, err = s.workspaceCommit(ctx, run); err != nil {
+		return "", "", err
+	}
+	if tree, err = s.remote.Checkout(ctx, run.ProjectID, commit, workspace); err != nil {
+		return "", "", err
+	}
+	if totals != nil { // the workspace holds the tree's blobs as they were counted (B92)
+		stages.CheckoutFiles, stages.CheckoutBytes = &totals.Files, &totals.Bytes
+	}
+	return commit, tree, nil
+}
+
 // sandbox checks out the workspace, creates the sandbox, starts the run with its image digest
 // and runs the sandbox. A sandbox an earlier server left for the run is removed first. started
 // says whether the record holds the run as running.
 func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspace string, log io.Writer, stages *model.Stages) (termination model.Termination, started bool, err error) {
-	// A server that stopped during an earlier attempt may have left a partial checkout.
-	if err := removeTree(workspace); err != nil {
-		return model.Termination{}, false, err
-	}
-	stages.CheckoutBegan = now()
-	// The tree was counted at intake (B92): only a run without totals is walked here.
-	totals, err := s.runs.Bound(ctx, run)
-	if err != nil {
-		stages.CheckoutEnded = now()
-		return model.Termination{}, false, err
-	}
-	commit, err := s.workspaceCommit(ctx, run)
-	if err != nil {
-		stages.CheckoutEnded = now()
-		return model.Termination{}, false, err
-	}
-	tree, err := s.remote.Checkout(ctx, run.ProjectID, commit, workspace)
-	stages.CheckoutEnded = now() // a failed checkout's time counts too
+	commit, tree, err := s.checkout(ctx, run, workspace, stages)
 	if err != nil {
 		return model.Termination{}, false, err
-	}
-	if totals != nil { // the workspace holds the tree's blobs as they were counted (B92)
-		stages.CheckoutFiles, stages.CheckoutBytes = &totals.Files, &totals.Bytes
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
 	caches, err := s.ensureCaches(run.ProjectID)

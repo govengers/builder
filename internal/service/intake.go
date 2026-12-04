@@ -553,7 +553,7 @@ func (s *IntakeService) take(ctx context.Context, push Push) (*model.Run, error)
 	}
 	counted, err := s.runs.CountPushed(ctx, push.Project, snapshot)
 	if errors.Is(err, model.ErrNotCounted) {
-		return s.abandon(ctx, push.Project, push.Run, snapshot.Commit, err, push.stages)
+		return s.abandon(ctx, push, snapshot.Commit, err)
 	}
 	if err != nil {
 		return nil, err
@@ -616,7 +616,7 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	}
 	counted, err := s.runs.CountTree(ctx, run.ProjectID, tree)
 	if errors.Is(err, model.ErrNotCounted) {
-		return s.abandon(ctx, run.ProjectID, run.ID, run.Commit, err, model.Stages{})
+		return s.abandon(ctx, Push{Project: run.ProjectID, Run: run.ID}, run.Commit, err)
 	}
 	if err != nil {
 		return nil, err
@@ -638,12 +638,12 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 	return refused, err
 }
 
-// abandon ends a run whose count ran into its timeout errored (B92), with the stages of its push
-// (B8), and drops what its push left.
+// abandon ends the run of push (a run with ref's own: no stages) whose count ran into its timeout
+// errored (B92), with the stages its push measured (B8), and drops what its push left.
 // The record's write is not left to the intake's context, which may be spent: every attempt has a
 // fresh bounded context, tried again with backoff until the record holds the end or the server
 // stops (then the run is still waiting, and the next start's reconciliation takes it again).
-func (s *IntakeService) abandon(ctx context.Context, project, run uuid.UUID, commit string, cause error, stages model.Stages) (*model.Run, error) {
+func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, cause error) (*model.Run, error) {
 	lasting, stop := s.untilStopped(ctx)
 	defer stop()
 	var refused *model.Run
@@ -651,7 +651,7 @@ func (s *IntakeService) abandon(ctx context.Context, project, run uuid.UUID, com
 		attempt, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 		defer cancel()
 		var err error
-		refused, err = s.runs.Refuse(attempt, run, commit, cause, stages)
+		refused, err = s.runs.Refuse(attempt, push.Run, commit, cause, push.stages)
 		return err
 	}, finalError)
 	if err == nil {
@@ -667,7 +667,7 @@ func (s *IntakeService) abandon(ctx context.Context, project, run uuid.UUID, com
 	}
 	dropping, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 	defer cancel()
-	return refused, errors.Join(err, s.remote.Discard(dropping, project, run))
+	return refused, errors.Join(err, s.remote.Discard(dropping, push.Project, push.Run))
 }
 
 // untilStopped is a context with ctx's values that ends only with the server (Stop).
