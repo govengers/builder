@@ -34,14 +34,15 @@ func newLimitedMirror(t *testing.T) (*git.Repositories, uuid.UUID) {
 
 // zerosOrigin is an origin whose head holds one blob of size zero bytes: cheap to send, costly
 // to index. The blob is hashed from a sparse file and streamed into a pack (core.bigFileThreshold),
-// so the test holds none of it in memory; `hash-object --stdin` would read it whole.
+// so the test holds none of it in memory (`hash-object --stdin` would read it whole), at the
+// fastest compression: the origin's work is the test's cost, the server's is what it measures.
 func zerosOrigin(t *testing.T, size int64) *origin {
 	t.Helper()
 	served := newOrigin(t)
 	sparse := filepath.Join(t.TempDir(), "zeros")
 	require.NoError(t, os.WriteFile(sparse, nil, 0o600))
 	require.NoError(t, os.Truncate(sparse, size))
-	command := exec.CommandContext(t.Context(), "git", "-C", served.directory, "-c", "core.bigFileThreshold=1m", "hash-object", "-w", sparse)
+	command := exec.CommandContext(t.Context(), "git", "-C", served.directory, "-c", "core.bigFileThreshold=1m", "-c", "core.compression=1", "hash-object", "-w", sparse)
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	blob, err := command.Output()
 	require.NoError(t, err)
