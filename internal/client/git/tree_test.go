@@ -433,8 +433,11 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	t.Parallel()
 	requests := filepath.Join(t.TempDir(), "requests")
 	program := filepath.Join(t.TempDir(), "git")
-	// a git that records what it reads on standard input: cat-file's requests
-	script := "#!/bin/sh\ntee -a " + requests + " | git \"$@\"\n"
+	// a git that records each line it reads on standard input (cat-file's requests) before git
+	// reads it: the record is complete once git answered, whenever the reader then kills the
+	// process group. (A tee may forward a line first and be killed before it writes its file.)
+	script := "#!/bin/sh\nwhile IFS= read -r request; do\n    printf '%s\\n' \"$request\" >> " + requests + "\n" +
+		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
 	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
