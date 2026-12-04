@@ -164,7 +164,7 @@ func TestACountThatRunsOutOfTimeEndsTheRunErrored(t *testing.T) {
 // errored with B92's summary, never waiting for its deadline and never "no push received"
 // (review of PR #30). The 2 s timeout ends well inside the default 30 s window's 27 s for the
 // count, so a slow runner cannot turn it into a cut by the window (TestACountTheWindowCutsIsCountedLater).
-func TestACountTheTakingsWindowEndsIsACountOutOfTime(t *testing.T) {
+func TestACountThatNeverReturnsEndsAtItsOwnTimeout(t *testing.T) {
 	t.Parallel()
 	trees := &windowTrees{holdFirst: true, deadline: make(chan time.Time, 1)}
 	application := testapplication.NewWithExecution(t, postgres, windowed(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: 2 * time.Second}))

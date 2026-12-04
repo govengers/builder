@@ -52,7 +52,9 @@ func isDefault(signal syscall.Signal) (bool, error) {
 // catchInKernel gives the signal a handler that does nothing, behind Go's runtime. Unlike SIG_IGN
 // it does not reach the command: execve resets every handled signal to its default.
 func catchInKernel(signal syscall.Signal) error {
-	action := kernelSigaction{handler: noopSignalHandlerAddress, flags: saOnStack | saRestart | saRestorer, restorer: signalReturnAddress}
+	// Every signal is blocked while it runs, as during Go's own handlers, so none nests on the
+	// thread's signal stack on top of it.
+	action := kernelSigaction{handler: noopSignalHandlerAddress, flags: saOnStack | saRestart | saRestorer, restorer: signalReturnAddress, mask: ^uint64(0)}
 	_, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(signal), uintptr(unsafe.Pointer(&action)), 0, signalSetSize, 0, 0) //nolint:gosec // G103: rt_sigaction takes the kernel's struct
 	if errno != 0 {
 		return errno
