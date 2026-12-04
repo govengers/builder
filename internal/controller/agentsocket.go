@@ -26,7 +26,7 @@ import (
 // AgentSocketRoute is the agents' WebSocket (design B82), outside the livewire registry and the
 // OpenAPI document: an agent key authenticates it, and the protocol is versioned by its
 // subprotocol.
-const AgentSocketRoute = BasePath + "/agents/socket"
+const AgentSocketRoute = protocol.Route
 
 // The rhythm of an agent socket (B82, RT-005): a ping every 5 s from both sides, a connection
 // without any frame for 15 s ends, a hello within 10 s.
