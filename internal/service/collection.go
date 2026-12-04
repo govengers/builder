@@ -174,15 +174,17 @@ func (c collectionState) failed() bool {
 	return c.last.Failing() && c.last != model.CollectionBusy
 }
 
-// rank orders a pass's repositories (B117): the ones a pass did not reach or found busy first, so
-// they keep their turn across passes, then those whose last attempt went well or that had none,
-// then those whose last attempt failed, so a failing repository never holds up the others.
+// rank orders a pass's repositories (B117): the ones a pass did not reach or found busy first,
+// whatever their last attempt, so they keep their turn across passes, then those whose last
+// attempt went well or that had none, then those whose last attempt failed. A failed repository
+// a full pass did not reach rises to the front for the next pass: the alternation bounds the wait
+// both of the failing repository and of the others.
 func (c collectionState) rank() int {
 	switch {
-	case c.failed():
-		return 2
 	case c.skipped || c.last == model.CollectionBusy:
 		return 0
+	case c.failed():
+		return 2
 	default:
 		return 1
 	}
@@ -320,6 +322,9 @@ func (r collectionReport) fields() map[string]any {
 	if r.collection.Reason != nil {
 		fields["reason"] = r.collection.Reason.Error()
 	}
+	if r.collection.AfterError != nil {
+		fields["measure_error"] = r.collection.AfterError.Error()
+	}
 	return fields
 }
 
@@ -394,7 +399,8 @@ func (s *HousekeepingService) collectOne(ctx context.Context, project uuid.UUID,
 	s.collections.record(project, collection.Result)
 	s.collectionMetrics.collections.WithLabelValues(string(collection.Result)).Inc()
 	s.collectionMetrics.window.WithLabelValues(string(collection.Result)).Observe((collection.Drain + collection.Window).Seconds())
-	if collection.Result == model.CollectionCollected && collection.Before.PackBytes > collection.After.PackBytes {
+	measured := collection.AfterError == nil
+	if collection.Result == model.CollectionCollected && measured && collection.Before.PackBytes > collection.After.PackBytes {
 		s.collectionMetrics.freed.Add(float64(collection.Before.PackBytes - collection.After.PackBytes))
 	}
 	return collectionReport{project: project, collection: collection}
@@ -419,21 +425,17 @@ func (s *HousekeepingService) admitWindow(drain time.Duration, long bool) func(c
 
 // Collect runs a window of its own for one repository (B117): one that never fits a pass, or an
 // eventual one after 3 busy passes, which waits for the holds in flight up to eventualDrain. Its
-// budget is its drain and its bound; a window that still finds the repository busy records it, and
-// the alert on the oldest failing repository names it.
+// budget is its drain and then its bound, whose clock starts at admission from the measure under
+// the exclusive lock, so a repository that grew during a long drain is still collected; a window
+// that still finds the repository busy records it, and the alert on the oldest failing repository
+// names it.
 func (s *HousekeepingService) Collect(ctx context.Context, payload model.CollectionPayload) error {
 	we := wideevent.FromContext(ctx)
 	drain := collectionDrain
 	if payload.Eventual {
 		drain = eventualDrain
 	}
-	packBytes, err := s.remote.PackBytes(payload.ProjectID)
-	if err != nil {
-		return err
-	}
-	bounded, cancel := context.WithTimeout(ctx, drain+windowBound(packBytes))
-	defer cancel()
-	collected := s.collectOne(bounded, payload.ProjectID, drain, true)
+	collected := s.collectOne(ctx, payload.ProjectID, drain, true)
 	we.Set("collection", collected.fields())
 	if collected.collection.Result.Failing() {
 		we.Err("collection.error", errors.Join(fmt.Errorf("collection of %s: %s", payload.ProjectID, collected.collection.Result), collected.collection.Reason))

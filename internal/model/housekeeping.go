@@ -237,6 +237,9 @@ type Collection struct {
 	// Reason is why a window did not collect, nil for one that did.
 	Reason        error
 	Before, After ObjectCounts
+	// AfterError is why After is unknown: the measure after the window failed, ran into its bound
+	// or was skipped once the window's context ended; nil when After was measured.
+	AfterError    error
 	Drain, Window time.Duration
 }
 
