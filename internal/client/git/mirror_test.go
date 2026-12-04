@@ -453,3 +453,17 @@ func TestAPausedStepIsNoBudgetOfItsOwn(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, errors.Is(err, model.ErrFetchBounded), "a cancel by a pause or a shutdown is not the budget")
 }
+
+func TestOnlyGitsOwnLinesTellALimitOrAGoneRef(t *testing.T) {
+	t.Parallel()
+	require.True(t, git.GitSays("error: index-pack died of signal 24\nfatal: fetch-pack: invalid index-pack output\n", "died of signal 24"))
+	require.True(t, git.GitSays("fatal: Out of memory, malloc failed (tried to allocate 1 bytes)\n", "Out of memory"))
+	for _, origin := range []string{
+		"remote: fatal: Out of memory, malloc failed\n",
+		"\rremote: error: pack-objects died of signal 24\n",
+		"remote: fatal: couldn't find remote ref refs/heads/x\n",
+	} {
+		require.False(t, git.GitSays(origin, "Out of memory") || git.GitSays(origin, "died of signal 24") || git.GitSays(origin, "couldn't find remote ref"),
+			"the origin's sideband says nothing of this server's processes: %q", origin)
+	}
+}
