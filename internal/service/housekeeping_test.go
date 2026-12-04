@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,7 +289,7 @@ func TestOrphansAndLeftoversGoWithoutFollowingALink(t *testing.T) {
 	require.Positive(t, gathered(t, application, "builder_housekeeping_removed_bytes_total", "kind", string(model.RemovedOrphan)))
 }
 
-func TestAPassDeletesRefsButPrunesNoObject(t *testing.T) {
+func TestAPassDeletesRefsAndKeepsObjectsYoungerThanTheGrace(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
@@ -299,9 +300,46 @@ func TestAPassDeletesRefsButPrunesNoObject(t *testing.T) {
 
 	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()))
 	require.True(t, refExists(t, application, projectID, "refs/bases/"+old.String()), "a base is never removed (B68)")
-	require.True(t, objectExists(t, application, projectID, oldCommit), "unreachable objects stay until W17b")
+	require.True(t, objectExists(t, application, projectID, oldCommit), "unreachable, but younger than the grace (B117)")
 	again, _ := pushedRun(t, application, "package old\n")
 	require.NotEqual(t, old, again, "a push that leans on the kept base lands and runs")
+}
+
+// ageObjects moves the time of every object file of the project's repository a day back, past the
+// collection's grace.
+func ageObjects(t *testing.T, application *testapplication.Application, project uuid.UUID) {
+	t.Helper()
+	aged := time.Now().Add(-24 * time.Hour)
+	objects := filepath.Join(application.Execution.Remote.Path(project), "objects")
+	require.NoError(t, filepath.WalkDir(objects, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, aged, aged) //nolint:gosec // G122: the test's own repository, which nothing else writes
+	}))
+}
+
+// A pass collects the objects of a run its retention pruned once they are older than the grace,
+// and every open run's and every base's objects stay (B117).
+func TestAPassCollectsTheObjectsOfPrunedRuns(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, oldCommit := pushedRun(t, application, "package old\n")
+	kept, keptCommit := pushedRun(t, application, "package kept\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	ageObjects(t, application, projectID)
+
+	fields := pass(t, application)
+
+	require.False(t, objectExists(t, application, projectID, oldCommit), "unreachable and older than the grace")
+	require.True(t, objectExists(t, application, projectID, keptCommit), "its run's refs reach it")
+	require.True(t, refExists(t, application, projectID, "refs/accepted/"+kept.String()))
+	collections, _ := fields["housekeeping"].(map[string]any)["collections"].([]map[string]any)
+	require.Len(t, collections, 1, "one repository's window on the pass's wide event")
+	require.Equal(t, "collected", collections[0]["result"])
+	again, _ := pushedRun(t, application, "package old\n")
+	require.NotEqual(t, old, again, "a push on a kept base still lands and runs")
 }
 
 // Not parallel: git consolidates back to back for the whole test, which would starve the other
@@ -712,6 +750,7 @@ func hookedHousekeepingWaiting(t *testing.T, application *testapplication.Applic
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: record, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: 30 * 24 * time.Hour,
+		Room:       service.NewRoomLedger(execution.DataDirectory),
 		Registerer: prometheus.NewRegistry(), Namespace: "builder", SettleLockTimeout: settleLockTimeout,
 	})
 	require.NoError(t, err)

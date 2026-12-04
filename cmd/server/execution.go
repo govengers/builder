@@ -79,6 +79,7 @@ func newClients(values executionConfiguration, installation uuid.UUID) (*clients
 	if err != nil {
 		return nil, err
 	}
+	created.room = service.NewRoomLedger(values.dataDirectory)
 	created.logs, err = runlog.New(&runlog.Options{DataDirectory: values.dataDirectory})
 	return &created, err
 }
@@ -235,6 +236,9 @@ type clients struct {
 	remote    *git.Repositories
 	sandboxes *docker.Sandboxes
 	logs      *runlog.Logs
+	// room is the data volume's one ledger: the collection's windows and, from W5b, the origin's
+	// fetches reserve in it (B112, B117).
+	room *service.RoomLedger
 }
 
 // execution is the git remote, the executor, the log stream and housekeeping, wired.
@@ -362,7 +366,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	}
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Logs: logs, Reconciled: dispatcher.AwaitReconciled,
-		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(),
+		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), Room: reached.room,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {
