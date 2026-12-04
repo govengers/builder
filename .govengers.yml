@@ -32,3 +32,8 @@ exceptions:
       internal/database counts a unit of work's queries for its wide event and exports the pool's gauges with a
       small tracer of its own, since govengers/telemetry's pgxadapter is not released (docs/dependencies.md); it
       records count, failures and duration, not the failure class and SQLSTATE pgxadapter records.
+  - rule: INT-001
+    reason: >-
+      The leadership row (design B81) is written by the server for itself, on its lock session before any pool and
+      any actor exists: its insert and the raise of its epoch carry no audit row. Each acquisition is the wide event
+      leadership.acquire with the epoch, each loss and resume leadership.lost and leadership.resume.

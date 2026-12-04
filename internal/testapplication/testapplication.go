@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,11 +25,15 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
@@ -57,6 +62,17 @@ type Application struct {
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
+	// Leader leads the database of an application of NewLeading; nil for the others.
+	Leader *leadership.Leader
+
+	stop func() // stops what run started, once
+}
+
+// Stop stops the application as the end of the test does, once: the server, the engine, the
+// dispatcher and the leadership, then a leading application's pool and its lock (a server that
+// ended, for a test that starts another on its database and data directory).
+func (a *Application) Stop() {
+	a.stop()
 }
 
 // Repositories are the repositories of a test that tests them on their own.
@@ -74,6 +90,11 @@ type Repositories struct {
 func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories, *pgxpool.Pool) {
 	t.Helper()
 	pool := testdatabase.Pool(t, database)
+	return newRepositories(t, pool), pool
+}
+
+func newRepositories(t *testing.T, pool *pgxpool.Pool) *Repositories {
+	t.Helper()
 	audit, err := postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: pool})
 	require.NoError(t, err)
 	keys, err := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: audit})
@@ -88,7 +109,7 @@ func NewRepositories(t *testing.T, database *postgrestest.Server) (*Repositories
 	require.NoError(t, err)
 	housekeeping, err := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: audit, JobStore: jobStore})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Audit: audit}, pool
+	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Audit: audit}
 }
 
 // Option changes the router of a test application.
@@ -104,8 +125,23 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 // NewWithExecution is New with the execution configured.
 func NewWithExecution(t *testing.T, database *postgrestest.Server, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
-	repositories, pool := NewRepositories(t, database)
-	application := &Application{Pool: pool, Events: &Events{}, Audit: repositories.Audit}
+	return build(t, foundation{pool: testdatabase.Pool(t, database), events: &Events{}}, options, changes...)
+}
+
+// foundation is what an application is built on: its pool, the leader that leads its database (nil
+// for none) and the events it records.
+type foundation struct {
+	pool   *pgxpool.Pool
+	leader *leadership.Leader
+	events *Events
+}
+
+// build wires and serves builder on the foundation; a leader leads it as the server's does.
+func build(t *testing.T, base foundation, options ExecutionOptions, changes ...Option) *Application {
+	t.Helper()
+	pool, leader := base.pool, base.leader
+	repositories := newRepositories(t, pool)
+	application := &Application{Pool: pool, Events: base.events, Audit: repositories.Audit, Leader: leader}
 	var err error
 	application.Keys, err = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -138,6 +174,9 @@ func NewWithExecution(t *testing.T, database *postgrestest.Server, options Execu
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
 		Public: application.Execution.Git.Register, Authenticated: application.Execution.LogStream.Register,
 	}
+	if leader != nil {
+		routerOptions.Available, routerOptions.Fence = leader.Available, leader.FenceContext
+	}
 	for _, change := range changes {
 		change(routerOptions)
 	}
@@ -157,10 +196,11 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures,
 		HousekeepingService: application.Execution.Housekeeping,
-		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events),
+		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
 	require.NoError(t, err)
-	transactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	livewireTransactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	transactor := database.NewTransactor(livewireTransactor)
 	filters, filtersError := postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
 	idempotency, idempotencyError := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	listener, listenerError := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -170,8 +210,8 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	})
 	require.NoError(t, errors.Join(transactorError, filtersError, idempotencyError, listenerError))
 	engine, err := livewire.NewEngine(&livewire.EngineOptions{
-		Registry: registry, ChangeFeed: application.Figures.Feed(listener), IdentitySource: identities, Transactor: transactor,
-		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, SameHostOnly: true,
+		Registry: registry, ChangeFeed: application.Figures.Feed(application.feed(listener)), IdentitySource: identities, Transactor: transactor,
+		FilterStore: database.NewFilterStore(filters), IdempotencyStore: idempotency, AuditStore: application.Audit, SameHostOnly: true,
 	})
 	require.NoError(t, err)
 	return engine
@@ -184,24 +224,154 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	stopped := make(chan error, 1)
 	dispatched := make(chan error, 1)
 	go func() { stopped <- application.Engine.Run(ctx) }()
+	led := make(chan error, 1)
+	if application.Leader != nil {
+		hooks := leadership.Hooks{Pause: application.Pool.Reset}
+		if dispatching { // an idle dispatcher has no goroutine to establish on
+			hooks = leadership.Hooks{Pause: func() {
+				application.Pool.Reset()
+				application.Execution.Dispatcher.Pause()
+			}, Establish: application.Execution.Dispatcher.Resume}
+		}
+		go func() { led <- application.Leader.Run(ctx, hooks) }()
+	} else {
+		led <- nil
+	}
 	figured, recorded := make(chan error, 1), make(chan error, 1)
-	go func() { figured <- application.Figures.Run(ctx) }()
-	go func() { recorded <- application.Facts.Run(ctx) }()
+	go func() { figured <- application.whileLeading(ctx, application.Figures.Run) }()
+	go func() { recorded <- application.whileLeading(ctx, application.Facts.Run) }()
 	if dispatching {
 		go func() { dispatched <- application.Execution.Dispatcher.Run(ctx) }()
 	} else {
 		dispatched <- nil
 	}
-	t.Cleanup(func() {
+	application.stop = sync.OnceFunc(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
 		require.NoError(t, application.Execution.LogStream.Close(context.Background()))
 		application.Server.Close()
 		cancel()
 		require.NoError(t, <-stopped)
 		require.NoError(t, <-dispatched)
+		require.NoError(t, <-led)
 		require.NoError(t, <-figured)
 		require.NoError(t, <-recorded)
 	})
+	t.Cleanup(application.stop)
+}
+
+// feed is the change feed as the application's server follows it: while its leader leads.
+func (a *Application) feed(feed livewire.ChangeFeed) livewire.ChangeFeed {
+	if a.Leader == nil {
+		return feed
+	}
+	return a.Leader.Feed(feed)
+}
+
+// whileLeading runs work as the server runs the figures and the facts: while its leader leads,
+// or all along without one.
+func (a *Application) whileLeading(ctx context.Context, work func(ctx context.Context) error) error {
+	if a.Leader == nil {
+		return work(ctx)
+	}
+	return a.Leader.WhileLeading(ctx, work)
+}
+
+// fenceContext is the leader's FenceContext, or none.
+func (a *Application) fenceContext() func(ctx context.Context) (context.Context, context.CancelFunc) {
+	if a.Leader == nil {
+		return nil
+	}
+	return a.Leader.FenceContext
+}
+
+// leadership is the executor's Leadership: the leader, or none.
+func (a *Application) leadership() service.Leadership {
+	if a.Leader == nil {
+		return nil
+	}
+	return a.Leader
+}
+
+// LeadingOptions configure NewLeading: URL is the database, Events receives the leader's wide
+// events and the application's, Wait the leader's wait before an attempt to resume (nil: its
+// backoff), BeforeStatement, when set, hears of every statement of the pool's sessions before it
+// is sent, and WrapDial wraps the pool's dialer.
+type LeadingOptions struct {
+	URL             string
+	Events          *Events
+	Wait            func(ctx context.Context, attempt int) error
+	BeforeStatement func(connection *pgx.Conn, statement string)
+	// WrapDial, when set, wraps the pool's dialer: a test's controlled connections.
+	WrapDial  func(dial pgconn.DialFunc) pgconn.DialFunc
+	Execution ExecutionOptions
+	// Registry, when set, takes the leadership's metrics.
+	Registry *prometheus.Registry
+	// Installation is the installation the server leads, one of its own when zero; a restart
+	// keeps it.
+	Installation uuid.UUID
+}
+
+// NewLeading is NewWithExecution on a database led as the server leads it (B81): a leader of a
+// new installation acquires it (migrating it), and its pool admits sessions only while it leads.
+func NewLeading(t *testing.T, options LeadingOptions) *Application {
+	t.Helper()
+	installation := options.Installation
+	if installation == uuid.Nil {
+		installation = uuid.New()
+	}
+	leader, err := leadership.New(&leadership.Options{
+		DatabaseURL: options.URL, Installation: installation, Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(),
+		Emitter: options.Events, Metrics: options.metrics(t), Wait: options.Wait,
+	})
+	require.NoError(t, err)
+	require.NoError(t, leader.Acquire(t.Context()))
+	t.Cleanup(leader.Close) // after the pool's close and the application's stop, which run first
+	configuration, err := database.PoolConfig(options.URL, 8, leader)
+	require.NoError(t, err)
+	if options.BeforeStatement != nil {
+		configuration.ConnConfig.Tracer = observingTracer{QueryTracer: configuration.ConnConfig.Tracer, before: options.BeforeStatement}
+	}
+	leader.ConfigurePool(configuration)
+	if options.WrapDial != nil { // outermost: the test's connection is the one pgx holds
+		configuration.ConnConfig.DialFunc = options.WrapDial(configuration.ConnConfig.DialFunc)
+	}
+	pool, err := database.Open(t.Context(), configuration)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	application := build(t, foundation{pool: pool, leader: leader, events: options.Events}, options.Execution)
+	stopRun := application.stop
+	application.stop = sync.OnceFunc(func() {
+		stopRun()
+		pool.Close()
+		leader.Close()
+	})
+	t.Cleanup(application.stop)
+	require.NoError(t, leader.Await(t.Context()), "the leadership is established")
+	return application
+}
+
+// metrics are the leadership's metrics of a leading application: the options' registry, or one
+// of the application's own.
+func (o LeadingOptions) metrics(t *testing.T) *leadership.Metrics {
+	t.Helper()
+	registry := o.Registry
+	if registry == nil {
+		registry = prometheus.NewRegistry()
+	}
+	created, err := leadership.NewMetrics(registry, server.Namespace)
+	require.NoError(t, err)
+	return created
+}
+
+// observingTracer tells a test of every statement before it is sent.
+type observingTracer struct {
+	pgx.QueryTracer
+	before func(connection *pgx.Conn, statement string)
+}
+
+func (t observingTracer) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	t.before(connection, data.SQL)
+	return t.QueryTracer.TraceQueryStart(ctx, connection, data)
 }
 
 // BaseURL is the API's base URL on the test server.
