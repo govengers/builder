@@ -493,7 +493,9 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		return err == nil, err
 	}
 	_, err = s.take(ctx, s.waitingCount(run))
-	if !errors.Is(err, ErrNoCount) {
+	if err == nil || errors.Is(err, model.ErrConflict) {
+		// decided, or no longer waiting: no landed push of the run waits for a count. A transient
+		// failure keeps the push's start for the next try (B66).
 		s.LeftWaiting(run.ID)
 	}
 	if errors.Is(err, model.ErrNotFound) {

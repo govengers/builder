@@ -533,3 +533,54 @@ func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
 		require.Zero(t, application.Execution.Intake.WaitingCounts())
 	})
 }
+
+// flakySnapshots is the git remote whose next snapshot read fails, as a moment's trouble would.
+type flakySnapshots struct {
+	*git.Repositories
+	fail *atomic.Bool
+}
+
+func (f flakySnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if f.fail.CompareAndSwap(true, false) {
+		return model.Snapshot{}, errors.New("git for-each-ref: a moment's trouble")
+	}
+	return f.Repositories.Snapshot(ctx, project, run)
+}
+
+// A transient failure of the later intake of a kept push keeps the push's start: the next try
+// still holds the push to its duration (review of W8c, B66).
+func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
+	t.Parallel()
+	var offset atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	fail := &atomic.Bool{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, Now: clock,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, application.Execution.Intake.KeepForCount(t.Context(), service.Push{
+		Project: projectID, Run: requested.ID, Deadline: clock().Add(time.Hour), Began: clock(),
+	}))
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+
+	fail.Store(true)
+	_, err = application.Execution.Intake.Reconcile(t.Context(), *waiting)
+	require.ErrorContains(t, err, "a moment's trouble")
+	require.Equal(t, 1, application.Execution.Intake.WaitingCounts(), "the push's start is kept")
+
+	offset.Store(int64(service.PushDuration + time.Millisecond))
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *waiting)
+	require.ErrorIs(t, err, model.ErrConflict, "overdue on the retry")
+	require.False(t, taken)
+	cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, cancelled.State)
+	require.Zero(t, application.Execution.Intake.WaitingCounts())
+}

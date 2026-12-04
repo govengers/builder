@@ -18,7 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 )
 
 // TestTheDifferenceCountsAsTheWalkDoes is B92's property: for random pairs of trees, the totals of
@@ -422,4 +424,38 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 	misnamed := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", "a", ids[1]) })
 	_, err = repositories.Difference(t.Context(), project, small, misnamed, unbounded)
 	require.ErrorContains(t, err, "is a blob where a tree is named")
+}
+
+// A tree object larger than the bounds allow is refused from its size, before git is ever asked
+// for its contents: `contents` inflates the whole object in git's memory before it writes a byte
+// (review of W8c: 180 MB of git for a 170 MB listing).
+func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
+	t.Parallel()
+	requests := filepath.Join(t.TempDir(), "requests")
+	program := filepath.Join(t.TempDir(), "git")
+	// a git that records what it reads on standard input: cat-file's requests
+	script := "#!/bin/sh\ntee -a " + requests + " | git \"$@\"\n"
+	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repositories.Path(project), "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	small := model.TreeBounds{MaximumFiles: 2, MaximumBytes: 1 << 20} // 4 entries: at most 1 180 bytes
+	oversized := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) {
+		for index := range 10 {
+			add("100644", fmt.Sprintf("%02d", index)+strings.Repeat("n", 200), strings.TrimSpace(blob))
+		}
+	})
+
+	_, err = repositories.Walk(t.Context(), project, oversized, small)
+
+	require.ErrorContains(t, err, "a directory of ")
+	asked, err := os.ReadFile(requests) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(t, err)
+	require.Contains(t, string(asked), "info "+oversized)
+	require.NotContains(t, string(asked), "contents "+oversized, "git never inflates it")
 }

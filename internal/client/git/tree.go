@@ -619,19 +619,25 @@ func (o *objectReader) info(id objectID) (string, int64, error) {
 }
 
 // tree starts reading a tree object's entries; one larger than the limit allows is refused from
-// its header, before a byte of it is read. Every other request waits until the stream ended.
+// its size alone, before git reads it. Every other request waits until the stream ended.
 func (o *objectReader) tree(id objectID, limit countLimit) (*treeStream, error) {
-	kind, size, err := o.header("contents", id)
+	// `info` first: git answers it from the object's header, while `contents` inflates the whole
+	// object in git's memory before a byte of it is written, so a tree object too large is
+	// refused before git ever holds it.
+	kind, size, err := o.info(id)
 	if err != nil {
 		return nil, err
 	}
-	o.broken = true // until the stream read its end
 	if kind != "tree" {
 		return nil, fmt.Errorf("object %s is a %s where a tree is named", id, kind)
 	}
 	if limit.tooLarge(size) {
 		return nil, limit.bounds.CutTreeObject(size)
 	}
+	if _, size, err = o.header("contents", id); err != nil {
+		return nil, err
+	}
+	o.broken = true // until the stream read its end
 	return &treeStream{reader: o, remaining: size, idLength: int(id.length), limit: limit}, nil
 }
 
