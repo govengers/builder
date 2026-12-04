@@ -239,6 +239,11 @@ func (s *RunService) walk(ctx context.Context, project uuid.UUID, tree string, f
 	return totals, err
 }
 
+// ErrCountCut marks a count out of time that its caller's deadline ended before the count's own
+// timeout: a count that got its slot late, which says nothing about the tree when the caller can
+// count it again later (a push's taking that keeps the push, B92).
+var ErrCountCut = errors.New("the count's caller ran out of time first")
+
 // ErrNoCount is a count that found no free count before its caller's context ended (B92): nothing
 // was counted, and the run's intake is to be taken again.
 var ErrNoCount = errors.New("no count was free")
@@ -362,6 +367,11 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 		return TreeCount{Refusal: err}, nil
 	case err != nil && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(bounded.Err(), context.DeadlineExceeded):
 		wideevent.FromContext(ctx).String("tree.count", "timed out")
+		if limit < s.countTimeout {
+			// The caller's deadline, not the count's own timeout, ended it: the caller says
+			// whether that is the tree's (ErrCountCut, see IntakeService.take).
+			return TreeCount{}, fmt.Errorf("%w: %w: not within %s", model.ErrNotCounted, ErrCountCut, limit)
+		}
 		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, limit)
 	case err != nil:
 		return TreeCount{}, err

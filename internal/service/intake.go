@@ -568,7 +568,8 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 // ran) gets neither: its ref is dropped and model.ErrConflict answered (B65). The wait for a free
 // count and the count end keepReserve before ctx does (Receive keeps that much for keepForCount;
 // Reconcile never keeps and passes 0): a wait that ends there is ErrNoCount, the push kept for a
-// later count; a count that ends there ran out of time.
+// later count, and so is a count that ends there before its own timeout when a reserve is kept; a
+// count that ends at its own timeout, or at a deadline without a reserve, ran out of time.
 func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Duration) (*model.Run, error) {
 	snapshot, err := s.remote.Snapshot(ctx, push.Project, push.Run)
 	if err != nil {
@@ -580,6 +581,12 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	counting, stopCounting := countWindow(ctx, keepReserve)
 	counted, err := s.runs.CountPushed(counting, push.Project, snapshot)
 	stopCounting()
+	if keepReserve > 0 && errors.Is(err, ErrCountCut) {
+		// The taking's window, not the count's own timeout, ended a count that got its slot late:
+		// that is the server's load, not the tree's size. The push is kept and counted later with
+		// its whole timeout, as when no count was free (B92).
+		return nil, fmt.Errorf("%w: %w", ErrNoCount, err)
+	}
 	if errors.Is(err, model.ErrNotCounted) {
 		return s.abandon(ctx, push, snapshot.Commit, err)
 	}
