@@ -474,6 +474,11 @@ func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	return s.runs.ByID(ctx, id)
 }
 
+// ByIDAt answers one run, or model.ErrNotFound, and the database's clock at the read.
+func (s *RunService) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
+	return s.runs.ByIDAt(ctx, id)
+}
+
 // InStates answers the runs in the states, oldest first.
 func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
 	return s.runs.InStates(ctx, states...)

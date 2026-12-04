@@ -56,10 +56,9 @@ func TestTraceTheQueueStage(t *testing.T) {
 // matchingAt answers when the events of name for the run were emitted after since.
 func matchingAt(application *testapplication.Application, name, run string, since time.Time) []time.Time {
 	var times []time.Time
-	emitted := application.Events.EmittedAt("run.id", run)
-	for index, fields := range application.Events.Matching("run.id", run) {
-		if fields["name"] == name && emitted[index].After(since) {
-			times = append(times, emitted[index])
+	for _, event := range application.Events.MatchingTimed("run.id", run) {
+		if event.Fields["name"] == name && event.At.After(since) {
+			times = append(times, event.At)
 		}
 	}
 	return times
@@ -82,8 +81,15 @@ func TestTheReadOfAQueuedRunSaysHowLongAfterItsQueue(t *testing.T) {
 	application := testapplication.New(t, postgres)
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
-	read := application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "run.state": "queued"})
-	since, ok := read["run"].(map[string]any)["since_queued"]
-	require.True(t, ok, "%v", read)
-	require.NotNil(t, since)
+	awaitExecution(t, application, run)
+	var timed []any
+	for _, event := range application.Events.Matching("run.id", run.String()) {
+		if since, found := event["run"].(map[string]any)["since_queued"]; found && event["name"] == "run.change" {
+			timed = append(timed, since)
+		}
+	}
+	require.Len(t, timed, 1, "once per run, on its first read after its queue")
+	since, ok := timed[0].(time.Duration)
+	require.True(t, ok, "%T", timed[0])
+	require.GreaterOrEqual(t, since, time.Duration(0), "both ends by the database's clock")
 }

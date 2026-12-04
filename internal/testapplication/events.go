@@ -48,17 +48,24 @@ func (e *Events) Matching(key string, value any) []map[string]any {
 	return e.matching(key, value)
 }
 
-// EmittedAt answers when each event whose field key holds value was emitted, in order.
-func (e *Events) EmittedAt(key string, value any) []time.Time {
+// Timed is an event's fields and when it was emitted.
+type Timed struct {
+	At     time.Time
+	Fields map[string]any
+}
+
+// MatchingTimed answers the events whose field key holds value with when each was emitted, in
+// order, from one look at the events.
+func (e *Events) MatchingTimed(key string, value any) []Timed {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-	var times []time.Time
+	var found []Timed
 	for _, event := range e.events {
 		if field(event.fields, key) == value {
-			times = append(times, event.at)
+			found = append(found, Timed{At: event.at, Fields: event.fields})
 		}
 	}
-	return times
+	return found
 }
 
 // matching answers the events whose field key holds value; the caller holds mutex.
