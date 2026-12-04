@@ -121,14 +121,27 @@ func (r *Repositories) Path(project uuid.UUID) string {
 	return filepath.Join(r.repositories, project.String()+".git")
 }
 
-// Ensure creates the project's bare repository unless it exists; creating it twice is harmless.
+// Ensure creates the project's bare repository unless it exists, with the files of its object
+// collection (B117), which a reader through a read-only mount cannot create; creating it twice is
+// harmless.
 func (r *Repositories) Ensure(ctx context.Context, project uuid.UUID) error {
 	path := r.Path(project)
-	if _, err := os.Stat(filepath.Join(path, "HEAD")); err == nil {
+	if _, err := os.Stat(filepath.Join(path, collectionLock)); err == nil {
 		return nil
 	}
-	_, err := r.git(ctx, "", gitCall{arguments: []string{"init", "--quiet", "--bare", "--template=", path}})
-	return err
+	if _, err := os.Stat(filepath.Join(path, "HEAD")); err != nil {
+		if _, err := r.git(ctx, "", gitCall{arguments: []string{"init", "--quiet", "--bare", "--template=", path}}); err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{collectionGate, collectionLock} {
+		file, err := openLockFile(filepath.Join(path, name))
+		if err != nil {
+			return err
+		}
+		_ = file.Close() // created; nothing written
+	}
+	return nil
 }
 
 // serviceAdvertisement starts the answer of the discovery request (gitprotocol-http, "Smart
@@ -157,7 +170,12 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
-	_, err := r.git(ctx, "", gitCall{
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = r.git(ctx, "", gitCall{
 		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
 	})
@@ -197,6 +215,11 @@ func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (mo
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.Snapshot{}, err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+	defer release()
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{
 		"for-each-ref", "--format=%(objecttype) %(objectname) %(tree)", acceptedRefs + run.String(), runRefs + run.String(),
 	}})
@@ -223,28 +246,27 @@ func BaseCommit(tree string) []byte {
 }
 
 // Accept moves an accepted push out of the advertisement into refs/accepted, where receive-pack
-// hides it, and, when base is true, writes P(T) of its tree and makes it the run's base ref,
-// keeping the newest MaximumBaseRefs (B68): run ids are UUIDv7, so their names sort by age. A base
-// is never the pushed commit, so no base chains to an older snapshot and every old snapshot can be
-// pruned. Only a tree counted within B71's bounds becomes a base (B92), so the caller decides base
-// after the count. A base that leaves the newest is retired, not deleted: a push that passed the
-// hook leaning on it may still be moving its objects in, and housekeeping deletes a retired ref
-// only once no push can (B75). The refs move in one transaction; accepting twice is harmless: a
+// hides it, and, when base is true, writes P(T) of its tree and makes it the run's base ref (B68);
+// RetireBases keeps their number bounded. A base is never the pushed commit, so no base chains to
+// an older snapshot and every old snapshot can be pruned. Only a tree counted within B71's bounds
+// becomes a base (B92), so the caller decides base after the count. The refs move in one
+// transaction; accepting twice is harmless: a
 // run accepted already without its base (a landed push whose count waits, B92) gets it with a
 // second accept that names base. Accepting a run that has neither a pushed nor an accepted ref
 // (never pushed, or its refs gone with its retention) changes nothing.
 func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
-	// The project's lock is a channel, so waiting for it ends with ctx (CON-003).
-	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
-	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
-	select {
-	case held <- struct{}{}:
-	case <-ctx.Done():
-		return fmt.Errorf("accept the push of run %s: wait for the project's repository: %w", run, ctx.Err())
+	unlock, err := r.lockBases(ctx, project)
+	if err != nil {
+		return fmt.Errorf("accept the push of run %s: %w", run, err)
 	}
-	defer func() { <-held }()
+	defer unlock()
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return err
+	}
+	defer release()
 	path := r.Path(project)
-	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), acceptedRefs + run.String(), baseRefs}})
+	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), acceptedRefs + run.String()}})
 	if err != nil {
 		return err
 	}
@@ -261,26 +283,96 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	var commands strings.Builder
 	commands.WriteString("start\n")
 	fmt.Fprintf(&commands, "update %s%s %s\n", acceptedRefs, run, snapshot.Commit)
-	kept := r.maximumBases
 	if base {
 		fmt.Fprintf(&commands, "update %s%s %s\n", baseRefs, run, written)
-		kept-- // the run's own base is one of them
+	}
+	if strings.Contains(string(output), runRefs+run.String()+" ") {
+		fmt.Fprintf(&commands, "delete %s%s\n", runRefs, run)
+	}
+	commands.WriteString("prepare\ncommit\n")
+	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	return err
+}
+
+// lockBases takes the project's lock of its base refs, a channel, so a wait ends with ctx
+// (CON-003); the returned function gives it back.
+func (r *Repositories) lockBases(ctx context.Context, project uuid.UUID) (func(), error) {
+	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
+	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
+	select {
+	case held <- struct{}{}:
+		return func() { <-held }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("wait for the project's repository: %w", ctx.Err())
+	}
+}
+
+// baseRefs answers the base refs of the repository at path with the objects they name.
+func (r *Repositories) baseRefs(ctx context.Context, path string) (map[string]string, error) {
+	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", baseRefs}})
+	if err != nil {
+		return nil, err
 	}
 	bases := map[string]string{}
 	for line := range strings.Lines(string(output)) {
-		ref, object, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if ref == runRefs+run.String() {
-			fmt.Fprintf(&commands, "delete %s\n", ref)
-		} else if strings.HasPrefix(ref, baseRefs) && ref != baseRefs+run.String() {
+		if ref, object, found := strings.Cut(strings.TrimSpace(line), " "); found {
 			bases[ref] = object
 		}
 	}
+	return bases, nil
+}
+
+// RetireBases keeps the newest MaximumBaseRefs base refs of the project and the base of every run
+// open says is still open (B68, B117: a base is its run's workspace commit P(T) while the run is
+// `waiting`, `queued` or `running`): run ids are UUIDv7, so their names sort by age. A base that
+// leaves the newest is retired, not deleted: a push that passed the hook leaning on it may still
+// be moving its objects in, and housekeeping deletes a retired ref only once no push can (B75).
+// The refs move in one transaction; open is asked only when there are more bases than kept, and
+// only about the runs of the bases beyond the newest.
+func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID]bool, error)) error {
+	unlock, err := r.lockBases(ctx, project)
+	if err != nil {
+		return fmt.Errorf("retire the bases of %s: %w", project, err)
+	}
+	defer unlock()
+	path := r.Path(project)
+	bases, err := r.baseRefs(ctx, path)
+	if err != nil {
+		return err
+	}
+	if len(bases) <= r.maximumBases {
+		return nil
+	}
 	names := slices.Sorted(maps.Keys(bases))
+	candidates := names[:len(names)-r.maximumBases]
+	runs := make([]uuid.UUID, 0, len(candidates))
+	for _, ref := range candidates {
+		if run, err := uuid.Parse(strings.TrimPrefix(ref, baseRefs)); err == nil {
+			runs = append(runs, run)
+		}
+	}
+	opened, err := open(ctx, runs)
+	if err != nil {
+		return err
+	}
+	var commands strings.Builder
+	commands.WriteString("start\n")
 	retiredAt := strconv.FormatInt(time.Now().Unix(), 10)
-	for _, ref := range names[:max(0, len(names)-kept)] {
-		fmt.Fprintf(&commands, "update %s%s/%s %s\ndelete %s\n", retiredRefs, retiredAt, strings.TrimPrefix(ref, baseRefs), bases[ref], ref)
+	for _, ref := range candidates {
+		run, err := uuid.Parse(strings.TrimPrefix(ref, baseRefs))
+		if err == nil && opened[run] {
+			continue // its run's P(T) while it is open (B117)
+		}
+		// The old value checked: a base that moved since it was read fails the transaction.
+		fmt.Fprintf(&commands, "update %s%s/%s %s\ndelete %s %s\n", retiredRefs, retiredAt, strings.TrimPrefix(ref, baseRefs), bases[ref], ref, bases[ref])
 	}
 	commands.WriteString("prepare\ncommit\n")
+	// The hold covers the ref transaction alone, never the record's answer (B117: git work only).
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return err
+	}
+	defer release()
 	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }
@@ -314,6 +406,11 @@ func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit str
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	output, err := r.git(ctx, r.Path(project), gitCall{
 		arguments: []string{"cat-file", "--batch-check=%(objectname) %(objecttype)"}, stdin: strings.NewReader(commit + "\n" + commit + "^{tree}\n"),
 	})
@@ -334,6 +431,11 @@ func (r *Repositories) SnapshotCommit(ctx context.Context, project uuid.UUID, tr
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	written, err := r.writeBase(ctx, r.Path(project), tree)
 	if err != nil {
 		return "", fmt.Errorf("write the snapshot of tree %s: %w", tree, err)
@@ -361,6 +463,11 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if _, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"cat-file", "-e", commit + "^{commit}"}}); err != nil {
 		if process.ExitCode(err) > 0 {
 			return "", fmt.Errorf("check out %s: %w", commit, model.ErrCommitNotFound)
@@ -418,7 +525,7 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	}
 	result, err := r.runner.Run(ctx, process.Invocation{
 		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(), call.environment...),
-		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: call.extraFiles,
+		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w", call.arguments[0], err)
