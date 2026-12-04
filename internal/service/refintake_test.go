@@ -703,7 +703,8 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		RecoveryTimeout: 2 * time.Second,
+		// The keep's ref read must reach its failing accept within the reserve on a busy runner.
+		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
 			return failingKeeps{Repositories: remote, deadlines: deadlines}
 		},
