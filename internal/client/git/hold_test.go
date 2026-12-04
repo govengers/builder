@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -42,18 +44,18 @@ func TestAHoldKeepsTheLockShared(t *testing.T) {
 	gate, lock := repositories.CollectionFiles(project)
 	require.FileExists(t, gate, "created with the repository, for a reader through a read-only mount")
 
-	ctx, release, err := repositories.Hold(t.Context(), project)
+	ctx, release, err := repositories.Hold(t.Context(), project, model.HoldIntake)
 	require.NoError(t, err)
 	require.False(t, lockedBy(t, lock, syscall.LOCK_EX), "a collection waits for the hold")
 	require.True(t, lockedBy(t, lock, syscall.LOCK_SH), "another hold shares it")
 	require.True(t, lockedBy(t, gate, syscall.LOCK_EX), "the gate is let go once the lock is held")
-	again, releaseAgain, err := repositories.Hold(ctx, project)
+	again, releaseAgain, err := repositories.Hold(ctx, project, model.HoldIntake)
 	require.NoError(t, err)
 	require.Equal(t, ctx, again, "the operation's own hold, never one inside another")
 	releaseAgain()
 	require.False(t, lockedBy(t, lock, syscall.LOCK_EX), "the inner release gave nothing back")
 
-	_, _, err = repositories.Hold(ctx, uuid.Must(uuid.NewV7()))
+	_, _, err = repositories.Hold(ctx, uuid.Must(uuid.NewV7()), model.HoldIntake)
 	require.ErrorIs(t, err, git.ErrHeldElsewhere, "one hold at a time")
 	release()
 	// A process another test forked meanwhile holds a copy of the descriptor until it executes
@@ -74,14 +76,14 @@ func TestAHoldWaitsAtAClosedGate(t *testing.T) {
 
 	waiting, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	_, _, err = repositories.Hold(waiting, project)
+	_, _, err = repositories.Hold(waiting, project, model.HoldIntake)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the gate is closed")
-	_, _, err = repositories.TryHold(t.Context(), project)
+	_, _, err = repositories.TryHold(t.Context(), project, model.HoldIntake)
 	require.ErrorIs(t, err, model.ErrObjectsCollected, "TryHold does not wait")
 
 	held := make(chan error, 1)
 	go func() {
-		_, release, err := repositories.Hold(t.Context(), project)
+		_, release, err := repositories.Hold(t.Context(), project, model.HoldIntake)
 		if err == nil {
 			release()
 		}
@@ -190,7 +192,7 @@ func TestAHoldWithAnEndedContextIsRefused(t *testing.T) {
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, _, err := repositories.Hold(ended, project)
+	_, _, err := repositories.Hold(ended, project, model.HoldIntake)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -216,4 +218,57 @@ func TestARetirementWaitsForAWindow(t *testing.T) {
 	require.ErrorIs(t, repositories.RetireBases(ctx, project, noOpenRuns), context.DeadlineExceeded, "two bases: it waits for the window")
 	open()
 	require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns))
+}
+
+// A push's hold waits only its bound: a window that keeps the gate closed past it refuses the
+// hold as collected, the push's own context left whole, and the metrics count the refusal by
+// kind; once the gate opens the hold is taken (B117).
+func TestAHoldWithinABoundIsRefusedAsCollected(t *testing.T) {
+	t.Parallel()
+	registry := prometheus.NewRegistry()
+	metrics, err := git.NewHoldMetrics(registry, "builder")
+	require.NoError(t, err)
+	repositories, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, HoldMetrics: metrics,
+	})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	open := closeGate(t, repositories, project)
+
+	began := time.Now()
+	_, _, err = repositories.HoldWithin(t.Context(), project, model.HoldPush, 200*time.Millisecond)
+	require.ErrorIs(t, err, model.ErrObjectsCollected)
+	require.Less(t, time.Since(began), 5*time.Second, "it waits its bound, not its context")
+	require.NoError(t, t.Context().Err())
+	require.InDelta(t, 1, metricOf(t, registry, "builder_git_hold_failures_total", model.HoldPush).GetCounter().GetValue(), 0)
+	require.InDelta(t, 0, metricOf(t, registry, "builder_git_hold_failures_total", model.HoldIntake).GetCounter().GetValue(), 0)
+
+	open()
+	held, release, err := repositories.HoldWithin(t.Context(), project, model.HoldPush, 200*time.Millisecond)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+	release()
+	require.Equal(t, uint64(2), metricOf(t, registry, "builder_git_hold_wait_seconds", model.HoldPush).GetHistogram().GetSampleCount(),
+		"every hold's wait is measured")
+}
+
+// metricOf finds the metric of name with the label kind in registry.
+func metricOf(t *testing.T, registry *prometheus.Registry, name string, kind model.HoldKind) *dto.Metric {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			if metric.GetLabel()[0].GetValue() == string(kind) {
+				return metric
+			}
+		}
+	}
+	require.Failf(t, "no metric", "%s{kind=%s}", name, kind)
+	return nil
 }

@@ -72,6 +72,13 @@ WHERE runs.id > @after_id::uuid
 ORDER BY runs.id
 LIMIT @maximum;
 
+-- name: RecordRunMaintenance :execrows
+-- The end of the object collection's window that refused a push of a waiting run (B66, B117):
+-- only while the run waits, and only a later end than the one recorded, so its waiting deadline
+-- moves forward only and no state changes (B62).
+UPDATE runs SET maintenance_until = @maintenance_until
+WHERE id = @id AND state = 'waiting' AND (maintenance_until IS NULL OR maintenance_until < @maintenance_until);
+
 -- name: RecordCancelledRunStages :execrows
 -- The stages a cancelled run's execution passed before it stopped (B8): only the measurements,
 -- and only while the run is cancelled, so no state ever changes (B62); a stage known already stays,

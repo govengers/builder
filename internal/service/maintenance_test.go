@@ -1,0 +1,198 @@
+package service_test
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// openWindow runs a collection's window in the project's repository that stays in its drain: a
+// hold of the test's keeps the lock shared while the window holds the gate closed (B117). It
+// answers the window's end and the release of the hold, which lets the window run.
+func openWindow(t *testing.T, application *testapplication.Application, project uuid.UUID) (time.Time, func()) {
+	t.Helper()
+	remote := application.Execution.Remote
+	_, release, err := remote.Hold(t.Context(), project, model.HoldIntake)
+	require.NoError(t, err)
+	collected := make(chan model.Collection, 1)
+	go func() {
+		collected <- remote.Collect(context.WithoutCancel(t.Context()), project, model.CollectOptions{
+			Drain: time.Minute, Bound: func(int64) time.Duration { return time.Minute },
+			Admit: func(context.Context, int64, int64) (func(), error) { return func() {}, nil },
+		})
+	}()
+	var end time.Time
+	require.Eventually(t, func() bool {
+		var running bool
+		end, running = remote.WindowEnd(project)
+		return running
+	}, 10*time.Second, 10*time.Millisecond)
+	ended := false
+	finish := func() {
+		if !ended {
+			ended = true
+			release()
+			<-collected
+		}
+	}
+	t.Cleanup(finish)
+	return end, finish
+}
+
+// postPack posts a receive-pack request of the run as git does and answers the response's status
+// and header.
+func postPack(t *testing.T, application *testapplication.Application, requested *api.RequestedRunItem) (int, http.Header) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, application.Server.URL+"/git/builder.git/git-receive-pack", strings.NewReader("0000"))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	request.SetBasicAuth(requested.ID.String(), *requested.PushToken)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	return response.StatusCode, response.Header
+}
+
+// A push that cannot take its hold within its bound while a window runs is answered 503 before
+// receive-pack reads a byte, with Retry-After and the window's end; the run records that end, its
+// deadline moves past it plus the drain's bound, and a push after the window lands (B66, B117).
+func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	end, finish := openWindow(t, application, projectID)
+
+	status, header := postPack(t, application, requested)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.Equal(t, end.UTC().Format(time.RFC3339), header.Get("Builder-Maintenance-Until"))
+	retryAfter, err := strconv.Atoi(header.Get("Retry-After"))
+	require.NoError(t, err)
+	require.InDelta(t, time.Until(end).Seconds(), retryAfter, 2)
+	application.Events.AwaitFields(t, map[string]string{"name": "http.request", "git.push": "maintenance"})
+
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, run.State)
+	require.NotNil(t, run.MaintenanceUntil)
+	require.True(t, end.Equal(*run.MaintenanceUntil), "the run records the window's end")
+	moved := <-timer.armed
+	require.InDelta(t, time.Until(end.Add(30*time.Second)).Seconds(), moved.Seconds(), 2, "the deadline moved past the window's end and the drain")
+	item, err := application.Client(t, testapplication.AdminKey).GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.NotNil(t, item.MaintenanceUntil)
+	require.True(t, end.Equal(*item.MaintenanceUntil), "the API names the window's end")
+
+	finish()
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	commit := caller.Snapshot()
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.NoError(t, err, output)
+	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, requested.ID).Verdict)
+}
+
+// A run whose deadline a window moved and that got no push by it ends errored, without a commit,
+// its summary naming the window's end, never cancelled "no push received" (B66, B117).
+func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	end, finish := openWindow(t, application, projectID)
+	status, _ := postPack(t, application, requested)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	<-timer.armed // moved
+	finish()
+
+	timer.fireAll()
+	summary := model.SummaryMaintenance(end)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": summary})
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, run.State)
+	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.Empty(t, run.Commit, "no push, no commit")
+	require.Equal(t, summary, run.Summary)
+	require.Contains(t, summary, end.UTC().Format(time.RFC3339)+" at the latest")
+}
+
+// The intake of a run with ref that meets a window moves the run's deadline past the window's
+// end and waits it out: the run is taken once the window ended (B117).
+func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
+	projectID, commit := project(t, application)
+	end, finish := openWindow(t, application, projectID)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		run, err := application.Runs.ByID(t.Context(), requested.ID)
+		return err == nil && run.MaintenanceUntil != nil && run.MaintenanceUntil.Equal(end)
+	}, 10*time.Second, 20*time.Millisecond, "the intake moved the deadline")
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, run.State, "the intake waits for the window")
+
+	finish()
+	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, requested.ID).Verdict)
+}
+
+// The moved deadline is the run's record: the next start arms it again, not the request's
+// (B66, B117).
+func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
+	t.Parallel()
+	timer := newClock()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	end, finish := openWindow(t, application, projectID)
+	status, _ := postPack(t, application, requested)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	<-timer.armed // moved
+	finish()
+
+	restarted := newClock()
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{ // the next start
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		AnswerService: application.Execution.Answers, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Minute,
+		AfterFunc: restarted.AfterFunc, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(ctx) }()
+	armed := <-restarted.armed
+	cancel()
+	require.NoError(t, <-stopped)
+	require.InDelta(t, time.Until(end.Add(30*time.Second)).Seconds(), armed.Seconds(), 2, "armed at the moved deadline")
+}

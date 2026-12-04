@@ -146,14 +146,15 @@ fetch steps, checkouts and the agent's fetches wait, and its pushes are answered
 The refused run's deadline moves past that end, so the CLI's retry with backoff lands once the window ended, when that
 end is within the CLI's 30-minute push budget; when it is later (a repository over about 6.5 GiB of packs, or a window
 that waits for work in flight), `builder run` stops at once with "the project's repository is under maintenance until
-<time>" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
+<time> at the latest" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
 1.8 GiB) run only after the daily pass at `HOUSEKEEPING_AT`; choose that hour for the least pushing. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
 container's memory limit counts); without them the repository is skipped (`no_room`). A repository with git work in
 flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window runs in a job of
 its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its
 own after the pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the
 difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
-`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert
+`builder_git_collections_total` by result, `builder_git_hold_wait_seconds` and
+`builder_git_hold_failures_total` by kind (a push's 503 counts as `push`) and `builder_git_collection_oldest_failing_seconds` (alert
 `BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the

@@ -100,6 +100,7 @@ type Run struct {
 	SandboxRemovedAt   *time.Time
 	LogBytes           *int64
 	ServerVersion      *string
+	MaintenanceUntil   *time.Time
 }
 
 type RunFact struct {

@@ -4,8 +4,11 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/govengers/auth"
@@ -126,9 +129,28 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	// worked on (docs/cli.md); a buffer would hold them back.
 	err := c.intake.Receive(ctx, push, input, flushingWriter{ginContext.Writer})
 	we.Int64("git.request_bytes", body.count)
-	if err != nil {
+	var maintenance *model.MaintenanceError
+	switch {
+	case errors.As(err, &maintenance) && !ginContext.Writer.Written():
+		writeMaintenance(ginContext, maintenance.Until)
+	case err != nil:
 		we.Failure(err)
 	}
+}
+
+// MaintenanceUntilHeader names, on a push refused by an object collection's window, that window's
+// end at the latest (B117).
+const MaintenanceUntilHeader = "Builder-Maintenance-Until"
+
+// writeMaintenance answers a push refused by a collection's window before receive-pack read a
+// byte: 503 with Retry-After and the window's end (B117). The status set before the receive is
+// not sent yet: gin sends it with the first byte.
+func writeMaintenance(ginContext *gin.Context, until time.Time) {
+	header := ginContext.Writer.Header()
+	header.Set("Content-Type", "text/plain; charset=utf-8")
+	header.Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(time.Until(until).Seconds())))))
+	header.Set(MaintenanceUntilHeader, until.UTC().Format(time.RFC3339))
+	ginContext.String(http.StatusServiceUnavailable, "%s\n", (&model.MaintenanceError{Until: until}).Error())
 }
 
 // authenticate checks the push's basic authentication and answers 404 for a path that names

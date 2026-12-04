@@ -148,6 +148,9 @@ type RunItem struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (design B75); the
 	// run's record stays, its log is gone.
 	FilesPrunedAt *time.Time `json:"filesPrunedAt"`
+	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
+	// a push of the run while it waited (design B117): its waiting deadline lies past it.
+	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.

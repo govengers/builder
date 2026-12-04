@@ -76,8 +76,8 @@ type Trees interface {
 	Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error)
 	// Hold takes a shared hold of the project's objects for a count's git work (B117); TryHold
 	// takes it only when no collection holds them, else answers model.ErrObjectsCollected.
-	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
-	TryHold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
+	Hold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error)
+	TryHold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error)
 }
 
 // The bounds of the counts at intake (B92): at most countsAtOnce of them, each within the count
@@ -375,7 +375,7 @@ func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree st
 			free()
 			return countSlot{stored: &counted}, err
 		}
-		held, release, err := s.trees.TryHold(ctx, project)
+		held, release, err := s.trees.TryHold(ctx, project, model.HoldIntake)
 		if err == nil {
 			return countSlot{ctx: held, release: func() { release(); free() }}, nil
 		}
@@ -388,7 +388,7 @@ func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree st
 		// retaken sends the count round once more, so windows back to back could keep it waiting
 		// until its context ends; B117 gives a repository one window per pass, so they never are.
 		s.windowWaits.Add(1)
-		_, waited, err := s.trees.Hold(ctx, project)
+		_, waited, err := s.trees.Hold(ctx, project, model.HoldIntake)
 		s.windowWaits.Add(-1)
 		if err != nil {
 			return countSlot{}, holdFailure(tree, err)
@@ -631,6 +631,27 @@ func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Out
 	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
 		current.Stages = current.Stages.With(stages)
 		return s.finishedBy(current, outcome)
+	})
+}
+
+// RecordMaintenance moves the waiting deadline of a run whose push a collection's window refused
+// past until, that window's end (B66, B117); a run that waits no more, or whose recorded end is
+// later, is left alone (B62).
+func (s *RunService) RecordMaintenance(ctx context.Context, id uuid.UUID, until time.Time) error {
+	_, err := s.runs.RecordMaintenance(ctx, id, until)
+	return err
+}
+
+// ExpireUnderMaintenance finishes errored a waiting run whose deadline a collection's window
+// moved and that got no push by it (B66, B117). A run that moved on answers model.ErrConflict.
+func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "expireRunUnderMaintenance", func(current model.Run) (model.Run, error) {
+		expired, err := current.ExpiredUnderMaintenance()
+		if err != nil {
+			return model.Run{}, err
+		}
+		expired.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return expired, nil
 	})
 }
 

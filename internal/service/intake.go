@@ -28,7 +28,11 @@ type Remote interface {
 	RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID]bool, error)) error
 	Unpin(ctx context.Context, project, run uuid.UUID) error
 	// Hold takes a shared hold of the project's objects for a span of git work (B117).
-	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
+	Hold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error)
+	// HoldWithin is Hold with its wait bounded, model.ErrObjectsCollected past it (a push, B117);
+	// WindowEnd when the window this server runs on the project ends at the latest.
+	HoldWithin(ctx context.Context, project uuid.UUID, kind model.HoldKind, within time.Duration) (context.Context, func(), error)
+	WindowEnd(project uuid.UUID) (time.Time, bool)
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
@@ -66,12 +70,18 @@ type Push struct {
 // it (B66).
 const PushDuration = 30 * time.Minute
 
+// defaultPushHoldTimeout bounds a push's wait for its hold of the repository's objects: a push
+// that cannot take it within it is refused as under maintenance before receive-pack reads a byte
+// (B117).
+const defaultPushHoldTimeout = 20 * time.Second
+
 // IntakeService takes the pushed snapshot of a run (B10, B64 to B66): it authenticates the push
 // by the run's token, lets git's receive-pack take it under the server's hook, reads the commit
 // and tree itself and queues the run.
 type IntakeService struct {
 	recoveryTimeout time.Duration
 	reserve         time.Duration // of the recovery window, for keepForCount
+	pushHoldTimeout time.Duration
 	runs            *RunService
 	projects        *repository.ProjectRepository
 	remote          Remote
@@ -133,6 +143,7 @@ type IntakeServiceOptions struct {
 	Registerer        prometheus.Registerer
 	Namespace         string
 	WaitingDeadline   time.Duration    // positive: how long a run waits for its push (B66)
+	PushHoldTimeout   time.Duration    // optional: a push's wait for its hold (B117), 20 s
 	Now               func() time.Time // nil: time.Now
 	// RecoveryTimeout bounds the taking of a push after its client went, its accept's retries
 	// included; 30 s when zero.
@@ -154,7 +165,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	pushes := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Subsystem: "git", Name: "pushes_total",
-		Help: "Pushes the git remote received, by outcome: accepted, refused (by the hook), late (the run was cancelled meanwhile), waiting (landed, its tree waits for a free count) or failed.",
+		Help: "Pushes the git remote received, by outcome: accepted, refused (by the hook), late (the run was cancelled meanwhile), waiting (landed, its tree waits for a free count), maintenance (refused by an object collection's window, B117) or failed.",
 	}, []string{"outcome"})
 	packs := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: options.Namespace, Subsystem: "git", Name: "push_bytes",
@@ -172,7 +183,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, recoveryTimeout/keepShare),
+		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, recoveryTimeout/keepShare), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
 		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
 	}, nil
 }
@@ -224,12 +235,39 @@ func (s *IntakeService) Authenticate(ctx context.Context, projectName, runID, to
 		return Push{}, err
 	case waiting.ProjectID != project.ID:
 		return refuse("the run is of another project")
-	case s.clock().After(waiting.CreatedAt.Add(s.deadline)):
+	case s.clock().After(waitingDeadline(*waiting, s.deadline)):
 		// A push that begins after its run's deadline is refused (B66); the deadline cancels the
 		// run.
 		return refuse("the run's waiting deadline passed")
 	}
-	return Push{Project: project.ID, Run: run, Deadline: waiting.CreatedAt.Add(s.deadline), Began: s.clock(), release: release}, nil
+	return Push{Project: project.ID, Run: run, Deadline: waitingDeadline(*waiting, s.deadline), Began: s.clock(), release: release}, nil
+}
+
+// waitingDeadline is when a waiting run's wait for its push or its intake ends (B66): wait after
+// its request, or, when a collection's window refused it, that window's end plus the drain's
+// bound, whichever is later (B117).
+func waitingDeadline(run model.Run, wait time.Duration) time.Time {
+	deadline := run.CreatedAt.Add(wait)
+	if run.MaintenanceUntil != nil && run.MaintenanceUntil.Add(collectionDrain).After(deadline) {
+		return run.MaintenanceUntil.Add(collectionDrain)
+	}
+	return deadline
+}
+
+// MoveDeadline moves the waiting deadline of run past the end of the window this server runs in
+// its project's repository, recording that end on the run and in run (B66, B117); it answers
+// whether the deadline moved. A window that ends before the recorded end moves nothing.
+func (s *IntakeService) MoveDeadline(ctx context.Context, run *model.Run) (bool, error) {
+	until, running := s.remote.WindowEnd(run.ProjectID)
+	if !running || (run.MaintenanceUntil != nil && !run.MaintenanceUntil.Before(until)) {
+		return false, nil
+	}
+	if err := s.runs.RecordMaintenance(ctx, run.ID, until); err != nil {
+		return false, err
+	}
+	run.MaintenanceUntil = &until
+	wideevent.FromContext(ctx).Time("run.maintenance_until", until)
+	return true, nil
 }
 
 // Done ends a push's registration against its run's deadline; every path of a push that
@@ -294,8 +332,15 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		we.String("git.push", "late")
 		return errors.Join(err, fmt.Errorf("push to run %s, which no longer waits: %w", push.Run, model.ErrConflict))
 	}
+	// The hold covers receive-pack only: what the push landed is taken with holds of its own
+	// (B117), so the held context ends with it.
+	held, release, err := s.remote.HoldWithin(ctx, push.Project, model.HoldPush, s.pushHoldTimeout)
+	if err != nil {
+		return s.refuseForMaintenance(ctx, push, err)
+	}
 	counted := &packMeter{reader: input}
-	receiveError := s.remote.Receive(ctx, push.Project, push.Run, counted, output)
+	receiveError := s.remote.Receive(held, push.Project, push.Run, counted, output)
+	release()
 	if receiveError == nil && counted.count <= int64(len(flushPacket)) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
 		we.String("git.push", "probe")
@@ -318,6 +363,29 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// receive-pack has ended, so the client hears nothing until the request ends, and the whole
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
 	return s.answer(recovering, push, queued, err, receiveError)
+}
+
+// refuseForMaintenance answers a push whose hold failed: one a collection's window kept out is a
+// model.MaintenanceError naming the window's end, which it records on the run, so its waiting
+// deadline moves past it (B66, B117). A window this server no longer runs ended meanwhile: the
+// push may try again at once.
+func (s *IntakeService) refuseForMaintenance(ctx context.Context, push Push, err error) error {
+	if !errors.Is(err, model.ErrObjectsCollected) {
+		s.pushes.WithLabelValues("failed").Inc()
+		return err
+	}
+	until, running := s.remote.WindowEnd(push.Project)
+	if !running {
+		until = s.clock().Truncate(time.Second).Add(time.Second)
+	}
+	s.pushes.WithLabelValues("maintenance").Inc()
+	we := wideevent.FromContext(ctx)
+	we.String("git.push", "maintenance").Time("git.maintenance_until", until)
+	if err := s.runs.RecordMaintenance(ctx, push.Run, until); err != nil {
+		// The answer stands: a push tried again before the run's own deadline still lands.
+		we.Err("run.maintenance_error", err).Bool("degraded", true)
+	}
+	return &model.MaintenanceError{Until: until}
 }
 
 // answer is the push's answer to the take of what it landed: taken, refused by the hook, late,
@@ -670,6 +738,13 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	if current.State != model.RunStateWaiting {
 		return nil, errors.Join(fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict),
 			s.unpinCancelled(ctx, *current))
+	}
+	// A window that runs moves the run's deadline past its end first, so the intake's holds may
+	// wait it out (B117): its caller takes the intake again with the deadline moved.
+	if moved, err := s.MoveDeadline(ctx, current); err != nil {
+		return nil, err
+	} else if moved {
+		return nil, &model.MaintenanceError{Until: *current.MaintenanceUntil}
 	}
 	// The pin first (B75, B117): a commit gone since the request is not in the repository.
 	if err := s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit); err != nil && !errors.Is(err, model.ErrCommitNotFound) {

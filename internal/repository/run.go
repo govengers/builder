@@ -498,6 +498,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
+		MaintenanceUntil: row.MaintenanceUntil,
 		Stages: model.Stages{
 			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
 			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
@@ -593,6 +594,31 @@ func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince ti
 		return fmt.Errorf("runs for the figures: %w", err)
 	}
 	return nil
+}
+
+// RecordMaintenance records until, the end of the collection's window that refused a push of the
+// waiting run, which moves its waiting deadline (B66, B117), guarded on the run waiting and on
+// until being later than the end recorded: no state changes (B62). Outside the engine it writes
+// its own audit row (INT-001); a write that moves nothing writes none. It answers whether it
+// wrote.
+func (r *RunRepository) RecordMaintenance(ctx context.Context, id uuid.UUID, until time.Time) (bool, error) {
+	written := false
+	change := Change{Operation: "recordRunMaintenance", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		rows, err := queries.RecordRunMaintenance(ctx, sqlc.RecordRunMaintenanceParams{ID: id, MaintenanceUntil: &until})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return errNoChange
+		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("record the maintenance of run %s: %w", id, mapError(err))
+	}
+	return written, nil
 }
 
 // RecordCancelledStages writes the stages a cancelled run's execution passed (B8), guarded on the

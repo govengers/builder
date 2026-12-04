@@ -48,6 +48,13 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	if err := takeLock(ctx, consolidation, syscall.LOCK_EX, false); err != nil {
 		return failedOrBusy(err, "a consolidation runs")
 	}
+	// The window's end at the latest, for a push it turns away (B117): its drain and its bound
+	// from the pack bytes its files hold now.
+	packBytes, err := r.PackBytes(project)
+	if err != nil {
+		return model.Collection{Result: model.CollectionFailed, Reason: err}
+	}
+	defer r.noteWindow(project, options.Drain+options.Bound(packBytes))()
 	closed, drained, err := r.closeRepository(ctx, path, options.Drain)
 	if err != nil {
 		return failedOrBusy(err, "work in flight past the drain")
@@ -283,4 +290,12 @@ func (r *Repositories) CollectedAt(project uuid.UUID) time.Time {
 		return time.Time{}
 	}
 	return info.ModTime()
+}
+
+// noteWindow notes the end of the project's window, within from now, for WindowEnd until the
+// returned function forgets it. Whole seconds, rounded up: a push's refusal names the end in a
+// header of whole seconds (B117).
+func (r *Repositories) noteWindow(project uuid.UUID, within time.Duration) func() {
+	r.windows.Store(project, time.Now().Add(within).Truncate(time.Second).Add(time.Second))
+	return func() { r.windows.Delete(project) }
 }

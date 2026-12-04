@@ -152,7 +152,7 @@ func TestAWindowWaitsForAHoldThatNamesAnUnreachableObject(t *testing.T) {
 	t.Parallel()
 	repo := newCollection(t)
 	old := repo.blob(t, "old unreachable", true)
-	held, release, err := repo.repositories.Hold(t.Context(), repo.project)
+	held, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err)
 	_ = held
 
@@ -243,11 +243,11 @@ func TestReceivePackTakesAPackNamingAnUnreachableObject(t *testing.T) {
 func TestABusyRepositoryIsLeftAsItIs(t *testing.T) {
 	t.Parallel()
 	repo := newCollection(t)
-	_, release, err := repo.repositories.Hold(t.Context(), repo.project)
+	_, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err)
 	busy := repo.collect(t, model.CollectOptions{Drain: 200 * time.Millisecond})
 	require.Equal(t, model.CollectionBusy, busy.Result)
-	_, again, err := repo.repositories.Hold(t.Context(), repo.project)
+	_, again, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
 	require.NoError(t, err, "the gate is open again")
 	again()
 	release()
@@ -315,4 +315,34 @@ func TestAConsolidationAfterAWindowKeepsTheCruftPack(t *testing.T) {
 	after, err := filepath.Glob(filepath.Join(repo.path, "objects", "pack", "*.mtimes"))
 	require.NoError(t, err)
 	require.Equal(t, cruft, after)
+}
+
+// A window names its end while it runs, its start plus its drain's and its bound's, in whole
+// seconds rounded up, and no longer once it ended (B117).
+func TestAWindowNamesItsEndWhileItRuns(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	_, release, err := repo.repositories.Hold(t.Context(), repo.project, model.HoldIntake)
+	require.NoError(t, err)
+	_, running := repo.repositories.WindowEnd(repo.project)
+	require.False(t, running)
+	began := time.Now()
+	collected := make(chan model.Collection, 1)
+	go func() {
+		collected <- repo.repositories.Collect(t.Context(), repo.project, model.CollectOptions{
+			Drain: 2 * time.Second, Bound: generous, Admit: admitted,
+		})
+	}()
+	var end time.Time
+	require.Eventually(t, func() bool {
+		end, running = repo.repositories.WindowEnd(repo.project)
+		return running
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, end.Nanosecond(), "whole seconds")
+	require.False(t, end.Before(began.Add(2*time.Second+time.Minute)))
+	require.False(t, end.After(time.Now().Add(2*time.Second+time.Minute+time.Second)))
+	require.Equal(t, model.CollectionBusy, (<-collected).Result, "the hold outlived the drain")
+	release()
+	_, running = repo.repositories.WindowEnd(repo.project)
+	require.False(t, running, "an ended window names no end")
 }
