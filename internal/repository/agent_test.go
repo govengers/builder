@@ -1,7 +1,10 @@
 package repository_test
 
 import (
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -58,4 +61,67 @@ func TestOnlyAnActiveAgentKeyConnects(t *testing.T) {
 	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
 	_, _, err = repositories.Agents.Connect(ctx, member.ID, hello)
 	require.ErrorIs(t, err, model.ErrNotFound)
+}
+
+// The end of a forget's treatment clears only that forget: a delayed clear of an earlier forget
+// leaves a later forget of the same session (B85).
+func TestAnEarlierForgetsClearLeavesALaterForget(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	issued, err := secret.Generate(secret.PrefixAPIKey)
+	require.NoError(t, err)
+	key, err := repositories.Keys.Create(ctx, model.NewAPIKey{Name: "agent", Role: model.RoleAgent}, issued.Hash)
+	require.NoError(t, err)
+	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
+	_, _, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	first, err := repositories.Agents.Forget(ctx, key.ID)
+	require.NoError(t, err)
+	_, forgotten, err := repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	require.Equal(t, first.ForgottenAt, forgotten, "the hello names the forget it answers")
+	second, err := repositories.Agents.Forget(ctx, key.ID) // the same session, forgotten again
+	require.NoError(t, err)
+	require.NotEqual(t, first.ForgottenAt, second.ForgottenAt)
+
+	require.NoError(t, repositories.Agents.Reconciled(ctx, key.ID, hello.Session, *first.ForgottenAt)) // delayed
+	_, forgotten, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	require.Equal(t, second.ForgottenAt, forgotten, "the later forget stands")
+
+	require.NoError(t, repositories.Agents.Reconciled(ctx, key.ID, hello.Session, *second.ForgottenAt))
+	_, forgotten, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	require.NoError(t, err)
+	require.Nil(t, forgotten, "an ordinary session once its forget is reconciled")
+}
+
+// The agents' runs that ended since a time are read page after page: none is dropped past a
+// page, ties of their ends included (B89).
+func TestTheAgentsEndedRunsAreReadPastOnePage(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	first := queuedRun(t, repositories)
+	_, err := pool.Exec(t.Context(), `
+		INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at)
+		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
+		FROM runs, generate_series(1, 4) WHERE id = $1`, first.ID)
+	require.NoError(t, err)
+	// Two pairs end at one time each, and one before the window.
+	_, err = pool.Exec(t.Context(), `
+		UPDATE runs SET state = 'cancelled', agent_id = requested_by, agent_session = gen_random_uuid(), assignment_fence = 1,
+		    cancelled_at = now() - make_interval(secs => (row_number % 3) * 10 + CASE WHEN row_number = 5 THEN 300 ELSE 0 END)
+		FROM (SELECT id AS numbered, row_number() OVER (ORDER BY id) AS row_number FROM runs) numbering
+		WHERE runs.id = numbering.numbered`)
+	require.NoError(t, err)
+
+	ended, err := repositories.Runs.EndedOnAgentsSince(t.Context(), time.Now().Add(-time.Minute), 2)
+	require.NoError(t, err)
+	require.Len(t, ended, 4, "every run of the window, read two at a time")
+	require.True(t, slices.IsSortedFunc(ended, func(left, right model.Run) int {
+		if order := left.CancelledAt.Compare(*right.CancelledAt); order != 0 {
+			return order
+		}
+		return strings.Compare(left.ID.String(), right.ID.String())
+	}))
 }

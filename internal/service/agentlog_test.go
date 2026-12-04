@@ -1,0 +1,192 @@
+package service_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+)
+
+// The leader's copy of an agent's log (B89), driven by a fake agent over a real socket.
+
+// The copy takes frames at its end, asks for a gap, drops another fence's frames, and a welcome
+// says where it ends.
+func TestTheLogIsCopiedAtItsEndAndAGapIsAskedFor(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 0, Data: []byte("hello ")})
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence + 1, Offset: 6, Data: []byte("other fence")})
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 12, Data: []byte("later")})
+	var resend protocol.Resend
+	agent.Read(protocol.TypeResend, &resend)
+	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Run: assign.Run, Offset: 6}, resend)
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")}) // overlaps
+
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(application.Execution.Logs.Path(assign.Run))
+		return err == nil && string(data) == "hello world"
+	}, 5*time.Second, 10*time.Millisecond)
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := again.Hello(hello)
+	require.Len(t, welcome.Assignments, 1)
+	require.Equal(t, int64(len("hello world")), welcome.Assignments[0].LogBytes)
+}
+
+// A verdict is written only once the copy has the log it reports, and the log completes with the
+// agent's logEnd: its followers get their end (B89).
+func TestAVerdictWaitsForItsLogAndTheLogEndsWithLogEnd(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	follower, err := application.Execution.Logs.Follow(assign.Run)
+	require.NoError(t, err)
+	defer func() { _ = follower.Close() }()
+
+	exit := 0
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, LogBytes: 4, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+	})
+	var resend protocol.Resend
+	agent.Read(protocol.TypeResend, &resend)
+	require.Equal(t, int64(0), resend.Offset)
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing is written without the log is what the test shows
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("done")})
+	awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Run: assign.Run, Fence: assign.Fence, Bytes: 4})
+	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		size, complete, err := follower.Wait(waiting, 4)
+		require.NoError(t, err)
+		if complete {
+			require.Equal(t, int64(4), size)
+			break
+		}
+	}
+}
+
+// An ended run's copy closes logCompletion after the end when the agent sends no logEnd (B89).
+func TestAnEndedRunsLogClosesWithoutLogEndAfterItsBound(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("partial")})
+	_, err := application.Runs.Cancel(asAdmin(t, application), assign.Run)
+	require.NoError(t, err)
+	follower, err := application.Execution.Logs.Follow(assign.Run)
+	require.NoError(t, err)
+	defer func() { _ = follower.Close() }()
+
+	awaitTimer(t, armed, func(delay time.Duration) bool { return delay == time.Minute }).work()
+	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		_, complete, err := follower.Wait(waiting, 1<<20)
+		require.NoError(t, err)
+		if complete {
+			break
+		}
+	}
+}
+
+// A held outcome's verdict waits for its log like a finished's: the restarted agent is asked for
+// the rest, and the verdict is written once the copy has it (B86, B89).
+func TestAHeldOutcomeWaitsForItsLog(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("hel")})
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(application.Execution.Logs.Path(assign.Run))
+		return err == nil && string(data) == "hel"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, agent.Connection.Close()) // the agent dies mid-stream
+
+	restarted := testapplication.NewHello()
+	restarted.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1,` +
+		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":11,"stages":{}}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(restarted)
+	var resend protocol.Resend
+	again.Read(protocol.TypeResend, &resend)
+	require.Equal(t, int64(3), resend.Offset)
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing is written without the log is what the test shows
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+
+	again.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")})
+	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+}
+
+// A report of a run that is no running assignment of the agent waits for no log: nothing is asked
+// for, and a gap is asked for once while the copy does not move (B89).
+func TestNoLogIsAskedForAForeignReportAndAGapIsAskedForOnce(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: uuid.New(), Fence: 1, LogBytes: 10, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 5, Data: []byte("later")})
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 10, Data: []byte("later")})
+
+	var resend protocol.Resend
+	agent.Read(protocol.TypeResend, &resend)
+	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Run: assign.Run, Offset: 0}, resend, "the gap, not the foreign report")
+	require.NoError(t, agent.Connection.SetReadDeadline(time.Now().Add(700*time.Millisecond)))
+	_, data, err := agent.Connection.ReadMessage()
+	require.Error(t, err, "no second frame: %s", data)
+}
+
+// A run cancelled while the server was paused, found ended at the resume, has its log completed:
+// the agent's logEnd closes the copy and the followers get their end (B72, B89).
+func TestALogOfARunEndedInAPauseCompletesAfterTheResume(t *testing.T) {
+	t.Parallel()
+	application, observer, resumes := pausedLeading(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("bytes")})
+	follower, err := application.Execution.Logs.Follow(assign.Run)
+	require.NoError(t, err)
+	defer func() { _ = follower.Close() }()
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	_, err = observer.Exec(t.Context(), `UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, assign.Run)
+	require.NoError(t, err)
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Run: assign.Run, Fence: assign.Fence, Bytes: 5})
+
+	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		size, complete, err := follower.Wait(waiting, 5)
+		require.NoError(t, err)
+		if complete {
+			require.Equal(t, int64(5), size)
+			return
+		}
+	}
+}
