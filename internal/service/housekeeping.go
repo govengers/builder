@@ -44,6 +44,7 @@ type HousekeepingRemote interface {
 	Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection
 	PackBytes(project uuid.UUID) (int64, error)
 	CollectedAt(project uuid.UUID) time.Time
+	UncollectedSince(project uuid.UUID) time.Time
 }
 
 // The bounds of one pass (B75): the runs it marks per transaction and in all, and its time. A
@@ -99,8 +100,8 @@ type HousekeepingService struct {
 	collectionMetrics *collectionMetrics
 }
 
-// HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now
-// and BeforeOpen is required: DataDirectory is absolute, Retention is positive, Reconciled is the
+// HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now,
+// BeforeOpen and SettleLockTimeout is required: DataDirectory is absolute, Retention is positive, Reconciled is the
 // dispatcher's AwaitReconciled (a pass waits for it, B66). Now is the clock of retired base refs
 // and of orphan refs, BeforeOpen a test's seam between the inspection and the opening of a
 // directory it removes; nil for the real ones. The retention is the database's clock (B75).
@@ -119,16 +120,17 @@ type HousekeepingServiceOptions struct {
 	BeforeOpen       func(name string)
 	// SettleLockTimeout bounds a settlement's wait for a mark still committing, 5 s when zero.
 	SettleLockTimeout time.Duration
-	// Room admits a collection's window (B117), the data volume's ledger when nil.
+	// Room admits a collection's window (B117): the data volume's one ledger, built once in main,
+	// in which the origin's fetches (W5b) reserve too (B112).
 	Room *RoomLedger
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
 func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingService, error) {
 	if options == nil || options.Record == nil || options.Remote == nil || options.Sandboxes == nil || options.ExecutionService == nil || options.Logs == nil ||
-		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil {
+		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil || options.Room == nil {
 		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes, ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
-			"a positive Retention and the Registerer are required")
+			"a positive Retention, the Room and the Registerer are required")
 	}
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
@@ -144,11 +146,8 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 	}
 	service.metrics = metrics
 	service.room = options.Room
-	if service.room == nil {
-		service.room = NewRoomLedger(options.DataDirectory)
-	}
 	if service.collectionMetrics, err = newCollectionMetrics(options.Registerer, options.Namespace, func() float64 {
-		return service.collections.oldestFailing(service.now()).Seconds()
+		return service.oldestFailing().Seconds()
 	}); err != nil {
 		return nil, err
 	}

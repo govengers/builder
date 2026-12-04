@@ -140,8 +140,13 @@ type HousekeepingPass struct {
 // the next day's pass takes over after that.
 var HousekeepingPassKind = jobs.NewKind[HousekeepingPass]("housekeeping.pass", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 3})
 
-// HousekeepingPassKey coalesces the requests of a pass while one waits to start.
-const HousekeepingPassKey = "housekeeping.pass"
+// HousekeepingPassKey coalesces the requests of a pass while one waits to start;
+// HousekeepingDailyPassKey the daily one's, apart, so a waiting pass that is not the daily one
+// never absorbs it and its long and eventual windows (B117).
+const (
+	HousekeepingPassKey      = "housekeeping.pass"
+	HousekeepingDailyPassKey = "housekeeping.pass.daily"
+)
 
 // ConsolidationPayload names the project whose repository's packs a consolidation merges.
 type ConsolidationPayload struct {
@@ -190,7 +195,8 @@ const (
 	CollectionTimedOut CollectionResult = "timed_out"
 	// CollectionFailed: anything else, a repository that borrows objects among it.
 	CollectionFailed CollectionResult = "failed"
-	// CollectionNotReached: the pass had no time left for the repository's window.
+	// CollectionNotReached: the pass had no time left for the repository's window, or the
+	// window, measured under its exclusive lock, no longer fit (ErrNoTime): nothing written.
 	CollectionNotReached CollectionResult = "not_reached"
 )
 
@@ -202,18 +208,23 @@ func CollectionResults() []CollectionResult {
 }
 
 // Failing says whether a repository whose last attempt ended so needs an operator's look (B117's
-// alert): not one the pass merely did not reach.
+// alert): not one the pass merely did not reach, nor the zero result of no attempt.
 func (r CollectionResult) Failing() bool {
-	return r != CollectionCollected && r != CollectionNotReached
+	return r != "" && r != CollectionCollected && r != CollectionNotReached
 }
 
 // ErrNoRoom is a collection's window the data volume's space or the memory cannot hold (B117).
 var ErrNoRoom = errors.New("too little room for a collection's window")
 
+// ErrNoTime is a collection's window that, measured under its exclusive lock, no longer fits the
+// time left to it or runs longer than its pass may start (B117): it gives the repository back.
+var ErrNoTime = errors.New("the collection's window no longer fits")
+
 // CollectOptions configure one window (B117): Drain bounds the wait for the holds in flight, Bound
-// answers the window's own bound from the repository's pack bytes, and Admit reserves the room
-// the window needs for the measured pack bytes and objects, answering ErrNoRoom when there
-// is too little, and a release of its reservation.
+// answers the window's own bound from the repository's pack bytes, and Admit, under the exclusive
+// lock with the final measure, checks that the window still fits (ErrNoTime) and reserves the
+// room it needs for the measured pack bytes and objects (ErrNoRoom), answering a release of its
+// reservation.
 type CollectOptions struct {
 	Drain time.Duration
 	Bound func(packBytes int64) time.Duration

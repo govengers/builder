@@ -80,7 +80,7 @@ func Schedules(options *ScheduleOptions) []jobs.Schedule {
 		{Name: auditMaintainKind.Name(), Next: jobs.Every(maintainInterval), Job: auditMaintainKind.New(struct{}{}, nil)},
 		{
 			Name: model.HousekeepingPassKind.Name(), Next: options.HousekeepingAt,
-			Job: model.HousekeepingPassKind.New(model.HousekeepingPass{Daily: true}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey}),
+			Job: model.HousekeepingPassKind.New(model.HousekeepingPass{Daily: true}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingDailyPassKey}),
 		},
 		{Name: factsMaintainKind.Name(), Next: options.FactsAt, Job: factsMaintainKind.New(struct{}{}, nil)},
 	}

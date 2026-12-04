@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,9 +26,13 @@ import (
 const (
 	// collectionDrain bounds a window's wait for the holds in flight.
 	collectionDrain = 30 * time.Second
-	// eventualDrain bounds an eventual window's wait: the longest budget of a hold as configured,
-	// a push's duration until the origin's fetch steps (W5b) bring a longer one.
+	// eventualDrain bounds an eventual window's wait: the longest budget of a hold as configured.
+	// Until W5b that is a push's duration; the origin's fetch steps (W5b) raise it to the largest
+	// hold budget, a fetch step's (2288 s with the default origin limits, B112, B117).
 	eventualDrain = PushDuration
+	// ownJobAfter is how many windows in a row of a repository ran into their bound before its
+	// window runs in a job of its own, after the daily pass, so it no longer spends every pass.
+	ownJobAfter = 2
 	// eventualAfter is how many passes in a row a repository was busy before its window waits for
 	// the holds in flight longer.
 	eventualAfter = 3
@@ -152,16 +157,40 @@ func hostAvailableMemory() (int64, bool) {
 	return 0, false
 }
 
-// collectionState is what the passes know of one repository: how many passes in a row found it
-// busy, how its last attempt ended and since when its collection fails.
+// collectionState is what the passes know of one repository: how many attempts in a row found it
+// busy and ran into their bound, how its last attempt ended, and whether the last pass did not
+// reach it. A pass that does not reach a repository changes nothing of its last attempt.
 type collectionState struct {
-	busy         int
-	last         model.CollectionResult
-	failingSince time.Time
+	busy     int
+	timedOut int
+	last     model.CollectionResult
+	skipped  bool
+}
+
+// failed says whether the repository's last attempt failed for a reason of its own: not busy,
+// which the next pass tries first, and not merely not reached; a repository without an attempt
+// has not failed.
+func (c collectionState) failed() bool {
+	return c.last.Failing() && c.last != model.CollectionBusy
+}
+
+// rank orders a pass's repositories (B117): the ones a pass did not reach or found busy first, so
+// they keep their turn across passes, then those whose last attempt went well or that had none,
+// then those whose last attempt failed, so a failing repository never holds up the others.
+func (c collectionState) rank() int {
+	switch {
+	case c.failed():
+		return 2
+	case c.skipped || c.last == model.CollectionBusy:
+		return 0
+	default:
+		return 1
+	}
 }
 
 // collections is the state of every repository's collection, kept in memory: a restart begins
-// counting busy passes anew, which only delays an eventual window.
+// counting anew, which only delays an eventual window or a job of its own; the alert's age comes
+// from the repository's files (UncollectedSince).
 type collections struct {
 	mutex  sync.Mutex
 	states map[uuid.UUID]*collectionState
@@ -176,8 +205,8 @@ func (c *collections) state(project uuid.UUID) collectionState {
 	return collectionState{}
 }
 
-// record notes a repository's attempt.
-func (c *collections) record(project uuid.UUID, result model.CollectionResult, now time.Time) {
+// record notes how a repository's window went, or that the pass did not reach it.
+func (c *collections) record(project uuid.UUID, result model.CollectionResult) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.states == nil {
@@ -188,29 +217,43 @@ func (c *collections) record(project uuid.UUID, result model.CollectionResult, n
 		state = &collectionState{}
 		c.states[project] = state
 	}
-	state.last = result
-	switch {
-	case result == model.CollectionBusy:
-		state.busy++
-	case result != model.CollectionNotReached:
-		state.busy = 0
+	if result == model.CollectionNotReached {
+		state.skipped = true
+		return
 	}
-	switch {
-	case result == model.CollectionCollected:
-		state.failingSince = time.Time{}
-	case result.Failing() && state.failingSince.IsZero():
-		state.failingSince = now
-	}
+	state.skipped, state.last = false, result
+	state.busy = countInARow(state.busy, result == model.CollectionBusy)
+	state.timedOut = countInARow(state.timedOut, result == model.CollectionTimedOut)
 }
 
-// oldestFailing is the age of the oldest repository whose last attempt failed.
-func (c *collections) oldestFailing(now time.Time) time.Duration {
+// countInARow is count one more when again, else 0.
+func countInARow(count int, again bool) int {
+	if again {
+		return count + 1
+	}
+	return 0
+}
+
+// failing answers the repositories whose last attempt failed.
+func (c *collections) failing() []uuid.UUID {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	var failing []uuid.UUID
+	for project, state := range c.states {
+		if state.last.Failing() {
+			failing = append(failing, project)
+		}
+	}
+	return failing
+}
+
+// oldestFailing is how long the repository failing longest has waited for a window that ran to its
+// end, from its files, so a restart keeps it once the next pass found it failing again.
+func (s *HousekeepingService) oldestFailing() time.Duration {
 	var oldest time.Duration
-	for _, state := range c.states {
-		if state.last.Failing() && !state.failingSince.IsZero() {
-			oldest = max(oldest, now.Sub(state.failingSince))
+	for _, project := range s.collections.failing() {
+		if since := s.remote.UncollectedSince(project); !since.IsZero() {
+			oldest = max(oldest, s.now().Sub(since))
 		}
 	}
 	return oldest
@@ -280,17 +323,21 @@ func (r collectionReport) fields() map[string]any {
 	return fields
 }
 
-// collectStep collects the repositories a pass has time for, oldest collection first (B117): a
-// window starts only when the pass's time left covers its drain and its bound; one that never fits
-// a pass, or an eventual one, is requested as a job of its own, and one longer than 10 minutes only
+// collectStep collects the repositories a pass has time for (B117), in the order rank gives, the
+// oldest collection first within a rank: a window starts only when the pass's time left covers
+// its drain and its bound; one that never fits a pass, an eventual one and one that ran into its
+// bound twice in a row are requested as a job of their own, and one longer than 10 minutes only
 // after the daily pass.
 func (s *HousekeepingService) collectStep(ctx context.Context, report *passReport, daily bool) error {
 	projects, err := s.remote.Projects()
 	if err != nil {
 		return err
 	}
-	slices.SortStableFunc(projects, func(a, b uuid.UUID) int {
-		return s.remote.CollectedAt(a).Compare(s.remote.CollectedAt(b))
+	slices.SortStableFunc(projects, func(left, right uuid.UUID) int {
+		if order := cmp.Compare(s.collections.state(left).rank(), s.collections.state(right).rank()); order != 0 {
+			return order
+		}
+		return s.remote.CollectedAt(left).Compare(s.remote.CollectedAt(right))
 	})
 	deadline, bounded := ctx.Deadline()
 	notReached := 0
@@ -301,12 +348,14 @@ func (s *HousekeepingService) collectStep(ctx context.Context, report *passRepor
 			continue
 		}
 		need := collectionDrain + windowBound(packBytes)
-		eventual := s.collections.state(project).busy >= eventualAfter
+		state := s.collections.state(project)
+		eventual := state.busy >= eventualAfter
+		ownJob := eventual || state.timedOut >= ownJobAfter
 		switch {
-		case (eventual || need > longWindow) && !daily:
+		case (ownJob || need > longWindow) && !daily:
 			s.notReached(project, report)
 			notReached++
-		case eventual || need > passLimit-measureReserve:
+		case ownJob || need > passLimit-measureReserve:
 			if err := s.record.RequestCollection(ctx, project, eventual); err != nil {
 				report.failures = append(report.failures, err)
 			}
@@ -315,7 +364,11 @@ func (s *HousekeepingService) collectStep(ctx context.Context, report *passRepor
 			s.notReached(project, report)
 			notReached++
 		default:
-			report.collections = append(report.collections, s.collectOne(ctx, project, collectionDrain))
+			collected := s.collectOne(ctx, project, collectionDrain, daily)
+			if collected.collection.Result == model.CollectionNotReached {
+				notReached++
+			}
+			report.collections = append(report.collections, collected)
 		}
 	}
 	s.collectionMetrics.notReached.Set(float64(notReached))
@@ -325,21 +378,43 @@ func (s *HousekeepingService) collectStep(ctx context.Context, report *passRepor
 // notReached records a repository the pass had no time for.
 func (s *HousekeepingService) notReached(project uuid.UUID, report *passReport) {
 	collection := model.Collection{Result: model.CollectionNotReached}
-	s.collections.record(project, collection.Result, s.now())
+	s.collections.record(project, collection.Result)
 	s.collectionMetrics.collections.WithLabelValues(string(collection.Result)).Inc()
 	report.collections = append(report.collections, collectionReport{project: project, collection: collection})
 }
 
-// collectOne runs one repository's window with drain and records it.
-func (s *HousekeepingService) collectOne(ctx context.Context, project uuid.UUID, drain time.Duration) collectionReport {
-	collection := s.remote.Collect(ctx, project, model.CollectOptions{Drain: drain, Bound: windowBound, Admit: s.room.AdmitWindow})
-	s.collections.record(project, collection.Result, s.now())
+// collectOne runs one repository's window with drain and records it; long lets it run longer than
+// 10 minutes (the daily pass, a job of its own). A window that its own context ended (a pause or a
+// stop of the server) is no attempt: the repository is not reached.
+func (s *HousekeepingService) collectOne(ctx context.Context, project uuid.UUID, drain time.Duration, long bool) collectionReport {
+	collection := s.remote.Collect(ctx, project, model.CollectOptions{Drain: drain, Bound: windowBound, Admit: s.admitWindow(drain, long)})
+	if collection.Result != model.CollectionCollected && errors.Is(ctx.Err(), context.Canceled) {
+		collection.Result, collection.Reason = model.CollectionNotReached, errors.Join(errors.New("the server paused or stopped"), collection.Reason)
+	}
+	s.collections.record(project, collection.Result)
 	s.collectionMetrics.collections.WithLabelValues(string(collection.Result)).Inc()
 	s.collectionMetrics.window.WithLabelValues(string(collection.Result)).Observe((collection.Drain + collection.Window).Seconds())
 	if collection.Result == model.CollectionCollected && collection.Before.PackBytes > collection.After.PackBytes {
 		s.collectionMetrics.freed.Add(float64(collection.Before.PackBytes - collection.After.PackBytes))
 	}
 	return collectionReport{project: project, collection: collection}
+}
+
+// admitWindow is a window's admission under its exclusive lock, with the pack bytes measured
+// there (B117): the window must still fit the time its context leaves and, unless long, the 10
+// minutes a pass that is not the daily one may start, else it gives the repository back
+// (model.ErrNoTime); then the room is reserved.
+func (s *HousekeepingService) admitWindow(drain time.Duration, long bool) func(ctx context.Context, packBytes, objects int64) (func(), error) {
+	return func(ctx context.Context, packBytes, objects int64) (func(), error) {
+		bound := windowBound(packBytes)
+		if !long && drain+bound > longWindow {
+			return nil, fmt.Errorf("%w: a window of %s grew past %s outside the daily pass", model.ErrNoTime, drain+bound, longWindow)
+		}
+		if deadline, bounded := ctx.Deadline(); bounded && time.Until(deadline) < bound {
+			return nil, fmt.Errorf("%w: a window of %s, %s left", model.ErrNoTime, bound, time.Until(deadline).Round(time.Second))
+		}
+		return s.room.AdmitWindow(ctx, packBytes, objects)
+	}
 }
 
 // Collect runs a window of its own for one repository (B117): one that never fits a pass, or an
@@ -358,7 +433,7 @@ func (s *HousekeepingService) Collect(ctx context.Context, payload model.Collect
 	}
 	bounded, cancel := context.WithTimeout(ctx, drain+windowBound(packBytes))
 	defer cancel()
-	collected := s.collectOne(bounded, payload.ProjectID, drain)
+	collected := s.collectOne(bounded, payload.ProjectID, drain, true)
 	we.Set("collection", collected.fields())
 	if collected.collection.Result.Failing() {
 		we.Err("collection.error", errors.Join(fmt.Errorf("collection of %s: %s", payload.ProjectID, collected.collection.Result), collected.collection.Reason))
