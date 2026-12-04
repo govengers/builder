@@ -31,6 +31,7 @@ type HousekeepingRecord interface {
 	SettledMarks(ctx context.Context, runs []uuid.UUID, lockTimeout time.Duration) (map[uuid.UUID]bool, error)
 	BackfillRunFiles(ctx context.Context, after uuid.UUID, maximum int) (uuid.UUID, int, error)
 	RequestPass(ctx context.Context) (uuid.UUID, error)
+	RequestCollection(ctx context.Context, project uuid.UUID, eventual bool) error
 }
 
 // HousekeepingRemote is what housekeeping does to the projects' repositories (B75).
@@ -40,6 +41,10 @@ type HousekeepingRemote interface {
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Consolidate(ctx context.Context, project uuid.UUID) error
+	Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection
+	PackBytes(project uuid.UUID) (int64, error)
+	CollectedAt(project uuid.UUID) time.Time
+	UncollectedSince(project uuid.UUID) time.Time
 }
 
 // The bounds of one pass (B75): the runs it marks per transaction and in all, and its time. A
@@ -73,8 +78,8 @@ const (
 
 // HousekeepingService keeps the data directory bounded (B75): it takes the files and run refs
 // of runs that ended longer ago than the retention, removes what nothing in the record owns,
-// expires retired base refs and consolidates a repository's packs when an accept asks. It prunes
-// no git object (W17b). The record's rows stay.
+// expires retired base refs, consolidates a repository's packs when an accept asks, and collects
+// the repositories' unreachable objects in exclusive windows (B117). The record's rows stay.
 type HousekeepingService struct {
 	record     HousekeepingRecord
 	remote     HousekeepingRemote
@@ -89,10 +94,14 @@ type HousekeepingService struct {
 	settleLockTimeout time.Duration
 	remover           remover
 	metrics           *housekeepingMetrics
+	// room admits a collection's window (B117); collections knows how each repository's went.
+	room              *RoomLedger
+	collections       collections
+	collectionMetrics *collectionMetrics
 }
 
-// HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now
-// and BeforeOpen is required: DataDirectory is absolute, Retention is positive, Reconciled is the
+// HousekeepingServiceOptions are the dependencies of a HousekeepingService. Every field but Now,
+// BeforeOpen and SettleLockTimeout is required: DataDirectory is absolute, Retention is positive, Reconciled is the
 // dispatcher's AwaitReconciled (a pass waits for it, B66). Now is the clock of retired base refs
 // and of orphan refs, BeforeOpen a test's seam between the inspection and the opening of a
 // directory it removes; nil for the real ones. The retention is the database's clock (B75).
@@ -111,14 +120,17 @@ type HousekeepingServiceOptions struct {
 	BeforeOpen       func(name string)
 	// SettleLockTimeout bounds a settlement's wait for a mark still committing, 5 s when zero.
 	SettleLockTimeout time.Duration
+	// Room admits a collection's window (B117): the data volume's one ledger, built once in main,
+	// in which the origin's fetches (W5b) reserve too (B112).
+	Room *RoomLedger
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
 func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingService, error) {
 	if options == nil || options.Record == nil || options.Remote == nil || options.Sandboxes == nil || options.ExecutionService == nil || options.Logs == nil ||
-		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil {
+		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil || options.Room == nil {
 		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes, ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
-			"a positive Retention and the Registerer are required")
+			"a positive Retention, the Room and the Registerer are required")
 	}
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
@@ -133,6 +145,12 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 		return nil, err
 	}
 	service.metrics = metrics
+	service.room = options.Room
+	if service.collectionMetrics, err = newCollectionMetrics(options.Registerer, options.Namespace, func() float64 {
+		return service.oldestFailing().Seconds()
+	}); err != nil {
+		return nil, err
+	}
 	return service, nil
 }
 
@@ -149,6 +167,12 @@ func (s *HousekeepingService) RequestPass(ctx context.Context) (uuid.UUID, error
 // pass then answers their failures, so the job tries again. Every step is idempotent, so a pass
 // that stopped anywhere (a crash, a stop of the server) is completed by the next one.
 func (s *HousekeepingService) Pass(ctx context.Context) error {
+	return s.PassOf(ctx, model.HousekeepingPass{})
+}
+
+// PassOf is Pass for a pass of the schedule (B75): a daily pass also starts the collection's
+// windows longer than 10 minutes (B117).
+func (s *HousekeepingService) PassOf(ctx context.Context, pass model.HousekeepingPass) error {
 	we := wideevent.FromContext(ctx)
 	if err := s.reconciled(ctx); err != nil {
 		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
@@ -158,7 +182,7 @@ func (s *HousekeepingService) Pass(ctx context.Context) error {
 	bounded, cancel := context.WithTimeout(ctx, passLimit)
 	defer cancel()
 	stepping, stopStepping := context.WithTimeout(bounded, passLimit-measureReserve)
-	err := s.run(stepping, report)
+	err := s.run(stepping, report, pass.Daily)
 	stopStepping()
 	report.failures = append(report.failures, s.measure(bounded, report))
 	result, err := classify(ctx, err, errors.Join(report.failures...))
@@ -191,7 +215,7 @@ func classify(ctx context.Context, stepping, failures error) (string, error) {
 
 // run runs the steps in order: complete the record of the runs' ends, mark, then remove what the
 // marks and the record say, then the refs, then the caches.
-func (s *HousekeepingService) run(ctx context.Context, report *passReport) error {
+func (s *HousekeepingService) run(ctx context.Context, report *passReport, daily bool) error {
 	data, err := os.OpenRoot(s.data)
 	if err != nil {
 		return fmt.Errorf("open the data directory: %w", err)
@@ -227,7 +251,11 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport) error
 	if err := s.deleteRefs(ctx, report); err != nil {
 		return err
 	}
-	return s.sweepCaches(ctx, removing, report)
+	if err := s.sweepCaches(ctx, removing, report); err != nil {
+		return err
+	}
+	// After the retention, which made the objects of pruned runs unreachable (B117).
+	return s.collectStep(ctx, report, daily)
 }
 
 // backfill records the ends of the runs that ended before run_files existed, in bounded
@@ -611,6 +639,10 @@ type passReport struct {
 	oldestFound bool
 	oldestKnown bool
 	failures    []error
+	// collections are the repositories' windows (B117); collectionJobs the windows of their own
+	// the pass requested.
+	collections    []collectionReport
+	collectionJobs int
 }
 
 func newPassReport() *passReport {
@@ -652,6 +684,11 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 	if r.oldestFound {
 		we.Duration("housekeeping.oldest_retained_age", r.oldestAge)
 	}
+	collections := make([]map[string]any, 0, len(r.collections))
+	for _, collection := range r.collections {
+		collections = append(collections, collection.fields())
+	}
+	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
 }
 
 // housekeepingMetrics are the metrics of the passes (B75): closed label sets only (MET-004).
