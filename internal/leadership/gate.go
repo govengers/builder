@@ -210,7 +210,9 @@ func (l *Leader) Ready(context.Context) error {
 // ctx ends (nil) or work returns on its own (its error).
 func (l *Leader) WhileLeading(ctx context.Context, work func(ctx context.Context) error) error {
 	for {
-		if err := l.Await(ctx); err != nil {
+		// Await answers at once while the server leads, whether or not ctx ended: an ended ctx
+		// would make every fenced context an ended one, and the loop would spin.
+		if err := l.Await(ctx); err != nil || ctx.Err() != nil {
 			return nil //nolint:nilerr // ctx ended: the server stops
 		}
 		leading, release, isLeading := l.leadingContext(ctx)

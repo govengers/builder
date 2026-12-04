@@ -40,7 +40,7 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required but Public, Authenticated, UI,
+// Options configures the router; every field is required but Public, Agents, Authenticated, UI,
 // TrustedOrigins and Available. Public mounts routes on the router's root outside the API key,
 // with the wide events and the request metrics of every route: the git remote, which takes HTTP
 // basic authentication with a run's push token (design B64). Authenticated mounts routes beside
@@ -48,8 +48,8 @@ var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 // the API, the session and the git routes: the embedded UI (internal/web, DEP-001); without it
 // those paths answer 404 too. Available, when set, answers an error while the server cannot serve
 // the API (a server that does not lead its installation, B81): every route but the health routes,
-// the version and the UI's files answers 503 then, the sign-in and the session included; sockets
-// already open stay.
+// the version, the agents' socket and the UI's files answers 503 then, the sign-in and the session
+// included; sockets already open stay.
 type Options struct {
 	Engine         *livewire.Engine
 	Authentication *authentication.Authentication
@@ -58,8 +58,11 @@ type Options struct {
 	Health         *health.Health
 	Version        string
 	Public         func(router gin.IRouter)
-	Authenticated  func(router gin.IRouter)
-	UI             http.Handler
+	// Agents mounts the agents' socket (B82) before the check of the leadership: a server that
+	// does not lead closes an agent's dial with 4503 instead of answering 503.
+	Agents        func(router gin.IRouter)
+	Authenticated func(router gin.IRouter)
+	UI            http.Handler
 	// TrustedOrigins are the origins (ALLOWED_ORIGINS) a browser's write and socket may come from
 	// besides the server's own.
 	TrustedOrigins []string
@@ -112,6 +115,9 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	router.NoRoute(notFound(options.UI))
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
+	if options.Agents != nil {
+		options.Agents(router)
+	}
 	if options.Available != nil {
 		router.Use(available(options.Available, options.Fence, options.UI))
 	}

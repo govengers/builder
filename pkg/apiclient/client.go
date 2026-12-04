@@ -271,6 +271,23 @@ func (c *Client) SubscribeRunFigures(ctx context.Context, parameters RunFiguresP
 	return client.Subscribe[api.RunFiguresItem](ctx, c.runtime, "runFigures", wire)
 }
 
+// GetAgents reads GET /api/v1/agents, the socket target "agents".
+func (c *Client) GetAgents(ctx context.Context) (*livewire.ListResponse[api.AgentItem], error) {
+	var wire client.Parameters
+	var response livewire.ListResponse[api.AgentItem]
+	if err := c.runtime.Read(ctx, "/agents", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeAgents subscribes to the socket target "agents" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeAgents(ctx context.Context) (<-chan client.Push[livewire.ListResponse[api.AgentItem]], error) {
+	var wire client.Parameters
+	return client.Subscribe[livewire.ListResponse[api.AgentItem]](ctx, c.runtime, "agents", wire)
+}
+
 // GetKeys reads GET /api/v1/keys, the socket target "keys".
 func (c *Client) GetKeys(ctx context.Context) (*livewire.ListResponse[api.KeyItem], error) {
 	var wire client.Parameters

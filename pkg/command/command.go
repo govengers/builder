@@ -103,6 +103,9 @@ func Command() *cli.Command {
 			{Name: "run-figures", Usage: "the reads of runFigures", Commands: []*cli.Command{
 				readCommand("get", "GET /api/v1/run-figures, the socket target runFigures", "/run-figures", runFiguresParameters()),
 			}},
+			{Name: "agents", Usage: "the reads of agents", Commands: []*cli.Command{
+				readCommand("list", "GET /api/v1/agents, the socket target agents", "/agents", nil),
+			}},
 			{Name: "keys", Usage: "the reads of keys", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/keys, the socket target keys", "/keys", nil),
 			}},
@@ -126,6 +129,9 @@ func Command() *cli.Command {
 				}},
 				{Name: "run-figures", Usage: "the live reads of runFigures", Commands: []*cli.Command{
 					subscribeCommand("get", "subscribes to runFigures (GET /api/v1/run-figures)", "runFigures", runFiguresParameters()),
+				}},
+				{Name: "agents", Usage: "the live reads of agents", Commands: []*cli.Command{
+					subscribeCommand("list", "subscribes to agents (GET /api/v1/agents)", "agents", nil),
 				}},
 				{Name: "keys", Usage: "the live reads of keys", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to keys (GET /api/v1/keys)", "keys", nil),

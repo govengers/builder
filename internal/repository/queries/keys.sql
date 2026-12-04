@@ -52,3 +52,7 @@ FROM api_keys ORDER BY created_at DESC, id DESC LIMIT 1000;
 -- setting local to the transaction, so a batch's calls see each other's and nothing outlives it.
 WITH previous AS (SELECT coalesce(current_setting('builder.write_kind', true), '') AS kind)
 SELECT previous.kind::text AS previous, set_config('builder.write_kind', @kind::text, true) AS current FROM previous;
+
+-- name: GetAPIKey :one
+SELECT *
+FROM api_keys WHERE id = @id;

@@ -277,6 +277,11 @@ func (a *Authentication) resolve(ctx context.Context, key string) (*auth.Identit
 	if err != nil {
 		return nil, err
 	}
+	if found.Role == model.RoleAgent {
+		// An agent key may do nothing but dial the agents' socket (B82), which authenticates it
+		// itself: on every other route, and for a browser's sign-in, it authenticates nothing.
+		return nil, auth.ErrUnauthenticated
+	}
 	identity := actor.IdentityOf(*found)
 	if a.isRevoked(identity) {
 		return nil, auth.ErrUnauthenticated
@@ -302,6 +307,9 @@ func (r keyRefresher) Refresh(ctx context.Context, _ session.Session, identity *
 	}
 	if err != nil {
 		return nil, err
+	}
+	if found.Role == model.RoleAgent {
+		return nil, auth.ErrUnauthenticated // a session never acts as an agent (B82)
 	}
 	return actor.IdentityOf(*found), nil
 }

@@ -22,6 +22,27 @@ func (q *Queries) CountActiveAdminKeys(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const getAPIKey = `-- name: GetAPIKey :one
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at
+FROM api_keys WHERE id = $1
+`
+
+func (q *Queries) GetAPIKey(ctx context.Context, id uuid.UUID) (ApiKey, error) {
+	row := q.db.QueryRow(ctx, getAPIKey, id)
+	var i ApiKey
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Role,
+		&i.KeyHash,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.RevokedBy,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const getActiveAPIKeyByHash = `-- name: GetActiveAPIKeyByHash :one
 SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at
 FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL

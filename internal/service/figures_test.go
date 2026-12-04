@@ -229,14 +229,17 @@ func TestAResyncDuringARebuildWaitsForItsEnd(t *testing.T) {
 	figures.Resync(ctx)
 	go func() { ran <- figures.Run(ctx) }()
 	<-started
-	drain(arms)
+	// Run arms twice before it waits, each before or after the rebuild's read began: as it starts
+	// the rebuild, and once more for the wake the Resync before Run left. Then it waits.
+	<-arms
+	<-arms
 
 	figures.Resync(ctx) // while the first rebuild reads
 	require.Greater(t, <-arms, time.Minute, "no rebuild deadline while a rebuild is active: Run waits for its end (B1)")
 	require.Empty(t, arms, "one wait armed, no loop")
 	release <- struct{}{}
 	<-started // the due rebuild starts once the active one returned
-	drain(arms)
+	<-arms    // and Run arms its wait as it starts it
 	release <- struct{}{}
 	<-arms // Run armed its wait after the second rebuild
 	require.False(t, figures.Snapshot("").Rebuilding)
@@ -247,14 +250,4 @@ func TestAResyncDuringARebuildWaitsForItsEnd(t *testing.T) {
 	}
 	cancel()
 	require.NoError(t, <-ran)
-}
-
-func drain(waits chan time.Duration) {
-	for {
-		select {
-		case <-waits:
-		default:
-			return
-		}
-	}
 }
