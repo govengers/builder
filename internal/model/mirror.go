@@ -18,6 +18,9 @@ var (
 	ErrFetchBounded = errors.New("the fetch passed a limit")
 	// ErrOriginRefGone is a name the listing had and the origin lost before the fetch.
 	ErrOriginRefGone = errors.New("a listed branch is gone from the origin")
+	// ErrMirrorGenerationMoved is a publication of a fetch whose origin changed since it began:
+	// it publishes nothing (B110, B111).
+	ErrMirrorGenerationMoved = errors.New("the project's origin changed since the fetch began")
 )
 
 // FetchRejection names the check that refused a fetch step.
@@ -60,6 +63,8 @@ const (
 	LimitCPU    FetchLimit = "cpu"
 	LimitMemory FetchLimit = "address_space"
 	LimitCount  FetchLimit = "branches"
+	// LimitRepository: the project's repository would pass ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES.
+	LimitRepository FetchLimit = "repository"
 )
 
 // FetchBoundedError is a step over a limit.

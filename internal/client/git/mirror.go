@@ -81,6 +81,8 @@ type MirrorFetched struct {
 	Pack      string
 	PackBytes int64
 	Heads     map[string]string // branch -> commit
+	// Refetched is a step fetched with --refetch: its pack holds every object of its heads.
+	Refetched bool
 }
 
 // CheckMirrorPrerequisite answers nil when the server's git can mirror: 2.50 or later, whose
@@ -300,7 +302,7 @@ func (r *Repositories) validate(ctx context.Context, directory string, fetch Mir
 	if err != nil {
 		return nil, err
 	}
-	fetched := &MirrorFetched{Directory: directory, Heads: heads}
+	fetched := &MirrorFetched{Directory: directory, Heads: heads, Refetched: fetch.Refetch}
 	if pack != "" {
 		if err := r.checkPack(ctx, directory, pack, fetch.Limits); err != nil {
 			return nil, err
