@@ -108,7 +108,10 @@ const maximumFactRetentionDays = 3650
 type executionConfiguration struct {
 	dataDirectory string
 	dockerProgram string
-	runsAtOnce    int
+	// dockerEngineAPI asks the runtime's Engine API, on the socket the command line's environment
+	// names, for an answer lookup's image digest (B74).
+	dockerEngineAPI bool
+	runsAtOnce      int
 	// executionMode is EXECUTION: server (M1's executor) or agent (the agents' hub, B80).
 	executionMode             string
 	sandboxCPUs               int
@@ -203,6 +206,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Bool("SESSION_INSECURE_COOKIE").Default(false).Into(&values.insecureSessionCookie),
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.execution.dataDirectory),
 		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
+		config.Bool("DOCKER_ENGINE_API").Default(false).Into(&values.execution.dockerEngineAPI),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
 		config.String("EXECUTION").Default("server").Into(&values.execution.executionMode), // B80: server until W8g, or agent
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
