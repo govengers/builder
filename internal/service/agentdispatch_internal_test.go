@@ -157,3 +157,29 @@ func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 	require.Empty(t, dispatch.settling)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, connection.frames[0])
 }
+
+// Failed settlements arm one retry, however many resumes failed, and none once the server stops.
+func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch.attemptTimeout = time.Second
+	dispatch.settling[uuid.New()] = assignment{agent: agent.key, fence: 1}
+	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return nil, errors.New("the database is away") }
+	var armed []func()
+	dispatch.afterFunc = func(_ time.Duration, work func()) func() bool {
+		armed = append(armed, work)
+		return func() bool { return true }
+	}
+	serving, stop := context.WithCancel(context.Background())
+	dispatch.ctx = serving
+
+	dispatch.settleEnded(serving) // a resume
+	dispatch.settleEnded(serving) // another resume, while the retry is armed
+	require.Len(t, armed, 1, "one retry chain")
+	armed[0]()
+	require.Len(t, armed, 2, "the retry fails and arms the next")
+
+	stop()
+	armed[1]()
+	require.Len(t, armed, 2, "nothing after the stop")
+}
