@@ -917,3 +917,26 @@ func TestAFactWriteWhoseConnectionIsLostAfterItsCommitPausesTheServer(t *testing
 	<-leader.resumed
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
+
+// Work that starts only after the server's stop began is not started, and WhileLeading ends: a
+// leading server's Await answers at once, so an ended context must end the loop itself.
+func TestWhileLeadingEndsWhenItsContextEndedBeforeTheWorkStarts(t *testing.T) {
+	t.Parallel()
+	leader := lead(t, newCandidate(t, postgres.Database(t), uuid.New(), ""), nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- leader.WhileLeading(ctx, func(context.Context) error {
+			t.Error("work started after its context ended")
+			return nil
+		})
+	}()
+
+	select {
+	case err := <-ended:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("WhileLeading went on after its context ended")
+	}
+}

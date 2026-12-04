@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -989,4 +994,158 @@ func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
 	}
+}
+
+// The request of a run with ref writes no ref and never waits; its intake pins the commit (B75,
+// B117).
+func TestTheIntakeOfARunWithARefPinsItsCommit(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, commit := project(t, application)
+	pinned := func(run uuid.UUID) bool {
+		caller := testapplication.NewCheckout(t)
+		_, err := caller.Run(nil, "-C", application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", "refs/pins/"+run.String())
+		return err == nil
+	}
+	run := requestWaiting(t, application, commit)
+	require.False(t, pinned(run.ID), "the request wrote no ref")
+	queued := application.AwaitIntake(t, run.ID)
+	require.Equal(t, model.RunStateQueued, queued.State)
+	require.True(t, pinned(run.ID), "the intake pinned its commit")
+}
+
+// A count that waits for a collection's window is no count that ran out of time: its end is
+// ErrNoCount, which the intake takes again, never ErrNotCounted, which errors the run (B117).
+func TestACountWaitingForAWindowIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, CountTimeout: 100 * time.Millisecond})
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	gate, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(projectID), "builder-collection.gate"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, gate.Close()) }()
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX), "a window closed the gate")
+
+	waiting, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, err = application.Runs.CountTree(waiting, projectID, tree)
+
+	require.ErrorIs(t, err, service.ErrNoCount, "taken again")
+	require.NotErrorIs(t, err, model.ErrNotCounted, "the count's own 100 ms never started")
+}
+
+// closeGate holds the project's gate exclusive, as a collection's window does, until the returned
+// function opens it.
+func closeGate(t *testing.T, application *testapplication.Application, project uuid.UUID) func() {
+	t.Helper()
+	gate, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(project), "builder-collection.gate"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX))
+	var once sync.Once
+	open := func() { once.Do(func() { require.NoError(t, gate.Close()) }) }
+	t.Cleanup(open)
+	return open
+}
+
+// A window of one project keeps no count slot: counts of its trees wait for the gate without a
+// slot, and another project's count runs meanwhile (B117).
+func TestAWindowOfOneProjectHoldsUpNoOtherProjectsCount(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	first, _ := project(t, application)
+	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "other", Image: "example.com/sandbox:1",
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))
+	second := created.ID
+	treeOf := func(project uuid.UUID, content string) string {
+		tree, err := application.Execution.Remote.TreeOf(t.Context(), project, newCommit(t, application, project, content))
+		require.NoError(t, err)
+		return tree
+	}
+	waitingTrees := make([]string, service.CountsAtOnce+1)
+	for index := range waitingTrees {
+		waitingTrees[index] = treeOf(first, strconv.Itoa(index))
+	}
+	other := treeOf(second, "other")
+	open := closeGate(t, application, first)
+
+	var waiting sync.WaitGroup
+	for _, tree := range waitingTrees {
+		waiting.Go(func() {
+			counted, err := application.Runs.CountTree(t.Context(), first, tree)
+			assert.NoError(t, err)
+			assert.NotNil(t, counted.Totals, "counted once the window ended")
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	counted, err := application.Runs.CountTree(ctx, second, other)
+	require.NoError(t, err, "the other project's count got a slot during the window")
+	require.NotNil(t, counted.Totals)
+	open()
+	waiting.Wait()
+}
+
+// A hold that fails for another reason than its context (a lock file it may not open) is no
+// count to try again: it fails at once (B117).
+func TestAHoldThatCannotBeTakenFailsTheCount(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a file of mode 000")
+	}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	gate := filepath.Join(application.Execution.Remote.Path(projectID), "builder-collection.gate")
+	require.NoError(t, os.Chmod(gate, 0))
+	defer func() { require.NoError(t, os.Chmod(gate, 0o644)) }() //nolint:gosec // G302: the mode the server gives it, readable by the agent (B117)
+
+	_, err = application.Runs.CountTree(t.Context(), projectID, tree)
+
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrNoCount, "not a wait to try again")
+	require.ErrorIs(t, err, fs.ErrPermission)
+}
+
+// cancellingTrees is the git remote whose resolution of a commit first cancels the run, then
+// fails for a moment: a run cancelled after its pin whose intake then failed.
+type cancellingTrees struct {
+	*git.Repositories
+	cancel func()
+}
+
+func (c cancellingTrees) TreeOf(context.Context, uuid.UUID, string) (string, error) {
+	c.cancel()
+	return "", errors.New("git cat-file: a moment's trouble")
+}
+
+// A run with ref cancelled after its intake pinned it keeps no pin, whichever step then failed
+// (B117).
+func TestARunCancelledAfterItsPinKeepsNoPin(t *testing.T) {
+	t.Parallel()
+	var cancel func()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return cancellingTrees{Repositories: remote, cancel: func() { cancel() }}
+		},
+	})
+	projectID, commit := project(t, application)
+	run := requestWaiting(t, application, commit)
+	cancel = func() {
+		_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: run.ID}, nil)
+		require.NoError(t, err)
+	}
+
+	_, err := application.Execution.Intake.Reconcile(t.Context(), run)
+
+	require.ErrorContains(t, err, "a moment's trouble")
+	caller := testapplication.NewCheckout(t)
+	_, shown := caller.Run(nil, "-C", application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", "refs/pins/"+run.ID.String())
+	require.Error(t, shown, "the cancelled run's pin went")
 }
