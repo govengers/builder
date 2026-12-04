@@ -3,9 +3,11 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -546,14 +548,19 @@ func TestAnAcceptThatHealsQueuesTheRunWithinSeconds(t *testing.T) {
 	defer healed.Stop()
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
-	began := time.Now()
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 
 	require.NoError(t, err, output)
+	// Within the push's own recovery, not at the run's deadline: the push's own request accepted
+	// it, after more than one attempt, and no deadline expired the run.
+	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "git.push": "accepted", "run.id": requested.ID.String()})
+	attempts, err := strconv.Atoi(fmt.Sprint(request["git"].(map[string]any)["accept_attempts"]))
+	require.NoError(t, err)
+	require.Greater(t, attempts, 1, "the accept was tried again (B66, B68)")
 	run := awaitExecution(t, application, requested.ID)
-	require.Equal(t, model.VerdictGreen, run.Verdict, "the accept was tried again within the push's own recovery (B66, B68)")
-	require.Less(t, time.Since(began), 20*time.Second, "within seconds, not at the run's deadline")
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.Empty(t, application.Events.Matching("name", "run.expire"), "no deadline took the run")
 	require.True(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
 	require.False(t, refExists(t, application, projectID, requested.RefName), "the push left the advertisement")
 }
