@@ -133,3 +133,10 @@ func TestTheReadinessURLIsOnLoopbackForEveryInterface(t *testing.T) {
 		require.Equal(t, want, url, listenAddress)
 	}
 }
+
+func TestLimitExecFailsOnABadCommandLine(t *testing.T) {
+	t.Parallel()
+	var stderr strings.Builder
+	require.Equal(t, 2, limitExec(&stderr, []string{"1"}))
+	require.Contains(t, stderr.String(), "usage")
+}
