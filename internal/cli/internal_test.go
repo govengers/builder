@@ -206,7 +206,7 @@ func TestTheEndShowsTheServersStageTable(t *testing.T) {
 		"  verdict            1m1.23s\n", stderr.String())
 
 	var stdout strings.Builder
-	newJSONReporter(&stdout, &outputFailures{}).ended(outcome)
+	newJSONReporter(&stdout, io.Discard, &outputFailures{}).ended(outcome)
 	var event struct {
 		Stages []StageDuration `json:"stages"`
 	}
@@ -214,6 +214,6 @@ func TestTheEndShowsTheServersStageTable(t *testing.T) {
 	require.Equal(t, stages, event.Stages, "the JSON end event carries the same stages (docs/cli.md)")
 
 	stdout.Reset()
-	newJSONReporter(&stdout, &outputFailures{}).ended(runOutcome{Run: Run{ID: "run-2", State: RunStateCancelled}})
+	newJSONReporter(&stdout, io.Discard, &outputFailures{}).ended(runOutcome{Run: Run{ID: "run-2", State: RunStateCancelled}})
 	require.Contains(t, stdout.String(), `"stages":[]`, "no stages is an empty list, never null")
 }
