@@ -1,6 +1,7 @@
 package process_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -30,4 +31,19 @@ func TestParseLimitExecRefusesABadCommandLine(t *testing.T) {
 	require.Error(t, err)
 	_, _, err = process.ParseLimitExec([]string{"1", "0", "3", "4", "git"})
 	require.Error(t, err)
+}
+
+func TestLimitExecMainTakesOnlyItsOwnCommandLines(t *testing.T) {
+	t.Parallel()
+	var stderr strings.Builder
+
+	status, handled := process.LimitExecMain([]string{"server", process.LimitExecCommand, "1"}, &stderr)
+
+	require.True(t, handled)
+	require.Equal(t, 2, status)
+	require.Contains(t, stderr.String(), "usage")
+	for _, arguments := range [][]string{{"server"}, {"server", "probe"}} {
+		_, handled := process.LimitExecMain(arguments, &stderr)
+		require.False(t, handled, arguments)
+	}
 }

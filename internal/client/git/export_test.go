@@ -52,3 +52,15 @@ func MirrorPrerequisite(output string) error {
 func (r *Repositories) CollectionFiles(project uuid.UUID) (gate, lock string) {
 	return filepath.Join(r.Path(project), collectionGate), filepath.Join(r.Path(project), collectionLock)
 }
+
+// CheckPackIndex opens and closes a pack's index as the validation does.
+func CheckPackIndex(path string) error {
+	index, err := openPackIndex(path)
+	if err == nil {
+		index.close()
+	}
+	return err
+}
+
+// GitSays exposes the test of git's own lines.
+func GitSays(text, phrase string) bool { return gitSays(text, phrase) }

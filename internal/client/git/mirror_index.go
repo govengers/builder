@@ -75,11 +75,30 @@ func openPackIndex(path string) (*packIndex, error) {
 	if err == nil && len(data) < indexNames+count*indexNameLength {
 		err = errors.New("git: the pack's index is shorter than its fan-out says")
 	}
+	if err == nil {
+		err = checkFanOut(data)
+	}
 	if err != nil {
 		_ = unix.Munmap(data)
 		return nil, err
 	}
 	return &packIndex{data: data, count: count, marked: make([]uint64, (count+63)/64)}, nil
+}
+
+// checkFanOut requires the fan-out's 256 counts never to decrease, so that find never reads past
+// the names the last count, which the length was checked against, covers. The index is the
+// server's own index-pack's output: only a corrupt disk or a git bug can break this, and that
+// must reject the fetch, never panic the leader.
+func checkFanOut(data []byte) error {
+	previous := uint32(0)
+	for entry := range 256 {
+		count := binary.BigEndian.Uint32(data[indexFanOut+entry*4:])
+		if count < previous {
+			return fmt.Errorf("git: the pack's index's fan-out decreases at entry %d", entry)
+		}
+		previous = count
+	}
+	return nil
 }
 
 func (p *packIndex) close() {
