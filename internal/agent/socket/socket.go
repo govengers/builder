@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -48,8 +49,6 @@ const (
 	defaultBackoffCap     = 30 * time.Second
 	defaultHoldingCap     = time.Second
 	defaultFenceAfter     = 45 * time.Second
-	// handshakeTimeout bounds the WebSocket handshake of one dial.
-	handshakeTimeout = 10 * time.Second
 	// writeTimeout bounds one write of a frame.
 	writeTimeout = 10 * time.Second
 )
@@ -73,15 +72,15 @@ func or(value, fallback time.Duration) time.Duration {
 // Options are the socket's dependencies; every field is required but Frame, Holding and Rhythm.
 // ServerURL is the server's base URL (BUILDER_URL), Key the agent's key (BUILDER_AGENT_KEY).
 // Hello builds the hello of each connection from the agent's state then (B86). Welcomed is told
-// each welcome, Frame every later text frame of the connection that delivers (E4 decodes them),
-// Holding whether the agent holds a running run, Fence that the self-fence's bound passed; none
-// may block.
+// each welcome before the connection delivers, Frame every later text frame of it (E4 decodes
+// them; an error, a malformed frame, closes the connection with 1007), Holding whether the agent
+// holds a running run, Fence that the self-fence's bound passed; none may block.
 type Options struct {
 	ServerURL  string
 	Key        string
 	Hello      func() protocol.Hello
 	Welcomed   func(welcome protocol.Welcome)
-	Frame      func(frameType string, data []byte)
+	Frame      func(frameType string, data []byte) error
 	Holding    func() bool
 	Fence      func()
 	Emitter    wideevent.Emitter
@@ -96,7 +95,7 @@ type Socket struct {
 	header   http.Header
 	hello    func() protocol.Hello
 	welcomed func(welcome protocol.Welcome)
-	frame    func(frameType string, data []byte)
+	frame    func(frameType string, data []byte) error
 	holding  func() bool
 	emitter  wideevent.Emitter
 	rhythm   Rhythm
@@ -178,30 +177,39 @@ func (s *Socket) Run(ctx context.Context) error {
 		if dials > 0 {
 			s.reconnects.Inc()
 		}
-		welcomed, err := s.connect(ctx)
+		ended := s.connect(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		switch {
-		case errors.Is(err, errNoWelcome):
+		if errors.Is(ended.err, errNoWelcome) {
 			continue // the next dial starts at once (B82)
-		case welcomed:
+		}
+		// A welcomed connection resets the backoff, unless another connection of the key replaced
+		// it: two agents on one key settle at the cap instead of replacing each other at once.
+		if ended.welcomed && ended.code != protocol.CloseReplaced {
 			wait = s.rhythm.BackoffFirst
 		}
-		if err := s.pause(ctx, wait); err != nil {
+		if err := s.pause(ctx, wait, healable(ended.code)); err != nil {
 			return err
 		}
 		wait = min(2*wait, s.rhythm.BackoffCap)
 	}
 }
 
-// pause waits before the next dial: wait with a fifth of jitter, at most HoldingCap while the
-// agent holds a running run.
-func (s *Socket) pause(ctx context.Context, wait time.Duration) error {
-	if s.holding != nil && s.holding() {
+// healable says whether a leader's return can heal a loss that ended with code: not a refused key
+// (4401) or another version (4409), which wait for an admin, whatever the agent holds.
+func healable(code int) bool {
+	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion
+}
+
+// pause waits before the next dial: wait with up to a fifth of jitter, then at most BackoffCap,
+// and at most HoldingCap while the agent holds a running run and a leader's return can heal the
+// loss (B82).
+func (s *Socket) pause(ctx context.Context, wait time.Duration, healable bool) error {
+	wait = min(wait+rand.N(wait/5+1), s.rhythm.BackoffCap) //nolint:gosec // G404: jitter needs no cryptographic randomness
+	if healable && s.holding != nil && s.holding() {
 		wait = min(wait, s.rhythm.HoldingCap)
 	}
-	wait += rand.N(wait/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
@@ -215,59 +223,108 @@ func (s *Socket) pause(ctx context.Context, wait time.Duration) error {
 // errNoWelcome is a dial that got no welcome in time.
 var errNoWelcome = errors.New("no welcome in time")
 
-// connect dials once, says hello and serves the connection until it ends; it answers whether the
-// leader welcomed it, and why it ended.
-func (s *Socket) connect(ctx context.Context) (bool, error) {
+// ending is how one dial ended: whether the leader welcomed it, the close code of its end (0
+// without one) and why.
+type ending struct {
+	welcomed bool
+	code     int
+	err      error
+}
+
+// connect dials once, says hello, and serves the connection until it ends. The dial has one
+// deadline, WelcomeTimeout from its start, through the handshake, the hello and the welcome (B82).
+func (s *Socket) connect(ctx context.Context) ending {
 	we := wideevent.Begin(s.emitter, "agent.connection")
 	defer we.Emit()
-	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}, HandshakeTimeout: handshakeTimeout}
-	conn, response, err := dialer.DialContext(ctx, s.url, s.header)
+	ended := s.dialAndServe(ctx, we)
+	var closed *websocket.CloseError
+	if errors.As(ended.err, &closed) {
+		ended.code = closed.Code
+		we.Int("agent.close_code", closed.Code)
+	}
+	switch {
+	case ended.welcomed:
+		we.Err("agent.connection_end", ended.err).Success()
+	default:
+		we.Failure(ended.err)
+	}
+	return ended
+}
+
+// dialAndServe is connect's work.
+func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
+	deadline := time.Now().Add(s.rhythm.WelcomeTimeout)
+	dialing, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}}
+	conn, response, err := dialer.DialContext(dialing, s.url, s.header)
 	if response != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		we.Failure(err)
-		return false, err
+		if ctx.Err() == nil && errors.Is(dialing.Err(), context.DeadlineExceeded) {
+			return ending{err: fmt.Errorf("%w: the handshake: %w", errNoWelcome, err)}
+		}
+		return ending{err: err}
 	}
-	current := &connection{conn: conn}
 	defer func() { _ = conn.Close() }()
-	welcome, err := s.greet(current)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() }) // a stop ends the greeting at once
+	current := &connection{conn: conn}
+	s.listen(current)
+	welcome, err := s.greet(current, deadline)
+	stop()
 	if err != nil {
-		we.Failure(err)
-		return false, err
+		return ending{err: err}
 	}
 	we.Int64("agent.generation", welcome.Generation).Int64("agent.epoch", welcome.Epoch)
+	// The agent sees the welcome before anything of its own goes out on the connection: no frame
+	// built for the old generation reaches the new one.
+	s.welcomed(*welcome)
 	s.mutex.Lock()
 	s.current = current
 	s.mutex.Unlock()
-	s.welcomed(*welcome)
 	err = s.serve(ctx, current)
 	s.mutex.Lock()
 	s.current = nil
 	s.mutex.Unlock()
-	var closed *websocket.CloseError
-	if errors.As(err, &closed) {
-		we.Int("agent.close_code", closed.Code)
-	}
-	we.Err("agent.connection_end", err).Success()
-	return true, err
+	return ending{welcomed: true, err: err}
 }
 
-// greet sends the hello and reads the welcome within WelcomeTimeout; a frame from the server
-// feeds the self-fence's clock.
-func (s *Socket) greet(current *connection) (*protocol.Welcome, error) {
-	if err := current.write(s.hello()); err != nil {
-		return nil, fmt.Errorf("hello: %w", err)
+// listen installs the connection's ping and pong handlers before its greeting: every frame from
+// the server feeds the self-fence's clock; once the connection delivers, it also keeps the idle
+// bound away (alive).
+func (s *Socket) listen(current *connection) {
+	conn := current.conn
+	conn.SetPongHandler(func(string) error { return s.alive(current) })
+	conn.SetPingHandler(func(data string) error {
+		if err := s.alive(current); err != nil {
+			return err
+		}
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(writeTimeout))
+	})
+}
+
+// alive notes a frame from the server: the self-fence's clock, and on a delivering connection a
+// fresh idle bound; before the welcome the dial's deadline stays.
+func (s *Socket) alive(current *connection) error {
+	s.fence.frame()
+	if !current.delivering.Load() {
+		return nil
 	}
-	if err := current.conn.SetReadDeadline(time.Now().Add(s.rhythm.WelcomeTimeout)); err != nil {
+	return current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
+}
+
+// greet sends the hello and reads the welcome by deadline, the dial's.
+func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welcome, error) {
+	if err := current.writeBy(s.hello(), deadline); err != nil {
+		return nil, noWelcomeIfLate(fmt.Errorf("hello: %w", err))
+	}
+	if err := current.conn.SetReadDeadline(deadline); err != nil {
 		return nil, err
 	}
 	kind, data, err := current.conn.ReadMessage()
 	if err != nil {
-		if isTimeout(err) {
-			return nil, errNoWelcome
-		}
-		return nil, fmt.Errorf("welcome: %w", err)
+		return nil, noWelcomeIfLate(fmt.Errorf("welcome: %w", err))
 	}
 	s.fence.frame()
 	var welcome protocol.Welcome
@@ -280,23 +337,21 @@ func (s *Socket) greet(current *connection) (*protocol.Welcome, error) {
 	return &welcome, nil
 }
 
-// serve reads the connection's frames until it ends, pinging the server every PingInterval and
-// ending a connection without a frame for IdleTimeout. Every frame, a ping or pong among them,
-// feeds the self-fence's clock.
+// noWelcomeIfLate is err as errNoWelcome when the dial's deadline passed.
+func noWelcomeIfLate(err error) error {
+	if isTimeout(err) {
+		return fmt.Errorf("%w: %w", errNoWelcome, err)
+	}
+	return err
+}
+
+// serve reads the delivering connection's frames until it ends, pinging the server every
+// PingInterval and ending a connection without a frame for IdleTimeout. A frame Frame finds
+// malformed closes the connection with 1007 (B82).
 func (s *Socket) serve(ctx context.Context, current *connection) error {
 	conn := current.conn
-	alive := func() error {
-		s.fence.frame()
-		return conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
-	}
-	conn.SetPongHandler(func(string) error { return alive() })
-	conn.SetPingHandler(func(data string) error {
-		if err := alive(); err != nil {
-			return err
-		}
-		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(writeTimeout))
-	})
-	if err := alive(); err != nil {
+	current.delivering.Store(true)
+	if err := s.alive(current); err != nil {
 		return err
 	}
 	done := make(chan struct{})
@@ -307,7 +362,7 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 		if err != nil {
 			return err
 		}
-		if err := alive(); err != nil {
+		if err := s.alive(current); err != nil {
 			return err
 		}
 		if kind != websocket.TextMessage {
@@ -317,8 +372,11 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 		if err != nil {
 			return current.closeMalformed(err)
 		}
-		if s.frame != nil {
-			s.frame(frameType, data)
+		if s.frame == nil {
+			continue
+		}
+		if err := s.frame(frameType, data); err != nil {
+			return current.closeMalformed(err)
 		}
 	}
 }
@@ -351,17 +409,23 @@ func isTimeout(err error) bool {
 	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
-// connection is one connection, its writes one at a time.
+// connection is one connection, its writes one at a time; delivering once it was welcomed.
 type connection struct {
-	conn    *websocket.Conn
-	writing sync.Mutex
+	conn       *websocket.Conn
+	writing    sync.Mutex
+	delivering atomic.Bool
 }
 
 // write sends frame as a text frame within writeTimeout.
 func (c *connection) write(frame any) error {
+	return c.writeBy(frame, time.Now().Add(writeTimeout))
+}
+
+// writeBy sends frame as a text frame by deadline.
+func (c *connection) writeBy(frame any, deadline time.Time) error {
 	c.writing.Lock()
 	defer c.writing.Unlock()
-	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	return c.conn.WriteJSON(frame)
