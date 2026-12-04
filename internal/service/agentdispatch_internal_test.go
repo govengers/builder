@@ -11,6 +11,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // A run the record ends while its assignment is being written is marked, and the write that ends
@@ -53,7 +54,7 @@ func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	t.Parallel()
 	connection := &brokenConnection{}
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
-	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}}
+	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, logs: newLogs(t)}
 
 	dispatch.mutex.Lock()
 	seq := dispatch.sendAssign(agent, model.Run{ID: uuid.New(), AssignmentFence: 1})
@@ -69,12 +70,13 @@ func (c *recordingConnection) Send(frame any) error { c.frames = append(c.frames
 func (*recordingConnection) Close(int, string)      {}
 
 // newDispatchOf is a dispatch with one connected agent whose welcome went out.
-func newDispatchOf(connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
+func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
+	t.Helper()
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{},
+		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 	}, agent
 }
 
@@ -83,7 +85,7 @@ func newDispatchOf(connection AgentConnection) (*AgentDispatch, *dispatchedAgent
 func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	dispatch, agent := newDispatchOf(connection)
+	dispatch, agent := newDispatchOf(t, connection)
 	run := model.Run{ID: uuid.New(), AssignmentFence: 1}
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = agent.key, 1, 1
 	dispatch.running[run.ID] = assignment{agent: agent.key, fence: 1} // the resume's read of the record
@@ -116,7 +118,7 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 // one (B82, B86).
 func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 	t.Parallel()
-	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.ctx = context.Background()
 	run := uuid.New()
 	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
@@ -137,7 +139,7 @@ func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	dispatch, agent := newDispatchOf(connection)
+	dispatch, agent := newDispatchOf(t, connection)
 	dispatch.attemptTimeout = time.Second
 	run := uuid.New()
 	dispatch.settling[run] = assignment{agent: agent.key, fence: 1}
@@ -161,7 +163,7 @@ func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 // Failed settlements arm one retry, however many resumes failed, and none once the server stops.
 func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
 	t.Parallel()
-	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.attemptTimeout = time.Second
 	dispatch.settling[uuid.New()] = assignment{agent: agent.key, fence: 1}
 	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return nil, errors.New("the database is away") }
@@ -182,4 +184,12 @@ func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
 	stop()
 	armed[1]()
 	require.Len(t, armed, 2, "nothing after the stop")
+}
+
+// newLogs are the logs of a test's own data directory.
+func newLogs(t *testing.T) *runlog.Logs {
+	t.Helper()
+	logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir()})
+	require.NoError(t, err)
+	return logs
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // AgentDispatch gives the dispatcher's runs to the agents (EXECUTION=agent; design B83, B84): an
@@ -29,6 +30,7 @@ import (
 type AgentDispatch struct {
 	hub            *AgentHub
 	runs           *RunService
+	logs           *runlog.Logs
 	emitter        wideevent.Emitter
 	attemptTimeout time.Duration
 
@@ -64,8 +66,10 @@ type AgentDispatch struct {
 	graces    map[uuid.UUID]func() bool
 	backstops map[uuid.UUID]func() bool
 	afterFunc func(delay time.Duration, work func()) func() bool
-	paused    bool
-	retry     bool // a retry of the assignment is armed
+	// copies are the runs' log copies being written (agentlog.go).
+	copies map[uuid.UUID]*runCopy
+	paused bool
+	retry  bool // a retry of the assignment is armed
 }
 
 // assignment is a run an agent owns: its agent and fence.
@@ -77,12 +81,14 @@ type assignment struct {
 // assignRetry is the wait before a failed assignment is tried again.
 const assignRetry = time.Second
 
-// AgentDispatchOptions configure an AgentDispatch. AgentHub, RunService and Emitter are required;
+// AgentDispatchOptions configure an AgentDispatch. AgentHub, RunService, Logs (the copies of the
+// agents' logs, B89) and Emitter are required;
 // RecordAttemptTimeout bounds one write or read of the record, zero is 10 s; AfterFunc arms the
 // graces and backstops, nil is time.AfterFunc.
 type AgentDispatchOptions struct {
 	AgentHub             *AgentHub
 	RunService           *RunService
+	Logs                 *runlog.Logs
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
 	AfterFunc            func(delay time.Duration, work func()) func() bool
@@ -90,11 +96,11 @@ type AgentDispatchOptions struct {
 
 // NewAgentDispatch checks the options and follows the hub's connections.
 func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
-	if options == nil || options.AgentHub == nil || options.RunService == nil || options.Emitter == nil {
-		return nil, errors.New("agent dispatch: AgentHub, RunService and Emitter are required")
+	if options == nil || options.AgentHub == nil || options.RunService == nil || options.Logs == nil || options.Emitter == nil {
+		return nil, errors.New("agent dispatch: AgentHub, RunService, Logs and Emitter are required")
 	}
 	dispatch := &AgentDispatch{
-		hub: options.AgentHub, runs: options.RunService, emitter: options.Emitter,
+		hub: options.AgentHub, runs: options.RunService, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout),
 		agents:         map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
@@ -143,6 +149,9 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 	}
 	delete(d.settling, run)
 	held, found := d.running[run]
+	if found {
+		d.endCopy(run, held)
+	}
 	delete(d.running, run)
 	agent := d.agents[held.agent]
 	d.mutex.Unlock()
@@ -475,7 +484,7 @@ func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent 
 // turn is taken, so the frames go out in the order of the commits.
 func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 {
 	agent.seq++
-	frame := assignFrame(run, agent.seq)
+	frame := assignFrame(run, agent.seq, d.copySizeLocked(run.ID))
 	agent.assigned = append(agent.assigned, agent.seq)
 	agent.delivered[run.ID] = true
 	agent.sending.Lock()
@@ -510,11 +519,12 @@ func (d *AgentDispatch) retryLater() {
 	})
 }
 
-// assignFrame is the `assign` of a run (B83); seq 0 for welcome's.
-func assignFrame(run model.Run, seq int64) protocol.Assign {
+// assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
+// seq 0 for welcome's.
+func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
 		Type: protocol.TypeAssign, Run: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
-		Manifest: []protocol.ManifestImage{{Reference: run.Image}}, Fixtures: []json.RawMessage{},
+		Manifest: []protocol.ManifestImage{{Reference: run.Image}}, Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}
 }

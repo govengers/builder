@@ -53,6 +53,8 @@ type AgentConnection interface {
 type AgentObserver interface {
 	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error)
 	Received(key uuid.UUID, generation int64, frameType string, frame []byte) error
+	// ReceivedLog is a binary frame of a current connection: log bytes (B89).
+	ReceivedLog(key uuid.UUID, generation int64, frame []byte) error
 	Disconnected(key uuid.UUID, generation int64)
 	// Revoked is an agent whose key was revoked or deleted, connected or not.
 	Revoked(key uuid.UUID)
@@ -208,6 +210,15 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 		return nil
 	}
 	return h.observer.Received(key, generation, frameType, frame)
+}
+
+// ReceiveLog hands a binary frame of an agent's connection to the observer, if it is the agent's
+// current connection (B89).
+func (h *AgentHub) ReceiveLog(key uuid.UUID, generation int64, frame []byte) error {
+	if h.observer == nil || !h.Current(key, generation) {
+		return nil
+	}
+	return h.observer.ReceivedLog(key, generation, frame)
 }
 
 // Grace is B85's grace, as welcome tells it.

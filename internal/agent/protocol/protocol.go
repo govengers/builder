@@ -5,6 +5,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,8 @@ const (
 	TypeFinished = "finished"
 	TypeReleased = "released"
 	TypeSettled  = "settled"
+	TypeResend   = "resend"
+	TypeLogEnd   = "logEnd"
 )
 
 // ErrMalformed is a text frame that is not a JSON object with a type, or a known frame whose
@@ -301,4 +304,72 @@ func (s *Settled) validate() error {
 		return errors.New("settled: a run")
 	}
 	return nil
+}
+
+// Resend asks the agent for a run's log from offset on: the leader's copy ends there (B89).
+type Resend struct {
+	Type   string    `json:"type"`
+	Run    uuid.UUID `json:"run"`
+	Offset int64     `json:"offset"`
+}
+
+func (r *Resend) validate() error {
+	if r.Type != TypeResend || r.Run == uuid.Nil || r.Offset < 0 {
+		return errors.New("resend: a run and an offset")
+	}
+	return nil
+}
+
+// LogEnd is the agent's word that a run's log file is closed at bytes (B89): the leader's copy is
+// complete once it has them.
+type LogEnd struct {
+	Type  string    `json:"type"`
+	Run   uuid.UUID `json:"run"`
+	Fence int64     `json:"fence"`
+	Bytes int64     `json:"bytes"`
+}
+
+func (l *LogEnd) validate() error {
+	if l.Type != TypeLogEnd || l.Run == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 {
+		return errors.New("logEnd: a run, its fence and the log's length")
+	}
+	return nil
+}
+
+// LogHeader is the length of a log frame's header: 16 bytes run id, 8 bytes fence, 8 bytes
+// offset, big-endian (B89).
+const LogHeader = 32
+
+// LogBytes is one binary frame of a run's log (B89): the bytes of the run's log of fence that
+// begin at offset.
+type LogBytes struct {
+	Run    uuid.UUID
+	Fence  int64
+	Offset int64
+	Data   []byte
+}
+
+// DecodeLog parses a binary frame; a frame shorter than its header, or with a fence or offset
+// below its range, is ErrMalformed.
+func DecodeLog(frame []byte) (LogBytes, error) {
+	if len(frame) < LogHeader {
+		return LogBytes{}, fmt.Errorf("%w: a log frame of %d bytes, shorter than its header", ErrMalformed, len(frame))
+	}
+	decoded := LogBytes{
+		Fence: int64(binary.BigEndian.Uint64(frame[16:24])), Offset: int64(binary.BigEndian.Uint64(frame[24:32])), Data: frame[LogHeader:], //nolint:gosec // G115: a value above the range is refused below
+	}
+	copy(decoded.Run[:], frame[:16])
+	if decoded.Run == uuid.Nil || decoded.Fence <= 0 || decoded.Offset < 0 {
+		return LogBytes{}, fmt.Errorf("%w: a log frame needs a run, a fence and an offset", ErrMalformed)
+	}
+	return decoded, nil
+}
+
+// EncodeLog is the binary frame of log bytes.
+func EncodeLog(log LogBytes) []byte {
+	frame := make([]byte, LogHeader, LogHeader+len(log.Data))
+	copy(frame, log.Run[:])
+	binary.BigEndian.PutUint64(frame[16:24], uint64(log.Fence))  //nolint:gosec // G115: a fence is positive
+	binary.BigEndian.PutUint64(frame[24:32], uint64(log.Offset)) //nolint:gosec // G115: an offset is not negative
+	return append(frame, log.Data...)
 }

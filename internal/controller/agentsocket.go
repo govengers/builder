@@ -295,7 +295,11 @@ func (c *AgentSocketController) follow(socket *agentSocket, key uuid.UUID, gener
 		}
 		alive()
 		if kind != websocket.TextMessage {
-			continue // log bytes (B89) arrive with the assignments
+			if err := c.hub.ReceiveLog(key, generation, data); err != nil { // log bytes (B89)
+				socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
+				return service.DisconnectMalformed
+			}
+			continue
 		}
 		frameType, err := protocol.TypeOf(data)
 		if err != nil {

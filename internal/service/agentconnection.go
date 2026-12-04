@@ -147,7 +147,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		d.running[run.ID] = assignment{agent: key, fence: run.AssignmentFence}
 		d.armBackstop(run)
 		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] && !actions.excluded[run.ID] {
-			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0))
+			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = true
 		}
 	}
@@ -261,6 +261,12 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.report(key, generation, finished)
+	case protocol.TypeLogEnd:
+		var end protocol.LogEnd
+		if err := protocol.Decode(frame, &end); err != nil {
+			return err
+		}
+		d.endLog(key, end)
 	}
 	return nil
 }

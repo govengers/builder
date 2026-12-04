@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 )
@@ -54,13 +55,13 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 
 // agentDispatch is the dispatcher's Agents of an application that dispatches to agents, nil for
 // M1's executor.
-func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions) service.Agents {
+func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, logs *runlog.Logs) service.Agents {
 	t.Helper()
 	if !options.OnAgents {
 		return nil
 	}
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
-		AgentHub: a.Agents, RunService: a.Runs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
+		AgentHub: a.Agents, RunService: a.Runs, Logs: logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
 		AfterFunc: options.AgentAfterFunc,
 	})
 	require.NoError(t, err)
@@ -124,6 +125,12 @@ func NewHello() protocol.Hello {
 func (f *FakeAgent) Send(frame any) {
 	f.t.Helper()
 	require.NoError(f.t, f.Connection.WriteJSON(frame))
+}
+
+// SendLog writes log bytes as a binary frame (B89).
+func (f *FakeAgent) SendLog(log protocol.LogBytes) {
+	f.t.Helper()
+	require.NoError(f.t, f.Connection.WriteMessage(websocket.BinaryMessage, protocol.EncodeLog(log)))
 }
 
 // SendRaw writes data as a text frame as it is.

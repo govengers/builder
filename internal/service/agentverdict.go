@@ -95,6 +95,15 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			we.Failure(errAgentGone) // the agent reports again after its reconnect (B86)
 			return
 		}
+		if copied := d.copySize(run); copied < finished.LogBytes {
+			// B89: the verdict is written once the copy has the log it reports.
+			d.askResend(verdict.key, run, copied)
+			we.Int64("run.log_copied", copied)
+			if !d.awaitVerdict(ctx, verdict, attempt) {
+				return
+			}
+			continue
+		}
 		err := d.writeVerdict(ctx, verdict.key, finished)
 		if err != nil && d.reportedAgain(verdict, reports) {
 			continue // a newer report came meanwhile: it is written next, at once
@@ -115,21 +124,29 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			return
 		}
 		we.Err("run.finish_error", err)
-		backoff := time.NewTimer(retryBackoff(attempt))
-		select {
-		case <-ctx.Done():
-			backoff.Stop()
-			we.Failure(ctx.Err())
+		if !d.awaitVerdict(ctx, verdict, attempt) {
 			return
-		case <-verdict.stop:
-			backoff.Stop()
-			we.Success() // ended elsewhere: the run ended, or the connection went
-			return
-		case <-verdict.wake:
-			backoff.Stop()
-		case <-backoff.C:
 		}
 	}
+}
+
+// awaitVerdict waits before a verdict's next attempt: its backoff, or a wake (a resume, a newer
+// report, more of the copy); false when the verdict ends meanwhile: the server stops, or it ended
+// elsewhere (the run ended, the connection went).
+func (d *AgentDispatch) awaitVerdict(ctx context.Context, verdict *pendingVerdict, attempt int) bool {
+	backoff := time.NewTimer(retryBackoff(attempt))
+	defer backoff.Stop()
+	select {
+	case <-ctx.Done():
+		wideevent.FromContext(ctx).Failure(ctx.Err())
+		return false
+	case <-verdict.stop:
+		wideevent.FromContext(ctx).Success()
+		return false
+	case <-verdict.wake:
+	case <-backoff.C:
+	}
+	return true
 }
 
 // reportedAgain says whether the verdict was reported again since reports.
