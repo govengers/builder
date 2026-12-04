@@ -170,6 +170,15 @@ func (s *IntakeService) WaitingCounts() int {
 	return len(s.waitingCounts)
 }
 
+// OnEndRead replaces the read of a run whose end met a verdict or a start before the change feed
+// told it. Set it before the service executes.
+func (s *ExecutionService) OnEndRead(read func(ctx context.Context, id uuid.UUID) (*model.Run, error)) {
+	s.readEnd = read
+}
+
+// EndedCause is the cause Cancel gives an execution whose run ended in the record in state.
+func EndedCause(state model.RunState) error { return runEndedError{state: state} }
+
 // CountsWaitingForAWindow is how many counts wait, without a slot, for a window to end.
 func (s *RunService) CountsWaitingForAWindow() int { return int(s.windowWaits.Load()) }
 
