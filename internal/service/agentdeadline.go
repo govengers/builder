@@ -208,7 +208,7 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		defer cancel()
 		var err error
-		running, err = d.runs.RunningOfAgent(reading, key)
+		running, err = d.runningOf(reading, key)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	if err != nil {
@@ -251,8 +251,9 @@ type runEnd struct {
 }
 
 // giveUp finishes the run of the agent's assignment `errored` with its summary, guarded by state,
-// agent and fence (B83: never twice), tried again with backoff while the end is still valid.
-func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) {
+// agent and fence (B83: never twice), tried again with backoff while the end is still valid. It
+// says whether the run is ended: written now, or moot (it ended or moved meanwhile).
+func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 	run, key, fence, summary := end.run, end.agent, end.fence, end.summary
 	we := wideevent.Begin(d.emitter, "run.give_up")
 	defer we.Emit()
@@ -274,17 +275,23 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) {
 		defer release()
 		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 		defer cancel()
-		_, err := d.runs.GiveUpOnAgent(attempt, run, key, fence, summary)
+		_, err := d.giveUpOn(attempt, run, key, fence, summary)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	we.Int("run.give_up_attempts", attempts)
 	switch {
 	case err == nil:
 		we.Success()
-	case errors.Is(err, model.ErrConflict), errors.Is(err, errStopped):
+		return true
+	case errors.Is(err, model.ErrConflict):
 		we.Bool("run.give_up_moot", true).Success() // the run ended or moved meanwhile
+		return true
+	case errors.Is(err, errStopped):
+		we.Bool("run.give_up_stopped", true).Success() // superseded, paused, or the agent is back
+		return false
 	default:
 		we.Failure(err)
+		return false
 	}
 }
 
@@ -295,14 +302,26 @@ type helloActions struct {
 	verdicts []protocol.Finished
 	giveUps  []runEnd
 	excluded map[uuid.UUID]bool
+	// forgotten is the forget whose session said hello (B85): its give-ups run once.
+	forgotten *time.Time
+	session   uuid.UUID
 }
 
 // reconcileHello decides about the agent's running runs at its hello (B86): a held outcome of a
 // running assignment of the agent is recorded, whatever its session; an `abandoned` run is
 // `errored` "lost the agent" (B85); a running run of another session that the agent neither holds
-// with an outcome nor abandoned is `errored` "the agent restarted".
+// with an outcome nor abandoned is `errored` "the agent restarted". The hello of a session an
+// admin forgot records nothing: every running run of the agent is `errored` "lost the agent", and
+// each run it holds is told to stop (B85).
 func reconcileHello(hello model.AgentConnection, running []model.Run) helloActions {
-	actions := helloActions{excluded: map[uuid.UUID]bool{}}
+	actions := helloActions{excluded: map[uuid.UUID]bool{}, forgotten: hello.Forgotten, session: hello.Session}
+	if hello.Forgotten != nil {
+		for _, run := range running {
+			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.AssignmentFence, summary: model.SummaryLostAgent})
+			actions.excluded[run.ID] = true
+		}
+		return actions
+	}
 	for _, run := range running {
 		held := slices.IndexFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == run.ID && held.Fence == run.AssignmentFence })
 		abandoned := slices.ContainsFunc(hello.Abandoned, func(stopped model.HeldRun) bool {
@@ -344,8 +363,82 @@ func (d *AgentDispatch) act(key uuid.UUID, generation int64, actions helloAction
 	if ctx == nil {
 		return
 	}
+	if actions.forgotten != nil {
+		d.forgotten(ctx, key, actions)
+		return
+	}
 	for _, next := range actions.giveUps {
 		next.agent = key
 		go d.giveUp(ctx, next)
+	}
+}
+
+// forgottenHello is a forgotten session's hello being reconciled (B85): until its give-ups and the
+// end of its forgotten treatment commit, the session takes no assignment and its reports of the
+// given-up runs are refused. A newer forgotten hello of the agent supersedes it.
+type forgottenHello struct {
+	runs map[uuid.UUID]bool
+}
+
+// forgotten reconciles a forgotten session's hello once (B85): every running run of the agent is
+// given up, then the forget's treatment ends in the record, and only then is the session an
+// ordinary one again, which takes assignments. A newer forgotten hello of the agent supersedes
+// this one: it stops, and its clear never runs. A give-up that ended neither written nor moot
+// leaves the treatment for the next hello, which repeats the reconciliation.
+func (d *AgentDispatch) forgotten(ctx context.Context, key uuid.UUID, actions helloActions) {
+	pending := &forgottenHello{runs: map[uuid.UUID]bool{}}
+	for _, next := range actions.giveUps {
+		pending.runs[next.run] = true
+	}
+	d.mutex.Lock()
+	d.forgetting[key] = pending
+	d.mutex.Unlock()
+	go d.reconcileForgotten(ctx, key, actions, pending)
+}
+
+// errSuperseded is a forgotten hello's reconciliation a newer one of the agent replaced.
+var errSuperseded = errors.New("a newer forgotten hello supersedes this one")
+
+// stillForgetting says whether pending is still the agent's reconciliation.
+func (d *AgentDispatch) stillForgetting(key uuid.UUID, pending *forgottenHello) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.forgetting[key] == pending
+}
+
+// reconcileForgotten writes a forgotten hello's give-ups, then the end of its forget's treatment,
+// and lets the session take assignments again; it stops when a newer one supersedes it.
+func (d *AgentDispatch) reconcileForgotten(ctx context.Context, key uuid.UUID, actions helloActions, pending *forgottenHello) {
+	for _, next := range actions.giveUps {
+		if !d.stillForgetting(key, pending) {
+			return
+		}
+		next.agent = key
+		if !d.giveUp(ctx, next) {
+			return // the treatment stays: the next hello reconciles again
+		}
+	}
+	_, err := retry(ctx, func() error {
+		if !d.stillForgetting(key, pending) {
+			return errSuperseded
+		}
+		return d.hub.Reconciled(ctx, key, actions.session, *actions.forgotten)
+	}, func(err error) bool { return finalError(err) || errors.Is(err, errSuperseded) })
+	if err != nil {
+		if !errors.Is(err, errSuperseded) {
+			we := wideevent.Begin(d.emitter, "agent.forgotten_reconcile")
+			we.UUID("agent.key", key).Failure(err)
+			we.Emit()
+		}
+		return
+	}
+	d.mutex.Lock()
+	cleared := d.forgetting[key] == pending
+	if cleared {
+		delete(d.forgetting, key)
+	}
+	d.mutex.Unlock()
+	if cleared {
+		d.assign()
 	}
 }

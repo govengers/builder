@@ -1,11 +1,14 @@
 package service_test
 
 import (
+	"context"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -211,6 +214,35 @@ func TestAResumeArmsTheGraceOfAnAgentWithoutAConnection(t *testing.T) {
 	endedWith(t, application, assign.Run, model.SummaryLostAgent)
 }
 
+// The hello of a session an admin forgot records nothing it holds: its running run is errored
+// "lost the agent" and the agent is told to stop it (B85).
+func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
+	t.Parallel()
+	afterFunc, _ := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { // the record shows the disconnect after the hub ended the connection
+		listed, err := application.Agents.List(t.Context())
+		require.NoError(t, err)
+		return listed[0].DisconnectedAt != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	_, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+
+	back := hello // the stopped agent wakes up, with an outcome of its run
+	back.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1,` +
+		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, again.Hello(back).Assignments)
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	var settled protocol.Settled
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, assign.Run, settled.Run)
+}
+
 // A grace callback that fired before a hello, or before a newer grace was armed, acts on nothing:
 // only the agent's current grace gives its runs away (B85).
 func TestAStaleGraceCallbackActsOnNothing(t *testing.T) {
@@ -345,8 +377,7 @@ func TestAGraceWriteInFlightDoesNotOutliveAHello(t *testing.T) {
 	go func() { defer close(ended); first.work() }() // its write waits for the row lock
 	awaitLockWaiter(t, holder)
 
-	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	again.Hello(hello) // completes once the attempt in flight gave up
+	again := welcomedAfterRefusals(t, application, key, hello) // once no attempt holds the agent's lock
 	require.NoError(t, again.Connection.Close())
 	second := awaitTimer(t, armed, isGrace)
 	require.NoError(t, locking.Rollback(t.Context()))
@@ -380,4 +411,152 @@ func TestAHeldRunThatEndedIsSettledWithoutAReport(t *testing.T) {
 	again.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, "cancelled", settled.State)
 	require.Empty(t, application.Events.Matching("name", "agent.unknown_run"))
+}
+
+// welcomedAfterRefusals dials until a hello is welcomed; a dial whose hello waited too long for the
+// agent's lock is closed with 1013, as the agent's own dial is (B82).
+func welcomedAfterRefusals(t *testing.T, application *testapplication.Application, key string, hello protocol.Hello) *testapplication.FakeAgent {
+	t.Helper()
+	refused := 0
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+		agent.Send(hello)
+		_, data, err := agent.Connection.ReadMessage()
+		if err == nil {
+			if frameType, _ := protocol.TypeOf(data); frameType == protocol.TypeWelcome {
+				return agent
+			}
+		}
+		var closed *websocket.CloseError
+		require.ErrorAs(t, err, &closed)
+		require.Equal(t, protocol.CloseTryAgain, closed.Code)
+		refused++
+	}
+	t.Fatalf("no hello was welcomed after %d refusals", refused)
+	return nil
+}
+
+// A hello that cannot take the agent's lock within the dial window, while a give-up's attempt
+// holds it, is closed with 1013: the agent dials again (B82).
+func TestAHelloThatWaitsForAGiveUpClosesWith1013(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 5 * time.Second,
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	grace := awaitTimer(t, armed, isGrace)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+	go grace.work() // its attempt holds the agent's lock while its write waits
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Send(hello)
+	require.Equal(t, protocol.CloseTryAgain, again.AwaitClose())
+}
+
+// A forgotten session's hello is reconciled once (B85): while its give-up is not committed, the
+// session's report of the given-up run is refused and it takes no assignment; afterwards it is an
+// ordinary session: it takes a new run, keeps it across a reconnect, and its outcome is recorded.
+func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
+	t.Parallel()
+	afterFunc, _ := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 300 * time.Millisecond,
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 5*time.Second, 10*time.Millisecond)
+	_, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+
+	back := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up waits for the lock
+	green := 0
+	back.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	back.Capacity(2, 2, 0)
+	queued := requestRef(t, application, assign.Commit)
+	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // nothing is assigned or recorded is what the test shows
+	require.Equal(t, model.RunStateQueued, awaitRun(t, application, queued, func(model.Run) bool { return true }).State, "no assignment while pending")
+	require.NoError(t, locking.Rollback(t.Context()))
+	endedWith(t, application, assign.Run, model.SummaryLostAgent) // not the refused green
+
+	var next protocol.Assign
+	back.Read(protocol.TypeAssign, &next) // an ordinary session now
+	require.Equal(t, queued, next.Run)
+	require.NoError(t, back.Connection.Close())
+	holding := hello
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + next.Run.String() + `","fence":` + strconv.FormatInt(next.Fence, 10) + `}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(holding)
+	again.Send(protocol.Finished{Type: protocol.TypeFinished, Run: next.Run, Fence: next.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	recorded := awaitRun(t, application, next.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, recorded.Verdict, "kept across the reconnect")
+}
+
+// Overlapping forgotten hellos reconcile once: the newer supersedes the older, and no clear of an
+// earlier forget erases a later forget of the same session (B85).
+func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
+	t.Parallel()
+	afterFunc, _ := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 300 * time.Millisecond,
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	admin := application.Client(t, testapplication.AdminKey)
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	forget := func(connection *testapplication.FakeAgent) {
+		require.NoError(t, connection.Connection.Close())
+		require.Eventually(t, func() bool {
+			for generation := int64(1); generation < 10; generation++ {
+				if application.Agents.Current(keyID, generation) {
+					return false
+				}
+			}
+			return true
+		}, 5*time.Second, 10*time.Millisecond)
+		_, err := admin.ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
+		require.NoError(t, err)
+	}
+	forget(agent)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	require.NoError(t, err)
+
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello) // its reconciliation waits for the lock
+	second := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	second.Hello(hello) // the same session again, while the first is pending
+	require.NoError(t, locking.Rollback(t.Context()))
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+
+	second.Capacity(2, 2, 0)
+	later := requestRef(t, application, assign.Commit)
+	var next protocol.Assign
+	second.Read(protocol.TypeAssign, &next) // an ordinary session after the reconciliation
+	require.Equal(t, later, next.Run)
+	forget(second)          // forgotten again, the same session
+	time.Sleep(time.Second) //nolint:forbidigo // a superseded reconciliation, if any, would clear now
+
+	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, third.Hello(hello).Assignments)
+	endedWith(t, application, later, model.SummaryLostAgent) // the later forget stood
 }
