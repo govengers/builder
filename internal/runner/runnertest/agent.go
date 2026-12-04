@@ -147,13 +147,16 @@ func Shell(script string) protocol.Job {
 }
 
 // FaultSignalsScript checks in a job that the seven fault signals the runner has the kernel
-// ignore (B87) keep their default there: each ends a shell with 128 plus its number, and each can
-// be trapped, which a shell refuses for a signal ignored when it started (the shell's report of
-// each death goes to /dev/null). FaultSignalsOutput is what it prints when they do.
+// ignore, and the signals 32 and 34, which it catches with a handler that does nothing (B87), keep
+// their default there: each ends a shell with 128 plus its number, and each fault signal can be
+// trapped, which a shell refuses for a signal ignored when it started (dash takes no trap of 32;
+// a handler, unlike SIG_IGN, never survives execve). The shell's report of each death goes to
+// /dev/null.
+// FaultSignalsOutput is what it prints when they do.
 const (
-	FaultSignalsScript = `(for number in 4 5 7 8 11 16 31; do sh -c "kill -$number \$\$"; printf '%s ' $?; done) 2>/dev/null; echo; ` +
+	FaultSignalsScript = `(for number in 4 5 7 8 11 16 31 32 34; do sh -c "kill -$number \$\$"; printf '%s ' $?; done) 2>/dev/null; echo; ` +
 		`for number in 4 5 7 8 11 16 31; do sh -c "trap 'echo caught $number' $number; kill -$number \$\$"; done`
-	FaultSignalsOutput = "132 133 135 136 139 144 159 \ncaught 4\ncaught 5\ncaught 7\ncaught 8\ncaught 11\ncaught 16\ncaught 31\n"
+	FaultSignalsOutput = "132 133 135 136 139 144 159 160 162 \ncaught 4\ncaught 5\ncaught 7\ncaught 8\ncaught 11\ncaught 16\ncaught 31\n"
 )
 
 // DescriptorsScript lists the descriptors of the job's shell, a process the runner just
