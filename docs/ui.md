@@ -53,7 +53,7 @@ has a glyph and a label besides its colour.
 
 ## Sign-in
 
-A browser signs in with an API key: `POST /auth/login` with `{"key": "..."}` (JSON from a page of
+A browser signs in with an API key of the role `admin` or `member` (an `agent` key signs no browser in, B82): `POST /auth/login` with `{"key": "..."}` (JSON from a page of
 the same origin only) exchanges it for a server-side session (govengers/auth `session.Store`). The
 cookie `__Host-builder_session` is HttpOnly, Secure and SameSite=Strict and carries 32 random
 bytes. The key passes through the page once, in that request body: it is not stored, never in a
