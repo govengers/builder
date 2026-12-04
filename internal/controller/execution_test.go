@@ -2,11 +2,14 @@ package controller_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -82,6 +85,32 @@ func TestAPushedSnapshotIsQueuedRunAndJudged(t *testing.T) {
 	output, err = caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":refs/runs/"+uuid.NewString())
 	require.Error(t, err, "the token is valid only while its run waits")
 	require.Regexp(t, authenticationFailed, output)
+}
+
+// A push whose server side works silently for a while (index-pack, the connectivity check and
+// the hook on a busy machine) stays alive: receive-pack's keepalives reach the client at once, so
+// a client that gives up on a connection without a byte for a while (the CLI's stall bound)
+// keeps it.
+func TestReceivePacksKeepalivesReachTheClientWhileTheServerWorks(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	hooks := filepath.Join(application.Execution.DataDirectory, "hooks")
+	require.NoError(t, os.Rename(filepath.Join(hooks, "pre-receive"), filepath.Join(hooks, "pre-receive-original")))
+	slow := "#!/bin/sh\nsleep 4\nexec \"$(dirname \"$0\")/pre-receive-original\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-receive"), []byte(slow), 0o700)) //nolint:gosec // G306: a hook runs
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	credential := base64.StdEncoding.EncodeToString([]byte(requested.ID.String() + ":" + *requested.PushToken))
+
+	output, err := caller.Run([]string{
+		"http.extraHeader=Authorization: Basic " + credential, "http.followRedirects=false",
+		// A connection without a byte for 2 s is given up; the hook takes 4 s.
+		"http.lowSpeedLimit=1", "http.lowSpeedTime=2",
+	}, "push", "--porcelain", remoteOf(application, "builder"), caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "accepted", "run.id": requested.ID.String()})
 }
 
 func TestTheGitRemoteRefusesWhatB64AndB65Refuse(t *testing.T) {

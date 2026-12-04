@@ -344,9 +344,12 @@ func pushEnvironment(scratch string, target Target) []string {
 		{"http.extraHeader", "Authorization: Basic " + basicCredential(target)},
 		// A redirect could carry the header to another host.
 		{"http.followRedirects", "false"},
-		// A connection that moves less than 1 KiB/s for 30 s is given up instead of hanging.
-		{"http.lowSpeedLimit", "1024"},
-		{"http.lowSpeedTime", "30"},
+		// A connection that moves no byte for 60 s is given up instead of hanging. The server's
+		// silent work counts as no stall: receive-pack sends a keepalive every second while it
+		// checks the pack and runs the hook, and the taking of the push after it is bounded by
+		// 30 s (B66, B68). A rate in KiB/s would end a push a busy server is still working on.
+		{"http.lowSpeedLimit", "1"},
+		{"http.lowSpeedTime", "60"},
 	}
 	environment := append(isolatedEnvironment(), "GIT_DIR="+scratch, "GIT_CONFIG_COUNT="+strconv.Itoa(len(configuration)))
 	for index, entry := range configuration {

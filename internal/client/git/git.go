@@ -190,6 +190,9 @@ func (r *Repositories) receiveConfiguration() []string {
 		// storage"). objects/pack is never removed, so a push and a collection run side by side
 		// (B75).
 		"receive.unpackLimit=1",
+		// A keepalive every second while receive-pack checks the pack and runs the hook (git's
+		// default is every 5 s): a client's stall bound counts bytes per second (docs/cli.md).
+		"receive.keepAlive=1",
 	}
 }
 
