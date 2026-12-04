@@ -475,6 +475,9 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 		case err == nil, errors.Is(err, ErrPushInFlight):
 			d.arm(server, run)
 		default:
+			// A failed intake keeps the run's deadline too: its expiry takes the landed push again or
+			// cancels the run, so no run stays waiting without a deadline until the next start (B66).
+			d.arm(server, run)
 			failures = append(failures, err)
 		}
 	}

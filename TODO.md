@@ -14,7 +14,6 @@ it came from.
 - Leadership (W8b): the real 60 s outage (`just test-outage`, build tag `outage`) runs in no CI job: the shared workflow has no scheduled job of this repository's own recipes; until it has, run it by hand before a change of `internal/leadership` or of the pause is merged.
 - Alerts (W8b): a server paused or standby for minutes (`builder_leadership_state`) wants an alert in `deploy/prometheus` once that directory exists (pull request #12).
 - Alerts: a `promtool test rules` file for `deploy/prometheus/alerts.yml` with a firing and a recovering series per rule, run by `just check` once promtool is in the toolchain; `internal/service/alerts_test.go` proves only that the rules use registered metrics and labels (review of pull request #12, round 2).
-- Dispatcher: a run another dispatcher finished (a replica's startup reconciliation, W8b leadership) stops this server's execution with the cause of a cancel, so the execution writes a stages-only outcome file, has it refused and labels the run `cancelled` on `run.execute`, `runs_finished_total` and `execution_duration_seconds`; give a run that ended elsewhere its own cause that stops the execution without stages or a verdict label (review of pull request #12, round 5; a follow-up pull request right after #12, before W8b).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 
