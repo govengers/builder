@@ -668,21 +668,32 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 		return nil, err
 	}
 	if current.State != model.RunStateWaiting {
-		return nil, fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict)
+		return nil, errors.Join(fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict),
+			s.unpinCancelled(ctx, *current))
 	}
 	// The pin first (B75, B117): a commit gone since the request is not in the repository.
-	err = s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit)
-	var tree string
-	if err == nil {
-		tree, err = s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
+	if err := s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit); err != nil && !errors.Is(err, model.ErrCommitNotFound) {
+		return nil, err
+	} else if err != nil {
+		return s.refuseRef(ctx, run, err)
 	}
+	decided, err := s.takePinned(ctx, run)
+	if err == nil {
+		return decided, nil
+	}
+	// A run cancelled after its pin keeps no pin: whichever step then failed, the pin goes with the
+	// run, not with its retention (B117).
+	if current, readError := s.runs.ByID(ctx, run.ID); readError == nil {
+		err = errors.Join(err, s.unpinCancelled(ctx, *current))
+	}
+	return decided, err
+}
+
+// takePinned is the intake of a run with ref after its pin: its tree, its count, its queue.
+func (s *IntakeService) takePinned(ctx context.Context, run model.Run) (*model.Run, error) {
+	tree, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
 	if errors.Is(err, model.ErrCommitNotFound) {
-		wideevent.FromContext(ctx).String("tree.refused", err.Error())
-		refused, refusal := s.runs.Refuse(ctx, run.ID, run.Commit, err, model.Stages{})
-		if refusal == nil {
-			s.failures.CountFailure(err)
-		}
-		return refused, refusal
+		return s.refuseRef(ctx, run, err)
 	}
 	if err != nil {
 		return nil, err
@@ -694,12 +705,27 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	if err != nil {
 		return nil, err
 	}
-	decided, err := s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
-	if errors.Is(err, model.ErrConflict) {
-		// It stopped waiting after its pin: the pin goes with it, not with its retention (B117).
-		return nil, errors.Join(err, s.remote.Unpin(ctx, run.ProjectID, run.ID))
+	return s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
+}
+
+// refuseRef ends a run with ref whose commit the repository lacks errored (B69).
+func (s *IntakeService) refuseRef(ctx context.Context, run model.Run, cause error) (*model.Run, error) {
+	wideevent.FromContext(ctx).String("tree.refused", cause.Error())
+	refused, refusal := s.runs.Refuse(ctx, run.ID, run.Commit, cause, model.Stages{})
+	if refusal == nil {
+		s.failures.CountFailure(cause)
 	}
-	return decided, err
+	return refused, refusal
+}
+
+// unpinCancelled drops the pin of a run with ref cancelled while it waited for its intake: it
+// never ran, so nothing reads its commit (B117). The pin of a run that was queued stays with its
+// retention (B75).
+func (s *IntakeService) unpinCancelled(ctx context.Context, run model.Run) error {
+	if run.Pushed || run.State != model.RunStateCancelled || run.QueuedAt != nil {
+		return nil
+	}
+	return s.remote.Unpin(ctx, run.ProjectID, run.ID)
 }
 
 // decide queues a run with its snapshot, its tree's totals and the stages of its push (B8), or,

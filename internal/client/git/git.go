@@ -335,12 +335,6 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 		return fmt.Errorf("retire the bases of %s: %w", project, err)
 	}
 	defer unlock()
-	// A retirement writes refs naming objects: a git work like any other (B117).
-	ctx, release, err := r.Hold(ctx, project)
-	if err != nil {
-		return err
-	}
-	defer release()
 	path := r.Path(project)
 	bases, err := r.baseRefs(ctx, path)
 	if err != nil {
@@ -369,9 +363,16 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 		if err == nil && opened[run] {
 			continue // its run's P(T) while it is open (B117)
 		}
-		fmt.Fprintf(&commands, "update %s%s/%s %s\ndelete %s\n", retiredRefs, retiredAt, strings.TrimPrefix(ref, baseRefs), bases[ref], ref)
+		// The old value checked: a base that moved since it was read fails the transaction.
+		fmt.Fprintf(&commands, "update %s%s/%s %s\ndelete %s %s\n", retiredRefs, retiredAt, strings.TrimPrefix(ref, baseRefs), bases[ref], ref, bases[ref])
 	}
 	commands.WriteString("prepare\ncommit\n")
+	// The hold covers the ref transaction alone, never the record's answer (B117: git work only).
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return err
+	}
+	defer release()
 	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }

@@ -217,3 +217,7 @@ func (unusedTrees) Difference(context.Context, uuid.UUID, string, string, model.
 func (unusedTrees) Hold(ctx context.Context, _ uuid.UUID) (context.Context, func(), error) {
 	return ctx, func() {}, nil
 }
+
+func (unusedTrees) TryHold(ctx context.Context, _ uuid.UUID) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}

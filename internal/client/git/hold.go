@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/builder/internal/model"
 )
 
 // The files of a repository's object collection (B117): a collection holds both exclusive; every
@@ -58,6 +59,17 @@ var ErrHeldElsewhere = errors.New("git: the operation holds another repository's
 // in a git process that outlived its call. A context that holds the project already gets its own
 // hold back and a release that does nothing.
 func (r *Repositories) Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error) {
+	return r.hold(ctx, project, true)
+}
+
+// TryHold is Hold without a wait: model.ErrObjectsCollected when a collection holds the gate or
+// the lock, so a caller that holds something others need (a count's slot) gives it back first.
+func (r *Repositories) TryHold(ctx context.Context, project uuid.UUID) (context.Context, func(), error) {
+	return r.hold(ctx, project, false)
+}
+
+// hold is Hold, waiting when wait is set.
+func (r *Repositories) hold(ctx context.Context, project uuid.UUID, wait bool) (context.Context, func(), error) {
 	if holding(ctx, project) != nil {
 		return ctx, func() {}, nil
 	}
@@ -75,14 +87,14 @@ func (r *Repositories) Hold(ctx context.Context, project uuid.UUID) (context.Con
 		_ = syscall.Flock(int(gate.Fd()), syscall.LOCK_UN)
 		_ = gate.Close()
 	}()
-	if err := waitForLock(ctx, gate, syscall.LOCK_SH); err != nil {
+	if err := takeLock(ctx, gate, syscall.LOCK_SH, wait); err != nil {
 		return nil, nil, fmt.Errorf("git: hold the objects of %s: the gate: %w", project, err)
 	}
 	lock, err := openLockFile(filepath.Join(path, collectionLock))
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := waitForLock(ctx, lock, syscall.LOCK_SH); err != nil {
+	if err := takeLock(ctx, lock, syscall.LOCK_SH, wait); err != nil {
 		_ = lock.Close()
 		return nil, nil, fmt.Errorf("git: hold the objects of %s: the lock: %w", project, err)
 	}
@@ -102,6 +114,22 @@ func openLockFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("git: open %s: %w", path, err)
 	}
 	return file, nil
+}
+
+// takeLock takes flock how on file: waiting (waitForLock), or once, model.ErrObjectsCollected
+// when it is held.
+func takeLock(ctx context.Context, file *os.File, how int, wait bool) error {
+	if wait {
+		return waitForLock(ctx, file, how)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return model.ErrObjectsCollected
+	}
+	return err
 }
 
 // waitForLock takes flock how on file, trying again with backoff until ctx ends.

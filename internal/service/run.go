@@ -70,8 +70,10 @@ type Trees interface {
 	Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error)
 	ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error)
-	// Hold takes a shared hold of the project's objects for a count's git work (B117).
+	// Hold takes a shared hold of the project's objects for a count's git work (B117); TryHold
+	// takes it only when no collection holds them, else answers model.ErrObjectsCollected.
 	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
+	TryHold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
 }
 
 // The bounds of the counts at intake (B92): at most countsAtOnce of them, each within the count
@@ -337,25 +339,74 @@ func (s *RunService) stored(ctx context.Context, project uuid.UUID, tree string)
 	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, true, nil
 }
 
+// countSlot is a count's slot with its hold: the hold's context and the release of both; or the
+// stored totals, when a count that ended meanwhile stored them.
+type countSlot struct {
+	ctx     context.Context //nolint:containedctx // the hold's context, handed from slotAndHold to its caller
+	release func()
+	stored  *TreeCount
+}
+
+// valueOr is the count stored, or none.
+func valueOr(stored *TreeCount) TreeCount {
+	if stored == nil {
+		return TreeCount{}
+	}
+	return *stored
+}
+
+// slotAndHold takes a count's slot and then a hold of the project's objects (B117). A collection's window never keeps a slot: on a closed gate the slot goes
+// back, the hold is waited for alone, and both are taken again, so one project's window holds up
+// no other project's counts. A wait that ctx ends is ErrNoCount, tried again; any other failure is
+// the infrastructure's.
+func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree string) (countSlot, error) {
+	for {
+		select {
+		case s.counts <- struct{}{}:
+		case <-ctx.Done():
+			return countSlot{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+		}
+		free := func() { <-s.counts }
+		if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
+			free()
+			return countSlot{stored: &counted}, err
+		}
+		held, release, err := s.trees.TryHold(ctx, project)
+		if err == nil {
+			return countSlot{ctx: held, release: func() { release(); free() }}, nil
+		}
+		free()
+		if !errors.Is(err, model.ErrObjectsCollected) {
+			return countSlot{}, holdFailure(tree, err)
+		}
+		// The window's end, waited for without a slot; the hold is given back at once and taken
+		// again with the slot.
+		_, waited, err := s.trees.Hold(ctx, project)
+		if err != nil {
+			return countSlot{}, holdFailure(tree, err)
+		}
+		waited()
+	}
+}
+
+// holdFailure is a count's failed hold: ErrNoCount, tried again, for a wait that its context
+// ended; any other failure (a lock file that cannot be opened) as it is.
+func holdFailure(tree string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("hold the objects of %s: %w: %w", tree, ErrNoCount, err)
+	}
+	return fmt.Errorf("hold the objects of %s: %w", tree, err)
+}
+
 // count counts tree in a free count: the stored totals again once one is free (a count that ended
 // meanwhile may have stored them), else count within the count timeout.
 func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, count func(ctx context.Context) (model.TreeTotals, error)) (TreeCount, error) {
-	select {
-	case s.counts <- struct{}{}:
-		defer func() { <-s.counts }()
-	case <-ctx.Done():
-		return TreeCount{}, fmt.Errorf("wait for a count of %s: %w: %w", tree, ErrNoCount, ctx.Err())
+	slot, err := s.slotAndHold(ctx, project, tree)
+	if err != nil || slot.stored != nil {
+		return valueOr(slot.stored), err
 	}
-	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
-		return counted, err
-	}
-	// The hold after the slot and before the count's time (B117): a wait for a collection's window
-	// is no part of a count, and its end is no count that ran out of time but one to try again.
-	ctx, release, err := s.trees.Hold(ctx, project)
-	if err != nil {
-		return TreeCount{}, fmt.Errorf("hold the objects of %s: %w: %w", tree, ErrNoCount, err)
-	}
-	defer release()
+	defer slot.release()
+	ctx = slot.ctx
 	// The count's time is its timeout, or less when the caller's deadline comes first (a push's
 	// taking keeps part of its window for keeping the push, B66): either one passing is a count
 	// that ran out of time, B92's errored run, never a failed taking that leaves the run waiting.

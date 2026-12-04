@@ -76,6 +76,8 @@ func TestAHoldWaitsAtAClosedGate(t *testing.T) {
 	defer cancel()
 	_, _, err = repositories.Hold(waiting, project)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the gate is closed")
+	_, _, err = repositories.TryHold(t.Context(), project)
+	require.ErrorIs(t, err, model.ErrObjectsCollected, "TryHold does not wait")
 
 	held := make(chan error, 1)
 	go func() {
@@ -152,10 +154,7 @@ func TestEveryObjectMethodWaitsForAWindow(t *testing.T) {
 		"Receive": func(ctx context.Context) error {
 			return repositories.Receive(ctx, project, run, strings.NewReader(""), io.Discard)
 		},
-		"Accept": func(ctx context.Context) error { return repositories.Accept(ctx, project, run, snapshot, true) },
-		"RetireBases": func(ctx context.Context) error {
-			return repositories.RetireBases(ctx, project, noOpenRuns)
-		},
+		"Accept":   func(ctx context.Context) error { return repositories.Accept(ctx, project, run, snapshot, true) },
 		"Pin":      func(ctx context.Context) error { return repositories.Pin(ctx, project, run, commit) },
 		"Snapshot": func(ctx context.Context) error { _, err := repositories.Snapshot(ctx, project, run); return err },
 		"TreeOf":   func(ctx context.Context) error { _, err := repositories.TreeOf(ctx, project, commit); return err },
@@ -193,4 +192,28 @@ func TestAHoldWithAnEndedContextIsRefused(t *testing.T) {
 	cancel()
 	_, _, err := repositories.Hold(ended, project)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A retirement holds the objects for its ref transaction (B117), and only for that: with nothing
+// to retire it writes nothing and takes no hold.
+func TestARetirementWaitsForAWindow(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20, MaximumBaseRefs: 1})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("a", "a")
+	commit := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/"+uuid.Must(uuid.NewV7()).String())
+	open := closeGate(t, repositories, project)
+	require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns), "one base: nothing to retire, no hold")
+
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/"+uuid.Must(uuid.NewV7()).String())
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, repositories.RetireBases(ctx, project, noOpenRuns), context.DeadlineExceeded, "two bases: it waits for the window")
+	open()
+	require.NoError(t, repositories.RetireBases(t.Context(), project, noOpenRuns))
 }
