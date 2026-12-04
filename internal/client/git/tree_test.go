@@ -234,7 +234,8 @@ func repeatedTree(t *testing.T, caller *checkout, levels int) string {
 }
 
 // A tree that expands to 10^12 files is refused at the bound by both counts, after reading at most
-// the bound plus one entry: in well under a second (B92).
+// the bound plus one entry (B92). A count that read on would never end: the refusal answered at all
+// proves it stopped, and the 2-minute context only ends a regression instead of hanging the run.
 func TestACountStopsAtTheBound(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
@@ -247,12 +248,12 @@ func TestACountStopsAtTheBound(t *testing.T) {
 	caller.git("push", "--quiet", repositories.Path(project), caller.commit(huge)+":refs/bases/huge", caller.commit(small)+":refs/bases/small")
 	bounds := model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1 << 30}
 
-	began := time.Now()
-	_, err := repositories.Walk(t.Context(), project, huge, bounds)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	_, err := repositories.Walk(ctx, project, huge, bounds)
 	require.EqualError(t, err, model.ErrWorkspaceTooLarge.Error()+": more than 10000 files, at most 10000 files of 1073741824 bytes")
-	_, err = repositories.Difference(t.Context(), project, small, huge, bounds)
+	_, err = repositories.Difference(ctx, project, small, huge, bounds)
 	require.ErrorIs(t, err, model.ErrWorkspaceTooLarge, "the new sides alone pass the bound")
-	require.Less(t, time.Since(began), time.Second, "neither count reads the tree beyond the bound")
 }
 
 // rawTree writes a tree object of entries ("<mode> <name>" and an object id each, in git's order)

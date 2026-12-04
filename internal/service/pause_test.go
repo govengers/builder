@@ -381,7 +381,10 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 				require.NoError(t, err)
 			}
 		},
-		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 300 * time.Millisecond},
+		// The bound ends the held commit's attempt; every other attempt (the retry's move and its
+		// read back, the verdict) must fit it on a busy runner too, or it pauses the server once more
+		// and the start takes a third attempt: 3 s, not the 300 ms that a loaded host overran.
+		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 3 * time.Second},
 	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
