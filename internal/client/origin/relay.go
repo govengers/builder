@@ -46,12 +46,16 @@ const userAgent = "git/builder"
 const (
 	DefaultStallTimeout        = 60 * time.Second
 	DefaultMaximumRequestBytes = 64 << 20
+	// DefaultMaximumListingBytes is B111's allowance of advertisement for one listing.
+	DefaultMaximumListingBytes = 64 << 20
 )
 
 // forwardedRequestHeaders are the only headers of git's request the relay passes on.
 var forwardedRequestHeaders = []string{"Git-Protocol", "Accept", "Content-Type", "Content-Encoding"}
 
-// Upstream sends the relay's requests to the origin. *http.Client satisfies it.
+// Upstream sends the relay's requests to the origin. *http.Client satisfies it. It should follow
+// no redirect (safehttp's client with MaximumRedirects 0); the relay refuses a redirected answer
+// anyway, but a client that follows has already sent the request, credential included, on.
 type Upstream interface {
 	Do(request *http.Request) (*http.Response, error)
 }
@@ -65,8 +69,12 @@ type Options struct {
 	// MaximumRequestBytes bounds one request of git as received, gzip-compressed or not, 64 MiB
 	// when zero.
 	MaximumRequestBytes int64
+	// MaximumListingBytes bounds the answers of one ListRefs, 64 MiB when zero (B111).
+	MaximumListingBytes int64
 	// Metrics counts the refusals; nil counts nothing.
 	Metrics *Metrics
+
+	allowHTTP bool // tests only: their origins answer plain HTTP on loopback
 }
 
 // Relay opens Sessions, one per fetch.
@@ -74,7 +82,9 @@ type Relay struct {
 	upstream            Upstream
 	stallTimeout        time.Duration
 	maximumRequestBytes int64
+	maximumListingBytes int64
 	metrics             *Metrics
+	allowHTTP           bool
 }
 
 // NewRelay builds the relay.
@@ -82,14 +92,22 @@ func NewRelay(options *Options) (*Relay, error) {
 	if options == nil || options.Upstream == nil {
 		return nil, errors.New("origin: Upstream is required")
 	}
-	if options.StallTimeout < 0 || options.MaximumRequestBytes < 0 {
-		return nil, errors.New("origin: negative StallTimeout or MaximumRequestBytes")
+	if options.StallTimeout < 0 || options.MaximumRequestBytes < 0 || options.MaximumListingBytes < 0 {
+		return nil, errors.New("origin: negative StallTimeout, MaximumRequestBytes or MaximumListingBytes")
+	}
+	upstream := options.Upstream
+	if client, isClient := upstream.(*http.Client); isClient {
+		withoutRedirects := *client
+		withoutRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		upstream = &withoutRedirects
 	}
 	return &Relay{
-		upstream:            options.Upstream,
+		upstream:            upstream,
 		stallTimeout:        orDefault(options.StallTimeout, DefaultStallTimeout),
 		maximumRequestBytes: orDefault(options.MaximumRequestBytes, DefaultMaximumRequestBytes),
+		maximumListingBytes: orDefault(options.MaximumListingBytes, DefaultMaximumListingBytes),
 		metrics:             options.Metrics,
+		allowHTTP:           options.allowHTTP,
 	}, nil
 }
 
@@ -130,8 +148,8 @@ type Session struct {
 // Open starts a session. The requests git sends through it run on ctx, whose deadline is the
 // fetch's budget; Close ends them.
 func (r *Relay) Open(ctx context.Context, target Target) (*Session, error) {
-	if target.URL == nil || target.URL.Scheme != "https" && target.URL.Scheme != "http" {
-		return nil, errors.New("origin: the target needs an http or https URL")
+	if err := r.checkURL(target.URL); err != nil {
+		return nil, err
 	}
 	if target.MaximumAnswerBytes <= 0 {
 		return nil, errors.New("origin: the target needs MaximumAnswerBytes")
@@ -160,6 +178,21 @@ func (r *Relay) Open(ctx context.Context, target Target) (*Session, error) {
 	}
 	go func() { session.served <- session.server.Serve(listener) }()
 	return session, nil
+}
+
+// checkURL admits B110's origin URLs: https, a host, no user information, query or fragment.
+func (r *Relay) checkURL(origin *url.URL) error {
+	switch {
+	case origin == nil || origin.Host == "":
+		return errors.New("origin: the target needs a URL with a host")
+	case origin.Scheme != "https" && (!r.allowHTTP || origin.Scheme != "http"):
+		return fmt.Errorf("origin: the target's scheme %q is not https", origin.Scheme)
+	case origin.User != nil:
+		return errors.New("origin: the target's URL carries user information")
+	case origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" || origin.RawFragment != "":
+		return errors.New("origin: the target's URL carries a query or a fragment")
+	}
+	return nil
 }
 
 // URL is what git fetches from.
@@ -221,11 +254,14 @@ func newToken() (string, error) {
 	return hex.EncodeToString(token[:]), nil
 }
 
-// upstreamURL is the origin's URL with the smart protocol's path appended.
+// upstreamURL is the origin's URL with the smart protocol's path appended; an escaped path keeps
+// its escapes.
 func (s *Session) upstreamURL(path, query string) string {
 	upstream := *s.target.URL
 	upstream.Path = strings.TrimSuffix(upstream.Path, "/") + path
-	upstream.RawPath = ""
+	if upstream.RawPath != "" {
+		upstream.RawPath = strings.TrimSuffix(upstream.RawPath, "/") + path
+	}
 	upstream.RawQuery = query
 	return upstream.String()
 }
