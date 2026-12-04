@@ -690,10 +690,13 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 }
 
 // failingKeeps is a remote whose keep of a push without a base never succeeds; it hands over the
-// deadline of every read of a pushed snapshot (the taking's and the keep's).
+// deadline of every read of a pushed snapshot (the taking's and the keep's). Only the first read
+// runs git: the keep's answers the same snapshot at once, so the keep reaches its failing accept
+// within its reserve however slow git is on a busy runner.
 type failingKeeps struct {
 	*git.Repositories
 	deadlines chan time.Time
+	read      *sync.Map // run id to its snapshot as git read it first
 }
 
 func (f failingKeeps) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
@@ -702,7 +705,14 @@ func (f failingKeeps) Snapshot(ctx context.Context, project, run uuid.UUID) (mod
 	case f.deadlines <- deadline:
 	default: // the test reads the first two
 	}
-	return f.Repositories.Snapshot(ctx, project, run)
+	if snapshot, found := f.read.Load(run); found {
+		return snapshot.(model.Snapshot), nil //nolint:forcetypeassert // the map holds snapshots only
+	}
+	snapshot, err := f.Repositories.Snapshot(ctx, project, run)
+	if err == nil {
+		f.read.Store(run, snapshot)
+	}
+	return snapshot, err
 }
 
 func (f failingKeeps) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
@@ -721,10 +731,9 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		// The keep's ref read must reach its failing accept within the reserve on a busy runner.
 		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
-			return failingKeeps{Repositories: remote, deadlines: deadlines}
+			return failingKeeps{Repositories: remote, deadlines: deadlines, read: &sync.Map{}}
 		},
 	}))
 	projectID, _ := project(t, application)
