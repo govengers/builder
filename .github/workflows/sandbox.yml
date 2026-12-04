@@ -161,8 +161,9 @@ jobs:
           test -z "$(docker port builder-postgres-1)"
           test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.Config.User}}' builder-server-1)" = "true [ALL] [no-new-privileges:true] 1000:1000"
           # tini is PID 1 and the server its child, so orphans of the server's process groups are reaped
+          docker exec builder-server-1 ps -o pid,ppid,comm
           test "$(docker exec builder-server-1 cat /proc/1/comm)" = tini
-          test -n "$(docker exec builder-server-1 pgrep -P 1 -x server)"
+          test "$(docker exec builder-server-1 sh -c 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = server ] && sed -n "s/^PPid:[[:space:]]*//p" "$p/status"; done')" = 1
       - name: A run end to end in the hardened server (M1)
         working-directory: deploy/compose
         run: |
