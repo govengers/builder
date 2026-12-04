@@ -42,3 +42,9 @@ type AgentConnection struct {
 	// not deliver them again.
 	Holding []uuid.UUID
 }
+
+// AgentGeneration is one connection of an agent in the record: its key and generation.
+type AgentGeneration struct {
+	Key        uuid.UUID
+	Generation int64
+}
