@@ -382,27 +382,53 @@ func removeTree(ctx context.Context, path string) error {
 // times that on a loaded host).
 const removeBatch = 256
 
+// directoryReader is an open directory as removeEntries reads it.
+type directoryReader interface {
+	ReadDir(count int) ([]os.DirEntry, error)
+	Close() error
+}
+
+// openDirectory opens a directory for removeEntries; a test replaces it.
+var openDirectory = func(path string) (directoryReader, error) {
+	return os.Open(path) //nolint:gosec // G304: a leftover of the repository's own object directory
+}
+
 // removeEntries removes everything below the directory path, its entries read a batch at a time.
+// The directory is opened again for every batch, as os.RemoveAll does: a file system may reorder
+// a directory whose entries are removed, so reading on with the same descriptor can skip some,
+// and the directory's own removal would then fail as not empty (golang/go#20841).
 func removeEntries(ctx context.Context, path string) error {
-	directory, err := os.Open(path) //nolint:gosec // G304: a leftover of the repository's own object directory
-	if err != nil {
-		return err
-	}
-	defer func() { _ = directory.Close() }()
 	for {
-		entries, err := directory.ReadDir(removeBatch)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := readBatch(path)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return nil
+		}
 		for _, entry := range entries {
 			if err := removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
 				return err
 			}
 		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
 	}
+}
+
+// readBatch reads up to removeBatch entries of the directory path from its start, none at its end.
+func readBatch(path string) ([]os.DirEntry, error) {
+	directory, err := openDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := directory.ReadDir(removeBatch)
+	closeError := directory.Close()
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return entries, errors.Join(err, closeError)
 }
 
 // writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose
