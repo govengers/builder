@@ -226,9 +226,12 @@ var ErrNoTime = errors.New("the collection's window no longer fits")
 // room it needs for the measured pack bytes and objects (ErrNoRoom), answering a release of its
 // reservation.
 type CollectOptions struct {
-	Drain time.Duration
-	Bound func(packBytes int64) time.Duration
-	Admit func(ctx context.Context, packBytes, objects int64) (func(), error)
+	// MayMoveEnd lets a window of its own (a job) move the end it promised later once, after its
+	// drain, from the measure under the exclusive lock, instead of giving the repository back.
+	MayMoveEnd bool
+	Drain      time.Duration
+	Bound      func(packBytes int64) time.Duration
+	Admit      func(ctx context.Context, packBytes, objects int64) (func(), error)
 }
 
 // Collection is how one window went (B117).

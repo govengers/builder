@@ -103,7 +103,12 @@ sandbox, and the summary names the run that answered it and the time it saved. A
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
-up to three times with backoff; a transfer whose rate stays below 1 byte per second for 60 s in a
+up to three times with backoff, unless the run names a window of the server's object collection
+that refused it (design B117: the server answers 503 with `Retry-After` and
+`Builder-Maintenance-Until` after 20 s; git may report it only as a broken connection, so the CLI
+reads the run): the CLI then pushes again at the window's end when that lies within 30 minutes of
+the push's start, and otherwise stops at once with "the project's repository is under maintenance
+until <time> at the latest" and exit 5; a transfer whose rate stays below 1 byte per second for 60 s in a
 row is given up (libcurl's low-speed rule, git's `http.lowSpeedLimit=1` and `http.lowSpeedTime=60`:
 the rate is averaged over the last 5 s, sent and received bytes together; git has no idle deadline
 of its own). The server sends a keepalive every second while it checks the pack and runs its hook;
@@ -196,13 +201,14 @@ an `end` event whose `exit` is 4.
 | `snapshot` | `commit` (parentless; `pushed` names the commit that went), `tree`, `durationMs` | the snapshot exists |
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
+| `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
 | `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
 | `version` | `version` | `version` |
-| `error` | `message`, `exit` (4) | the CLI could not do its work |
+| `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 
 A run, as an agent reads it:
 
