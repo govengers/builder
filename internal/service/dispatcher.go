@@ -957,7 +957,13 @@ func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, error) 
 		d.readFailed(ctx, err, false, id)
 		return model.Run{}, err
 	}
-	we.String("run.state", string(run.State)).Success()
+	we.String("run.state", string(run.State))
+	if run.State == model.RunStateQueued && run.QueuedAt != nil {
+		// The change feed's delivery and this read, from the queue's commit time (B99's queue
+		// stage before the answer lookup); the database's clock against the server's.
+		we.Duration("run.since_queued", time.Since(*run.QueuedAt))
+	}
+	we.Success()
 	return *run, nil
 }
 

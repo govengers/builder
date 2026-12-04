@@ -74,3 +74,16 @@ func percentile(values []float64, rank float64) float64 {
 	slices.Sort(sorted)
 	return sorted[int(rank*float64(len(sorted)-1)+0.5)]
 }
+
+// The dispatcher's read of a queued run says how long after the queue's commit time it came: the
+// change feed's part of the queue stage, apart from the answer lookup's (B99).
+func TestTheReadOfAQueuedRunSaysHowLongAfterItsQueue(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	read := application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "run.state": "queued"})
+	since, ok := read["run"].(map[string]any)["since_queued"]
+	require.True(t, ok, "%v", read)
+	require.NotNil(t, since)
+}
