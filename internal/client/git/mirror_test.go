@@ -505,6 +505,9 @@ func TestOnlyGitsOwnLinesTellALimitOrAGoneRef(t *testing.T) {
 		"remote: fatal: Out of memory, malloc failed\n",
 		"\rremote: error: pack-objects died of signal 24\n",
 		"remote: fatal: couldn't find remote ref refs/heads/x\n",
+		"fatal: remote error: Out of memory\n",
+		"fatal: remote error: died of signal 24\n",
+		"fatal: remote error: couldn't find remote ref refs/heads/x\n",
 	} {
 		require.False(t, git.GitSays(origin, "Out of memory") || git.GitSays(origin, "died of signal 24") || git.GitSays(origin, "couldn't find remote ref"),
 			"the origin's sideband says nothing of this server's processes: %q", origin)
