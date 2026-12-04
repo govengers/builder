@@ -14,3 +14,12 @@ import (
 func ignoreInKernel(syscall.Signal) error {
 	return fmt.Errorf("the runner supports amd64 and arm64, not %s", runtime.GOARCH)
 }
+
+// isDefault and catchInKernel are amd64 and arm64 only, as ignoreInKernel.
+func isDefault(syscall.Signal) (bool, error) {
+	return false, fmt.Errorf("the runner supports amd64 and arm64, not %s", runtime.GOARCH)
+}
+
+func catchInKernel(syscall.Signal) error {
+	return fmt.Errorf("the runner supports amd64 and arm64, not %s", runtime.GOARCH)
+}

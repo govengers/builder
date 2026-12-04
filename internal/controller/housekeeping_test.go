@@ -3,7 +3,6 @@ package controller_test
 import (
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -37,8 +36,7 @@ func TestTheLogOfAPrunedRunIsRefusedForGood(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, run.FilesPrunedAt, "the API shows the run's files were pruned (B75)")
 	stream := dialLog(t, application, requested.ID, 0)
-	require.NoError(t, stream.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
-	_, _, err = stream.connection.ReadMessage()
+	_, _, err = stream.next(t)
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed, "no end frame: a client never reads a verdict from a pruned log (B72)")
 	require.Equal(t, websocket.ClosePolicyViolation, closed.Code)
@@ -120,8 +118,7 @@ func TestTheLogOfARunBeingPrunedIsHeldOffWithACloseToResumeAfter(t *testing.T) {
 
 	application.Execution.Logs.Prune(requested.ID) // announced: the mark is committing
 	stream := dialLog(t, application, requested.ID, 0)
-	require.NoError(t, stream.connection.SetReadDeadline(time.Now().Add(10*time.Second)))
-	_, _, err = stream.connection.ReadMessage()
+	_, _, err = stream.next(t)
 	var closed *websocket.CloseError
 	require.ErrorAs(t, err, &closed)
 	require.Equal(t, websocket.CloseTryAgainLater, closed.Code, "not final while the mark's outcome is open (B75)")

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -267,10 +266,11 @@ func TestATreeThatExpandsWithoutBoundIsRefusedAtTheBound(t *testing.T) {
 	}
 	commit := intake.caller.Git("commit-tree", "-m", "builder snapshot", below)
 
-	began := time.Now()
 	run, _ := intake.take(t, commit)
 
-	require.Less(t, time.Since(began), 5*time.Second, "the count stops at the bound")
+	// A walk of all 10^12 files would never end: only a count that stops at the bound answers
+	// "more than 10000 files"; one that went on would end at the count timeout instead, with the
+	// summary of a count out of time.
 	require.Equal(t, model.RunStateFinished, run.State)
 	require.Equal(t, model.ErrWorkspaceTooLarge.Error()+": more than 10000 files, at most 10000 files of 1073741824 bytes", run.Summary)
 }

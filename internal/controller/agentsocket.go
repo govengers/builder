@@ -376,6 +376,8 @@ func (s *agentSocket) endReason(err error) string {
 		return service.DisconnectReplaced
 	case protocol.CloseUnauthorized:
 		return service.DisconnectRevoked
+	case protocol.CloseTryAgain:
+		return service.DisconnectUnchecked
 	case closeGoingAway:
 		return service.DisconnectShutdown
 	}
