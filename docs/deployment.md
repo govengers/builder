@@ -137,13 +137,14 @@ An entry housekeeping moved into `trash/` that turned out not to be the one it d
 server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
 
 From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
-(design B117), one repository at a time in a window of at most `GIT_COLLECTION_WINDOW_SECONDS` (120) in which pushes,
-intakes, origin fetches and checkouts of that repository wait; a request of a run with `ref` gets 503 with
-`Retry-After`, which the CLI retries. A repository with work in flight for 30 s is skipped and taken first in the next
-pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the difference to
-it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total` and
-`builder_git_collection_oldest_seconds` (alert over 3 days). A repository whose window keeps timing out
-(`builder_git_collections_total{result="timed_out"}`) needs a longer window.
+(design B117), one repository at a time in a window in which that repository's receive-packs, intakes, origin fetch
+steps, checkouts and the agent's fetches wait: at most 120 s plus 0.25 s per MiB of the repository's packs (about 36
+minutes at the mirror's ceiling of 8 GiB). A window needs free space of twice the repository's pack bytes and about
+1 KiB of memory per object; without them the repository is skipped (`no_room`). A repository with git work in flight
+for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window waits for that work.
+Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the difference to it;
+watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
+`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert over 3 days).
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
