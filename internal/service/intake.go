@@ -699,14 +699,15 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 }
 
 // abandon ends the run of push (a run with ref's own: no stages) whose count ran into its timeout
-// errored (B92), with the stages its push measured (B8), and drops what its push left. Every
-// attempt has a fresh bounded context, tried again with backoff until the record holds the end
-// or the intake's own context ends: its caller's cancellation and deadline (the push's recovery,
-// the establishment's attempt, a deadline's unit), the server's stop (Stop) or a pause (B81).
-// Then the run is still waiting, and its deadline or the next reconciliation takes it again; a
-// retry beyond its caller would hold up the establishment and the server's stop.
+// errored (B92), with the stages its push measured (B8), and drops what its push left. Its
+// writes are not left to its caller's deadline, which the count may have spent: every attempt
+// has a fresh bounded context, tried again with backoff for at most abandonBudget, until the
+// record holds the end, or its caller is cancelled (a pause of the establishment, a push's
+// client that went), the server stops (Stop) or pauses (B81). Then the run is still waiting,
+// and its deadline or the next reconciliation takes it again; a retry beyond those would hold up
+// the establishment and the server's stop.
 func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, cause error) (*model.Run, error) {
-	stoppable, stop := s.endedByStop(ctx)
+	stoppable, stop := s.abandoning(ctx)
 	defer stop()
 	lasting, release := fence(stoppable, s.leader)
 	defer release()
@@ -734,16 +735,31 @@ func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, c
 	return refused, errors.Join(err, s.remote.Discard(dropping, push.Project, push.Run))
 }
 
-// endedByStop is ctx, ended by the server's stop (Stop) too.
-func (s *IntakeService) endedByStop(ctx context.Context) (context.Context, func()) {
-	lasting, cancel := context.WithCancel(ctx)
+// abandonBudget bounds the tries of one abandon (three attempts and their backoff).
+const abandonBudget = 3 * recordAttemptTimeout
+
+// abandoning is abandon's context: ctx's values, ended by ctx's cancel but not by its deadline, by
+// the server's stop (Stop), and after abandonBudget.
+func (s *IntakeService) abandoning(ctx context.Context) (context.Context, func()) {
+	lasting, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonBudget)
 	done := make(chan struct{})
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
-		select {
-		case <-s.stopping:
-			cancel()
-		case <-done:
+		callerDone := ctx.Done()
+		for {
+			select {
+			case <-s.stopping:
+				cancel()
+				return
+			case <-callerDone:
+				if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					cancel()
+					return
+				}
+				callerDone = nil // the caller's deadline passed: the budget bounds the tries now
+			case <-done:
+				return
+			}
 		}
 	}()
 	return lasting, func() {
