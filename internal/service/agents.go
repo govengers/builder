@@ -344,12 +344,11 @@ func (h *AgentHub) Run(ctx context.Context) error {
 	checkAll := make(chan struct{}, 1)
 	reconcile := make(chan struct{}, 1)
 	checking, stopChecking := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	var workers sync.WaitGroup
+	// The key checks have a worker of their own: a revocation never waits behind a
+	// reconciliation's batch (B82); the two meet only on one agent's lock.
+	workers.Go(func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the checks
-		retry := newAgentRetry(func() { signal(reconcile) })
-		defer retry.stop()
 		for {
 			select {
 			case <-checking.Done():
@@ -358,11 +357,22 @@ func (h *AgentHub) Run(ctx context.Context) error {
 				h.checkKeys(checking, []uuid.UUID{key})
 			case <-checkAll:
 				h.checkKeys(checking, h.connectedKeys())
+			}
+		}
+	})
+	workers.Go(func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the reconciliation
+		retry := newAgentRetry(func() { signal(reconcile) })
+		defer retry.stop()
+		for {
+			select {
+			case <-checking.Done():
+				return
 			case <-reconcile:
 				retry.after(h.reconcile(checking))
 			}
 		}
-	}()
+	})
 	err := h.feed.Run(ctx, func(change livewire.Change) {
 		if change.Table != "api_keys" {
 			return
@@ -383,7 +393,7 @@ func (h *AgentHub) Run(ctx context.Context) error {
 		signal(checkAll)
 	})
 	stopChecking()
-	<-done
+	workers.Wait()
 	if ctx.Err() != nil {
 		return nil //nolint:nilerr // the server stops: the feed's end is its cancel
 	}
@@ -533,7 +543,8 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 			defer unlockKey()
 			reading, cancel := context.WithTimeout(unit, agentWriteTimeout) // its own, from the lock on
 			defer cancel()
-			return h.checkKey(reading, id)
+			closed, _, err := h.checkKey(reading, id)
+			return closed, err
 		}()
 		if err != nil {
 			failures = append(failures, err)
@@ -565,10 +576,10 @@ func (e *keyRefusedError) Unwrap() error { return e.err }
 func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) *keyRefusedError {
 	reading, cancel := context.WithTimeout(ctx, agentWriteTimeout)
 	defer cancel()
-	closed, err := h.checkKey(reading, key)
-	if admitError := h.Admit(); err != nil && admitError != nil {
+	closed, paused, err := h.checkKey(reading, key)
+	if paused {
 		h.closeCurrent(key, protocol.CloseNotLeader, "not the leader")
-		return &keyRefusedError{reason: DisconnectUnchecked, err: errors.Join(admitError, err)}
+		return &keyRefusedError{reason: DisconnectUnchecked, err: err}
 	}
 	switch {
 	case err != nil:
@@ -584,19 +595,21 @@ func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) *keyRefuse
 // and says whether it closed one; the caller holds the key's lock. A key it cannot read closes
 // the connection with 1013 (B82): a check fails closed, and the agent dials again, its key read
 // at the handshake. Not while the server does not lead: a paused leader keeps its agents (B81),
-// and the resume's resynchronisation checks every key again.
-func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (bool, error) {
+// and the resume's resynchronisation checks every key again; paused says so, decided once, and
+// err then carries the leadership's error.
+func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (closed, paused bool, err error) {
 	key, err := h.keys.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
-		if h.Admit() == nil {
-			h.closeCurrent(id, protocol.CloseTryAgain, "the agent's key could not be checked; dial again")
+		if admitError := h.Admit(); admitError != nil {
+			return false, true, errors.Join(admitError, err)
 		}
-		return false, err
+		h.closeCurrent(id, protocol.CloseTryAgain, "the agent's key could not be checked; dial again")
+		return false, false, err
 	}
 	if err == nil && key.Active() && key.Role == model.RoleAgent {
-		return false, nil
+		return false, false, nil
 	}
-	return h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked"), nil
+	return h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked"), false, nil
 }
 
 // closeCurrent closes the agent's current connection with code and says whether it had one.
