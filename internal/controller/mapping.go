@@ -49,6 +49,14 @@ func toRunItem(run model.Run) api.RunItem {
 	return item
 }
 
+func toAgentItem(agent model.Agent) api.AgentItem {
+	return api.AgentItem{
+		ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, CPUs: agent.Limits.CPUs,
+		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
+		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt,
+	}
+}
+
 func toKeyItem(key model.APIKey) api.KeyItem {
 	return api.KeyItem{ID: key.ID, Name: key.Name, Role: api.Role(key.Role), CreatedBy: key.CreatedBy, CreatedAt: key.CreatedAt, RevokedAt: key.RevokedAt}
 }

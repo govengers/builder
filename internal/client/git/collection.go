@@ -83,7 +83,7 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	collection.Result, collection.Reason = r.collect(ctx, path, options.Bound(collection.Before.PackBytes), closed, consolidation)
 	collection.Window = time.Since(began)
 	release() // the repack's room is free again; the measure needs none
-	collection.After = r.measureAfter(ctx, path)
+	collection.After, collection.AfterError = r.measureAfter(ctx, path)
 	return collection
 }
 
@@ -105,18 +105,18 @@ const measureTimeout = 10 * time.Second
 
 // measureAfter measures the repository after its window, within measureTimeout and only while the
 // window's context lives: a window whose context ended (its fence, a stop) gives the repository
-// back at once, unmeasured.
-func (r *Repositories) measureAfter(ctx context.Context, path string) model.ObjectCounts {
-	if ctx.Err() != nil {
-		return model.ObjectCounts{}
+// back at once, unmeasured. An unmeasured repository answers why.
+func (r *Repositories) measureAfter(ctx context.Context, path string) (model.ObjectCounts, error) {
+	if err := ctx.Err(); err != nil {
+		return model.ObjectCounts{}, fmt.Errorf("not measured after the window, its context ended: %w", err)
 	}
 	measuring, cancel := context.WithTimeout(ctx, measureTimeout)
 	defer cancel()
 	after, err := r.countObjects(measuring, path)
 	if err != nil {
-		return model.ObjectCounts{}
+		return model.ObjectCounts{}, fmt.Errorf("the measure after the window: %w", err)
 	}
-	return after
+	return after, nil
 }
 
 // failedOrBusy is a window that could not start: busy when a lock was held, failed otherwise.

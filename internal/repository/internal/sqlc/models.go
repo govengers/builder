@@ -11,6 +11,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Agent struct {
+	KeyID          uuid.UUID
+	Session        uuid.UUID
+	Version        string
+	Cpus           float64
+	MemoryBytes    int64
+	Processes      int64
+	Capacity       int64
+	Generation     int64
+	ConnectedAt    time.Time
+	DisconnectedAt *time.Time
+}
+
 type ApiKey struct {
 	ID        uuid.UUID
 	Name      string

@@ -2,6 +2,7 @@ package git_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -440,4 +441,48 @@ func TestAWindowWhoseContextEndedIsNotMeasured(t *testing.T) {
 	})
 	require.Equal(t, model.CollectionFailed, collected.Result, "its work ended with its context")
 	require.Zero(t, collected.After, "no measure after the end of its context")
+}
+
+// failingMeasure runs git, but fails every `count-objects` after the first: the measure after a
+// window.
+type failingMeasure struct {
+	process.Exec
+	mutex    sync.Mutex
+	measures int
+}
+
+func (f *failingMeasure) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if slices.Contains(invocation.Arguments, "count-objects") {
+		f.mutex.Lock()
+		f.measures++
+		later := f.measures > 1
+		f.mutex.Unlock()
+		if later {
+			return process.Result{}, errors.New("count-objects stalled")
+		}
+	}
+	return f.Exec.Run(ctx, invocation)
+}
+
+// A measure after the window that fails is no measure: the counts after stay unknown and the
+// window says why (B117).
+func TestAFailedMeasureAfterTheWindowIsUnknown(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: &failingMeasure{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	require.Equal(t, model.CollectionCollected, collected.Result, collected.Reason)
+	require.Zero(t, collected.After)
+	require.ErrorContains(t, collected.AfterError, "count-objects stalled")
+
+	cancelled := newCollection(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	unmeasured := cancelled.repositories.Collect(ctx, cancelled.project, model.CollectOptions{
+		Drain: time.Second, Bound: generous,
+		Admit: func(context.Context, int64, int64) (func(), error) { cancel(); return func() {}, nil },
+	})
+	require.ErrorIs(t, unmeasured.AfterError, context.Canceled, "skipped after its context ended")
 }

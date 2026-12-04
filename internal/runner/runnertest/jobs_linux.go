@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // TraceMeAndStop is a job that makes itself the runner's tracee (PTRACE_TRACEME) and stops
@@ -36,11 +37,31 @@ func TraceMeAndStop() int {
 // TraceMeIsAllowed is a job that only asks for PTRACE_TRACEME: a kernel or a seccomp profile
 // that refuses it (Yama's ptrace_scope 3, a profile without ptrace) leaves a job no way to stop
 // as the runner's tracee.
+// Once traced, every signal delivered to the traced thread stops it until its tracer, the test
+// process, resumes it, which it never does (os/exec's Wait sees no stops): a Go runtime signal
+// (SIGURG for preemption, more frequent on a busy host) left the probe stopped for good. The
+// thread therefore blocks every signal before it asks, and once traced leaves at once with
+// exit_group, running no Go code that could take a signal; the runtime's other threads are not
+// traced.
 func TraceMeIsAllowed() int {
+	runtime.LockOSThread()
+	if syscall.Gettid() != os.Getpid() {
+		// A traced thread that is not the leader leaves a zombie only its tracer reaps: the
+		// caller must keep the main goroutine on the main thread (runtime.LockOSThread in init).
+		_, _ = fmt.Fprintln(os.Stderr, "traceme: not on the leader thread, refusing to trace this one")
+		return 2
+	}
+	all := ^uint64(0)
+	if _, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, uintptr(unsafe.Pointer(&all)), 0, 8, 0, 0); errno != 0 { //nolint:gosec // G103: the kernel's sigset_t
+		_, _ = fmt.Fprintln(os.Stderr, "block signals:", errno)
+		return 1
+	}
 	if _, _, errno := syscall.RawSyscall(syscall.SYS_PTRACE, syscall.PTRACE_TRACEME, 0, 0); errno != 0 {
 		_, _ = fmt.Fprintln(os.Stderr, "traceme:", errno)
 		return 1
 	}
+	// exit_group does not return; the return below only satisfies the compiler.
+	_, _, _ = syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
 	return 0
 }
 

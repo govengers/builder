@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -57,7 +58,12 @@ type collectingRemote struct {
 	results     map[uuid.UUID]model.CollectionResult
 	drains      map[uuid.UUID]time.Duration
 	uncollected map[uuid.UUID]time.Time
+	collectedAt map[uuid.UUID]time.Time
+	afterError  error
 	took        time.Duration
+	// drainsFully spends the window's whole drain of its context's time before its admission, as
+	// a drain that waited for holds to its end does.
+	drainsFully bool
 }
 
 func (r *collectingRemote) Projects() ([]uuid.UUID, error) { return r.projects, nil }
@@ -66,7 +72,7 @@ func (r *collectingRemote) PackBytes(project uuid.UUID) (int64, error) {
 	return r.packBytes[project], nil
 }
 
-func (r *collectingRemote) CollectedAt(uuid.UUID) time.Time { return time.Time{} }
+func (r *collectingRemote) CollectedAt(project uuid.UUID) time.Time { return r.collectedAt[project] }
 
 func (r *collectingRemote) UncollectedSince(project uuid.UUID) time.Time {
 	return r.uncollected[project]
@@ -78,6 +84,11 @@ func (r *collectingRemote) Collect(ctx context.Context, project uuid.UUID, optio
 	r.drains[project] = options.Drain
 	if ctx.Err() != nil {
 		return model.Collection{Result: model.CollectionFailed, Reason: ctx.Err()}
+	}
+	if deadline, bounded := ctx.Deadline(); bounded && r.drainsFully {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-options.Drain))
+		defer cancel()
 	}
 	packBytes, grew := r.grown[project]
 	if !grew {
@@ -92,7 +103,12 @@ func (r *collectingRemote) Collect(ctx context.Context, project uuid.UUID, optio
 	}
 	defer release()
 	time.Sleep(r.took)
-	return model.Collection{Result: r.results[project]}
+	if r.results[project] == model.CollectionCollected {
+		r.collectedAt[project] = time.Now()
+	}
+	return model.Collection{
+		Result: r.results[project], Before: model.ObjectCounts{PackBytes: r.packBytes[project]}, AfterError: r.afterError,
+	}
 }
 
 // requestingRecord records the collections a pass requests.
@@ -110,7 +126,7 @@ func newCollecting(t *testing.T, packBytes map[uuid.UUID]int64) (*HousekeepingSe
 	t.Helper()
 	remote := &collectingRemote{
 		packBytes: packBytes, grown: map[uuid.UUID]int64{}, results: map[uuid.UUID]model.CollectionResult{}, drains: map[uuid.UUID]time.Duration{},
-		uncollected: map[uuid.UUID]time.Time{},
+		uncollected: map[uuid.UUID]time.Time{}, collectedAt: map[uuid.UUID]time.Time{},
 	}
 	for project := range packBytes {
 		remote.projects = append(remote.projects, project)
@@ -300,4 +316,65 @@ func TestTheOldestFailingAgeOutlastsARestart(t *testing.T) {
 	require.Zero(t, restarted.oldestFailing(), "nothing known before the next pass")
 	restarted.collections.record(project, model.CollectionTimedOut)
 	require.InDelta(t, (4 * 24 * time.Hour).Seconds(), restarted.oldestFailing().Seconds(), 60, "the age from the files, not from the restart")
+}
+
+// A repository whose attempt failed for a passing reason and that a full pass then did not reach
+// rises to the front for the next pass: it is attempted again within two passes after its failure,
+// however full the passes stay (B117).
+func TestAFailedRepositoryIsTriedAgainWithinTwoPasses(t *testing.T) {
+	t.Parallel()
+	failed, first, second := uuid.New(), uuid.New(), uuid.New()
+	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{failed: 1 << 20, first: 1 << 20, second: 1 << 20})
+	remote.projects = []uuid.UUID{failed, first, second}
+	remote.collectedAt[failed] = time.Now().Add(-3 * time.Hour) // the oldest collection
+	remote.collectedAt[first] = time.Now().Add(-2 * time.Hour)
+	remote.collectedAt[second] = time.Now().Add(-time.Hour)
+	remote.results[failed] = model.CollectionNoRoom // the disk briefly full
+	remote.took = 1500 * time.Millisecond
+	onlyOne := func() map[uuid.UUID]model.CollectionResult {
+		ctx, cancel := context.WithTimeout(t.Context(), collectionDrain+windowBound(1<<20)+time.Second) // room for one window
+		defer cancel()
+		report := newPassReport()
+		require.NoError(t, service.collectStep(ctx, report, false))
+		return resultsOf(report)
+	}
+
+	require.Equal(t, model.CollectionNoRoom, onlyOne()[failed])
+	remote.results[failed] = model.CollectionCollected // the room is back
+	results := onlyOne()
+	require.Equal(t, model.CollectionCollected, results[first], "not reached: ahead of the failed one")
+	require.Equal(t, model.CollectionNotReached, results[failed])
+	require.Equal(t, model.CollectionCollected, onlyOne()[failed], "not reached by a full pass: at the front of the next")
+}
+
+// A measure after the window that failed leaves the freed bytes alone and names its error on the
+// wide event, never all the bytes before as freed (B117).
+func TestAnUnmeasuredWindowFreesNothing(t *testing.T) {
+	t.Parallel()
+	project := uuid.New()
+	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{project: 1 << 20})
+	remote.afterError = errors.New("the measure after the window: context deadline exceeded")
+	collected := service.collectOne(t.Context(), project, collectionDrain, false)
+	require.Equal(t, model.CollectionCollected, collected.collection.Result)
+	require.Zero(t, testutil.ToFloat64(service.collectionMetrics.freed), "no measure, nothing freed")
+	require.Equal(t, remote.afterError.Error(), collected.fields()["measure_error"])
+
+	remote.afterError = nil
+	collected = service.collectOne(t.Context(), project, collectionDrain, false)
+	require.InDelta(t, float64(1<<20), testutil.ToFloat64(service.collectionMetrics.freed), 0, "measured: all of it went")
+	require.NotContains(t, collected.fields(), "measure_error")
+}
+
+// Inside a job of its own the window's bound starts at its admission, from the measure under the
+// exclusive lock: a repository that grew while a long drain waited is still collected (B117).
+func TestAJobCollectsARepositoryThatGrewDuringItsDrain(t *testing.T) {
+	t.Parallel()
+	growing := uuid.New()
+	service, remote, _ := newCollecting(t, map[uuid.UUID]int64{growing: 1 << 30})
+	remote.grown[growing] = 2 << 30
+	remote.drainsFully = true
+	report := service.collectOne(t.Context(), growing, eventualDrain, true)
+	require.Equal(t, model.CollectionCollected, report.collection.Result)
+	require.NoError(t, service.Collect(t.Context(), model.CollectionPayload{ProjectID: growing, Eventual: true}))
+	require.Equal(t, model.CollectionCollected, service.collections.state(growing).last, "the job's window ran")
 }
