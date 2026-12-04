@@ -57,7 +57,7 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	if err != nil {
 		return model.Collection{Result: model.CollectionFailed, Reason: err}
 	}
-	end, forget := r.noteWindow(project, options.Drain+options.Bound(packBytes)+checksTimeout+measureTimeout)
+	end, forget := r.noteWindow(project, options.Drain+options.Bound(packBytes)+checkCommands*checkTimeout+measureTimeout)
 	defer forget()
 	exclusiveContext, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
@@ -77,22 +77,23 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 // the refs checked, the measure, the admission, which gives the repository back as not reached
 // when the window's bound from that measure and the measure after it no longer fit before the
 // end, then the collection and the measure after it. A window of its own (options.MayMoveEnd)
-// moves the end later once instead, from that measure (B117).
+// moves the end later once instead, from that measure (B117). The checks before the window hold
+// the repository exclusive: each command bounded on its own (checkTimeout).
 func (r *Repositories) collectClosed(outer context.Context, project uuid.UUID, options model.CollectOptions, closed exclusive, collection *model.Collection) {
 	path := r.Path(project)
 	ctx, cancelEnd := context.WithDeadline(outer, closed.end)
 	defer cancelEnd()
 	var err error
-	checking, cancel := context.WithTimeout(ctx, checksTimeout)
-	defer cancel()
-	if err := r.checkRefs(checking, path); err != nil {
+	if err := r.checkRefs(ctx, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionDangling, err
 		if !errors.Is(err, errDangling) {
 			collection.Result = model.CollectionFailed
 		}
 		return
 	}
-	if collection.Before, err = r.countObjects(checking, path); err != nil {
+	measuring, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	if collection.Before, err = r.countObjects(measuring, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionFailed, err
 		return
 	}
@@ -136,10 +137,12 @@ func admissionResult(err error) model.CollectionResult {
 	}
 }
 
-// checksTimeout bounds the check of the refs and the measure before a window, and
-// measureTimeout the measure after it: both hold the repository exclusive.
+// checkTimeout bounds each command of the checks before a window (the refs' listing, their
+// check, the measure), and measureTimeout the measure after it: all hold the repository
+// exclusive.
 const (
-	checksTimeout  = 10 * time.Second
+	checkTimeout   = 10 * time.Second
+	checkCommands  = 3 // for-each-ref, cat-file and count-objects
 	measureTimeout = 10 * time.Second
 )
 
@@ -212,9 +215,12 @@ func (r *Repositories) closeRepository(ctx context.Context, path string, drain t
 // on it forever (B117).
 var errDangling = errors.New("a ref names a missing object")
 
-// checkRefs checks that every ref names an object the repository holds.
+// checkRefs checks that every ref names an object the repository holds, each command within
+// checkTimeout.
 func (r *Repositories) checkRefs(ctx context.Context, path string) error {
-	refs, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}})
+	listing, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	refs, err := r.git(listing, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}})
 	if err != nil {
 		return err
 	}
@@ -230,7 +236,9 @@ func (r *Repositories) checkRefs(ctx context.Context, path string) error {
 	if objects.Len() == 0 {
 		return nil
 	}
-	answers, err := r.git(ctx, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())})
+	checking, cancelCheck := context.WithTimeout(ctx, checkTimeout)
+	defer cancelCheck()
+	answers, err := r.git(checking, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())})
 	if err != nil {
 		return err
 	}

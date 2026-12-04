@@ -343,7 +343,7 @@ func TestAWindowNamesItsEndWhileItRuns(t *testing.T) {
 		return running
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Zero(t, end.Nanosecond(), "whole seconds")
-	promised := 2*time.Second + time.Minute + 20*time.Second // drain, bound, the checks before and the measure after
+	promised := 2*time.Second + time.Minute + 40*time.Second // drain, bound, the three checks before and the measure after
 	require.False(t, end.Before(began.Add(promised)))
 	require.False(t, end.After(time.Now().Add(promised+time.Second)))
 	require.Equal(t, model.CollectionBusy, (<-collected).Result, "the hold outlived the drain")
@@ -601,4 +601,39 @@ func TestAWindowOfItsOwnMovesItsEndOnce(t *testing.T) {
 	collected := repositories.Collect(t.Context(), watcher.project, model.CollectOptions{MayMoveEnd: true, Drain: time.Second, Bound: grown, Admit: admitted})
 	require.Equal(t, model.CollectionCollected, collected.Result, collected.Reason)
 	require.False(t, watcher.seen.Before(began.Add(time.Hour)), "the end moved past the grown bound: %s", watcher.seen)
+}
+
+// slowRunner runs git, each `for-each-ref` and `count-objects` after a delay that honours the
+// command's context.
+type slowRunner struct {
+	process.Exec
+	delay time.Duration
+}
+
+func (s slowRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if slices.Contains(invocation.Arguments, "for-each-ref") || slices.Contains(invocation.Arguments, "count-objects") {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return process.Result{}, ctx.Err()
+		}
+	}
+	return s.Exec.Run(ctx, invocation)
+}
+
+// Each check before a window has a bound of its own: checks that take longer together than one
+// bound still collect (B117).
+func TestTheChecksBeforeAWindowAreBoundedEachOnItsOwn(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: slowRunner{delay: 6 * time.Second}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("kept", "kept")
+	commit := caller.commit(caller.tree())
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/"+uuid.Must(uuid.NewV7()).String())
+	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	require.Equal(t, model.CollectionCollected, collected.Result, "6 s + 6 s of checks, each within its 10 s: %v", collected.Reason)
 }
