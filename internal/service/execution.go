@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -216,12 +215,7 @@ func (s *ExecutionService) forgetUnreadable(run uuid.UUID) {
 func (s *ExecutionService) unreadableError() error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if len(s.unreadable) == 0 {
-		return nil
-	}
-	// One of them names the failure; which one does not matter.
-	runs := slices.SortedFunc(maps.Keys(s.unreadable), func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
-	return fmt.Errorf("%d runs, run %s among them: %w", len(runs), runs[0], s.unreadable[runs[0]])
+	return unreadableReport(s.unreadable)
 }
 
 // Executing answers the runs this server executes now.

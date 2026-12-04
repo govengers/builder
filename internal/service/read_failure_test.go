@@ -276,6 +276,30 @@ func TestAReadThatFailedForGoodIsReportedAndWaitsForTheNextResync(t *testing.T) 
 	require.NoError(t, dispatcher.Ready(t.Context()))
 }
 
+// A change whose read failed for good is reported until the same run is read again: its next
+// change ends the report, without a resynchronisation.
+func TestAChangeWhoseReadFailedForGoodIsReportedUntilTheRunIsReadAgain(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	refusing := application.NewRefusingRuns(t)
+	changes := make(chan livewire.Change)
+	dispatcher, _ := newDispatcher(t, application, dispatching{runs: refusing.Service, feed: scriptedFeed{changes: changes}})
+	runDispatcher(t, dispatcher)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.resync", "outcome": "success"})
+
+	refusing.Break.Store(true)
+	changes <- changed(run)
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "outcome": "failure", "read.permanent": "true"})
+	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
+
+	refusing.Break.Store(false)
+	changes <- changed(run)
+	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
+		"the run's next read ends the report")
+}
+
 // An execution whose read fails holds its slot while it tries again; a cancel meanwhile ends it
 // and frees the slot for the next run, though the record still refuses (B62, B71).
 func TestACancelFreesTheSlotOfAnExecutionWhoseReadFails(t *testing.T) {

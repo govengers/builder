@@ -1,10 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net"
+	"slices"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -35,13 +39,24 @@ func transientFailure(err error) bool {
 // resynchronisation, which reads every open run.
 const maximumUnread = 1000
 
+// unreadableReport reports runs whose read failed for good, each with its failure (readiness);
+// nil when there are none. One of them names the failure: the lowest id, so the report is stable.
+func unreadableReport(failures map[uuid.UUID]error) error {
+	if len(failures) == 0 {
+		return nil
+	}
+	runs := slices.SortedFunc(maps.Keys(failures), func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
+	return fmt.Errorf("%d runs, run %s among them: %w", len(runs), runs[0], failures[runs[0]])
+}
+
 // readFailed handles a failed read of the record by the dispatcher. A run that is gone, or a
 // server that stops, needs nothing. A transient failure keeps the runs, or the whole
 // resynchronisation, for one retry timer with backoff that brings them back through
 // handleChanges, ordered with whatever else changed (B71); a run read again while it waits is
 // kept once. A permanent failure is reported (the event, a metric, readiness) and nothing is tried
-// again: the runs stay as the record has them, queued runs queued, until a resynchronisation
-// reads them.
+// again: the runs stay as the record has them, queued runs queued, and readiness reports each
+// until it is read and dispatched (a later change, a resynchronisation), a failed list of the open
+// runs until a resynchronisation reads it.
 func (d *Dispatcher) readFailed(ctx context.Context, err error, resync bool, ids ...uuid.UUID) {
 	if ctx.Err() != nil || errors.Is(err, model.ErrNotFound) {
 		return
@@ -50,7 +65,12 @@ func (d *Dispatcher) readFailed(ctx context.Context, err error, resync bool, ids
 		wideevent.FromContext(ctx).Bool("read.permanent", true)
 		d.readFailures.Inc()
 		d.mutex.Lock()
-		d.unreadable = err
+		if resync {
+			d.unreadableList = err
+		}
+		for _, id := range ids {
+			d.unreadable[id] = err
+		}
 		d.mutex.Unlock()
 		return
 	}

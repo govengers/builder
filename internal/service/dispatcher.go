@@ -79,15 +79,17 @@ type Dispatcher struct {
 	ended      chan struct{}
 	// unread are the runs whose read failed for a while, resyncLater a resynchronisation that
 	// did: the one retry timer (retryStop disarms it, retryAttempt counts its rounds) brings them
-	// back to handleChanges; maximumUnread bounds unread (readFailed). unreadable is a read that
-	// failed for good, reported by readiness until a resynchronisation reads.
-	unread        map[uuid.UUID]bool
-	resyncLater   bool
-	retryStop     func() bool
-	retryAttempt  int
-	maximumUnread int
-	unreadable    error
-	readFailures  prometheus.Counter
+	// back to handleChanges; maximumUnread bounds unread (readFailed). unreadable are the runs
+	// whose read failed for good, each until it is dispatched, unreadableList a list of the open
+	// runs that failed for good, until a resynchronisation reads it (readiness).
+	unread         map[uuid.UUID]bool
+	resyncLater    bool
+	retryStop      func() bool
+	retryAttempt   int
+	maximumUnread  int
+	unreadable     map[uuid.UUID]error
+	unreadableList error
+	readFailures   prometheus.Counter
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -125,7 +127,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		now: options.Now, afterFunc: options.AfterFunc,
 		deadlines: map[uuid.UUID]func() bool{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		starts: make(chan uuid.UUID), closed: make(chan struct{}), stuck: map[uuid.UUID]uuid.UUID{}, reconciled: make(chan struct{}), ended: make(chan struct{}),
-		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread,
+		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread, unreadable: map[uuid.UUID]error{},
 		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: options.Namespace, Subsystem: "runs", Name: "dispatch_read_failures_total",
 			Help: "Reads of the record by the dispatcher that failed for good; their runs wait for the next resynchronisation.",
@@ -528,8 +530,11 @@ func (d *Dispatcher) Ready(context.Context) error {
 		return errors.New("the runtime cannot be asked for leftover sandboxes; no run starts")
 	case len(d.stuck) > 0:
 		return fmt.Errorf("%d leftover sandboxes could not be removed; each holds a slot", len(d.stuck))
-	case d.unreadable != nil:
-		return fmt.Errorf("a read of the record failed for good; its runs wait for the next resynchronisation: %w", d.unreadable)
+	case d.unreadableList != nil:
+		return fmt.Errorf("the read of the open runs failed for good; they wait for the next resynchronisation: %w", d.unreadableList)
+	}
+	if err := unreadableReport(d.unreadable); err != nil {
+		return fmt.Errorf("a read of the record failed for good; its runs wait for their next change or resynchronisation: %w", err)
 	}
 	if err := d.executions.unreadableError(); err != nil {
 		return fmt.Errorf("an execution's read of the record failed for good; its run stays queued: %w", err)
@@ -603,10 +608,10 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		d.readFailed(ctx, err, true)
 		return
 	}
-	// The open runs were read: a read that failed for good before is answered. A watched run
-	// whose read fails for good below reports it again.
+	// The open runs were read: the list is answered, and every run read here is dispatched below,
+	// which ends its report. A watched run whose read fails for good below reports it again.
 	d.mutex.Lock()
-	d.unreadable = nil
+	d.unreadableList = nil
 	d.mutex.Unlock()
 	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range open {
@@ -684,8 +689,12 @@ func queuedAt(run model.Run) time.Time {
 	return run.CreatedAt
 }
 
-// dispatch acts on a run's state.
+// dispatch acts on a run's state; the run was read, so a read of it that failed for good is
+// answered.
 func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
+	d.mutex.Lock()
+	delete(d.unreadable, run.ID)
+	d.mutex.Unlock()
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)
