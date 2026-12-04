@@ -1,0 +1,7 @@
+# Breaking changes of the OpenAPI document a pull request makes on purpose (just openapi-check): one line
+# per change as oasdiff states it, method, path and message. Remove a line once its change is on main.
+# W8d (design B82): the role agent widens the enum Role of the keys' answers; the generated clients
+# of this repository are regenerated with it.
+GET /api/v1/keys added the new `agent` enum value to the `items/items/role` response property for the response status `200`
+POST /api/v1/keys added the new `agent` enum value to the `role` response property for the response status `201`
+DELETE /api/v1/keys/{id} added the new `agent` enum value to the `role` response property for the response status `200`

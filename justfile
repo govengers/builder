@@ -91,7 +91,7 @@ openapi-check base="":
     fi
     mkdir -p sandbox
     git show "$fork:openapi.yaml" > sandbox/openapi-base.yaml
-    go tool oasdiff breaking sandbox/openapi-base.yaml openapi.yaml --fail-on ERR
+    go tool oasdiff breaking sandbox/openapi-base.yaml openapi.yaml --fail-on ERR --err-ignore openapi-breaking.ignore
 
 # Unit tests of changed and affected packages on one PostgreSQL; the Go test cache replays the rest (TST-014, TST-016).
 # Fails below the coverage threshold (TST-010); reports the slowest tests and those over the budget (TST-017)
