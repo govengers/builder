@@ -142,9 +142,12 @@ server's while a pass removed it. Look at it, then delete it by hand; no pass re
 From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
 (design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
 about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
-fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s, which the CLI retries
-with backoff; so a push to a repository of 8 GiB may take up to 36 minutes of retries while its window runs, once a
-day. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
+fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s with the window's end.
+The refused run's deadline moves past that end, so the CLI's retry with backoff lands once the window ended, when that
+end is within the CLI's 30-minute push budget; when it is later (a repository over about 6.5 GiB of packs, or a window
+that waits for work in flight), `builder run` stops at once with "the project's repository is under maintenance until
+<time>" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
+1.8 GiB) run only after the daily pass at `HOUSEKEEPING_AT`; choose that hour for the least pushing. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
 container's memory limit counts); without them the repository is skipped (`no_room`). A repository with git work in
 flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window runs in a job of
 its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its

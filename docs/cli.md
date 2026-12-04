@@ -26,6 +26,7 @@ Every verb exits with one of these (design B63):
 | 2 | errored: the infrastructure failed (image, sandbox, memory, a lost host, a server restart); never a statement about the tree, run it again |
 | 3 | cancelled: the run was cancelled, by `builder cancel`, `--cancel-on-interrupt`, an interrupt before the push ended, or the server ("no push received") |
 | 4 | the CLI could not do its work: usage (also no verb), configuration, network, authentication, a failed snapshot or push, output it could not write (a full disk, a closed pipe), or an interrupt that left the run going |
+| 5 | try again later: from W17b, the project's repository is under maintenance (its object collection, design B117) until a time the CLI prints, later than its push could wait; the run ends `errored` with that time |
 
 The verdict is read only from the server's end frame, never guessed from a closed connection.
 
