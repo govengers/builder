@@ -582,6 +582,16 @@ func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict mo
 	})
 }
 
+// GiveUpOnAgent finishes the run of agent's assignment of fence errored with summary (B85, B86):
+// guarded by state, agent and fence.
+func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "giveUpRun", func(current model.Run) (model.Run, error) {
+		given, err := current.GivenUpOn(agent, fence, summary)
+		given.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return given, err
+	})
+}
+
 // RunningOfAgent answers the running runs of an agent, oldest first (B83, B86).
 func (s *RunService) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
 	return s.runs.RunningOfAgent(ctx, agent)

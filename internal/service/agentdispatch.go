@@ -56,13 +56,21 @@ type AgentDispatch struct {
 	// settled: the read of their state failed so far (settleEnded).
 	settling      map[uuid.UUID]assignment
 	settlingTries int
-	settleArmed   bool // one retry of settleEnded is armed, at most
-	// afterFunc arms the retries (time.AfterFunc; a test's to drive).
-	afterFunc func(delay time.Duration, work func()) func() bool
+	settleArmed   bool        // one retry of settleEnded is armed, at most
+	settleStop    func() bool // its timer's stop, for Stop
 	// readRun reads a run of the record (the RunService's ByID; a test's to fail).
 	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
-	paused  bool
-	retry   bool // a retry of the assignment is armed
+	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
+	// agentdeadline.go); afterFunc arms them and the settlements' retry.
+	// revoking are the agents whose revocation a check found before Run: their runs end once
+	// the dispatch serves.
+	revoking  map[uuid.UUID]bool
+	graces    map[uuid.UUID]*deadline
+	backstops map[uuid.UUID]*deadline
+	stopped   bool // Stop: no deadline is armed any more
+	afterFunc func(delay time.Duration, work func()) func() bool
+	paused    bool
+	retry     bool // a retry of the assignment is armed
 }
 
 // assignment is a run an agent owns: its agent and fence.
@@ -75,12 +83,14 @@ type assignment struct {
 const assignRetry = time.Second
 
 // AgentDispatchOptions configure an AgentDispatch. AgentHub, RunService and Emitter are required;
-// RecordAttemptTimeout bounds one write or read of the record, zero is 10 s.
+// RecordAttemptTimeout bounds one write or read of the record, zero is 10 s; AfterFunc arms the
+// graces and backstops, nil is time.AfterFunc.
 type AgentDispatchOptions struct {
 	AgentHub             *AgentHub
 	RunService           *RunService
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
+	AfterFunc            func(delay time.Duration, work func()) func() bool
 }
 
 // NewAgentDispatch checks the options and follows the hub's connections.
@@ -95,7 +105,10 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
-		afterFunc: func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop },
+		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
+	}
+	if dispatch.afterFunc == nil {
+		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
 	}
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
@@ -129,6 +142,7 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 		d.endedMeanwhile[run] = true
 	}
 	d.dropVerdicts(run)
+	d.disarmBackstop(run)
 	if pending, settling := d.settling[run]; settling && !found(d.running, run) {
 		d.running[run] = pending // its settled goes now, below
 	}
@@ -201,12 +215,15 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 		return []error{err}
 	}
 	d.mutex.Lock()
-	defer d.mutex.Unlock()
 	for _, run := range running {
 		if run.AgentID != nil {
 			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
 		}
 	}
+	d.armFromRecord(running)
+	owners := d.ownersLocked()
+	d.mutex.Unlock()
+	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
 	return nil
 }
 
@@ -247,7 +264,10 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	for _, verdict := range d.verdicts {
 		signal(verdict.wake)
 	}
+	d.armFromRecord(running)
+	owners := d.ownersLocked()
 	d.mutex.Unlock()
+	d.hub.Check(owners...) // a revocation while the server was paused (B82)
 	failures := d.settleEnded(ctx)
 	for _, next := range deliveries {
 		d.deliver(next.agent, next.run)
@@ -292,15 +312,16 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 	}
 	d.settlingTries++
 	serving := d.ctx
-	if serving == nil || serving.Err() != nil || d.settleArmed {
+	if serving == nil || serving.Err() != nil || d.settleArmed || d.stopped {
 		return failures
 	}
 	d.settleArmed = true
-	d.afterFunc(retryBackoff(d.settlingTries), func() {
+	d.settleStop = d.afterFunc(retryBackoff(d.settlingTries), func() {
 		d.mutex.Lock()
-		d.settleArmed = false
+		d.settleArmed, d.settleStop = false, nil
+		stopped := d.stopped
 		d.mutex.Unlock()
-		if serving.Err() == nil {
+		if serving.Err() == nil && !stopped {
 			d.settleEnded(serving)
 		}
 	})
@@ -317,14 +338,33 @@ func found(assignments map[uuid.UUID]assignment, run uuid.UUID) bool {
 func (d *AgentDispatch) Run(ctx context.Context) error {
 	d.mutex.Lock()
 	d.ctx = ctx
+	revoked := slices.Collect(maps.Keys(d.revoking))
+	clear(d.revoking)
 	d.mutex.Unlock()
+	for _, key := range revoked { // revocations a check found before the dispatch served (B82)
+		go d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryAgentRevoked})
+	}
 	d.assign()
 	<-ctx.Done()
 	return nil
 }
 
-// Stop implements Agents.
-func (*AgentDispatch) Stop() {}
+// Stop implements Agents: the server stops, and its deadlines with it; none is armed after.
+func (d *AgentDispatch) Stop() {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.stopped = true
+	for key := range d.graces {
+		d.disarmGrace(key)
+	}
+	for run := range d.backstops {
+		d.disarmBackstop(run)
+	}
+	if d.settleStop != nil {
+		d.settleStop()
+		d.settleArmed, d.settleStop = false, nil
+	}
+}
 
 // assign gives every waiting run it can an agent with a free slot, oldest run first, the agent
 // with the most free slots first; each assignment is written on a goroutine of its own.
@@ -435,6 +475,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		return assignEnded, 0
 	}
 	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.AssignmentFence}
+	d.armBackstop(*assigned)
 	if d.agents[agent.key] != agent || agent.delivered[assigned.ID] {
 		d.mutex.Unlock()
 		return assignWelcome, 0
