@@ -173,8 +173,8 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
 	require.NoError(t, err)
+	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
-	application.newAgents(t, repositories, options.AgentRhythm)
 	application.Engine = newEngine(t, application, identities)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})

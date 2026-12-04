@@ -71,6 +71,8 @@ func (c *recordedConnection) Close(code int, _ string) {
 	}
 }
 
+func (*recordedConnection) Send(any) error { return nil }
+
 func (c *recordedConnection) closed() int {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -90,12 +92,12 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	key := uuid.New()
 	newer, older := &recordedConnection{}, &recordedConnection{}
 
-	generation, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, newer)
+	generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, newer)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), generation)
 	hub.Disconnect(t.Context(), key, 2, service.DisconnectClosed)
 
-	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, older)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, older)
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))
@@ -120,7 +122,7 @@ func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
 	connection := &recordedConnection{}
 
 	key := uuid.New()
-	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
 	require.Error(t, err, "no welcome")
 	require.Equal(t, protocol.CloseTryAgain, connection.closed())
 	require.False(t, hub.Current(key, 1), "the closed connection is no connection")
@@ -145,7 +147,7 @@ func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
 	connection := &recordedConnection{}
 	key := uuid.New()
 
-	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
 	require.ErrorIs(t, err, model.ErrNotFound)
 	require.Equal(t, protocol.CloseUnauthorized, connection.closed())
 	require.False(t, hub.Current(key, 1))
@@ -189,7 +191,7 @@ func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
 
 	connecting, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	_, err = hub.Connect(connecting, uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	_, _, err = hub.Connect(connecting, uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
 	require.NoError(t, err)
 }
 
@@ -223,7 +225,7 @@ func TestAConnectAPauseEndedIsRefusedAsNotTheLeader(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
 	require.ErrorIs(t, err, leadership.ErrNotLeading)
 }
 
@@ -333,7 +335,7 @@ func TestARevocationDoesNotWaitForAReconciliation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	key, connection := uuid.New(), &recordedConnection{}
-	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -371,7 +373,7 @@ func TestAKeyReadThatFailedInAPauseRefusesTheDialAsNotTheLeader(t *testing.T) {
 	require.NoError(t, err)
 	connection := &recordedConnection{}
 
-	_, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
 	require.ErrorIs(t, err, leadership.ErrNotLeading)
 	require.Equal(t, protocol.CloseNotLeader, connection.closed())
 }
