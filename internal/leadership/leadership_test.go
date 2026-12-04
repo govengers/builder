@@ -22,6 +22,7 @@ import (
 
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
@@ -860,4 +861,54 @@ func TestACommitOfAHiddenWriteItsCallerCutPauses(t *testing.T) {
 			awaitState(t, leader.candidate, leadership.StateLeading)
 		})
 	}
+}
+
+// commitDropper loses the connection of the commit its test armed right after the commit went
+// out: the database may commit, the client never hears.
+type commitDropper struct {
+	armed atomic.Bool
+}
+
+func (d *commitDropper) wrap(connection net.Conn) net.Conn {
+	return &droppingConnection{Conn: connection, dropper: d}
+}
+
+type droppingConnection struct {
+	net.Conn
+	dropper *commitDropper
+}
+
+func (c *droppingConnection) Write(message []byte) (int, error) {
+	written, err := c.Conn.Write(message)
+	if len(message) > 0 && message[0] == 'Q' && strings.Contains(string(message), "commit\x00") && c.dropper.armed.Swap(false) {
+		_ = c.Close()
+	}
+	return written, err
+}
+
+// The facts of finished runs are written in one transaction (B41, B81): a connection lost after
+// the commit went out fails the write and pauses the server, so the drain settles the facts before
+// anything reads them back; none vanishes silently.
+func TestAFactWriteWhoseConnectionIsLostAfterItsCommitPausesTheServer(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	var dropper commitDropper
+	pool := newPoolDialing(t, leader.candidate, dropper.wrap)
+	facts, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
+	finishedAt := time.Now()
+	run := model.Run{
+		ID: uuid.New(), ProjectID: uuid.New(), Project: "builder", Recipe: model.Recipe{Name: "check", Kind: model.RecipeKindCheck},
+		RequestedBy: uuid.New(), State: model.RunStateFinished, Verdict: model.VerdictGreen, CreatedAt: finishedAt, FinishedAt: &finishedAt,
+	}
+
+	dropper.armed.Store(true)
+	_, err = facts.Record(t.Context(), []model.Run{run})
+	require.Error(t, err, "the write's outcome is unknown, never a success")
+	require.Equal(t, leadership.StatePaused, state(leader.candidate), "paused before the write's error returned")
+	<-leader.paused
+	leader.resumes <- struct{}{}
+	<-leader.resumed
+	awaitState(t, leader.candidate, leadership.StateLeading)
 }
