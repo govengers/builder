@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -37,23 +38,48 @@ func NewAgentRepository(options *AgentRepositoryOptions) (*AgentRepository, erro
 // Connect records an agent's hello and raises its generation, which it answers: the connection
 // of that generation is the agent's current one. A key that is no active agent key any more is
 // model.ErrNotFound: nothing is written.
-func (r *AgentRepository) Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (int64, error) {
-	var generation int64
+func (r *AgentRepository) Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten *time.Time, err error) {
 	change := Change{Operation: "connectAgent", Parameters: map[string]any{
 		"agent": key, "session": connection.Session, "version": connection.Version, "capacity": connection.Capacity,
 	}}
-	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		var err error
-		generation, err = queries.ConnectAgent(ctx, sqlc.ConnectAgentParams{
+	err = r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.ConnectAgent(ctx, sqlc.ConnectAgentParams{
 			KeyID: key, Session: connection.Session, Version: connection.Version, Cpus: connection.Limits.CPUs,
 			MemoryBytes: connection.Limits.MemoryBytes, Processes: int64(connection.Limits.Processes), Capacity: int64(connection.Capacity),
 		})
+		generation = row.Generation
+		if row.ForgottenSession != nil && *row.ForgottenSession == connection.Session {
+			forgotten = row.ForgottenAt
+		}
 		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("connect agent %s: %w", key, mapError(err))
+		return 0, nil, fmt.Errorf("connect agent %s: %w", key, mapError(err))
 	}
-	return generation, nil
+	return generation, forgotten, nil
+}
+
+// Forget declares an agent gone (B85, forgetAgent): its session now is the forgotten one, and its
+// row disconnected if a lost write left it connected, with its audit row; the caller decided that
+// the agent has no current connection. An unknown agent is model.ErrNotFound.
+func (r *AgentRepository) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error) {
+	var forgotten *model.Agent
+	change := Change{Operation: "forgetAgent", Parameters: map[string]any{"agent": key}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		if _, err := queries.ForgetAgent(ctx, key); err != nil {
+			return err
+		}
+		row, err := queries.GetAgent(ctx, key)
+		if err != nil {
+			return err
+		}
+		forgotten = new(agentOf(sqlc.ListAgentsRow(row)))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("forget agent %s: %w", key, mapError(err))
+	}
+	return forgotten, nil
 }
 
 // Disconnect records the end of the connection of generation; the end of an older one, which a
@@ -103,11 +129,35 @@ func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {
 	}
 	agents := make([]model.Agent, 0, len(rows))
 	for _, row := range rows {
-		agents = append(agents, model.Agent{
-			KeyID: row.KeyID, Name: row.Name, Session: row.Session, Version: row.Version,
-			Limits:   model.AgentLimits{CPUs: row.Cpus, MemoryBytes: row.MemoryBytes, Processes: int(row.Processes)},
-			Capacity: int(row.Capacity), Generation: row.Generation, ConnectedAt: row.ConnectedAt, DisconnectedAt: row.DisconnectedAt,
-		})
+		agents = append(agents, agentOf(row))
 	}
 	return agents, nil
+}
+
+// Reconciled ends the forgotten treatment of the agent's session (B85) for the forget of
+// forgottenAt: its forgotten hello's runs were given up, and its later hellos are ordinary ones. A
+// newer forget stays.
+func (r *AgentRepository) Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error {
+	change := Change{Operation: "reconcileForgottenAgent", Parameters: map[string]any{"agent": key, "session": session, "forgottenAt": forgottenAt}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		cleared, err := queries.ClearForgottenSession(ctx, sqlc.ClearForgottenSessionParams{KeyID: key, Session: &session, ForgottenAt: &forgottenAt})
+		if err == nil && cleared == 0 {
+			return errNoChange
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile the forgotten session of agent %s: %w", key, mapError(err))
+	}
+	return nil
+}
+
+// agentOf is an agent of the record.
+func agentOf(row sqlc.ListAgentsRow) model.Agent {
+	return model.Agent{
+		KeyID: row.KeyID, Name: row.Name, Session: row.Session, Version: row.Version,
+		Limits:   model.AgentLimits{CPUs: row.Cpus, MemoryBytes: row.MemoryBytes, Processes: int(row.Processes)},
+		Capacity: int(row.Capacity), Generation: row.Generation, ConnectedAt: row.ConnectedAt, DisconnectedAt: row.DisconnectedAt,
+		ForgottenSession: row.ForgottenSession, ForgottenAt: row.ForgottenAt,
+	}
 }

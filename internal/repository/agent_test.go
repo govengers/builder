@@ -23,9 +23,9 @@ func TestTheAgentsWithoutAConnectionAreStaleByKeyAndGeneration(t *testing.T) {
 	key, err := repositories.Keys.Create(ctx, model.NewAPIKey{Name: "agent", Role: model.RoleAgent}, issued.Hash)
 	require.NoError(t, err)
 	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
-	_, err = repositories.Agents.Connect(ctx, key.ID, hello)
+	_, _, err = repositories.Agents.Connect(ctx, key.ID, hello)
 	require.NoError(t, err)
-	second, err := repositories.Agents.Connect(ctx, key.ID, hello)
+	second, _, err := repositories.Agents.Connect(ctx, key.ID, hello)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), second)
 
@@ -56,6 +56,6 @@ func TestOnlyAnActiveAgentKeyConnects(t *testing.T) {
 	member, err := repositories.Keys.Create(ctx, model.NewAPIKey{Name: "member", Role: model.RoleMember}, issued.Hash)
 	require.NoError(t, err)
 	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
-	_, err = repositories.Agents.Connect(ctx, member.ID, hello)
+	_, _, err = repositories.Agents.Connect(ctx, member.ID, hello)
 	require.ErrorIs(t, err, model.ErrNotFound)
 }

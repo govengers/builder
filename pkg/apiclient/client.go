@@ -445,6 +445,43 @@ func BatchRunHousekeeping() (livewire.BatchCall, error) {
 	return call, nil
 }
 
+// ForgetAgentParameters are the parameters of ForgetAgent.
+type ForgetAgentParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters ForgetAgentParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// ForgetAgent calls POST /api/v1/agents/{id}/forget, answering 200, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) ForgetAgent(ctx context.Context, parameters ForgetAgentParameters, options *client.CallOptions) (*api.AgentItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.AgentItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/agents/{id}/forget", Parameters: wire, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchForgetAgent is a ForgetAgent call as one call of a batch (D47, Client.Batch).
+func BatchForgetAgent(parameters ForgetAgentParameters) (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "forgetAgent"}
+	wire, err := parameters.wire()
+	if err != nil {
+		return call, err
+	}
+	call.Parameters = wire
+	return call, nil
+}
+
 // CreateKey calls POST /api/v1/keys, answering 201, under the Idempotency-Key of
 // options (D16; a fresh one for nil).
 func (c *Client) CreateKey(ctx context.Context, body api.CreateKeyRequest, options *client.CallOptions) (*api.IssuedKeyItem, error) {
