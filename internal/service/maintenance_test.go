@@ -2,13 +2,17 @@ package service_test
 
 import (
 	"context"
+	"crypto/rand"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -56,9 +60,18 @@ func openWindow(t *testing.T, application *testapplication.Application, project 
 // and header.
 func postPack(t *testing.T, application *testapplication.Application, requested *api.RequestedRunItem) (int, http.Header) {
 	t.Helper()
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, application.Server.URL+"/git/builder.git/git-receive-pack", strings.NewReader("0000"))
+	return postBody(t, application, requested, strings.NewReader("0000"), "")
+}
+
+// postBody posts body as a receive-pack request of the run, in encoding (empty: none).
+func postBody(t *testing.T, application *testapplication.Application, requested *api.RequestedRunItem, body io.Reader, encoding string) (int, http.Header) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, application.Server.URL+"/git/builder.git/git-receive-pack", body)
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	if encoding != "" {
+		request.Header.Set("Content-Encoding", encoding)
+	}
 	request.SetBasicAuth(requested.ID.String(), *requested.PushToken)
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)
@@ -195,4 +208,139 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	cancel()
 	require.NoError(t, <-stopped)
 	require.InDelta(t, time.Until(end.Add(30*time.Second)).Seconds(), armed.Seconds(), 2, "armed at the moved deadline")
+}
+
+// A push a window refuses reads no byte of its body, whatever the body: a real pack, under
+// http.postBuffer and over it (git's probe first), lands nothing; a body that never comes, plain
+// or a gzip stream whose header stalls, is answered within the hold's bound (B117).
+func TestAPushAWindowRefusesReadsNoByte(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{PushHoldTimeout: 200 * time.Millisecond, Idle: true})
+	projectID, _ := project(t, application)
+	openWindow(t, application, projectID)
+	request := func() *api.RequestedRunItem {
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		return requested
+	}
+	for _, size := range []int{16, 3 << 20} { // the second over git's default http.postBuffer of 1 MiB
+		requested := request()
+		caller := testapplication.NewCheckout(t)
+		content := make([]byte, size)
+		_, err := rand.Read(content)
+		require.NoError(t, err)
+		caller.Write("main.go", string(content))
+		commit := caller.Snapshot()
+		output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+		require.Error(t, err, "%d bytes: refused", size)
+		require.Contains(t, output, "503")
+		application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "git.push": "maintenance", "git.request_bytes": "0"})
+		refs := caller.Git("ls-remote", application.Execution.Remote.Path(projectID), requested.RefName)
+		require.Empty(t, refs, "%d bytes: nothing landed", size)
+	}
+	for _, encoding := range []string{"", "gzip"} {
+		requested := request()
+		stalled, writer := io.Pipe() // a body that never comes
+		t.Cleanup(func() { _ = writer.Close() })
+		began := time.Now()
+		status, _ := postBody(t, application, requested, stalled, encoding)
+		require.Equal(t, http.StatusServiceUnavailable, status, "encoding %q", encoding)
+		require.Less(t, time.Since(began), 10*time.Second, "within the hold's bound, not the body's stall")
+		application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "git.push": "maintenance", "git.request_bytes": "0"})
+	}
+}
+
+// The record takes a run without a commit past waiting only finished errored by a window's moved
+// deadline: a queued or running one with a maintenance end is refused (B66).
+func TestOnlyAFinishedErroredRunWithAMaintenanceEndHasNoCommit(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	require.NoError(t, application.Runs.RecordMaintenance(t.Context(), requested.ID, time.Now().Add(time.Minute)))
+	for _, moved := range []string{
+		"UPDATE runs SET state = 'queued', queued_at = now() WHERE id = $1",
+		"UPDATE runs SET state = 'running', queued_at = now(), started_at = now() WHERE id = $1",
+	} {
+		_, err := application.Pool.Exec(t.Context(), moved, requested.ID)
+		var violation *pgconn.PgError
+		require.ErrorAs(t, err, &violation, moved)
+		require.Equal(t, "23514", violation.Code, "a check violation")
+		require.Equal(t, "runs_commit", violation.ConstraintName)
+	}
+	_, err = application.Runs.ExpireUnderMaintenance(t.Context(), requested.ID, *mustRun(t, application, requested.ID).MaintenanceUntil)
+	require.NoError(t, err, "finished errored without a commit")
+}
+
+func mustRun(t *testing.T, application *testapplication.Application, id uuid.UUID) *model.Run {
+	t.Helper()
+	run, err := application.Runs.ByID(t.Context(), id)
+	require.NoError(t, err)
+	return run
+}
+
+// The end of a waiting deadline is guarded on the deadline it expired for: a window that moved it
+// meanwhile wins, and the run waits on (B66, B117).
+func TestADeadlineEndLosesToAWindowThatMovedIt(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	first := time.Now().Add(time.Minute).Truncate(time.Second)
+	require.NoError(t, application.Runs.RecordMaintenance(t.Context(), requested.ID, first))
+
+	_, err = application.Runs.ExpireWaiting(t.Context(), requested.ID, model.SummaryNoPush, nil)
+	require.ErrorIs(t, err, service.ErrDeadlineMoved, "armed before any window: the window's end wins")
+	require.NoError(t, application.Runs.RecordMaintenance(t.Context(), requested.ID, first.Add(time.Minute)))
+	_, err = application.Runs.ExpireUnderMaintenance(t.Context(), requested.ID, first)
+	require.ErrorIs(t, err, service.ErrDeadlineMoved, "armed for the first window: the later one wins")
+	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)
+}
+
+// steppedClock is a deadline clock whose timers a test fires one by one, stopped or not: a timer
+// that fired just before its stop.
+type steppedClock struct {
+	mutex sync.Mutex
+	work  []func()
+	armed chan time.Duration
+}
+
+func (c *steppedClock) AfterFunc(delay time.Duration, work func()) func() bool {
+	c.mutex.Lock()
+	c.work = append(c.work, work)
+	c.mutex.Unlock()
+	c.armed <- delay
+	return func() bool { return true }
+}
+
+func (c *steppedClock) fire(index int) {
+	c.mutex.Lock()
+	work := c.work[index]
+	c.mutex.Unlock()
+	work()
+}
+
+// A deadline whose timer fired just before a window's later deadline replaced it ends nothing:
+// the later one decides (B117).
+func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
+	t.Parallel()
+	timer := &steppedClock{armed: make(chan time.Duration, 4)}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	openWindow(t, application, projectID)
+	status, _ := postPack(t, application, requested)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	<-timer.armed // the later deadline
+
+	timer.fire(0) // the first deadline's timer, fired before its stop
+	timer.fire(0)
+	require.Never(t, func() bool { return mustRun(t, application, requested.ID).State != model.RunStateWaiting },
+		500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
 }

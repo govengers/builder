@@ -100,7 +100,8 @@ func (r *Repositories) hold(ctx context.Context, project uuid.UUID, kind model.H
 	if err != nil && wait.within > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 		err = fmt.Errorf("%w: %w", model.ErrObjectsCollected, err)
 	}
-	r.holdMetrics.observe(kind, time.Since(began), err)
+	// A hold that does not wait gives way to a window and waits after: no window kept it out.
+	r.holdMetrics.observe(kind, time.Since(began), wait.wait && errors.Is(err, errLockHeld))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -176,12 +177,17 @@ func takeLock(ctx context.Context, file *os.File, how int, wait bool) error {
 	return err
 }
 
-// waitForLock takes flock how on file, trying again with backoff until ctx ends.
+// errLockHeld marks a wait for a lock that ended while another held it.
+var errLockHeld = errors.New("the lock was held")
+
+// waitForLock takes flock how on file, trying again with backoff until ctx ends; a wait that ends
+// while another holds the lock is errLockHeld besides ctx's error.
 func waitForLock(ctx context.Context, file *os.File, how int) error {
 	wait := lockWaitFirst
+	held := func(err error) error { return err }
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return held(err)
 		}
 		err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB)
 		if err == nil {
@@ -190,11 +196,12 @@ func waitForLock(ctx context.Context, file *os.File, how int) error {
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return err
 		}
+		held = func(err error) error { return fmt.Errorf("%w: %w", errLockHeld, err) }
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return held(ctx.Err())
 		case <-timer.C:
 		}
 		wait = min(2*wait, lockWaitCap)

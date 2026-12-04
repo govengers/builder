@@ -588,46 +588,49 @@ UPDATE runs SET
     judged_order = CASE WHEN $35::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
 WHERE id = $36 AND state = $37
+    AND (NOT $38::boolean OR maintenance_until IS NOT DISTINCT FROM $39::timestamptz)
 `
 
 type MoveRunParams struct {
-	State              string
-	Verdict            *string
-	CommitHash         *string
-	TreeHash           *string
-	ExitCode           *int32
-	Summary            string
-	CancelledBy        *uuid.UUID
-	ImageDigest        *string
-	TreeFiles          *int64
-	TreeBytes          *int64
-	TreeSubmodules     *int64
-	PushBeganAt        *time.Time
-	PushReceivedAt     *time.Time
-	PackBytes          *int64
-	PackObjects        *int64
-	SlotGrantedAt      *time.Time
-	CheckoutBeganAt    *time.Time
-	CheckoutEndedAt    *time.Time
-	CheckoutFiles      *int64
-	CheckoutBytes      *int64
-	SandboxPreparedAt  *time.Time
-	ImageReadyAt       *time.Time
-	NetworkCreatedAt   *time.Time
-	ContainerCreatedAt *time.Time
-	SandboxCreatedAt   *time.Time
-	CommandStartedAt   *time.Time
-	CommandEndedAt     *time.Time
-	SandboxRemovedAt   *time.Time
-	LogBytes           *int64
-	ServerVersion      *string
-	AnsweredFrom       *uuid.UUID
-	SavedSeconds       *int32
-	WorkspaceCommit    *string
-	ExecutionPolicy    *string
-	Judged             bool
-	ID                 uuid.UUID
-	ExpectedState      string
+	State                    string
+	Verdict                  *string
+	CommitHash               *string
+	TreeHash                 *string
+	ExitCode                 *int32
+	Summary                  string
+	CancelledBy              *uuid.UUID
+	ImageDigest              *string
+	TreeFiles                *int64
+	TreeBytes                *int64
+	TreeSubmodules           *int64
+	PushBeganAt              *time.Time
+	PushReceivedAt           *time.Time
+	PackBytes                *int64
+	PackObjects              *int64
+	SlotGrantedAt            *time.Time
+	CheckoutBeganAt          *time.Time
+	CheckoutEndedAt          *time.Time
+	CheckoutFiles            *int64
+	CheckoutBytes            *int64
+	SandboxPreparedAt        *time.Time
+	ImageReadyAt             *time.Time
+	NetworkCreatedAt         *time.Time
+	ContainerCreatedAt       *time.Time
+	SandboxCreatedAt         *time.Time
+	CommandStartedAt         *time.Time
+	CommandEndedAt           *time.Time
+	SandboxRemovedAt         *time.Time
+	LogBytes                 *int64
+	ServerVersion            *string
+	AnsweredFrom             *uuid.UUID
+	SavedSeconds             *int32
+	WorkspaceCommit          *string
+	ExecutionPolicy          *string
+	Judged                   bool
+	ID                       uuid.UUID
+	ExpectedState            string
+	GuardMaintenance         bool
+	ExpectedMaintenanceUntil *time.Time
 }
 
 // One guarded statement per transition (design B62): it writes only while the run is still in
@@ -635,7 +638,8 @@ type MoveRunParams struct {
 // terminal state never changes. The time of the state it enters is the database's clock at the
 // statement, so two moves in one transaction keep their order (a refusal at intake, B92); the
 // stages a run passed before it (B8) travel with the transition, never in a statement of their
-// own (B5).
+// own (B5). A waiting deadline's end is guarded besides, when guard_maintenance says so, on the
+// deadline it expired for: a collection's window that moved it meanwhile wins (B66, B117).
 func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, moveRun,
 		arg.State,
@@ -675,6 +679,8 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.Judged,
 		arg.ID,
 		arg.ExpectedState,
+		arg.GuardMaintenance,
+		arg.ExpectedMaintenanceUntil,
 	)
 	if err != nil {
 		return 0, err

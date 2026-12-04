@@ -3,6 +3,7 @@ package controller
 import (
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -112,13 +113,9 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	body := &countingReader{reader: http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, c.maximumBytes)}
 	input := io.Reader(body)
 	if ginContext.GetHeader("Content-Encoding") == "gzip" {
-		decompressed, err := gzip.NewReader(body)
-		if err != nil {
-			writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
-			return
-		}
-		defer func() { _ = decompressed.Close() }() // a read error already reached receive-pack
-		input = decompressed
+		// The gzip header is read with the body's first read, by receive-pack once the push holds
+		// the repository: a push a collection's window refuses reads no byte (B117).
+		input = &lazyGzip{source: body}
 	}
 	header := ginContext.Writer.Header()
 	header.Set("Content-Type", resultContentType)
@@ -201,6 +198,24 @@ func (f flushingWriter) Write(data []byte) (int, error) {
 		f.writer.Flush()
 	}
 	return written, err
+}
+
+// lazyGzip decompresses source from its first read on: until then no byte of it is read. A
+// source that is no gzip stream fails that read, which receive-pack reports.
+type lazyGzip struct {
+	source  io.Reader
+	decoder *gzip.Reader
+}
+
+func (l *lazyGzip) Read(data []byte) (int, error) {
+	if l.decoder == nil {
+		decoder, err := gzip.NewReader(l.source)
+		if err != nil {
+			return 0, fmt.Errorf("the request body is no gzip stream: %w", err)
+		}
+		l.decoder = decoder
+	}
+	return l.decoder.Read(data)
 }
 
 // countingReader counts the bytes read through it, for the push's wide event.

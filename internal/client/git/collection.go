@@ -34,7 +34,8 @@ const (
 // checked and the room admitted, then the leftovers of any age, a cruft repack and a prune with
 // the grace, in a process group of its own that gets the three exclusive descriptors and is killed and
 // drained at the window's bound or the end of ctx. The leftovers of a group that did not finish go
-// again before gate and lock open.
+// again before gate and lock open. All of it ends by the end the window notes for a push it turns
+// away (WindowEnd); a window that no longer fits before it is not reached.
 func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection {
 	path := r.Path(project)
 	if _, err := os.Stat(filepath.Join(path, "objects", "info", "alternates")); err == nil {
@@ -48,43 +49,65 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	if err := takeLock(ctx, consolidation, syscall.LOCK_EX, false); err != nil {
 		return failedOrBusy(err, "a consolidation runs")
 	}
-	// The window's end at the latest, for a push it turns away (B117): its drain and its bound
-	// from the pack bytes its files hold now.
+	// The window's end at the latest, which a push it turns away is promised (B117): its drain,
+	// its bound from the pack bytes its files hold now, the checks before it and the measure
+	// after it. Everything that holds the gate or the lock ends by it.
 	packBytes, err := r.PackBytes(project)
 	if err != nil {
 		return model.Collection{Result: model.CollectionFailed, Reason: err}
 	}
-	defer r.noteWindow(project, options.Drain+options.Bound(packBytes))()
-	closed, drained, err := r.closeRepository(ctx, path, options.Drain)
+	end, forget := r.noteWindow(project, options.Drain+options.Bound(packBytes)+checksTimeout+measureTimeout)
+	defer forget()
+	exclusiveContext, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
+	closed, drained, err := r.closeRepository(exclusiveContext, path, options.Drain)
 	if err != nil {
 		return failedOrBusy(err, "work in flight past the drain")
 	}
 	defer closeLock(closed.gate)
 	defer closeLock(closed.lock)
+	closed.consolidation = consolidation
 	collection := model.Collection{Drain: drained}
-	if err := r.checkRefs(ctx, path); err != nil {
+	r.collectClosed(exclusiveContext, path, options, closed, &collection)
+	return collection
+}
+
+// collectClosed is the window once its repository is closed, within ctx's deadline, the end it
+// promised: the refs checked, the measure, the admission, which gives the repository back as not
+// reached when the window's bound from that measure and the measure after it no longer fit
+// before the end, then the collection and the measure after it.
+func (r *Repositories) collectClosed(ctx context.Context, path string, options model.CollectOptions, closed exclusive, collection *model.Collection) {
+	var err error
+	checking, cancel := context.WithTimeout(ctx, checksTimeout)
+	defer cancel()
+	if err := r.checkRefs(checking, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionDangling, err
 		if !errors.Is(err, errDangling) {
 			collection.Result = model.CollectionFailed
 		}
-		return collection
+		return
 	}
-	if collection.Before, err = r.countObjects(ctx, path); err != nil {
+	if collection.Before, err = r.countObjects(checking, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionFailed, err
-		return collection
+		return
+	}
+	bound := options.Bound(collection.Before.PackBytes)
+	if end, _ := ctx.Deadline(); time.Until(end) < bound+measureTimeout {
+		collection.Result = model.CollectionNotReached
+		collection.Reason = fmt.Errorf("%w: a window of %s and its measure no longer end by %s", model.ErrNoTime, bound, end.UTC().Format(time.RFC3339))
+		return
 	}
 	release, err := options.Admit(ctx, collection.Before.PackBytes, collection.Before.Objects)
 	if err != nil {
 		collection.Result, collection.Reason = admissionResult(err), err
-		return collection
+		return
 	}
 	defer release()
 	began := time.Now()
-	collection.Result, collection.Reason = r.collect(ctx, path, options.Bound(collection.Before.PackBytes), closed, consolidation)
+	collection.Result, collection.Reason = r.collect(ctx, path, bound, closed)
 	collection.Window = time.Since(began)
 	release() // the repack's room is free again; the measure needs none
 	collection.After, collection.AfterError = r.measureAfter(ctx, path)
-	return collection
 }
 
 // admissionResult is the result of a window its admission refused: not reached when it no longer
@@ -100,8 +123,12 @@ func admissionResult(err error) model.CollectionResult {
 	}
 }
 
-// measureTimeout bounds the measure after a window, which still holds the repository exclusive.
-const measureTimeout = 10 * time.Second
+// checksTimeout bounds the check of the refs and the measure before a window, and
+// measureTimeout the measure after it: both hold the repository exclusive.
+const (
+	checksTimeout  = 10 * time.Second
+	measureTimeout = 10 * time.Second
+)
 
 // measureAfter measures the repository after its window, within measureTimeout and only while the
 // window's context lives: a window whose context ended (its fence, a stop) gives the repository
@@ -134,9 +161,10 @@ func closeLock(file *os.File) {
 	_ = file.Close()
 }
 
-// exclusive are a repository's gate and lock, held exclusive by a window.
+// exclusive are a repository's gate and lock, held exclusive by a window, and B75's consolidation
+// lock it holds besides.
 type exclusive struct {
-	gate, lock *os.File
+	gate, lock, consolidation *os.File
 }
 
 // closeRepository takes the gate and then the lock exclusive, the lock within drain; it answers
@@ -219,7 +247,7 @@ func (r *Repositories) countObjects(ctx context.Context, path string) (model.Obj
 // collect is the window's work in its process group, within bound. The group inherits the gate,
 // the lock and B75's consolidation lock, so a server that dies mid-window leaves the repository
 // exclusive and unconsolidated until the group ended.
-func (r *Repositories) collect(ctx context.Context, path string, bound time.Duration, closed exclusive, consolidation *os.File) (model.CollectionResult, error) {
+func (r *Repositories) collect(ctx context.Context, path string, bound time.Duration, closed exclusive) (model.CollectionResult, error) {
 	working, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	finished := false
@@ -231,7 +259,7 @@ func (r *Repositories) collect(ctx context.Context, path string, bound time.Dura
 	if err := removeLeftovers(path); err != nil {
 		return model.CollectionFailed, err
 	}
-	held := []*os.File{closed.gate, closed.lock, consolidation}
+	held := []*os.File{closed.gate, closed.lock, closed.consolidation}
 	steps := []gitCall{
 		{
 			configuration: []string{"pack.threads=1", "pack.windowMemory=256m"},
@@ -323,11 +351,12 @@ func (r *Repositories) CollectedAt(project uuid.UUID) time.Time {
 }
 
 // noteWindow notes the end of the project's window, within from now, for WindowEnd until the
-// returned function forgets it. Whole seconds, rounded up: a push's refusal names the end in a
+// returned function forgets it, and answers it. Whole seconds, rounded up: a push's refusal names the end in a
 // header of whole seconds (B117).
-func (r *Repositories) noteWindow(project uuid.UUID, within time.Duration) func() {
-	r.windows.Store(project, time.Now().Add(within).Truncate(time.Second).Add(time.Second))
-	return func() { r.windows.Delete(project) }
+func (r *Repositories) noteWindow(project uuid.UUID, within time.Duration) (time.Time, func()) {
+	end := time.Now().Add(within).Truncate(time.Second).Add(time.Second)
+	r.windows.Store(project, end)
+	return end, func() { r.windows.Delete(project) }
 }
 
 // UncollectedSince answers since when the project's repository waits for a window that runs to its

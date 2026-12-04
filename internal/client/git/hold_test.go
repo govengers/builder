@@ -245,6 +245,17 @@ func TestAHoldWithinABoundIsRefusedAsCollected(t *testing.T) {
 	require.InDelta(t, 1, metricOf(t, registry, "builder_git_hold_failures_total", model.HoldPush).GetCounter().GetValue(), 0)
 	require.InDelta(t, 0, metricOf(t, registry, "builder_git_hold_failures_total", model.HoldIntake).GetCounter().GetValue(), 0)
 
+	_, _, err = repositories.TryHold(t.Context(), project, model.HoldIntake)
+	require.ErrorIs(t, err, model.ErrObjectsCollected)
+	require.InDelta(t, 0, metricOf(t, registry, "builder_git_hold_failures_total", model.HoldIntake).GetCounter().GetValue(), 0,
+		"a hold that does not wait gives way and waits after: no failure")
+	ending, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	_, _, err = repositories.Hold(ending, project, model.HoldIntake)
+	cancel()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.InDelta(t, 1, metricOf(t, registry, "builder_git_hold_failures_total", model.HoldIntake).GetCounter().GetValue(), 0,
+		"a waiting hold whose budget ended at the closed gate: a window kept it out")
+
 	open()
 	held, release, err := repositories.HoldWithin(t.Context(), project, model.HoldPush, 200*time.Millisecond)
 	require.NoError(t, err)

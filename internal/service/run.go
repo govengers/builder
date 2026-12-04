@@ -642,10 +642,31 @@ func (s *RunService) RecordMaintenance(ctx context.Context, id uuid.UUID, until 
 	return err
 }
 
+// ErrDeadlineMoved is a waiting run's deadline end that a collection's window moved past since the
+// deadline was armed (B66, B117): the run waits on, for the moved deadline. It is a
+// model.ErrConflict.
+var ErrDeadlineMoved = fmt.Errorf("the run's waiting deadline moved: %w", model.ErrConflict)
+
+// ExpireWaiting cancels a waiting run whose deadline passed, the one armed for maintenanceUntil
+// (nil: no window moved it), with the reason as its summary (B66): a window that moved the
+// deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
+func (s *RunService) ExpireWaiting(ctx context.Context, id uuid.UUID, reason string, maintenanceUntil *time.Time) (*model.Run, error) {
+	return s.runs.MoveAtDeadline(ctx, id, "abortRun", maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if err := deadlineStands(current, maintenanceUntil); err != nil {
+			return model.Run{}, err
+		}
+		return current.Aborted(reason)
+	})
+}
+
 // ExpireUnderMaintenance finishes errored a waiting run whose deadline a collection's window
-// moved and that got no push by it (B66, B117). A run that moved on answers model.ErrConflict.
-func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "expireRunUnderMaintenance", func(current model.Run) (model.Run, error) {
+// moved past maintenanceUntil and that got no push by it (B66, B117). A window that moved the
+// deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
+func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID, maintenanceUntil time.Time) (*model.Run, error) {
+	return s.runs.MoveAtDeadline(ctx, id, "expireRunUnderMaintenance", &maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if err := deadlineStands(current, &maintenanceUntil); err != nil {
+			return model.Run{}, err
+		}
 		expired, err := current.ExpiredUnderMaintenance()
 		if err != nil {
 			return model.Run{}, err
@@ -653,6 +674,17 @@ func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID) (
 		expired.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return expired, nil
 	})
+}
+
+// deadlineStands checks that a waiting run's maintenance end is still maintenanceUntil, the one
+// its expired deadline was armed for.
+func deadlineStands(current model.Run, maintenanceUntil *time.Time) error {
+	same := (current.MaintenanceUntil == nil) == (maintenanceUntil == nil) &&
+		(maintenanceUntil == nil || current.MaintenanceUntil.Equal(*maintenanceUntil))
+	if current.State == model.RunStateWaiting && !same {
+		return fmt.Errorf("run %s: %w", current.ID, ErrDeadlineMoved)
+	}
+	return nil
 }
 
 // RecordCancelledStages writes the stages a cancelled run's execution passed before it stopped

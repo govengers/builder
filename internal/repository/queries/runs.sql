@@ -20,7 +20,8 @@ WHERE runs.id = @id;
 -- terminal state never changes. The time of the state it enters is the database's clock at the
 -- statement, so two moves in one transaction keep their order (a refusal at intake, B92); the
 -- stages a run passed before it (B8) travel with the transition, never in a statement of their
--- own (B5).
+-- own (B5). A waiting deadline's end is guarded besides, when guard_maintenance says so, on the
+-- deadline it expired for: a collection's window that moved it meanwhile wins (B66, B117).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
@@ -44,7 +45,8 @@ UPDATE runs SET
     -- key's lock (design B74)
     judged_order = CASE WHEN @judged::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN @state::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
-WHERE id = @id AND state = @expected_state;
+WHERE id = @id AND state = @expected_state
+    AND (NOT @guard_maintenance::boolean OR maintenance_until IS NOT DISTINCT FROM sqlc.narg(expected_maintenance_until)::timestamptz);
 
 -- name: GetRunPushTokenHash :one
 SELECT push_token_hash FROM runs WHERE id = @id;

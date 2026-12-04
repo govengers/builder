@@ -151,6 +151,22 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 // run entered the state. A move to the state the run is in writes nothing and answers the run.
 // operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.move(ctx, id, operation, nil, move)
+}
+
+// MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
+// collection's window it was moved past being maintenanceUntil (nil: none), the one the deadline
+// was armed for: a window that moved it meanwhile wins, and the move is decided again on the run
+// as it is then (B66, B117).
+func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operation string, maintenanceUntil *time.Time, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move)
+}
+
+// maintenanceGuard is the end of a collection's window a move expects the run to hold.
+type maintenanceGuard struct{ until *time.Time }
+
+// move is Move, guarded besides on the run's maintenance end when guard is set.
+func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
@@ -170,6 +186,9 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 		}
 		parameters := toMoveRunParameters(next, current.State)
 		parameters.Judged = judgesItsKey(*current, next)
+		if guard != nil {
+			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, guard.until
+		}
 		written, err := queries.MoveRun(ctx, parameters)
 		if err != nil {
 			return err

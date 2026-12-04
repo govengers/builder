@@ -321,8 +321,8 @@ func TestAConsolidationAfterAWindowKeepsTheCruftPack(t *testing.T) {
 	require.Equal(t, cruft, after)
 }
 
-// A window names its end while it runs, its start plus its drain's and its bound's, in whole
-// seconds rounded up, and no longer once it ended (B117).
+// A window names its end while it runs, its start plus its drain's and its bound's and the time of
+// its checks and its measure, in whole seconds rounded up, and no longer once it ended (B117).
 func TestAWindowNamesItsEndWhileItRuns(t *testing.T) {
 	t.Parallel()
 	repo := newCollection(t)
@@ -343,8 +343,9 @@ func TestAWindowNamesItsEndWhileItRuns(t *testing.T) {
 		return running
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Zero(t, end.Nanosecond(), "whole seconds")
-	require.False(t, end.Before(began.Add(2*time.Second+time.Minute)))
-	require.False(t, end.After(time.Now().Add(2*time.Second+time.Minute+time.Second)))
+	promised := 2*time.Second + time.Minute + 20*time.Second // drain, bound, the checks before and the measure after
+	require.False(t, end.Before(began.Add(promised)))
+	require.False(t, end.After(time.Now().Add(promised+time.Second)))
 	require.Equal(t, model.CollectionBusy, (<-collected).Result, "the hold outlived the drain")
 	release()
 	_, running = repo.repositories.WindowEnd(repo.project)
@@ -485,4 +486,27 @@ func TestAFailedMeasureAfterTheWindowIsUnknown(t *testing.T) {
 		Admit: func(context.Context, int64, int64) (func(), error) { cancel(); return func() {}, nil },
 	})
 	require.ErrorIs(t, unmeasured.AfterError, context.Canceled, "skipped after its context ended")
+}
+
+// A repository that grew during the drain never keeps its window past the end it promised: the
+// window measured under the exclusive lock that no longer fits before that end is not reached,
+// nothing written, and the repository opens by the end (B117).
+func TestAWindowNeverRunsPastTheEndItPromised(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	old := repo.blob(t, "unreachable and old", true)
+	calls := 0
+	grown := func(int64) time.Duration { // the first bound is from the files before the drain
+		calls++
+		if calls == 1 {
+			return time.Minute
+		}
+		return time.Hour
+	}
+	collected := repo.repositories.Collect(t.Context(), repo.project, model.CollectOptions{Drain: time.Second, Bound: grown, Admit: admitted})
+	require.Equal(t, model.CollectionNotReached, collected.Result)
+	require.ErrorIs(t, collected.Reason, model.ErrNoTime)
+	require.True(t, repo.has(t, old), "nothing collected")
+	_, running := repo.repositories.WindowEnd(repo.project)
+	require.False(t, running, "open again")
 }

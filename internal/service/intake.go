@@ -381,7 +381,11 @@ func (s *IntakeService) refuseForMaintenance(ctx context.Context, push Push, err
 	s.pushes.WithLabelValues("maintenance").Inc()
 	we := wideevent.FromContext(ctx)
 	we.String("git.push", "maintenance").Time("git.maintenance_until", until)
-	if err := s.runs.RecordMaintenance(ctx, push.Run, until); err != nil {
+	// Through the leadership's fence like the intake's other writes: a paused server answers the
+	// 503 and writes nothing (B81).
+	writes, release := fence(ctx, s.leader)
+	defer release()
+	if err := s.runs.RecordMaintenance(writes, push.Run, until); err != nil {
 		// The answer stands: a push tried again before the run's own deadline still lands.
 		we.Err("run.maintenance_error", err).Bool("degraded", true)
 	}

@@ -144,8 +144,8 @@ From W17b each pass also collects the git objects that no ref reaches any more a
 (design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
 about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
 fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s with the window's end.
-The refused run's deadline moves past that end, so the CLI's retry with backoff lands once the window ended, when that
-end is within the CLI's 30-minute push budget; when it is later (a repository over about 6.5 GiB of packs, or a window
+The refused run's deadline moves past that end, so the CLI's push again at that end lands once the window ended, when
+that end is within 30 minutes of the push's start; when it is later (a repository over about 6.5 GiB of packs, or a window
 that waits for work in flight), `builder run` stops at once with "the project's repository is under maintenance until
 <time> at the latest" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
 1.8 GiB) run only after the daily pass at `HOUSEKEEPING_AT`; choose that hour for the least pushing. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the

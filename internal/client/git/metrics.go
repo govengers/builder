@@ -1,7 +1,6 @@
 package git
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
@@ -43,14 +42,14 @@ func NewHoldMetrics(registerer prometheus.Registerer, namespace string) (*HoldMe
 	return created, nil
 }
 
-// observe measures one hold: its wait, and a window that kept it out. A hold whose operation
-// ended while it waited measures its wait only.
-func (m *HoldMetrics) observe(kind model.HoldKind, waited time.Duration, err error) {
+// observe measures one hold: its wait, and whether a window kept it out, a waiting hold that ended
+// while the gate or the lock was held exclusive.
+func (m *HoldMetrics) observe(kind model.HoldKind, waited time.Duration, keptOut bool) {
 	if m == nil {
 		return
 	}
 	m.waits.WithLabelValues(string(kind)).Observe(waited.Seconds())
-	if errors.Is(err, model.ErrObjectsCollected) {
+	if keptOut {
 		m.failures.WithLabelValues(string(kind)).Inc()
 	}
 }
