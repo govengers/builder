@@ -881,3 +881,35 @@ func awaitFilters(t *testing.T, observer *pgx.Conn, count int) {
 		}
 	}
 }
+
+// A REST save of a filter runs on the request's context, which a client that drops the request
+// ends; one dropped during the save's commit leaves the server leading (database.NewFilterStore).
+func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	holdCommits(t, observer, "AFTER INSERT ON livewire_filters", "true")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	saved := make(chan error, 1)
+	go func() {
+		_, err := application.Client(t, testapplication.AdminKey).SaveFilter(ctx, &livewire.FilterRequest{
+			Resource: "runs", Name: "mine", Filter: []byte(`{"search":"builder"}`),
+		})
+		saved <- err
+	}()
+	awaitHeldCommit(t, observer)
+
+	cancel() // the client drops the request
+	require.Error(t, <-saved)
+	// The server notices the dropped connection by its own read of it; give it that moment.
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a request's end has no event before its handler returns
+	_, err := observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
+	require.NoError(t, err)
+	awaitFilters(t, observer, 1)
+	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
+	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}

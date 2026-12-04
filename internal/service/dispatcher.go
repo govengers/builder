@@ -199,7 +199,11 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	// Every goroutine the Dispatcher owns runs on ctx, which ends before Run waits for them, on
 	// every way out of Run: a failed reconciliation must not wait on a retry that runs on.
 	ctx, cancel := context.WithCancel(parent)
+	// The intake's own retries end with the server's stop at once, before Run joins anything that
+	// may wait for them (a reconciliation's abandon, B92).
+	stopIntake := context.AfterFunc(parent, d.intake.Stop)
 	defer func() {
+		stopIntake()
 		cancel()
 		d.stop()
 		close(d.ended)

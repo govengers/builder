@@ -340,43 +340,6 @@ type observingTracer struct {
 	before func(connection *pgx.Conn, statement string)
 }
 
-// TraceCopyFromStart forwards to the inner tracer, which marks a COPY's writes.
-func (t observingTracer) TraceCopyFromStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
-	if inner, traces := t.QueryTracer.(pgx.CopyFromTracer); traces {
-		return inner.TraceCopyFromStart(ctx, connection, data)
-	}
-	return ctx
-}
-
-// TraceCopyFromEnd forwards to the inner tracer.
-func (t observingTracer) TraceCopyFromEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceCopyFromEndData) {
-	if inner, traces := t.QueryTracer.(pgx.CopyFromTracer); traces {
-		inner.TraceCopyFromEnd(ctx, connection, data)
-	}
-}
-
-// TraceBatchStart forwards to the inner tracer, which marks a batch's writes.
-func (t observingTracer) TraceBatchStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
-	if inner, traces := t.QueryTracer.(pgx.BatchTracer); traces {
-		return inner.TraceBatchStart(ctx, connection, data)
-	}
-	return ctx
-}
-
-// TraceBatchQuery forwards to the inner tracer.
-func (t observingTracer) TraceBatchQuery(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchQueryData) {
-	if inner, traces := t.QueryTracer.(pgx.BatchTracer); traces {
-		inner.TraceBatchQuery(ctx, connection, data)
-	}
-}
-
-// TraceBatchEnd forwards to the inner tracer.
-func (t observingTracer) TraceBatchEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchEndData) {
-	if inner, traces := t.QueryTracer.(pgx.BatchTracer); traces {
-		inner.TraceBatchEnd(ctx, connection, data)
-	}
-}
-
 func (t observingTracer) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	t.before(connection, data.SQL)
 	return t.QueryTracer.TraceQueryStart(ctx, connection, data)

@@ -696,7 +696,7 @@ func (c *cuttingConnection) Write(message []byte) (int, error) {
 	return written, err
 }
 
-func TestACommitItsCallerCutPausesOnlyWhenTheTransactionWrote(t *testing.T) {
+func TestACommitItsCallerCutPausesUnlessTheTransactionWasReadOnly(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	test := administration(t, url)
@@ -705,25 +705,23 @@ func TestACommitItsCallerCutPausesOnlyWhenTheTransactionWrote(t *testing.T) {
 	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
 	var cutter commitCutter
 	pool := newPoolDialing(t, leader.candidate, cutter.wrap)
-	cutCommit := func(statement string) error {
+	cutCommit := func(options pgx.TxOptions) error {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		transaction, err := pool.Begin(ctx)
+		transaction, err := pool.BeginTx(ctx, options)
 		require.NoError(t, err)
-		_, err = transaction.Exec(ctx, statement)
+		_, err = transaction.Exec(ctx, "SELECT count(*) FROM marks")
 		require.NoError(t, err)
 		cutter.arm(cancel)
 		return transaction.Commit(ctx)
 	}
 
-	require.Error(t, cutCommit("SELECT count(*) FROM marks"), "a read whose client went during its commit")
-	require.Equal(t, leadership.StateLeading, state(leader.candidate), "a transaction that changed nothing decides nothing (B81)")
-	require.Error(t, cutCommit("UPDATE marks SET id = 2"), "a write that changed no row")
-	require.Equal(t, leadership.StateLeading, state(leader.candidate))
+	require.Error(t, cutCommit(pgx.TxOptions{AccessMode: pgx.ReadOnly}), "a read whose client went during its commit")
+	require.Equal(t, leadership.StateLeading, state(leader.candidate), "a READ ONLY transaction decides nothing (B81)")
 	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
 
-	require.Error(t, cutCommit("INSERT INTO marks VALUES (1)"))
-	require.Equal(t, leadership.StatePaused, state(leader.candidate), "a write's commit without an answer may have landed")
+	require.Error(t, cutCommit(pgx.TxOptions{}), "a transaction that may write")
+	require.Equal(t, leadership.StatePaused, state(leader.candidate), "what it changed is not read from its statements: it may have written")
 	<-leader.paused
 	leader.resumes <- struct{}{}
 	<-leader.resumed
@@ -814,12 +812,19 @@ func TestAStoppingServerPausesForNoCommitOfUnknownOutcome(t *testing.T) {
 	require.Zero(t, marks(t, test), "and the write never landed (its lock was never granted)")
 }
 
-// COPY and batches change rows too (sqlc's InsertRecipes copies, livewire batches its
-// statements): a commit of a transaction that changed rows only that way, cut by its caller,
-// pauses the server like any write's.
-func TestACommitOfACopyOrABatchItsCallerCutPauses(t *testing.T) {
+// A write a command tag does not show (a function's, a DDL statement's, a COPY's, a batch's) is
+// a write all the same: a commit of such a transaction, cut by its caller, pauses the server.
+func TestACommitOfAHiddenWriteItsCallerCutPauses(t *testing.T) {
 	t.Parallel()
 	writes := map[string]func(ctx context.Context, transaction pgx.Tx) error{
+		"function": func(ctx context.Context, transaction pgx.Tx) error {
+			_, err := transaction.Exec(ctx, "SELECT mark()")
+			return err
+		},
+		"ddl": func(ctx context.Context, transaction pgx.Tx) error {
+			_, err := transaction.Exec(ctx, "CREATE TABLE more_marks (id int)")
+			return err
+		},
 		"copy": func(ctx context.Context, transaction pgx.Tx) error {
 			_, err := transaction.CopyFrom(ctx, pgx.Identifier{"marks"}, []string{"id"}, pgx.CopyFromRows([][]any{{1}}))
 			return err
@@ -834,7 +839,8 @@ func TestACommitOfACopyOrABatchItsCallerCutPauses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			url := postgres.Database(t)
-			_, err := administration(t, url).Exec(t.Context(), "CREATE TABLE marks (id int)")
+			_, err := administration(t, url).Exec(t.Context(), `CREATE TABLE marks (id int);
+				CREATE FUNCTION mark() RETURNS void LANGUAGE sql AS 'INSERT INTO marks VALUES (1)'`)
 			require.NoError(t, err)
 			leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
 			var cutter commitCutter

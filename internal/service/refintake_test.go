@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -585,4 +586,65 @@ func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State)
 	require.Zero(t, application.Execution.Intake.WaitingCounts())
+}
+
+// A reconciliation that abandons a count runs into its record's row lock: the server's stop ends
+// it within its bound, never waiting for the lock (B66, B92, LAY-003).
+func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
+	t.Parallel()
+	trees := &heldTrees{walking: make(chan struct{}, 4), released: make(chan struct{})}
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: 100 * time.Millisecond,
+	}))
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
+	holder, err := pgx.Connect(t.Context(), application.Pool.Config().ConnString())
+	require.NoError(t, err)
+	defer func() { _ = holder.Close(context.WithoutCancel(t.Context())) }()
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", requested.ID) // the refuse waits for it
+	require.NoError(t, err)
+
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	<-trees.walking // the reconciliation counts, runs into the count's timeout and refuses the run
+	awaitLockWaiter(t, holder)
+
+	stop()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop waited for the row lock")
+	}
+}
+
+// awaitLockWaiter waits until a session of the test's database waits for a row lock.
+func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
+	t.Helper()
+	for {
+		var waiting bool
+		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
+		if waiting {
+			return
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatal("nothing waits for the lock")
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
+		}
+	}
 }

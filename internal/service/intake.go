@@ -626,16 +626,15 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 }
 
 // abandon ends a run whose count ran into its timeout errored (B92) and drops what its push left.
-// The record's write is not left to the intake's context, which may be spent: every attempt has a
-// fresh bounded context, tried again with backoff until the record holds the end or the server
-// stops or pauses (then the run is still waiting, and the next start's or the resume's
-// reconciliation takes it again).
+// Every attempt has a fresh bounded context, tried again with backoff until the record holds the
+// end or the intake's own context ends: its caller's cancellation and deadline (the push's
+// recovery, the establishment's attempt, a deadline's unit), the server's stop (Stop) or a pause
+// (B81). Then the run is still waiting, and its deadline or the next reconciliation takes it
+// again; a retry beyond its caller would hold up the establishment and the server's stop.
 func (s *IntakeService) abandon(ctx context.Context, project, run uuid.UUID, commit string, cause error) (*model.Run, error) {
-	unfenced, stop := s.untilStopped(ctx)
+	stoppable, stop := s.endedByStop(ctx)
 	defer stop()
-	// Fenced (B81): a pause ends the tries, and the run stays waiting for the resume's
-	// reconciliation; a retry that waited for the leader would hold up the establishment.
-	lasting, release := fence(unfenced, s.leader)
+	lasting, release := fence(stoppable, s.leader)
 	defer release()
 	var refused *model.Run
 	attempts, err := retry(lasting, func() error {
@@ -658,9 +657,9 @@ func (s *IntakeService) abandon(ctx context.Context, project, run uuid.UUID, com
 	return refused, errors.Join(err, s.remote.Discard(dropping, project, run))
 }
 
-// untilStopped is a context with ctx's values that ends only with the server (Stop).
-func (s *IntakeService) untilStopped(ctx context.Context) (context.Context, func()) {
-	lasting, cancel := context.WithCancel(context.WithoutCancel(ctx))
+// endedByStop is ctx, ended by the server's stop (Stop) too.
+func (s *IntakeService) endedByStop(ctx context.Context) (context.Context, func()) {
+	lasting, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch

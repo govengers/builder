@@ -60,12 +60,13 @@ type statement int
 const (
 	otherStatement statement = iota
 	beginStatement
+	readOnlyBeginStatement
 	commitStatement
 	rollbackStatement
 )
 
-// wroteKey marks, in a connection's CustomData, an open transaction that changed a row.
-const wroteKey = "builder.wrote"
+// readOnlyKey marks, in a connection's CustomData, an open transaction begun READ ONLY.
+const readOnlyKey = "builder.read_only"
 
 func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	ctx = context.WithValue(ctx, queryStartKey{}, time.Now())
@@ -75,21 +76,23 @@ func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryEndData) {
 	kind, _ := ctx.Value(statementKey{}).(statement)
 	marks := connection.PgConn().CustomData()
-	wrote, _ := marks[wroteKey].(bool)
-	switch {
-	case kind == otherStatement && data.Err == nil && changedRows(data.CommandTag):
-		marks[wroteKey] = true
-	case kind != otherStatement:
-		delete(marks, wroteKey) // a transaction begins or ends
+	readOnly, _ := marks[readOnlyKey].(bool)
+	switch kind {
+	case readOnlyBeginStatement:
+		marks[readOnlyKey] = true
+	case beginStatement, commitStatement, rollbackStatement:
+		delete(marks, readOnlyKey) // a transaction begins or ends
+	case otherStatement:
 	}
 	if data.Err != nil && t.watcher != nil {
-		// Every write of a transaction is decided by its commit, the explicit one of the
-		// repositories' and livewire's transactions (both commit on CommitContext, so only a
-		// timeout or a lost connection leaves it without an answer): a commit of a transaction
-		// that changed a row and got no answer may have landed. One that changed nothing (a
-		// read) decides nothing. A statement outside a transaction (the jobs' leases,
-		// housekeeping's idempotent passes) is settled by its own design.
-		if kind == commitStatement && wrote && unanswered(data.Err) {
+		// Every write of a transaction is decided by its commit: a commit that was sent and got
+		// no answer may have landed, unless the transaction was begun READ ONLY. What a
+		// transaction changed is not read from its statements: a function, a DDL statement or a
+		// COPY changes rows a command tag does not show. The repositories' and livewire's
+		// transactions commit on CommitContext, so only a timeout or a lost connection, never a
+		// caller that went, leaves a commit unanswered. A statement outside a transaction (the
+		// jobs' leases, housekeeping's idempotent passes) is settled by its own design.
+		if kind == commitStatement && !readOnly && unanswered(data.Err) {
 			t.watcher.Unsettled(connection, data.Err)
 		}
 		// A connection closed by a failed statement whose context still runs was lost: pgx
@@ -113,39 +116,6 @@ func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, da
 	}
 }
 
-// TraceCopyFromStart implements pgx.CopyFromTracer.
-func (queryTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceCopyFromStartData) context.Context {
-	return ctx
-}
-
-// TraceCopyFromEnd marks the open transaction as one that changed a row when a COPY copied any.
-func (queryTracer) TraceCopyFromEnd(_ context.Context, connection *pgx.Conn, data pgx.TraceCopyFromEndData) {
-	if data.Err == nil && data.CommandTag.RowsAffected() > 0 {
-		connection.PgConn().CustomData()[wroteKey] = true
-	}
-}
-
-// TraceBatchStart implements pgx.BatchTracer.
-func (queryTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
-	return ctx
-}
-
-// TraceBatchQuery marks the open transaction as one that changed a row when a statement of a
-// batch changed any.
-func (queryTracer) TraceBatchQuery(_ context.Context, connection *pgx.Conn, data pgx.TraceBatchQueryData) {
-	if data.Err == nil && changedRows(data.CommandTag) {
-		connection.PgConn().CustomData()[wroteKey] = true
-	}
-}
-
-// TraceBatchEnd implements pgx.BatchTracer.
-func (queryTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
-
-var (
-	_ pgx.CopyFromTracer = queryTracer{}
-	_ pgx.BatchTracer    = queryTracer{}
-)
-
 // kindOf tells a transaction's bounds, as pgx sends them, from any other statement.
 func kindOf(sql string) statement {
 	sql = strings.ToLower(strings.TrimSpace(sql))
@@ -154,17 +124,13 @@ func kindOf(sql string) statement {
 		return commitStatement
 	case sql == "rollback":
 		return rollbackStatement
+	case (sql == "begin" || strings.HasPrefix(sql, "begin ")) && strings.Contains(sql, " read only"):
+		return readOnlyBeginStatement
 	case sql == "begin" || strings.HasPrefix(sql, "begin "):
 		return beginStatement
 	default:
 		return otherStatement
 	}
-}
-
-// changedRows says whether a statement changed a row. A data-modifying CTE under a SELECT
-// answers SELECT and is not seen; builder runs none inside a transaction.
-func changedRows(tag pgconn.CommandTag) bool {
-	return (tag.Insert() || tag.Update() || tag.Delete() || strings.HasPrefix(tag.String(), "MERGE")) && tag.RowsAffected() > 0
 }
 
 // unanswered says whether a statement failed without the database's answer, after it may have
