@@ -121,7 +121,10 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	header.Set("Content-Type", resultContentType)
 	header.Set("Cache-Control", "no-cache")
 	ginContext.Status(http.StatusOK)
-	err := c.intake.Receive(ctx, push, input, ginContext.Writer)
+	// Every write goes out at once: receive-pack's keepalives, sent while it checks the pack and
+	// runs the hook, are what keeps a client's stall bound from ending a push that is being
+	// worked on (docs/cli.md); a buffer would hold them back.
+	err := c.intake.Receive(ctx, push, input, flushingWriter{ginContext.Writer})
 	we.Int64("git.request_bytes", body.count)
 	if err != nil {
 		we.Failure(err)
@@ -165,6 +168,17 @@ func writeRouteError(ginContext *gin.Context, err error) {
 		wideevent.FromContext(ginContext.Request.Context()).Failure(err)
 	}
 	ginContext.AbortWithStatusJSON(status, body)
+}
+
+// flushingWriter sends every write to the client as it is written.
+type flushingWriter struct{ writer gin.ResponseWriter }
+
+func (f flushingWriter) Write(data []byte) (int, error) {
+	written, err := f.writer.Write(data)
+	if err == nil {
+		f.writer.Flush()
+	}
+	return written, err
 }
 
 // countingReader counts the bytes read through it, for the push's wide event.

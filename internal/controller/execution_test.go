@@ -2,13 +2,18 @@ package controller_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -96,6 +101,109 @@ func TestAPushedSnapshotIsQueuedRunAndJudged(t *testing.T) {
 	output, err = caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":refs/runs/"+uuid.NewString())
 	require.Error(t, err, "the token is valid only while its run waits")
 	require.Regexp(t, authenticationFailed, output)
+}
+
+// keepalive is receive-pack's keepalive on side band 1: an empty packet line of the band.
+var keepalive = []byte("0005\x01")
+
+// watchingProxy forwards one client's connections to the server and closes seen once the server
+// sent the client a keepalive.
+type watchingProxy struct {
+	listener net.Listener
+	server   string
+	seen     chan struct{}
+	once     sync.Once
+	ctx      context.Context //nolint:containedctx // the test's, for the dials of its connections
+}
+
+func newWatchingProxy(t *testing.T, server string) *watchingProxy {
+	t.Helper()
+	var configuration net.ListenConfig
+	listener, err := configuration.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	proxy := &watchingProxy{listener: listener, server: server, seen: make(chan struct{}), ctx: t.Context()}
+	t.Cleanup(func() { _ = listener.Close() })
+	go proxy.serve()
+	return proxy
+}
+
+func (p *watchingProxy) serve() {
+	for {
+		client, err := p.listener.Accept()
+		if err != nil {
+			return // the test ended
+		}
+		go p.forward(client)
+	}
+}
+
+func (p *watchingProxy) forward(client net.Conn) {
+	defer func() { _ = client.Close() }()
+	var dialer net.Dialer
+	server, err := dialer.DialContext(p.ctx, "tcp", p.server)
+	if err != nil {
+		return
+	}
+	defer func() { _ = server.Close() }()
+	go func() { _, _ = io.Copy(server, client) }()
+	var received []byte
+	buffer := make([]byte, 32<<10)
+	for {
+		read, err := server.Read(buffer)
+		if read > 0 {
+			received = append(received, buffer[:read]...)
+			if bytes.Contains(received, keepalive) {
+				p.once.Do(func() { close(p.seen) })
+			}
+			if _, writeError := client.Write(buffer[:read]); writeError != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// A push whose server side works silently for a while (index-pack, the connectivity check and
+// the hook on a busy machine) stays alive: receive-pack's keepalives reach the client while it
+// works, so the CLI's stall bound (docs/cli.md) does not end it. The hook holds until the client's
+// side of the connection saw a keepalive: a keepalive that stays in the server's buffer fails the
+// test, whatever the client's own upload looks like.
+func TestReceivePacksKeepalivesReachTheClientWhileTheServerWorks(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	hooks := filepath.Join(application.Execution.DataDirectory, "hooks")
+	require.NoError(t, os.Rename(filepath.Join(hooks, "pre-receive"), filepath.Join(hooks, "pre-receive-original")))
+	release := filepath.Join(t.TempDir(), "release")
+	require.NoError(t, syscall.Mkfifo(release, 0o600))
+	held := "#!/bin/sh\nread -r _ < '" + release + "'\nexec \"$(dirname \"$0\")/pre-receive-original\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-receive"), []byte(held), 0o700)) //nolint:gosec // G306: a hook runs
+	// Opened for reading and writing, so the open does not wait for the hook: the line waits in the
+	// pipe until the hook reads it.
+	fifo, err := os.OpenFile(release, os.O_RDWR, 0) //nolint:gosec // G304: the test's own pipe
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fifo.Close() })
+	proxy := newWatchingProxy(t, application.Server.Listener.Addr().String())
+	observed := make(chan bool, 1)
+	go func() {
+		select {
+		case <-proxy.seen:
+			observed <- true
+		case <-time.After(10 * time.Second):
+			observed <- false
+		}
+		_, _ = fifo.WriteString("go\n") // the hook goes on
+	}()
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+
+	output, err := caller.Push("http://"+proxy.listener.Addr().String()+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.True(t, <-observed, "a keepalive reached the client while the hook held the push")
+	require.NoError(t, err, output)
+	application.Events.AwaitFields(t, map[string]string{"git.push": "accepted", "run.id": requested.ID.String()})
 }
 
 func TestTheGitRemoteRefusesWhatB64AndB65Refuse(t *testing.T) {

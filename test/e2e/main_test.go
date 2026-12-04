@@ -8,6 +8,7 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -87,6 +88,13 @@ func (e *serverEvents) await(t *testing.T, deadline time.Duration, matches func(
 	}
 }
 
+// text answers every event so far, one JSON line each.
+func (e *serverEvents) text() string {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	return string(bytes.Join(e.lines, []byte("\n")))
+}
+
 // all answers every event so far, decoded.
 func (e *serverEvents) all() []map[string]any {
 	e.mutex.Lock()
@@ -135,6 +143,13 @@ func start(t *testing.T, environment ...string) *builder {
 	address := make(chan string, 1)
 	recorded := &serverEvents{}
 	go readEvents(events, address, stopped, command, recorded)
+	// Registered first, so it runs after the stop below, also when the stop fails: a failure on a
+	// CI runner is diagnosed from the server's side too, every wide event it wrote.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("the server's events:\n%s", recorded.text())
+		}
+	})
 	t.Cleanup(func() {
 		require.NoError(t, command.Process.Signal(syscall.SIGTERM))
 		require.NoError(t, <-stopped, "the server stops cleanly on SIGTERM (LAY-003)")

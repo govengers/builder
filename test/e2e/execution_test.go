@@ -30,23 +30,51 @@ type end struct {
 // follow reads a run's log stream from offset 0 to its end frame, as the CLI does.
 func (b *builder) follow(t *testing.T, run string) (string, end) {
 	t.Helper()
+	return b.openLog(t, run).end(t)
+}
+
+// logStream is a run's log stream from offset 0 (design B72), read frame by frame.
+type logStream struct {
+	connection *websocket.Conn
+	log        bytes.Buffer
+}
+
+// openLog connects to a run's log stream from offset 0; the test's end closes it.
+func (b *builder) openLog(t *testing.T, run string) *logStream {
+	t.Helper()
 	address := "ws" + strings.TrimPrefix(b.serverURL, "http") + "/api/v1/runs/" + run + "/log?offset=0"
 	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + adminKey}})
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
-	defer func() { _ = connection.Close() }()
+	t.Cleanup(func() { _ = connection.Close() })
 	require.NoError(t, connection.SetReadDeadline(time.Now().Add(30*time.Second)))
-	var log bytes.Buffer
+	return &logStream{connection: connection}
+}
+
+// until reads log frames until the log so far contains text; an end frame first fails the test.
+func (s *logStream) until(t *testing.T, text string) {
+	t.Helper()
+	for !strings.Contains(s.log.String(), text) {
+		kind, data, err := s.connection.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, websocket.BinaryMessage, kind, "the run ended before its log contained %q: %s", text, data)
+		s.log.Write(data)
+	}
+}
+
+// end reads the rest of the log to the end frame and answers the whole log and the frame.
+func (s *logStream) end(t *testing.T) (string, end) {
+	t.Helper()
 	for {
-		kind, data, err := connection.ReadMessage()
+		kind, data, err := s.connection.ReadMessage()
 		require.NoError(t, err)
 		if kind == websocket.BinaryMessage {
-			log.Write(data)
+			s.log.Write(data)
 			continue
 		}
 		var frame end
 		require.NoError(t, json.Unmarshal(data, &frame))
-		return log.String(), frame
+		return s.log.String(), frame
 	}
 }
 
@@ -108,19 +136,18 @@ func TestARunningRunIsCancelledAndAMissingImageIsErrored(t *testing.T) {
 	require.NoError(t, err)
 
 	long := server.submit(t, admin, "long")
-	runs, err := admin.SubscribeRunsItem(t.Context(), apiclient.RunsItemParameters{ID: long.ID})
-	require.NoError(t, err)
-	for pushed := range runs {
-		require.NoError(t, pushed.Err)
-		if pushed.Data.State == api.RunStateRunning && pushed.Data.ImageDigest != nil {
-			break
-		}
-	}
+	// The cancel comes once the command's first output reached the log: a running state alone
+	// does not say the command printed anything yet.
+	stream := server.openLog(t, long.ID.String())
+	stream.until(t, "started\n")
 	_, err = admin.CancelRun(t.Context(), apiclient.CancelRunParameters{ID: long.ID}, nil)
 	require.NoError(t, err)
-	log, frame := server.follow(t, long.ID.String())
-	require.Equal(t, "started\n", log)
+	log, frame := stream.end(t)
+	require.Equal(t, "started\n", log, "the output before the cancel stays in the log")
 	require.Equal(t, end{Type: "end", State: "cancelled", Offset: int64(len(log))}, frame)
+	running, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: long.ID})
+	require.NoError(t, err)
+	require.Equal(t, testapplication.DigestOf("example.com/sandbox:1"), *running.ImageDigest, "a cancelled run that ran keeps its image's digest")
 
 	_, err = admin.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: new("example.com/missing:1")}, nil)
 	require.NoError(t, err)
