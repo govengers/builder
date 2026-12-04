@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -45,10 +44,28 @@ func TestAnOperationTheDeadlineCannotHoldIsRefused(t *testing.T) {
 	require.ErrorContains(t, err, "the test's deadline leaves")
 }
 
+// standIn is the stand-in postmaster of a stalled cluster, reaped by a goroutine of its own as
+// soon as it ends, so no wait for it can hang a test.
+type standIn struct {
+	done chan struct{}
+	err  error // how it ended, set before done is closed
+}
+
+// ended answers whether the stand-in ended within, and how.
+func (s *standIn) ended(within time.Duration) (bool, error) {
+	select {
+	case <-s.done:
+		return true, s.err
+	case <-time.After(within):
+		return false, nil
+	}
+}
+
 // stalled is a cluster whose pg_ctl never answers, with a stand-in postmaster whose command line
 // names directory as its -D (a real postmaster's names its data directory), or none. The stand-in
-// runs in a process group of its own, which the test's end kills and reaps whole.
-func stalled(t *testing.T, directory func(data string) string) (*Restartable, *exec.Cmd, func() error) {
+// runs in a process group of its own, which the test's end kills and reaps whole, also when the
+// test failed.
+func stalled(t *testing.T, directory func(data string) string) (*Restartable, *standIn) {
 	t.Helper()
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "bin"), 0o750))
@@ -62,32 +79,36 @@ func stalled(t *testing.T, directory func(data string) string) (*Restartable, *e
 	postmaster := exec.Command("sh", arguments...) //nolint:noctx // the test's own stand-in, ended by the test
 	postmaster.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	require.NoError(t, postmaster.Start())
-	var reaped sync.Once
-	var waited error
-	wait := func() error { // reaps the stand-in once, whoever asks first
-		reaped.Do(func() { waited = postmaster.Wait() })
-		return waited
-	}
+	stand := &standIn{done: make(chan struct{})}
+	go func() {
+		stand.err = postmaster.Wait()
+		close(stand.done)
+	}()
 	t.Cleanup(func() {
 		_ = syscall.Kill(-postmaster.Process.Pid, syscall.SIGKILL) // the group: the stand-in and its sleep
-		_ = wait()
+		if ended, _ := stand.ended(5 * time.Second); !ended {
+			t.Errorf("the stand-in postmaster %d outlived a SIGKILL of its group", postmaster.Process.Pid)
+		}
 	})
 	require.NoError(t, os.WriteFile(filepath.Join(data, "postmaster.pid"), []byte(strconv.Itoa(postmaster.Process.Pid)+"\n"+data+"\n"), 0o600))
 	return &Restartable{
 		binaries: root, data: data, serverLog: filepath.Join(root, "postgres.log"), output: &lockedBuffer{},
 		fastStop: time.Second, immediateStop: time.Second, killGrace: 100 * time.Millisecond, waitGrace: 100 * time.Millisecond,
-	}, postmaster, wait
+	}, stand
 }
 
 // The cleanup ends within its bounds even when pg_ctl never answers: both stops give up, and the
 // postmaster is killed.
 func TestTheCleanupKillsAPostmasterWhosePgCtlStalls(t *testing.T) {
 	t.Parallel()
-	restartable, _, wait := stalled(t, func(data string) string { return data })
+	restartable, stand := stalled(t, func(data string) string { return data })
 	began := time.Now()
 	restartable.stopForGood()
 	require.Less(t, time.Since(began), 2*(time.Second+restartable.killGrace+restartable.waitGrace)+5*time.Second, "both stops gave up within their bounds")
-	err := wait()
+	ended, err := stand.ended(5 * time.Second)
+	if !ended {
+		t.Fatalf("the postmaster lives 5s after the cleanup: it was not found to kill (is ps refused here?); output: %s", restartable.output.String())
+	}
 	var exited *exec.ExitError
 	require.True(t, errors.As(err, &exited), "the postmaster ended: %v", err)
 	require.Equal(t, syscall.SIGKILL, exited.Sys().(syscall.WaitStatus).Signal(), "killed") //nolint:forcetypeassert // a WaitStatus on unix
@@ -103,14 +124,10 @@ func TestTheCleanupKillsNoProcessThatIsNotThisClustersPostmaster(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			restartable, _, wait := stalled(t, directory)
+			restartable, stand := stalled(t, directory)
 			restartable.stopForGood()
-			ended := make(chan error, 1)
-			go func() { ended <- wait() }()
-			select {
-			case err := <-ended:
+			if ended, err := stand.ended(time.Second); ended { // it lives on; the test's end kills it
 				t.Fatalf("the other process was killed: %v", err)
-			case <-time.After(time.Second): // it lives on; the test's end kills it
 			}
 		})
 	}
