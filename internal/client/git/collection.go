@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -66,17 +67,21 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	}
 	defer closeLock(closed.gate)
 	defer closeLock(closed.lock)
-	closed.consolidation = consolidation
+	closed.consolidation, closed.end = consolidation, end
 	collection := model.Collection{Drain: drained}
-	r.collectClosed(exclusiveContext, path, options, closed, &collection)
+	r.collectClosed(ctx, project, options, closed, &collection)
 	return collection
 }
 
-// collectClosed is the window once its repository is closed, within ctx's deadline, the end it
-// promised: the refs checked, the measure, the admission, which gives the repository back as not
-// reached when the window's bound from that measure and the measure after it no longer fit
-// before the end, then the collection and the measure after it.
-func (r *Repositories) collectClosed(ctx context.Context, path string, options model.CollectOptions, closed exclusive, collection *model.Collection) {
+// collectClosed is the window once its repository is closed, by closed.end, the end it promised:
+// the refs checked, the measure, the admission, which gives the repository back as not reached
+// when the window's bound from that measure and the measure after it no longer fit before the
+// end, then the collection and the measure after it. A window of its own (options.MayMoveEnd)
+// moves the end later once instead, from that measure (B117).
+func (r *Repositories) collectClosed(outer context.Context, project uuid.UUID, options model.CollectOptions, closed exclusive, collection *model.Collection) {
+	path := r.Path(project)
+	ctx, cancelEnd := context.WithDeadline(outer, closed.end)
+	defer cancelEnd()
 	var err error
 	checking, cancel := context.WithTimeout(ctx, checksTimeout)
 	defer cancel()
@@ -92,10 +97,18 @@ func (r *Repositories) collectClosed(ctx context.Context, path string, options m
 		return
 	}
 	bound := options.Bound(collection.Before.PackBytes)
-	if end, _ := ctx.Deadline(); time.Until(end) < bound+measureTimeout {
-		collection.Result = model.CollectionNotReached
-		collection.Reason = fmt.Errorf("%w: a window of %s and its measure no longer end by %s", model.ErrNoTime, bound, end.UTC().Format(time.RFC3339))
-		return
+	if time.Until(closed.end) < bound+measureTimeout {
+		if !options.MayMoveEnd {
+			collection.Result = model.CollectionNotReached
+			collection.Reason = fmt.Errorf("%w: a window of %s and its measure no longer end by %s", model.ErrNoTime, bound, closed.end.UTC().Format(time.RFC3339))
+			return
+		}
+		// Only ever later: a push refused before retries at the old end, is refused again with
+		// this one, later than its attempt's start, and waits again.
+		moved, _ := r.noteWindow(project, bound+measureTimeout)
+		cancelEnd()
+		ctx, cancelEnd = context.WithDeadline(outer, moved)
+		defer cancelEnd()
 	}
 	release, err := options.Admit(ctx, collection.Before.PackBytes, collection.Before.Objects)
 	if err != nil {
@@ -161,10 +174,11 @@ func closeLock(file *os.File) {
 	_ = file.Close()
 }
 
-// exclusive are a repository's gate and lock, held exclusive by a window, and B75's consolidation
-// lock it holds besides.
+// exclusive are a repository's gate and lock, held exclusive by a window, B75's consolidation lock
+// it holds besides, and the end it promised.
 type exclusive struct {
 	gate, lock, consolidation *os.File
+	end                       time.Time
 }
 
 // closeRepository takes the gate and then the lock exclusive, the lock within drain; it answers
@@ -253,10 +267,10 @@ func (r *Repositories) collect(ctx context.Context, path string, bound time.Dura
 	finished := false
 	defer func() {
 		if !finished {
-			_ = removeLeftovers(path) // a group that did not finish left its temporaries
+			_ = removeLeftovers(ctx, path) // a group that did not finish left its temporaries
 		}
 	}()
-	if err := removeLeftovers(path); err != nil {
+	if err := removeLeftovers(ctx, path); err != nil {
 		return model.CollectionFailed, err
 	}
 	held := []*os.File{closed.gate, closed.lock, closed.consolidation}
@@ -290,8 +304,10 @@ func (r *Repositories) collect(ctx context.Context, path string, bound time.Dura
 }
 
 // removeLeftovers removes what a receive or a pack write that died left, whatever its age: no hold
-// and no repack is alive in a window (B117). A `.keep` goes only when receive-pack wrote it.
-func removeLeftovers(path string) error {
+// and no repack is alive in a window (B117). A `.keep` goes only when receive-pack wrote it. It
+// stops when ctx ends, the end the window promised (what stays goes with the next window), and
+// reads no file that could block it: a `.keep` that is no regular file stays.
+func removeLeftovers(ctx context.Context, path string) error {
 	objects := filepath.Join(path, "objects")
 	quarantines, err := filepath.Glob(filepath.Join(objects, "tmp_objdir-incoming-*"))
 	if err != nil {
@@ -310,16 +326,39 @@ func removeLeftovers(path string) error {
 		return err
 	}
 	for _, keep := range keeps {
-		content, err := os.ReadFile(keep) //nolint:gosec // G304: the repository's own pack directory
-		if err == nil && bytes.HasPrefix(content, []byte("receive-pack ")) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if writtenByReceivePack(keep) {
 			temporaries = append(temporaries, keep)
 		}
 	}
 	var failures []error
 	for _, entry := range append(quarantines, temporaries...) {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
 		failures = append(failures, os.RemoveAll(entry))
 	}
 	return errors.Join(failures...)
+}
+
+// writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose
+// content begins with "receive-pack ", read without blocking.
+func writtenByReceivePack(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: the repository's own pack directory
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Close() }()
+	prefix := []byte("receive-pack ")
+	content := make([]byte, len(prefix))
+	read, err := io.ReadFull(file, content)
+	return err == nil && read == len(prefix) && bytes.Equal(content, prefix)
 }
 
 // PackBytes answers the bytes of the project's packs from their files, the measure a pass plans

@@ -130,6 +130,9 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	switch {
 	case errors.As(err, &maintenance) && !ginContext.Writer.Written():
 		writeMaintenance(ginContext, maintenance.Until)
+	case errors.Is(err, model.ErrInvalid) && !ginContext.Writer.Written():
+		we.Err("git.body_error", err)
+		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
 	case err != nil:
 		we.Failure(err)
 	}
@@ -200,20 +203,29 @@ func (f flushingWriter) Write(data []byte) (int, error) {
 	return written, err
 }
 
-// lazyGzip decompresses source from its first read on: until then no byte of it is read. A
-// source that is no gzip stream fails that read, which receive-pack reports.
+// lazyGzip decompresses source once its header is read (service.HeaderReader), by the intake once
+// the push holds the repository: until then no byte of it is read.
 type lazyGzip struct {
 	source  io.Reader
 	decoder *gzip.Reader
 }
 
+// ReadHeader reads the gzip header: an error for a source that is no gzip stream.
+func (l *lazyGzip) ReadHeader() error {
+	if l.decoder != nil {
+		return nil
+	}
+	decoder, err := gzip.NewReader(l.source)
+	if err != nil {
+		return fmt.Errorf("the request body is no gzip stream: %w", err)
+	}
+	l.decoder = decoder
+	return nil
+}
+
 func (l *lazyGzip) Read(data []byte) (int, error) {
-	if l.decoder == nil {
-		decoder, err := gzip.NewReader(l.source)
-		if err != nil {
-			return 0, fmt.Errorf("the request body is no gzip stream: %w", err)
-		}
-		l.decoder = decoder
+	if err := l.ReadHeader(); err != nil {
+		return 0, err
 	}
 	return l.decoder.Read(data)
 }

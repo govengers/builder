@@ -348,3 +348,40 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
 	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)
 }
+
+// A body sent as gzip that is no gzip stream is refused 400 once the push holds the repository,
+// before receive-pack starts (B117).
+func TestABodyThatIsNoGzipStreamIsRefused(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	status, _ := postBody(t, application, requested, strings.NewReader("0000 no gzip"), "gzip")
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)
+}
+
+// A stale deadline's end leaves a run that moved on alone: queued or running, never cancelled
+// (B62, B66).
+func TestAStaleDeadlineLeavesAQueuedOrRunningRunAlone(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{})
+	_, commit := project(t, application)
+	started := make(chan uuid.UUID, 1)
+	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
+	running := requestRef(t, application, commit)
+	<-started
+	_, err := application.Runs.ExpireWaiting(t.Context(), running, model.SummaryNotTaken, nil)
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.NotErrorIs(t, err, service.ErrDeadlineMoved)
+	_, err = application.Runs.ExpireUnderMaintenance(t.Context(), running, time.Now())
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.Equal(t, model.RunStateRunning, mustRun(t, application, running).State)
+
+	queued := requestRef(t, application, commit) // one slot: it waits queued behind the running one
+	require.Equal(t, model.RunStateQueued, mustRun(t, application, queued).State)
+	_, err = application.Runs.ExpireWaiting(t.Context(), queued, model.SummaryNotTaken, nil)
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.Equal(t, model.RunStateQueued, mustRun(t, application, queued).State)
+}

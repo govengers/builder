@@ -677,6 +677,9 @@ var ErrDeadlineMoved = fmt.Errorf("the run's waiting deadline moved: %w", model.
 // deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
 func (s *RunService) ExpireWaiting(ctx context.Context, id uuid.UUID, reason string, maintenanceUntil *time.Time) (*model.Run, error) {
 	return s.runs.MoveAtDeadline(ctx, id, "abortRun", maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
 		if err := deadlineStands(current, maintenanceUntil); err != nil {
 			return model.Run{}, err
 		}
@@ -689,6 +692,9 @@ func (s *RunService) ExpireWaiting(ctx context.Context, id uuid.UUID, reason str
 // deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
 func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID, maintenanceUntil time.Time) (*model.Run, error) {
 	return s.runs.MoveAtDeadline(ctx, id, "expireRunUnderMaintenance", &maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
 		if err := deadlineStands(current, &maintenanceUntil); err != nil {
 			return model.Run{}, err
 		}
@@ -702,11 +708,11 @@ func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID, m
 }
 
 // deadlineStands checks that a waiting run's maintenance end is still maintenanceUntil, the one
-// its expired deadline was armed for.
+// its expired deadline was armed for; its caller checked that the run waits.
 func deadlineStands(current model.Run, maintenanceUntil *time.Time) error {
 	same := (current.MaintenanceUntil == nil) == (maintenanceUntil == nil) &&
 		(maintenanceUntil == nil || current.MaintenanceUntil.Equal(*maintenanceUntil))
-	if current.State == model.RunStateWaiting && !same {
+	if !same {
 		return fmt.Errorf("run %s: %w", current.ID, ErrDeadlineMoved)
 	}
 	return nil

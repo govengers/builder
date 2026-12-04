@@ -540,3 +540,65 @@ func TestAStalledCheckBeforeTheWindowGivesTheLocksBack(t *testing.T) {
 	require.True(t, lockedBy(t, gate, syscall.LOCK_EX), "the gate is open again")
 	require.True(t, lockedBy(t, lock, syscall.LOCK_EX), "the lock is free again")
 }
+
+// The cleanup before a window reads no file that could stall it while it holds the repository: a
+// `.keep` that is a FIFO stays, and the window ends by the end it promised (B117).
+func TestAStalledLeftoverKeepsNoWindowPastItsEnd(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	fifo := filepath.Join(repo.path, "objects", "pack", "pack-stalled.keep")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	collected := make(chan model.Collection, 1)
+	go func() {
+		collected <- repo.repositories.Collect(t.Context(), repo.project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
+	}()
+	select {
+	case collection := <-collected:
+		require.Equal(t, model.CollectionCollected, collection.Result, collection.Reason)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the window stalled on the FIFO")
+	}
+	require.FileExists(t, fifo, "no regular file: left alone")
+	gate, lock := repo.repositories.CollectionFiles(repo.project)
+	require.True(t, lockedBy(t, gate, syscall.LOCK_EX))
+	require.True(t, lockedBy(t, lock, syscall.LOCK_EX))
+}
+
+// endWatcher runs git and notes the window's end it sees while the repack runs.
+type endWatcher struct {
+	process.Exec
+	repositories *git.Repositories
+	project      uuid.UUID
+	seen         time.Time
+}
+
+func (w *endWatcher) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if slices.Contains(invocation.Arguments, "repack") {
+		w.seen, _ = w.repositories.WindowEnd(w.project)
+	}
+	return w.Exec.Run(ctx, invocation)
+}
+
+// A window of its own whose repository grew during the drain moves the end it promised later once,
+// from the measure under the exclusive lock, and collects (B117).
+func TestAWindowOfItsOwnMovesItsEndOnce(t *testing.T) {
+	t.Parallel()
+	watcher := &endWatcher{project: uuid.Must(uuid.NewV7())}
+	repositories, err := git.New(&git.Options{Runner: watcher, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	watcher.repositories = repositories
+	require.NoError(t, repositories.Prepare())
+	require.NoError(t, repositories.Ensure(t.Context(), watcher.project))
+	calls := 0
+	grown := func(int64) time.Duration {
+		calls++
+		if calls == 1 {
+			return time.Minute
+		}
+		return time.Hour
+	}
+	began := time.Now()
+	collected := repositories.Collect(t.Context(), watcher.project, model.CollectOptions{MayMoveEnd: true, Drain: time.Second, Bound: grown, Admit: admitted})
+	require.Equal(t, model.CollectionCollected, collected.Result, collected.Reason)
+	require.False(t, watcher.seen.Before(began.Add(time.Hour)), "the end moved past the grown bound: %s", watcher.seen)
+}

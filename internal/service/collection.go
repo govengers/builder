@@ -370,7 +370,7 @@ func (s *HousekeepingService) collectStep(ctx context.Context, report *passRepor
 			s.notReached(project, report)
 			notReached++
 		default:
-			collected := s.collectOne(ctx, project, collectionDrain, daily)
+			collected := s.collectOne(ctx, project, collectionDrain, scopeOf(daily))
 			if collected.collection.Result == model.CollectionNotReached {
 				notReached++
 			}
@@ -400,11 +400,31 @@ func (s *HousekeepingService) notReached(project uuid.UUID, report *passReport) 
 	report.collections = append(report.collections, collectionReport{project: project, collection: collection})
 }
 
-// collectOne runs one repository's window with drain and records it; long lets it run longer than
-// 10 minutes (the daily pass, a job of its own). A window that its own context ended (a pause or a
+// windowScope is where a window runs: in a pass, in the daily pass or in a job of its own (B117).
+type windowScope int
+
+const (
+	inPass windowScope = iota
+	inDailyPass
+	inJob
+)
+
+// scopeOf is the scope of a window in a pass, daily or not.
+func scopeOf(daily bool) windowScope {
+	if daily {
+		return inDailyPass
+	}
+	return inPass
+}
+
+// collectOne runs one repository's window with drain and records it. Outside a pass that is not
+// the daily one it may run longer than 10 minutes; in a job of its own it may move the end it
+// promised later once, after its drain (B117). A window that its own context ended (a pause or a
 // stop of the server) is no attempt: the repository is not reached.
-func (s *HousekeepingService) collectOne(ctx context.Context, project uuid.UUID, drain time.Duration, long bool) collectionReport {
-	collection := s.remote.Collect(ctx, project, model.CollectOptions{Drain: drain, Bound: windowBound, Admit: s.admitWindow(drain, long)})
+func (s *HousekeepingService) collectOne(ctx context.Context, project uuid.UUID, drain time.Duration, scope windowScope) collectionReport {
+	collection := s.remote.Collect(ctx, project, model.CollectOptions{
+		Drain: drain, Bound: windowBound, Admit: s.admitWindow(drain, scope != inPass), MayMoveEnd: scope == inJob,
+	})
 	if collection.Result != model.CollectionCollected && errors.Is(ctx.Err(), context.Canceled) {
 		collection.Result, collection.Reason = model.CollectionNotReached, errors.Join(errors.New("the server paused or stopped"), collection.Reason)
 	}
@@ -447,7 +467,7 @@ func (s *HousekeepingService) Collect(ctx context.Context, payload model.Collect
 	if payload.Eventual {
 		drain = eventualDrain
 	}
-	collected := s.collectOne(ctx, payload.ProjectID, drain, true)
+	collected := s.collectOne(ctx, payload.ProjectID, drain, inJob)
 	we.Set("collection", collected.fields())
 	if collected.collection.Result.Failing() {
 		we.Err("collection.error", errors.Join(fmt.Errorf("collection of %s: %s", payload.ProjectID, collected.collection.Result), collected.collection.Reason))

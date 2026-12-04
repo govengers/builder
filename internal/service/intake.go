@@ -338,6 +338,13 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	if err != nil {
 		return s.refuseForMaintenance(ctx, push, err)
 	}
+	if header, encoded := input.(HeaderReader); encoded {
+		if err := header.ReadHeader(); err != nil {
+			release()
+			s.pushes.WithLabelValues("failed").Inc()
+			return fmt.Errorf("%w: %w", model.ErrInvalid, err)
+		}
+	}
 	counted := &packMeter{reader: input}
 	receiveError := s.remote.Receive(held, push.Project, push.Run, counted, output)
 	release()
@@ -363,6 +370,14 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// receive-pack has ended, so the client hears nothing until the request ends, and the whole
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
 	return s.answer(recovering, push, queued, err, receiveError)
+}
+
+// HeaderReader is a push's body with a header of its own, a gzip stream's: Receive reads it once
+// the push holds the repository, before receive-pack starts, so a push a window refuses reads no
+// byte and a body that is no such stream is refused as invalid (B117).
+type HeaderReader interface {
+	io.Reader
+	ReadHeader() error
 }
 
 // refuseForMaintenance answers a push whose hold failed: one a collection's window kept out is a
