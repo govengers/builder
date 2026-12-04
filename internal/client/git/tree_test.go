@@ -283,8 +283,7 @@ func allocatedDuring(count func()) uint64 {
 // at the bound, in memory that does not grow with the tree (review of W8c: the difference
 // allocated 877 MiB for 3 million entries). A listing larger than the bounds allow is refused from
 // its header, and a tree of more entries than the bounds allow while it is read.
-func TestAWideTreeIsRefusedInBoundedMemory(t *testing.T) {
-	t.Parallel()
+func TestAWideTreeIsRefusedInBoundedMemory(t *testing.T) { //nolint:paralleltest // the process's allocations measure this test alone only while no other test runs
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
@@ -318,6 +317,7 @@ func TestAWideTreeIsRefusedInBoundedMemory(t *testing.T) {
 	} {
 		allocated := allocatedDuring(func() { err = count() })
 		require.EqualError(t, err, production.Cut(model.TreeTotals{Files: 200_001}).Error(), name)
+		t.Logf("%s allocated %d bytes", name, allocated)
 		require.Less(t, allocated, uint64(4<<20), "%s: a million entries cost no more memory than a few", name)
 	}
 
