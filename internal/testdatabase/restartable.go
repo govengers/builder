@@ -2,14 +2,19 @@ package testdatabase
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/stretchr/testify/require"
@@ -19,24 +24,30 @@ import (
 // restart does: every session ends, the data stays. postgrestest has no such server
 // (docs/dependencies.md), so it runs on embedded-postgres, with the binaries postgrestest
 // unpacked, on a TCP port of its own. embedded-postgres creates the cluster and starts it once;
-// every stop and start after that is the helper's own pg_ctl, whose wait is pg_ctl's for a busy
-// host (embedded-postgres waits 60 s for a stop and 15 s for a start, which a loaded CI runner
-// overran: "exit status 1" with the server's log discarded). A failed stop or start reports the
-// server's log.
+// the helper then restarts it through its own pg_ctl at once, so every incarnation a test uses
+// writes its log into serverLog, and every later stop and start is that pg_ctl too.
+//
+// Why: a stop of the first incarnation failed on a loaded CI runner with "exit status 1" after
+// 137 s, its log discarded. A likely cause, not a proven one: embedded-postgres's `pg_ctl stop -w`
+// waits pg_ctl's default 60 s, and a shutdown checkpoint on a busy disk may take longer. The
+// helper's pg_ctl waits longer, within what the test has left (operationBound), and a failed stop
+// or start reports what pg_ctl and the server said.
 type Restartable struct {
-	server   *embeddedpostgres.EmbeddedPostgres
-	url      string
-	port     uint32
-	binaries string
-	data     string
-	// serverLog is the server's own log from the helper's first stop on (pg_ctl start -l);
-	// output is what embedded-postgres and every pg_ctl printed.
-	serverLog string
-	output    *lockedBuffer
+	url       string
+	port      uint32
+	binaries  string
+	data      string
+	serverLog string        // the server's own log (pg_ctl start -l) from the helper's restart on
+	output    *lockedBuffer // what embedded-postgres and every pg_ctl printed
 }
 
-// pgctlWait is how long a stop or a start may take: the test's own timeout bounds it anyway.
-const pgctlWait = "300"
+const (
+	// maximumOperation caps one stop or start: twice the 60 s embedded-postgres's stop waited.
+	maximumOperation = 120 * time.Second
+	// cleanupReserve is kept back from the test's deadline for the cleanup's stop, so a slow
+	// operation never runs into go test's -timeout, which panics without running any cleanup.
+	cleanupReserve = 40 * time.Second
+)
 
 // NewRestartable starts the server; it stops after the test.
 func NewRestartable(t *testing.T) *Restartable {
@@ -51,16 +62,17 @@ func NewRestartable(t *testing.T) *Restartable {
 		serverLog: filepath.Join(directory, "postgres.log"),
 		output:    &lockedBuffer{},
 	}
+	// Registered before the first start: a start that gives up while the server still comes up
+	// leaves no server behind.
+	t.Cleanup(restartable.stopForGood)
 	configuration := embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(port).Database("builder").
 		RuntimePath(filepath.Join(directory, "runtime")).BinariesPath(restartable.binaries).
 		DataPath(restartable.data).Logger(restartable.output)
-	restartable.server = embeddedpostgres.NewDatabase(configuration)
-	require.NoError(t, restartable.server.Start(), "start PostgreSQL:\n%s", restartable.output.String())
-	t.Cleanup(func() {
-		// Stops a server that runs, whoever started it last; a stopped one answers an error that
-		// changes nothing.
-		_ = exec.Command(restartable.pgctl(), "stop", "-w", "-t", pgctlWait, "-m", "fast", "-D", restartable.data).Run() //nolint:gosec,noctx // G204: the test's own pg_ctl; the cleanup outlives the test's context
-	})
+	require.NoError(t, embeddedpostgres.NewDatabase(configuration).Start(), "start PostgreSQL:\n%s", restartable.output.String())
+	// The first incarnation logs into embedded-postgres's own temporary file; restarted at once,
+	// every incarnation the test sees logs into serverLog.
+	restartable.Stop(t)
+	restartable.Start(t)
 	return restartable
 }
 
@@ -70,27 +82,69 @@ func (r *Restartable) URL() string { return r.url }
 // Stop stops the server: PostgreSQL ends every session (a fast shutdown) and writes its data.
 func (r *Restartable) Stop(t *testing.T) {
 	t.Helper()
-	r.run(t, "stop", "-m", "fast")
+	require.NoError(t, r.pgctl(t.Context(), operationBound(t), "stop", "-m", "fast"))
 }
 
 // Start starts the server on its data and answers once it accepts connections.
 func (r *Restartable) Start(t *testing.T) {
 	t.Helper()
-	r.run(t, "start", "-l", r.serverLog, "-o", "-p "+strconv.FormatUint(uint64(r.port), 10))
+	require.NoError(t, r.pgctl(t.Context(), operationBound(t), "start", "-l", r.serverLog, "-o", "-p "+strconv.FormatUint(uint64(r.port), 10)))
 }
 
-// run runs pg_ctl's action and waits for it; a failure reports what pg_ctl and the server said.
-func (r *Restartable) run(t *testing.T, action string, arguments ...string) {
-	t.Helper()
-	command := exec.CommandContext(t.Context(), r.pgctl(), append([]string{action, "-w", "-t", pgctlWait, "-D", r.data}, arguments...)...) //nolint:gosec // G204: the test's own pg_ctl
+// operationBound is how long one stop or start may wait: maximumOperation, or less when the
+// test's deadline (go test -timeout) leaves less than that beside the cleanup's reserve.
+func operationBound(t *testing.T) time.Duration {
+	bound := maximumOperation
+	if deadline, bounded := t.Deadline(); bounded {
+		bound = min(bound, time.Until(deadline)-cleanupReserve)
+	}
+	return max(bound, time.Second)
+}
+
+// pgctl runs pg_ctl's action and waits for it within bound; a failure says what pg_ctl and the
+// server said.
+func (r *Restartable) pgctl(ctx context.Context, bound time.Duration, action string, arguments ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, bound+5*time.Second) // pg_ctl's own -t gives up first
+	defer cancel()
+	seconds := strconv.Itoa(max(1, int(bound.Seconds())))
+	command := exec.CommandContext(ctx, filepath.Join(r.binaries, "bin", "pg_ctl"), append([]string{action, "-w", "-t", seconds, "-D", r.data}, arguments...)...) //nolint:gosec // G204: the test's own pg_ctl
 	command.Stdout, command.Stderr = r.output, r.output
 	if err := command.Run(); err != nil {
 		serverLog, _ := os.ReadFile(r.serverLog) // absent before the helper's first start
-		require.NoError(t, err, "pg_ctl %s:\n%s\nthe server's log:\n%s", action, r.output.String(), serverLog)
+		return fmt.Errorf("pg_ctl %s within %s: %w\npg_ctl and embedded-postgres said:\n%s\nthe server's log:\n%s", action, bound, err, r.output.String(), serverLog)
+	}
+	return nil
+}
+
+// stopForGood is the cleanup: a fast stop, then an immediate one, then a kill of the postmaster,
+// each bounded, so no server outlives the test and the cleanup never hangs. A server that does not
+// run answers errors that change nothing.
+func (r *Restartable) stopForGood() {
+	ctx := context.Background() // the test's context has ended
+	if r.pgctl(ctx, 20*time.Second, "stop", "-m", "fast") == nil {
+		return
+	}
+	if r.pgctl(ctx, 10*time.Second, "stop", "-m", "immediate") == nil {
+		return
+	}
+	if pid, err := r.postmaster(); err == nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL) // gone already: nothing to do
 	}
 }
 
-func (r *Restartable) pgctl() string { return filepath.Join(r.binaries, "bin", "pg_ctl") }
+// postmaster answers the pid in the data directory's postmaster.pid.
+func (r *Restartable) postmaster() (int, error) {
+	content, err := os.ReadFile(filepath.Join(r.data, "postmaster.pid"))
+	if err != nil {
+		return 0, err
+	}
+	first, _, _ := strings.Cut(string(content), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(first))
+	if err != nil || pid <= 0 {
+		return 0, errors.Join(errors.New("postmaster.pid names no pid"), err)
+	}
+	return pid, nil
+}
 
 // lockedBuffer collects what embedded-postgres and pg_ctl print, from any goroutine.
 type lockedBuffer struct {
