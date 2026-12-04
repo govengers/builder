@@ -132,3 +132,13 @@ func TestTheCleanupKillsNoProcessThatIsNotThisClustersPostmaster(t *testing.T) {
 		})
 	}
 }
+
+// A data directory whose path holds whitespace is refused: ps would print it as several tokens,
+// and the -D match would no longer name one path.
+func TestADataPathWithWhitespaceIsRefused(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, tokenPath("/tmp/TestA/001/data"))
+	for _, path := range []string{"/tmp/a b/data", "/tmp/a\tb", "/tmp/a\nb"} {
+		require.ErrorContains(t, tokenPath(path), "whitespace", path)
+	}
+}

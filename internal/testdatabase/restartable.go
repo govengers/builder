@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/stretchr/testify/require"
@@ -76,6 +77,9 @@ func NewRestartable(t *testing.T) *Restartable {
 	t.Helper()
 	port := freePort(t)
 	directory := t.TempDir()
+	if err := tokenPath(directory); err != nil {
+		t.Fatalf("a restartable cluster needs a data directory: %v", err)
+	}
 	restartable := &Restartable{
 		url:       fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/builder?sslmode=disable", port),
 		port:      port,
@@ -198,8 +202,21 @@ func (r *Restartable) postmaster() (int, error) {
 	return pid, nil
 }
 
+// tokenPath refuses a path ps would print as more than one token: ps joins a process's arguments
+// with spaces, so only a path without whitespace comes back as exactly one.
+func tokenPath(path string) error {
+	if strings.ContainsFunc(path, unicode.IsSpace) {
+		return fmt.Errorf("the path %q holds whitespace, which ps prints as an argument boundary", path)
+	}
+	return nil
+}
+
 // namesDataDirectory says whether a command line's -D argument is exactly data: a postmaster of
 // another cluster whose path merely begins with it (data-other, t.TempDir's 001 and 0010) is not.
+// The token match is unambiguous: data holds no whitespace (tokenPath), so a -D whose first token
+// equals it names data itself or a path that continues it after a space, and such a path would
+// lie inside the test's own fresh t.TempDir, which only this test writes into: no other cluster
+// has its data there.
 func namesDataDirectory(arguments []string, data string) bool {
 	for index, argument := range arguments {
 		if argument == "-D" && index+1 < len(arguments) && arguments[index+1] == data {
