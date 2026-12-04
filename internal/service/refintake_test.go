@@ -22,6 +22,10 @@ import (
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
+// heldCountTimeout is the count timeout of a test that holds counts until it releases them: far
+// beyond any test, so a slow runner never frees a held count by its timeout.
+const heldCountTimeout = time.Hour
+
 // heldTrees count with the git remote but hold every walk until released or until its context
 // ends, and signal each walk they hold.
 type heldTrees struct {
@@ -79,7 +83,7 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 	t.Parallel()
 	const requests = 25
 	trees := &heldTrees{walking: make(chan struct{}, requests), released: make(chan struct{})}
-	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{}))
+	application := testapplication.NewWithExecution(t, postgres, counting(trees, testapplication.ExecutionOptions{CountTimeout: heldCountTimeout}))
 	projectID, _ := project(t, application)
 	client := application.Client(t, testapplication.AdminKey)
 	commits := make([]string, requests) // a tree each, so each is a count of its own
@@ -439,7 +443,7 @@ func newCommit(t *testing.T, application *testapplication.Application, project u
 func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
 	t.Parallel()
 	trees := &scriptedTrees{held: 1, release: make(chan struct{})}
-	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: heldCountTimeout}))
 	projectID, commit := project(t, application)
 	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
 	require.NoError(t, err)
@@ -472,7 +476,7 @@ const keepingWindow = 5 * time.Second
 func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	t.Parallel()
 	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
-	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: keepingWindow}))
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: keepingWindow, CountTimeout: heldCountTimeout}))
 	projectID, _ := project(t, application)
 	for index := range service.CountsAtOnce {
 		requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
@@ -559,7 +563,7 @@ func TestOnlyATreesOwnAnswerIsShared(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true}))
+			application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{Idle: true, CountTimeout: heldCountTimeout}))
 			projectID, commit := project(t, application)
 			tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
 			require.NoError(t, err)
@@ -638,7 +642,7 @@ func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
 		t.Parallel()
 		trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
 		defer close(trees.release)
-		application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: keepingWindow}))
+		application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: keepingWindow, CountTimeout: heldCountTimeout}))
 		projectID, _ := project(t, application)
 		for index := range service.CountsAtOnce {
 			requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
