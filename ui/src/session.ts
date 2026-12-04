@@ -51,20 +51,50 @@ export const isAdmin = (): boolean => identity.value?.roles.includes('admin') ??
  */
 export async function resume(onPaused?: () => void): Promise<void> {
   for (;;) {
-    const response = await fetch('/auth/me', { credentials: 'same-origin', cache: 'no-store' })
+    const response = await fetchIdentity()
     if (response.status === 503) {
       onPaused?.()
       await new Promise((resolve) => setTimeout(resolve, retryAfterMilliseconds(response)))
       continue
     }
-    if (response.status === 401) {
-      replace(null)
-      return
-    }
-    if (!response.ok) throw new Error(`GET /auth/me answered ${response.status}`)
-    replace((await response.json()) as Identity)
+    await adopt(response)
     return
   }
+}
+
+/** How long the one read-back after a failed change may take. */
+const readBackMilliseconds = 5000
+
+/**
+ * After a change the server refused or never answered: asks who the cookie names once, within
+ * readBackMilliseconds, and keeps `before` unless the server answers who it is now. It never
+ * waits out a pause: the failure is the caller's to show at once.
+ */
+async function readBack(before: Identity | null): Promise<void> {
+  try {
+    const response = await fetchIdentity(AbortSignal.timeout(readBackMilliseconds))
+    if (response.status === 401 || response.ok) {
+      await adopt(response)
+      return
+    }
+  } catch {
+    // unreachable or too slow: what the browser had stands
+  }
+  replace(before)
+}
+
+function fetchIdentity(signal?: AbortSignal): Promise<Response> {
+  return fetch('/auth/me', { credentials: 'same-origin', cache: 'no-store', signal: signal ?? null })
+}
+
+/** Builds the pair of the identity a 200 names, nobody's on a 401; any other answer throws. */
+async function adopt(response: Response): Promise<void> {
+  if (response.status === 401) {
+    replace(null)
+    return
+  }
+  if (!response.ok) throw new Error(`GET /auth/me answered ${response.status}`)
+  replace((await response.json()) as Identity)
 }
 
 /** The longest wait a 503's Retry-After may ask for; a missing or unreadable one waits the default. */
@@ -91,8 +121,12 @@ export async function signOut(): Promise<void> {
   await change(() => fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }))
 }
 
-/** Ends the pair, sends the change, then rebuilds from /auth/me, also after a failed change. */
+/**
+ * Ends the pair, sends the change, then rebuilds from /auth/me: after a completed change by
+ * resume, after a failed one by one bounded read-back that keeps the identity the browser had.
+ */
 async function change(send: () => Promise<Response>): Promise<void> {
+  const before = identity.value
   pair.value.end()
   let failure: SignInError | undefined
   try {
@@ -102,11 +136,13 @@ async function change(send: () => Promise<Response>): Promise<void> {
   } catch {
     failure = new SignInError('network')
   }
-  // A failed change keeps who the browser was when the server cannot be asked either; a
-  // completed one that cannot be read back leaves nobody.
-  const before = identity.value
-  await resume().catch(() => replace(failure === undefined ? null : before))
-  if (failure !== undefined) throw failure
+  if (failure === undefined) {
+    // a completed change that cannot be read back leaves nobody
+    await resume().catch(() => replace(null))
+    return
+  }
+  await readBack(before)
+  throw failure
 }
 
 async function codeOf(response: Response): Promise<string> {

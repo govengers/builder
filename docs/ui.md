@@ -137,7 +137,9 @@ A server that does not lead its installation (a standby, or a leader paused whil
 away) answers 503 with `Retry-After` to every route but the health routes, the version and the UI's
 files. The UI's files still load; the session check (`GET /auth/me`) waits the answer's
 `Retry-After` (at most 30 s) and asks again until the server answers, saying so instead of a blank
-page, so a pause never signs a browser out; a sign-in says the server waits for its database; a
+page, so a pause never signs a browser out; a sign-in or a sign-out that the server refused reads
+`/auth/me` once (5 s at most, no wait for the pause), keeps the identity the browser had and says
+at once that the server waits for its database; a
 read or a write over HTTP names the pause instead of livewire's generic `internal`. A write over the
 live socket during a pause carries no status and shows the generic failure.
 

@@ -1,5 +1,5 @@
 // covers: ui/src/pages/Login ui/src/session.ts ui/src/shell internal/authentication
-import { expect, test } from '@playwright/test'
+import { expect, test, type Route } from '@playwright/test'
 import { adminKey, api, issueKey, signIn } from './helpers'
 
 test('@smoke a key signs the browser in; afterwards no script, URL or storage holds it', async ({ page, context }) => {
@@ -51,14 +51,20 @@ test('a sign-out the server did not confirm keeps the page, says so and tries ag
   await signIn(page)
   await page.goto('/projects')
   await expect(page.getByRole('heading', { name: 'Projects', level: 1 })).toBeVisible()
+  // a paused server (B81) answers 503 to the sign-out and to the read-back of who is signed in
   let refuse = true
-  await page.route('/auth/logout', async (route) => {
-    if (refuse) await route.fulfill({ status: 503, contentType: 'application/json', body: '{"code":"internal","message":"internal error"}', headers: { 'Retry-After': '1' } })
+  const paused = async (route: Route): Promise<void> => {
+    if (refuse) await route.fulfill({ status: 503, contentType: 'application/json', body: '{"code":"internal","message":"internal error"}', headers: { 'Retry-After': '5' } })
     else await route.continue()
-  })
+  }
+  await page.route('/auth/logout', paused)
+  await page.route('/auth/me', paused)
   await page.getByRole('button', { name: 'Sign out' }).click()
-  await expect(page.getByText('The sign-out failed: the server waits for its database')).toBeVisible()
+  // at once, not after the pause: one read-back, no wait for the server's return
+  await expect(page.getByText('The sign-out failed: the server waits for its database')).toBeVisible({ timeout: 3000 })
+  await expect(page.getByRole('button', { name: 'Sign out' })).not.toHaveAttribute('aria-busy', 'true')
   await expect(page).toHaveURL(/\/projects$/)
+  await expect(page.getByText(/· admin/)).toBeVisible() // the identity stays
   expect((await page.request.get('/api/v1/projects')).status()).toBe(200)
 
   refuse = false
