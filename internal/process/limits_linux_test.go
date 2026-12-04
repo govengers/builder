@@ -3,13 +3,19 @@
 package process_test
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/process"
 )
@@ -75,4 +81,64 @@ func TestAWriteOverTheFileLimitFails(t *testing.T) {
 	// The shell reaps head itself and exits 128 plus SIGXFSZ: git says such a child "died of
 	// signal", which the mirror reads (B111).
 	require.Equal(t, 128+int(syscall.SIGXFSZ), runLimited(t, limits, "head -c 8192 /dev/zero > big; exit $?"))
+}
+
+// TestTheAddressSpaceLimitNeverCrashesLimitExec runs many limit-exec calls at once under an
+// address-space limit near the Go runtime's own reservation: no Go runtime may run under that
+// limit, or one of its threads fails an allocation and limit-exec dies with exit status 2.
+func TestTheAddressSpaceLimitNeverCrashesLimitExec(t *testing.T) {
+	t.Parallel()
+	limits := process.Limits{FileBytes: 1 << 20, CPU: 10 * time.Second, AddressBytes: 1 << 30, Descriptors: 64}
+	const callers, calls, busy = 12, 80, 8
+	// Busy processes keep every core taken, so the runtime's threads in each call run late: the
+	// crash needed that contention to show. At a8be16f, with -race, this test failed in 2 of 6 runs at 50 calls per caller.
+	contention, stop := context.WithCancel(t.Context())
+	defer stop()
+	for range busy {
+		command := exec.CommandContext(contention, "sh", "-c", "while :; do :; done")
+		require.NoError(t, command.Start())
+		go func() { _ = command.Wait() }()
+	}
+	var group errgroup.Group
+	for range callers {
+		group.Go(func() error {
+			for range calls {
+				if status := runLimited(t, limits, "exit 3"); status != 3 {
+					return fmt.Errorf("exit status %d instead of 3", status)
+				}
+			}
+			return nil
+		})
+	}
+	require.NoError(t, group.Wait())
+}
+
+func TestTheProgramDiesWithLimitExec(t *testing.T) {
+	t.Parallel()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	directory := t.TempDir()
+	limits := process.Limits{FileBytes: 1 << 20, CPU: 60 * time.Second, AddressBytes: 1 << 30, Descriptors: 64}
+	invocation := limits.Wrap(executable, process.Invocation{Program: "sh", Arguments: []string{"-c", "echo $$ > pid; exec sleep 60"}})
+	command := exec.CommandContext(t.Context(), invocation.Program, invocation.Arguments...)
+	command.Dir = directory
+	require.NoError(t, command.Start())
+	var pid int
+	require.Eventually(t, func() bool {
+		written, err := os.ReadFile(filepath.Join(directory, "pid")) //nolint:gosec // G304: the test's own directory
+		if err != nil || !strings.HasSuffix(string(written), "\n") {
+			return false
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(written)))
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, command.Process.Kill()) // limit-exec alone, not its group
+	_ = command.Wait()
+
+	require.Eventually(t, func() bool {
+		state, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		// Gone, or a zombie nobody reaps yet: dead either way.
+		return err != nil || strings.Contains(string(state), ") Z ")
+	}, 10*time.Second, 10*time.Millisecond, "the program outlived limit-exec")
 }

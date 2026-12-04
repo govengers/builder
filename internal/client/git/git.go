@@ -544,6 +544,9 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
 	}
 	if call.limits != nil && r.limitExecutable != "" {
+		// A group of its own, killed whole when ctx ends: killing limit-exec alone would leave git,
+		// its child, running (B111: a pause kills the fetch's process groups).
+		invocation.OwnGroup = true
 		invocation = process.Limits{
 			FileBytes: call.limits.PackBytes, CPU: call.limits.CPU, AddressBytes: call.limits.AddressBytes, Descriptors: call.limits.Descriptors,
 		}.Wrap(r.limitExecutable, invocation)
