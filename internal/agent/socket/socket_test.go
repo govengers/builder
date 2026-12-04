@@ -481,3 +481,19 @@ func TestAReplacedConnectionBacksOffPastTheHoldingCap(t *testing.T) {
 	gap, _ := fake.largestGap()
 	require.Greater(t, gap, 250*time.Millisecond, "past the 0.1 s holding cap")
 }
+
+// A greeting the agent rejects shows no leader: malformed welcomes, dial after dial, do not hold
+// off the self-fence (B85).
+func TestARejectedGreetingDoesNotFeedTheFence(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"welcome"}`)) // generation 0: malformed
+	})
+	rhythm := quick
+	rhythm.FenceAfter = 600 * time.Millisecond
+	side := run(t, fake.server.URL, "bld_key", rhythm)
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 3*time.Second, 10*time.Millisecond,
+		"fenced while every greeting was rejected")
+	_, dials := fake.largestGap()
+	require.GreaterOrEqual(t, dials, 2)
+}

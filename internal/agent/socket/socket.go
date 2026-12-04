@@ -345,7 +345,6 @@ func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welco
 	if err != nil {
 		return nil, noWelcomeIfLate(fmt.Errorf("welcome: %w", err))
 	}
-	s.fence.frame()
 	var welcome protocol.Welcome
 	if kind != websocket.TextMessage {
 		return nil, current.closeMalformed(errors.New("a binary frame before the welcome"))
@@ -353,6 +352,7 @@ func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welco
 	if err := protocol.Decode(data, &welcome); err != nil {
 		return nil, current.closeMalformed(err)
 	}
+	s.fence.frame() // a welcome shows a leader (B85); a rejected greeting shows none
 	return &welcome, nil
 }
 
@@ -475,9 +475,10 @@ func (c *connection) writeBy(frame any, deadline time.Time) error {
 	return c.conn.WriteJSON(frame)
 }
 
-// closeMalformed closes the connection with 1007 for a malformed frame (B82) and answers err.
+// closeMalformed closes the connection with 1007 for a malformed frame (B82) and answers err; the
+// close is written by the dial's deadline before the welcome.
 func (c *connection) closeMalformed(err error) error {
 	closing := websocket.FormatCloseMessage(websocket.CloseInvalidFramePayloadData, "a malformed frame")
-	_ = c.conn.WriteControl(websocket.CloseMessage, closing, time.Now().Add(writeTimeout))
+	_ = c.conn.WriteControl(websocket.CloseMessage, closing, c.controlDeadline())
 	return fmt.Errorf("%w: %w", protocol.ErrMalformed, err)
 }
