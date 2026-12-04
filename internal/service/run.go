@@ -360,12 +360,13 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	// The caller's own deadline stays exact: the count's context ends with the caller's, never
 	// before it, so a count the caller's deadline cut is always one whose caller ran out of time.
 	started := time.Now()
-	callerFirst := false
-	if deadline, bounded := ctx.Deadline(); bounded {
-		callerFirst = deadline.Before(started.Add(s.countTimeout))
-	}
 	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
 	defer cancel()
+	// The count's context keeps the caller's deadline when that comes first: comparing the two
+	// says which one bounds the count, with no clock read of its own between them.
+	own, _ := bounded.Deadline()
+	caller, hasCaller := ctx.Deadline()
+	callerFirst := hasCaller && own.Equal(caller)
 	totals, err := count(bounded)
 	switch {
 	case model.Refused(err):
