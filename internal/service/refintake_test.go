@@ -41,8 +41,17 @@ type heldTrees struct {
 	released chan struct{}
 }
 
+// began tells walking that a count began; a test that no longer reads it never blocks the count
+// beyond the count's own context.
+func (h *heldTrees) began(ctx context.Context) {
+	select {
+	case h.walking <- struct{}{}:
+	case <-ctx.Done():
+	}
+}
+
 func (h *heldTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
-	h.walking <- struct{}{}
+	h.began(ctx)
 	select {
 	case <-h.released:
 		return h.Repositories.Walk(ctx, project, revision, bounds)
@@ -52,7 +61,7 @@ func (h *heldTrees) Walk(ctx context.Context, project uuid.UUID, revision string
 }
 
 func (h *heldTrees) Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error) {
-	h.walking <- struct{}{}
+	h.began(ctx)
 	select {
 	case <-h.released:
 		return h.Repositories.Difference(ctx, project, base, tree, bounds)
@@ -905,6 +914,51 @@ func (f flakySnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (m
 	return f.Repositories.Snapshot(ctx, project, run)
 }
 
+// A waiting run whose landed push the startup's intake fails to take (a transient failure) keeps
+// its deadline: its expiry takes the push, so the run never waits without one until the next start
+// (B66). Before, the failure armed nothing, and under load the row-lock test waited for good.
+func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
+	t.Parallel()
+	fail := &atomic.Bool{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle:         true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
+	fail.Store(true)                                           // the startup's intake fails once
+	timer := newClock()
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	defer func() {
+		stop()
+		require.NoError(t, <-stopped)
+	}()
+	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
+	require.Contains(t, fmt.Sprint(reconciled["reconcile"]), "a moment's trouble", "the intake failed")
+
+	select {
+	case <-timer.armed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the failed intake armed no deadline")
+	}
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
+	queued, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+}
+
 // A transient failure of the later intake of a kept push keeps the push's start: the next try
 // still holds the push to its duration (review of W8c, B66).
 func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
@@ -974,6 +1028,11 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("the reconciliation: %v", application.Events.Matching("name", "startup.reconcile"))
+		}
+	})
 	// The reconciliation counts, runs into the count's timeout and refuses the run, whose write
 	// waits for the row lock. The count's timeout may end it before the walk begins (in the git
 	// read of the parent before it, on a busy runner), so the test waits for the lock waiter alone.
@@ -988,15 +1047,23 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 	}
 }
 
-// awaitLockWaiter waits until a session of the test's database waits for a row lock.
+// awaitLockWaiter waits until a session of the test's database waits for a row lock; after a
+// minute it fails with the sessions it saw, instead of waiting for go test's -timeout.
 func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
+	deadline := time.Now().Add(time.Minute)
 	for {
 		var waiting bool
 		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
 		if waiting {
 			return
+		}
+		if time.Now().After(deadline) {
+			var sessions string
+			_ = observer.QueryRow(t.Context(), `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
+				FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions)
+			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", sessions)
 		}
 		select {
 		case <-t.Context().Done():

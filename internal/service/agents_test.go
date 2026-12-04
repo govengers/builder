@@ -26,12 +26,20 @@ type scriptedRecords struct {
 	generations []int64
 }
 
-func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, error) {
+func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, *time.Time, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	next := r.generations[0]
 	r.generations = r.generations[1:]
-	return next, nil
+	return next, nil, nil
+}
+
+func (*scriptedRecords) Reconciled(context.Context, uuid.UUID, uuid.UUID, time.Time) error {
+	return nil
+}
+
+func (*scriptedRecords) Forget(context.Context, uuid.UUID) (*model.Agent, error) {
+	return nil, model.ErrNotFound
 }
 
 func (*scriptedRecords) Disconnect(context.Context, uuid.UUID, int64) error { return nil }
@@ -160,8 +168,8 @@ type blockedRecords struct {
 	released chan struct{}
 }
 
-func (*blockedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, error) {
-	return 1, nil
+func (*blockedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, *time.Time, error) {
+	return 1, nil, nil
 }
 
 func (r *blockedRecords) Stale(ctx context.Context, _ map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
@@ -210,9 +218,9 @@ func (pausingLeadership) FenceContext(ctx context.Context) (context.Context, con
 // cancelledRecords fail every connect with its context's end.
 type cancelledRecords struct{ scriptedRecords }
 
-func (*cancelledRecords) Connect(ctx context.Context, _ uuid.UUID, _ model.AgentConnection) (int64, error) {
+func (*cancelledRecords) Connect(ctx context.Context, _ uuid.UUID, _ model.AgentConnection) (int64, *time.Time, error) {
 	<-ctx.Done()
-	return 0, ctx.Err()
+	return 0, nil, ctx.Err()
 }
 
 // A pause that ended the connect's write is a refusal as not the leader (4503), even when the
