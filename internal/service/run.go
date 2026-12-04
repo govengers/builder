@@ -361,19 +361,20 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	return TreeCount{Totals: &totals, Refusal: s.bounds.Check(totals)}, nil
 }
 
-// Bound answers nil for a run whose tree is within the bounds. A run counted at intake is judged
-// by its totals; a run without them (from before W8c) is walked once, the fallback of B92.
-func (s *RunService) Bound(ctx context.Context, run *model.Run) error {
+// Bound answers the totals of a run's tree and nil for a tree within the bounds. A run counted at
+// intake is judged by its totals; a run without them (from before W8c) is walked once, the
+// fallback of B92. The totals are nil for a count cut at a bound.
+func (s *RunService) Bound(ctx context.Context, run *model.Run) (*model.TreeTotals, error) {
 	if run.TreeTotals != nil {
-		return s.bounds.Check(*run.TreeTotals)
+		return run.TreeTotals, s.bounds.Check(*run.TreeTotals)
 	}
 	counted, err := s.counting(ctx, run.ProjectID, run.Tree, func(ctx context.Context) (model.TreeTotals, error) {
 		return s.walk(ctx, run.ProjectID, run.Commit, nil)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return counted.Refusal
+	return counted.Totals, counted.Refusal
 }
 
 func recordTotals(ctx context.Context, totals model.TreeTotals, method string) {
@@ -421,22 +422,31 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 // (B92). A run that no longer waits is model.ErrConflict.
 func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
 	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
-		return current.Finished(failureOutcome(counted.Refusal))
+		return s.finishedBy(current, failureOutcome(counted.Refusal))
 	})
 }
 
 // Refuse finishes a waiting run errored at its intake before it has a tree to queue with: a
 // commit the repository lacks, a count that ran into its timeout (B69, B92). commit is the commit
-// the run was taken for, the pushed snapshot's or its ref: a finished run names its commit. A run
-// that no longer waits is model.ErrConflict.
-func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error) (*model.Run, error) {
+// the run was taken for, the pushed snapshot's or its ref: a finished run names its commit, with
+// the stages of its push (B8). A run that no longer waits is model.ErrConflict.
+func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "refuseRun", func(current model.Run) (model.Run, error) {
 		if current.State != model.RunStateWaiting {
 			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run is refused at its intake: %w", id, current.State, model.ErrConflict)
 		}
 		current.Commit = commit
-		return current.Finished(failureOutcome(cause))
+		current.Stages = current.Stages.With(stages)
+		return s.finishedBy(current, failureOutcome(cause))
 	})
+}
+
+// finishedBy is the run finished with outcome by this server: a run the record ended names the
+// version of the server that recorded its end, unless one that executed it is named (B41).
+func (s *RunService) finishedBy(current model.Run, outcome model.Outcome) (model.Run, error) {
+	finished, err := current.Finished(outcome)
+	finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+	return finished, err
 }
 
 // queuedWith is the move to queued with a snapshot, its tree's totals, if known, and the stages of
@@ -531,9 +541,8 @@ func (s *RunService) Answer(ctx context.Context, id uuid.UUID, answer Answer) (*
 // errored. stages are the boundaries the run passed since its start (B8).
 func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
-		finished, err := current.Finished(outcome)
-		finished.Stages, finished.ServerVersion = current.Stages.With(stages), cmp.Or(current.ServerVersion, s.version)
-		return finished, err
+		current.Stages = current.Stages.With(stages)
+		return s.finishedBy(current, outcome)
 	})
 }
 

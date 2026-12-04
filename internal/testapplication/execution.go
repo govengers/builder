@@ -395,12 +395,13 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
 	require.NoError(t, err)
+	execution.newExecutors(t, application, repositories, options)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote), Consolidations: repositories.Housekeeping,
-		Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now, RecoveryTimeout: options.RecoveryTimeout,
+		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
+		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
+		RecoveryTimeout: options.RecoveryTimeout,
 	})
 	require.NoError(t, err)
-	execution.newExecutors(t, application, repositories, options)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
 	require.NoError(t, err)
 	pool := application.Pool

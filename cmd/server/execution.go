@@ -250,15 +250,15 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 		return nil, err
 	}
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
-	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords, Consolidations: businessServices.housekeepingRecords,
-		Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
-		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
-	})
+	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
 		return nil, err
 	}
-	executions, answers, err := newExecutors(options, businessServices, reached)
+	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
+		RunService: businessServices.runs, Failures: executions, ProjectRepository: businessServices.projectRecords,
+		Consolidations: businessServices.housekeepingRecords, Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
+		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+	})
 	if err != nil {
 		return nil, err
 	}

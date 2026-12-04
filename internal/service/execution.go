@@ -124,7 +124,7 @@ func newExecutionMetrics(namespace string) executionMetrics {
 		}),
 		failures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "sandbox", Name: "failures_total",
-			Help: "Runs that ended errored before or while their command ran (design B63), by class: the infrastructure's (image_missing, not_started, out_of_memory, lost, infrastructure) and the tree's (commit_not_found, submodules, workspace_too_large).",
+			Help: "Runs that ended errored before or while their command ran (design B63), at their intake or their execution, by class: the infrastructure's (image_missing, not_started, out_of_memory, lost, infrastructure) and the tree's (commit_not_found, submodules, workspace_too_large).",
 		}, []string{"class"}),
 		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "execution_read_failures_total",
@@ -340,7 +340,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 		return verdictStopped
 	case err != nil:
 		we.Err("run.error", err)
-		s.metrics.failures.WithLabelValues(failureClass(err)).Inc()
+		s.CountFailure(err)
 		return s.finish(ctx, server, run, log, ending{outcome: failureOutcome(err), started: started, stages: stages})
 	}
 	outcome, decided := termination.Outcome(run.Recipe.Timeout)
@@ -400,7 +400,8 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	}
 	stages.CheckoutBegan = now()
 	// The tree was counted at intake (B92): only a run without totals is walked here.
-	if err := s.runs.Bound(ctx, run); err != nil {
+	totals, err := s.runs.Bound(ctx, run)
+	if err != nil {
 		stages.CheckoutEnded = now()
 		return model.Termination{}, false, err
 	}
@@ -414,8 +415,8 @@ func (s *ExecutionService) sandbox(ctx context.Context, run *model.Run, workspac
 	if err != nil {
 		return model.Termination{}, false, err
 	}
-	if run.TreeTotals != nil { // the workspace holds the tree's blobs as intake counted them (B92)
-		stages.CheckoutFiles, stages.CheckoutBytes = &run.TreeTotals.Files, &run.TreeTotals.Bytes
+	if totals != nil { // the workspace holds the tree's blobs as they were counted (B92)
+		stages.CheckoutFiles, stages.CheckoutBytes = &totals.Files, &totals.Bytes
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
 	caches, err := s.ensureCaches(run.ProjectID)
@@ -479,6 +480,12 @@ func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error
 		caches = append(caches, cache)
 	}
 	return caches, nil
+}
+
+// CountFailure counts a run that ended errored before its command ran by its failure's class
+// (sandbox_failures_total, B63): an execution's failure, or a tree the intake refused (B92).
+func (s *ExecutionService) CountFailure(cause error) {
+	s.metrics.failures.WithLabelValues(failureClass(cause)).Inc()
 }
 
 // failureClass is the class of a failure before a run's command ended, a closed set (MET-004)
