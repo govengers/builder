@@ -194,3 +194,16 @@ func newLogs(t *testing.T) *runlog.Logs {
 	require.NoError(t, err)
 	return logs
 }
+
+// A revocation a check finds before the dispatch serves is kept until it does (B82).
+func TestARevocationBeforeTheDispatchServesIsKept(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.revoking = map[uuid.UUID]bool{}
+	dispatch.graces = map[uuid.UUID]*deadline{agent.key: {stop: func() bool { return true }}}
+
+	dispatch.Revoked(agent.key)
+
+	require.True(t, dispatch.revoking[agent.key], "kept for Run")
+	require.Empty(t, dispatch.graces, "no grace: the revocation ends the runs")
+}
