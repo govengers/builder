@@ -21,10 +21,10 @@ import (
 	"github.com/govengers/builder/internal/testapplication"
 )
 
-// Another hand finishes a run this server executes, here a second dispatcher's startup
-// reconciliation: what B81 leaves of it is its stated limit, a forbidden copy of the installation
-// writing for up to 10 s. The execution stops as at a cancel, but writes neither stages nor a
-// verdict and counts as ended_elsewhere, never as cancelled (B66).
+// Another hand finishes a run this server executes, here played by a second dispatcher's startup
+// reconciliation; under B81 that hand is its stated limit, a forbidden copy of the installation
+// writing for up to 10 s, never a second server. The execution stops as at a cancel, but writes
+// neither stages nor a verdict and counts as ended_elsewhere, never as cancelled (B66).
 func TestAnExecutionWhoseRunAnotherServerFinishedEndsElsewhere(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
@@ -200,6 +200,7 @@ func TestARunFinishedBeforeItsStartEndsElsewhere(t *testing.T) {
 	require.Equal(t, model.RunStateFinished, ended.State)
 	require.Nil(t, ended.Stages.SandboxCreated, "this execution's stages are not in the record")
 	require.Nil(t, ended.StartedAt, "it never started")
+	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(id), "outcome.json"), "nothing kept for the record")
 	elsewhere := labelled(metricFamily(t, application.Execution.Metrics, "builder_runs_finished_total"), map[string]string{"kind": "check", "verdict": "ended_elsewhere"})
 	require.NotNil(t, elsewhere)
 	require.InDelta(t, 1, elsewhere.GetCounter().GetValue(), 0)

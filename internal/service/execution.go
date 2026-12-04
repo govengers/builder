@@ -49,9 +49,10 @@ type Leadership interface {
 // errRunCancelled is the cause of an execution's end when its run was cancelled.
 var errRunCancelled = errors.New("the run was cancelled")
 
-// errRunEndedElsewhere is the cause of an execution's end when another hand finished its run (the
-// startup reconciliation of another server, B66): the record holds the run's end and verdict, so
-// this execution writes neither its stages nor a verdict, and counts no verdict.
+// errRunEndedElsewhere is the cause of an execution's end when another hand finished its run (B66:
+// a run that ended before its start, or B81's stated limit of a forbidden copy of the
+// installation): the record holds the run's end and verdict, so this execution writes neither its
+// stages nor a verdict, and counts no verdict.
 var errRunEndedElsewhere = errors.New("the run was finished elsewhere")
 
 // runEndedError is the cause Cancel gives: the run ended in the record in state. It is
@@ -141,7 +142,7 @@ func newExecutionMetrics(namespace string) executionMetrics {
 	return executionMetrics{
 		finished: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "finished_total",
-			Help: "Runs the server executed to their end, by kind and verdict (green, red, errored, cancelled, stopped, ended_elsewhere: another server finished the run).",
+			Help: "Runs the server executed to their end, by kind and verdict (green, red, errored, cancelled, stopped, ended_elsewhere: another hand finished the run, B66).",
 		}, []string{"kind", "verdict"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "execution_duration_seconds",
@@ -498,7 +499,7 @@ func (s *ExecutionService) checkout(ctx context.Context, run *model.Run, workspa
 		return "", "", err
 	}
 	// One hold over P(T)'s write and the fetch that reads it (B117).
-	held, release, err := s.remote.Hold(ctx, run.ProjectID)
+	held, release, err := s.remote.Hold(ctx, run.ProjectID, model.HoldCheckout)
 	if err != nil {
 		return "", "", err
 	}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -32,8 +33,15 @@ const (
 
 // The frame types of version 1 this package decodes.
 const (
-	TypeHello   = "hello"
-	TypeWelcome = "welcome"
+	TypeHello    = "hello"
+	TypeWelcome  = "welcome"
+	TypeCapacity = "capacity"
+	TypeAssign   = "assign"
+	TypeAccepted = "accepted"
+	TypeStarted  = "started"
+	TypeFinished = "finished"
+	TypeReleased = "released"
+	TypeSettled  = "settled"
 )
 
 // ErrMalformed is a text frame that is not a JSON object with a type, or a known frame whose
@@ -106,6 +114,27 @@ type Hello struct {
 	Abandoned []RunFence        `json:"abandoned"`
 }
 
+// Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
+// its outcome, the outcome and the digest of the image it ran.
+type Held struct {
+	Run     uuid.UUID `json:"run"`
+	Fence   int64     `json:"fence"`
+	Outcome *Outcome  `json:"outcome"`
+	Digest  string    `json:"digest"`
+}
+
+// HeldRuns are the entries of the hello's holding list (B86).
+func (h *Hello) HeldRuns() []Held {
+	runs := make([]Held, 0, len(h.Holding))
+	for _, held := range h.Holding {
+		var entry Held
+		if json.Unmarshal(held, &entry) == nil && entry.Run != uuid.Nil {
+			runs = append(runs, entry)
+		}
+	}
+	return runs
+}
+
 func (h *Hello) validate() error {
 	switch {
 	case h.Type != TypeHello:
@@ -131,7 +160,7 @@ type Welcome struct {
 	Epoch        int64             `json:"epoch"`
 	Generation   int64             `json:"generation"`
 	GraceSeconds int               `json:"graceSeconds"`
-	Assignments  []json.RawMessage `json:"assignments"`
+	Assignments  []Assign          `json:"assignments"`
 	PoolTargets  []json.RawMessage `json:"poolTargets"`
 }
 
@@ -141,6 +170,135 @@ func (w *Welcome) validate() error {
 		return fmt.Errorf("type %q, not %q", w.Type, TypeWelcome)
 	case w.Generation <= 0:
 		return errors.New("generation 0")
+	}
+	return nil
+}
+
+// CapacityReport is an agent's slots (B84): Free of Runs free when it counted, SeenSeq the
+// highest assign sequence of the connection it had processed then, and the runs whose slots it
+// occupies.
+type CapacityReport struct {
+	Type     string      `json:"type"`
+	Runs     int         `json:"runs"`
+	Free     int         `json:"free"`
+	SeenSeq  int64       `json:"seenSeq"`
+	Occupied []uuid.UUID `json:"occupied"`
+}
+
+func (c *CapacityReport) validate() error {
+	switch {
+	case c.Type != TypeCapacity:
+		return fmt.Errorf("type %q, not %q", c.Type, TypeCapacity)
+	case c.Runs < 0 || c.Free < 0 || c.Free > c.Runs:
+		return errors.New("capacity: 0 <= free <= runs")
+	case c.SeenSeq < 0:
+		return errors.New("seenSeq below 0")
+	}
+	return nil
+}
+
+// Assign gives an agent a run (B83): its fence, the sequence of the connection's assignments
+// (0 in welcome), what it runs and the bytes of its log the leader has.
+type Assign struct {
+	Type     string            `json:"type"`
+	Run      uuid.UUID         `json:"run"`
+	Fence    int64             `json:"fence"`
+	Seq      int64             `json:"seq"`
+	Project  uuid.UUID         `json:"project"`
+	Commit   string            `json:"commit"`
+	Tree     string            `json:"tree"`
+	Image    string            `json:"image"`
+	Command  []string          `json:"command"`
+	Timeout  int64             `json:"timeout"` // seconds
+	Manifest []ManifestImage   `json:"manifest"`
+	Fixtures []json.RawMessage `json:"fixtures"`
+	LogBytes int64             `json:"logBytes"`
+}
+
+func (a *Assign) validate() error {
+	if a.Type != TypeAssign || a.Run == uuid.Nil || a.Fence <= 0 {
+		return errors.New("assign: a run and its fence")
+	}
+	return nil
+}
+
+// ManifestImage is one image of a run's manifest (B83): its reference and the digest the leader
+// resolved, empty while no pool report named one (the agent's current digest then).
+type ManifestImage struct {
+	Reference string `json:"reference"`
+	Digest    string `json:"digest"`
+}
+
+// RunEvent is a frame of an agent about one assignment: accepted, started (B87).
+type RunEvent struct {
+	Type    string    `json:"type"`
+	Run     uuid.UUID `json:"run"`
+	Fence   int64     `json:"fence"`
+	Sandbox string    `json:"sandbox,omitempty"` // accepted: ready or cold
+	At      time.Time `json:"at"`
+}
+
+func (e *RunEvent) validate() error {
+	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Run == uuid.Nil || e.Fence <= 0 {
+		return errors.New("an accepted or started frame names a run and its fence")
+	}
+	return nil
+}
+
+// Outcome is a run's verdict as an agent decided it (B63, B88).
+type Outcome struct {
+	Verdict  string `json:"verdict"`
+	ExitCode *int   `json:"exitCode"`
+	Summary  string `json:"summary"`
+}
+
+// Finished is an agent's verdict of its assignment (B86): the outcome, the digest of the image it
+// ran, its log's length and its stage times.
+type Finished struct {
+	Type     string          `json:"type"`
+	Run      uuid.UUID       `json:"run"`
+	Fence    int64           `json:"fence"`
+	Outcome  Outcome         `json:"outcome"`
+	Digest   string          `json:"digest"`
+	LogBytes int64           `json:"logBytes"`
+	Stages   json.RawMessage `json:"stages"`
+}
+
+func (f *Finished) validate() error {
+	if f.Type != TypeFinished || f.Run == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 {
+		return errors.New("finished: a run, its fence and its log's length")
+	}
+	return nil
+}
+
+// Released says an agent removed the sandbox of an assignment (B84): its slot is free.
+type Released struct {
+	Type    string          `json:"type"`
+	Run     uuid.UUID       `json:"run"`
+	Fence   int64           `json:"fence"`
+	Sandbox string          `json:"sandbox"`
+	Facts   json.RawMessage `json:"facts"`
+}
+
+func (r *Released) validate() error {
+	if r.Type != TypeReleased || r.Run == uuid.Nil || r.Fence <= 0 {
+		return errors.New("released: a run and its fence")
+	}
+	return nil
+}
+
+// Settled tells an agent that a run of its assignment ended in the record (B83): it stops an
+// active pair.
+type Settled struct {
+	Type  string    `json:"type"`
+	Run   uuid.UUID `json:"run"`
+	Fence int64     `json:"fence"`
+	State string    `json:"state"`
+}
+
+func (s *Settled) validate() error {
+	if s.Type != TypeSettled || s.Run == uuid.Nil {
+		return errors.New("settled: a run")
 	}
 	return nil
 }

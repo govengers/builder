@@ -40,6 +40,7 @@ func (*fakeAgents) Counts() (int, int)                                 { return 
 func (*fakeAgents) Pause(bool)                                         {}
 func (*fakeAgents) Ready() error                                       { return nil }
 func (*fakeAgents) Reconcile(context.Context, context.Context) []error { return nil }
+func (*fakeAgents) Resumed(context.Context) []error                    { return nil }
 func (a *fakeAgents) Run(ctx context.Context) error {
 	if a.failure != nil {
 		return a.failure
