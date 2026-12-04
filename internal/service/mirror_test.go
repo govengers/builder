@@ -20,7 +20,7 @@ type listing struct {
 	prefixes [][]string
 }
 
-func (l *listing) ListRefs(_ context.Context, prefixes []string) ([]origin.Ref, error) {
+func (l *listing) ListRefs(_ context.Context, prefixes []string, _ int) ([]origin.Ref, error) {
 	l.prefixes = append(l.prefixes, prefixes)
 	var answered []origin.Ref
 	for _, ref := range l.refs {

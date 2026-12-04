@@ -63,8 +63,11 @@ const headRefPrefix = "refs/heads/"
 
 // RefLister lists an origin's refs: a relay session (origin.Session).
 type RefLister interface {
-	ListRefs(ctx context.Context, prefixes []string) ([]origin.Ref, error)
+	ListRefs(ctx context.Context, prefixes []string, maximumRefs int) ([]origin.Ref, error)
 }
+
+// Compile-time proof that a relay session lists.
+var _ RefLister = (*origin.Session)(nil)
 
 // mirrorRepositories fetch a step into a scratch repository (git.Repositories).
 type mirrorRepositories interface {
@@ -148,7 +151,8 @@ func (f *MirrorFetcher) listAndFetch(ctx context.Context, request MirrorStepRequ
 
 // list reads the step's branches from the origin and keeps those the step takes.
 func (f *MirrorFetcher) list(ctx context.Context, request MirrorStepRequest) (map[string]string, error) {
-	refs, err := request.Lister.ListRefs(ctx, request.Selection.listing(request.Step))
+	// One more than the bound, so that the count below can tell a step at its bound from one over it.
+	refs, err := request.Lister.ListRefs(ctx, request.Selection.listing(request.Step), model.MaximumOriginBranches+1)
 	if err != nil {
 		return nil, fmt.Errorf("mirror: list the %s step: %w", request.Step, err)
 	}

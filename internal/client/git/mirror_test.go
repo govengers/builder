@@ -404,3 +404,17 @@ func runGitInput(t *testing.T, directory, input string, arguments ...string) str
 	require.NoError(t, err, "git %v: %s", arguments, stderr.String())
 	return strings.TrimSpace(string(output))
 }
+
+func TestGitsTextLeavesWithoutTheRelaysURL(t *testing.T) {
+	t.Parallel()
+	repositories, project := newMirror(t)
+	missing := httptest.NewServer(http.NotFoundHandler())
+	defer missing.Close()
+	relayURL := missing.URL + "/0123456789abcdef0123456789abcdef/"
+
+	_, err := repositories.FetchMirror(t.Context(), mirrorFetch(project, relayURL, []string{"main"}, nil))
+
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "0123456789abcdef0123456789abcdef")
+	require.Contains(t, err.Error(), "<origin relay>")
+}

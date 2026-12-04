@@ -246,7 +246,22 @@ func (r *Repositories) fetchBranches(ctx context.Context, directory string, fetc
 		configuration: scratchConfiguration, arguments: append(arguments, "--stdin", fetch.URL),
 		stdin: strings.NewReader(refspecs.String()), ownGroup: true, limits: &fetch.Limits,
 	})
-	return fetchFailure(ctx, err)
+	return fetchFailure(ctx, withoutRelayURL(err, fetch.URL))
+}
+
+// relayPlaceholder stands for the relay session's URL in git's text: its token dies with the
+// session, but the text reaches originError, summaries and wide events (B111).
+const relayPlaceholder = "<origin relay>"
+
+// withoutRelayURL removes the relay's URL, token included, from a git process's error text.
+func withoutRelayURL(err error, relayURL string) error {
+	var exitError *process.ExitError
+	if relayURL == "" || !errors.As(err, &exitError) {
+		return err
+	}
+	stripped := *exitError
+	stripped.Stderr = strings.ReplaceAll(exitError.Stderr, strings.TrimSuffix(relayURL, "/"), relayPlaceholder)
+	return &stripped
 }
 
 // fetchFailure classifies a git process of a step that failed.
