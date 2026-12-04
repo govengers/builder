@@ -176,8 +176,8 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys, InsecureCookie: true})
 	require.NoError(t, err)
 	application.Identities = identities
+	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
-	application.newAgents(t, repositories, options.AgentRhythm)
 	application.Engine = newEngine(t, application, identities)
 	identities.AttachSockets(application.Engine)
 	application.Registry = application.Engine.Registry()

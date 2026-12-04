@@ -169,3 +169,9 @@ func (s *IntakeService) WaitingCounts() int {
 	defer s.mutex.Unlock()
 	return len(s.waitingCounts)
 }
+
+// CountsWaitingForAWindow is how many counts wait, without a slot, for a window to end.
+func (s *RunService) CountsWaitingForAWindow() int { return int(s.windowWaits.Load()) }
+
+// CountSlotsInUse is how many of the counts' slots are taken.
+func (s *RunService) CountSlotsInUse() int { return len(s.counts) }

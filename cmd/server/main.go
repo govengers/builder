@@ -106,9 +106,11 @@ const maximumFactRetentionDays = 3650
 
 // executionConfiguration is what the git remote and the executor read (docs/deployment.md).
 type executionConfiguration struct {
-	dataDirectory             string
-	dockerProgram             string
-	runsAtOnce                int
+	dataDirectory string
+	dockerProgram string
+	runsAtOnce    int
+	// executionMode is EXECUTION: server (M1's executor) or agent (the agents' hub, B80).
+	executionMode             string
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
 	sandboxProcesses          int
@@ -202,6 +204,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.execution.dataDirectory),
 		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
+		config.String("EXECUTION").Default("server").Into(&values.execution.executionMode), // B80: server until W8g, or agent
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
@@ -414,7 +417,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}
 	// The clients before the services that use them (LAY-002): the run service pins commits and
 	// counts trees in the git repositories (B75, B92).
-	reached, err := newClients(options.Execution, options.Installation)
+	reached, err := newClients(options.Execution, options.Installation, options.Metrics)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +431,8 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	agents, err := newAgents(options, businessServices, feedErrors)
+
+	agents, err := newAgents(options, businessServices, feedErrors) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	if err != nil {
 		return nil, err
 	}

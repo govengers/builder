@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -43,7 +44,37 @@ type AgentLeadership interface {
 // a reason (B82), once; later calls do nothing.
 type AgentConnection interface {
 	Close(code int, reason string)
+	Send(frame any) error
 }
+
+// AgentObserver follows the agents' current connections (the dispatch of runs to them, B83):
+// Connected answers the runs to deliver again in welcome, Received takes every frame of a
+// current connection in order, Disconnected ends a current connection. None may block long.
+type AgentObserver interface {
+	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error)
+	Received(key uuid.UUID, generation int64, frameType string, frame []byte) error
+	Disconnected(key uuid.UUID, generation int64)
+	// Revoked is an agent whose key was revoked or deleted, connected or not.
+	Revoked(key uuid.UUID)
+	// Owners are the agents that own running runs, connected or not: their keys are checked
+	// with every connected one's (B82).
+	Owners() []uuid.UUID
+}
+
+// AgentWelcome is what a connection's welcome carries beside its generation: the assignments
+// delivered again, and the frames sent right after it, `settled` of the runs the agent holds that
+// ended (B83, B86).
+type AgentWelcome struct {
+	Assignments []protocol.Assign
+	Settled     []protocol.Settled
+	// Sent, if set, is called once the welcome and its settled frames went out: frames for the
+	// connection wait until then.
+	Sent func()
+}
+
+// closeInternalError is the close of a connection the server cannot serve (1011): the agent dials
+// again.
+const closeInternalError = 1011
 
 // The reasons a connection ended, the closed label set of builder_agent_disconnects_total.
 const (
@@ -90,6 +121,9 @@ type AgentHub struct {
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
 
+	// observer follows the connections; nil until SetObserver.
+	observer AgentObserver
+
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
 	closed  bool
@@ -99,6 +133,15 @@ type AgentHub struct {
 	// keyLocks serialise per agent its admission, its revocation and the reconciliation's mark
 	// of its row (lockKey).
 	keyLocks map[uuid.UUID]*keyLock
+	// checking are the keys waiting for their check, kept however many come (Check); checked
+	// wakes the worker that checks them.
+	checking map[uuid.UUID]bool
+	checked  chan struct{}
+	// retrying are the keys whose check failed, checked again after a backoff (one armed retry,
+	// checkTries the failed passes in a row).
+	retrying   map[uuid.UUID]bool
+	checkArmed bool
+	checkTries int
 }
 
 // agentLink is an agent's current connection.
@@ -131,7 +174,8 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{},
-		keyLocks: map[uuid.UUID]*keyLock{},
+		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
+		retrying: map[uuid.UUID]bool{},
 	}
 	hub.connected = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace: options.Namespace, Name: "agents_connected", Help: "Agents with a current connection.",
@@ -166,6 +210,19 @@ func (h *AgentHub) Dials() *prometheus.CounterVec { return h.dials }
 // Disconnects are the ends of current connections by reason (builder_agent_disconnects_total).
 func (h *AgentHub) Disconnects() *prometheus.CounterVec { return h.disconnect }
 
+// SetObserver names who follows the connections (the dispatch of runs); set it before the hub
+// admits its first agent.
+func (h *AgentHub) SetObserver(observer AgentObserver) { h.observer = observer }
+
+// Receive hands a frame of an agent's connection to the observer, in order, if it is the agent's
+// current connection; a frame of an older connection is dropped (B82).
+func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, frame []byte) error {
+	if h.observer == nil || !h.Current(key, generation) {
+		return nil
+	}
+	return h.observer.Received(key, generation, frameType, frame)
+}
+
 // Grace is B85's grace, as welcome tells it.
 func (h *AgentHub) Grace() time.Duration { return h.grace }
 
@@ -198,23 +255,23 @@ func (h *AgentHub) Counted(outcome string) {
 // write the leadership's error. The agent's admission and its revocation are serialised per key,
 // and the key is checked once more before the connection is answered: a revocation never leaves
 // a connection of its key behind.
-func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, error) {
+func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, AgentWelcome, error) {
 	unlockKey, err := h.lockKey(ctx, key)
 	if err != nil {
 		h.Counted(ConnectionFailed)
-		return 0, err
+		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
 	generation, err := h.connect(ctx, key, hello)
 	if err != nil {
-		return 0, err
+		return 0, AgentWelcome{}, err
 	}
 	h.mutex.Lock()
 	if h.closed {
 		h.mutex.Unlock()
 		h.Counted(ConnectionFailed) // its row stays connected until the next start's reconciliation
 		connection.Close(closeGoingAway, "the server stops")
-		return 0, errors.New("agent hub: the server stops")
+		return 0, AgentWelcome{}, errors.New("agent hub: the server stops")
 	}
 	replaced := h.current[key]
 	if generation <= h.seen[key] {
@@ -222,7 +279,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.Counted(ConnectionAccepted)
 		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
 		connection.Close(protocol.CloseReplaced, "replaced")
-		return generation, nil
+		return generation, AgentWelcome{}, nil
 	}
 	h.seen[key] = generation
 	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session}
@@ -236,9 +293,23 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	// is read once more, under the key's lock. A connection it closed is no connection at all.
 	if err := h.checkKeyLocked(ctx, key); err != nil {
 		h.Disconnect(ctx, key, generation, err.reason)
-		return 0, err
+		return 0, AgentWelcome{}, err
 	}
-	return generation, nil
+	if h.observer == nil {
+		return generation, AgentWelcome{Assignments: []protocol.Assign{}}, nil
+	}
+	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
+	if err != nil {
+		// No welcome: the connection is no connection, so nothing keeps it current.
+		if errors.Is(err, errAssignmentsInFlight) {
+			connection.Close(protocol.CloseTryAgain, "the agent's assignments are being written; dial again")
+		} else {
+			connection.Close(closeInternalError, "the record could not be read")
+		}
+		h.Disconnect(ctx, key, generation, DisconnectClosed)
+		return 0, AgentWelcome{}, err
+	}
+	return generation, welcome, nil
 }
 
 // keyLock is one agent's lock, with the holders and waiters that keep it in keyLocks.
@@ -328,6 +399,9 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 		return
 	}
 	h.disconnect.WithLabelValues(reason).Inc()
+	if h.observer != nil {
+		h.observer.Disconnected(key, generation)
+	}
 	writing, release := h.fence(context.WithoutCancel(ctx))
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
@@ -340,7 +414,6 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 // Run follows the record's changes until ctx ends: a revoked key closes its agent's connection
 // with 4401 at once (B82), and every resynchronisation checks every connected agent's key.
 func (h *AgentHub) Run(ctx context.Context) error {
-	checks := make(chan uuid.UUID, agentCheckQueue)
 	checkAll := make(chan struct{}, 1)
 	reconcile := make(chan struct{}, 1)
 	checking, stopChecking := context.WithCancel(ctx)
@@ -353,10 +426,10 @@ func (h *AgentHub) Run(ctx context.Context) error {
 			select {
 			case <-checking.Done():
 				return
-			case key := <-checks:
-				h.checkKeys(checking, []uuid.UUID{key})
+			case <-h.checked:
+				h.checkKeys(checking, h.waitingKeys())
 			case <-checkAll:
-				h.checkKeys(checking, h.connectedKeys())
+				h.checkKeys(checking, h.knownKeys())
 			}
 		}
 	})
@@ -378,14 +451,11 @@ func (h *AgentHub) Run(ctx context.Context) error {
 			return
 		}
 		key, parseError := uuid.Parse(change.ID)
-		if parseError != nil || !h.connectedKey(key) {
+		if parseError != nil {
 			return
 		}
-		select {
-		case checks <- key:
-		default: // a full queue: every connected key is checked instead
-			signal(checkAll)
-		}
+		// A key without a connection is checked too: a revoked agent's runs end at once (B82).
+		h.Check(key)
 	}, func() {
 		// The feed (re)connected: at the start and after every resume (it listens while the
 		// server leads, B81). Rows a lost disconnect left are marked, every key is checked.
@@ -399,9 +469,6 @@ func (h *AgentHub) Run(ctx context.Context) error {
 	}
 	return err
 }
-
-// agentCheckQueue bounds the keys waiting for their check; beyond it every key is checked.
-const agentCheckQueue = 64
 
 // signal wakes whoever waits on wake, without waiting itself.
 func signal(wake chan<- struct{}) {
@@ -534,6 +601,8 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 	unit := wideevent.NewContext(ctx, we)
 	closed := 0
 	var failures []error
+	var failed []uuid.UUID
+	defer func() { h.retryChecks(ctx, failed) }()
 	for _, id := range keys {
 		revoked, err := func() (bool, error) {
 			unlockKey, err := h.lockKey(unit, id)
@@ -548,12 +617,13 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 		}()
 		if err != nil {
 			failures = append(failures, err)
+			failed = append(failed, id)
 		}
 		if revoked {
 			closed++
 		}
 	}
-	we.Int("agents.checked", len(keys)).Int("agents.revoked", closed)
+	we.Int("agents.checked", len(keys)).Int("agents.revoked", closed).Int("agents.check_failed", len(failed))
 	if err := errors.Join(failures...); err != nil {
 		we.Failure(err)
 		return
@@ -609,6 +679,9 @@ func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (closed, paused b
 	if err == nil && key.Active() && key.Role == model.RoleAgent {
 		return false, false, nil
 	}
+	if h.observer != nil && (err != nil || key.Role == model.RoleAgent) {
+		h.observer.Revoked(id) // an agent's key that was revoked or deleted: its runs end (B82)
+	}
 	return h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked"), false, nil
 }
 
@@ -624,11 +697,72 @@ func (h *AgentHub) closeCurrent(key uuid.UUID, code int, reason string) bool {
 	return true
 }
 
-func (h *AgentHub) connectedKey(key uuid.UUID) bool {
+// retryChecks checks the keys whose check failed again after a backoff, until a check of them
+// succeeds (B82): one retry is armed at most, none after ctx ended.
+func (h *AgentHub) retryChecks(ctx context.Context, failed []uuid.UUID) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	_, found := h.current[key]
-	return found
+	if len(failed) == 0 {
+		if len(h.retrying) == 0 {
+			h.checkTries = 0
+		}
+		return
+	}
+	for _, key := range failed {
+		h.retrying[key] = true
+	}
+	if h.checkArmed || ctx.Err() != nil {
+		return
+	}
+	h.checkArmed = true
+	h.checkTries++
+	time.AfterFunc(retryBackoff(h.checkTries), func() {
+		h.mutex.Lock()
+		keys := slices.Collect(maps.Keys(h.retrying))
+		clear(h.retrying)
+		h.checkArmed = false
+		h.mutex.Unlock()
+		if ctx.Err() == nil {
+			h.Check(keys...)
+		}
+	})
+}
+
+// Check queues keys for their check: an agent whose key was revoked loses its connection and its
+// runs (B82). No key is dropped, however many wait.
+func (h *AgentHub) Check(keys ...uuid.UUID) {
+	h.mutex.Lock()
+	for _, key := range keys {
+		h.checking[key] = true
+	}
+	h.mutex.Unlock()
+	signal(h.checked)
+}
+
+// waitingKeys takes the keys Check queued, in order.
+func (h *AgentHub) waitingKeys() []uuid.UUID {
+	h.mutex.Lock()
+	keys := slices.Collect(maps.Keys(h.checking))
+	clear(h.checking)
+	h.mutex.Unlock()
+	slices.SortFunc(keys, func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
+	return keys
+}
+
+// knownKeys are the keys of every connected agent and of every agent that owns running runs: a
+// resynchronisation checks them all, so a revocation the feed missed reaches an agent without a
+// connection too (B82).
+func (h *AgentHub) knownKeys() []uuid.UUID {
+	keys := h.connectedKeys()
+	if h.observer != nil {
+		for _, owner := range h.observer.Owners() {
+			if !slices.Contains(keys, owner) {
+				keys = append(keys, owner)
+			}
+		}
+	}
+	slices.SortFunc(keys, func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
+	return keys
 }
 
 func (h *AgentHub) connectedKeys() []uuid.UUID {

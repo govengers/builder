@@ -69,6 +69,9 @@ const facts = computed(() => {
       : []),
     ...(current.fresh ? [['Fresh', 'executed whatever the record holds'] as const] : []),
     ...(current.filesPrunedAt === null ? [] : [['Files pruned', formatDateTime(current.filesPrunedAt)] as const]),
+    ...(current.maintenanceUntil === null || current.state !== 'waiting'
+      ? []
+      : [['Push refused', `the repository's maintenance window refused its push; it ends by ${formatDateTime(current.maintenanceUntil)}, and the run waits past it`] as const]),
     ...measuredSizes(current),
     ...(current.serverVersion === null ? [] : [['Server version', current.serverVersion] as const]),
   ] as const

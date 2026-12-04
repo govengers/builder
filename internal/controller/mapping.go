@@ -32,7 +32,7 @@ func toRunItem(run model.Run) api.RunItem {
 		Summary: run.Summary, RequestedBy: run.RequestedBy, RequestedByName: run.RequestedByName, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
-		FilesPrunedAt: run.FilesPrunedAt,
+		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil,
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
