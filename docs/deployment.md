@@ -25,6 +25,7 @@ health check of the compose deployment.
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
+| `EXECUTION` | `server` | Who executes the runs (design B80): `server`, M1's executor in the server's process (until W8g), or `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84); `RUNS_AT_ONCE` counts only for `server`. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |

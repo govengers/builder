@@ -119,6 +119,48 @@ type Run struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (B75); nil while
 	// they are kept.
 	FilesPrunedAt *time.Time
+	// AgentID is the key of the agent the run is assigned to, AgentSession the session of the
+	// agent's process that took it, both nil for a run no agent took (B83); AssignmentFence counts
+	// the run's assignments, and every frame of an agent about the run carries it.
+	AgentID         *uuid.UUID
+	AgentSession    *uuid.UUID
+	AssignmentFence int64
+}
+
+// Assigned answers the queued run running on the agent of key and session (B83): one guarded move
+// with the fence raised.
+func (r Run) Assigned(agent, session uuid.UUID) (Run, error) {
+	if agent == uuid.Nil || session == uuid.Nil {
+		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
+	}
+	if r.State != RunStateQueued {
+		return Run{}, fmt.Errorf("assign run %s, which is %s: %w", r.ID, r.State, ErrConflict)
+	}
+	moved, err := r.moved(RunStateRunning)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.AgentID, moved.AgentSession, moved.AssignmentFence = &agent, &session, r.AssignmentFence+1
+	return moved, nil
+}
+
+// FinishedOn answers the run finished as its agent reported it under fence (B83): an agent's
+// report of another assignment, or of a run that is not running, is model.ErrConflict. The digest
+// is the image the agent ran (B91): an empty one leaves the run's digest unknown, so the record
+// answers nothing from it (B74).
+func (r Run) FinishedOn(fence int64, outcome Outcome, digest string) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || r.AssignmentFence != fence {
+		return Run{}, fmt.Errorf("finish run %s of fence %d: it is %s with fence %d: %w", r.ID, fence, r.State, r.AssignmentFence, ErrConflict)
+	}
+	if digest != "" && !imageDigestPattern.MatchString(digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
+	}
+	moved, err := r.Finished(outcome)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.ImageDigest = digest
+	return moved, nil
 }
 
 // The summaries of a run the server ended on its own (B66).

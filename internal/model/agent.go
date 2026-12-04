@@ -38,4 +38,7 @@ type AgentConnection struct {
 	Version  string
 	Limits   AgentLimits
 	Capacity int
+	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
+	// not deliver them again.
+	Holding []uuid.UUID
 }

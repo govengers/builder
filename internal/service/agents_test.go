@@ -68,6 +68,8 @@ func (c *recordedConnection) Close(code int, _ string) {
 	}
 }
 
+func (*recordedConnection) Send(any) error { return nil }
+
 func (c *recordedConnection) closed() int {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -87,12 +89,12 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	key := uuid.New()
 	newer, older := &recordedConnection{}, &recordedConnection{}
 
-	generation, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, newer)
+	generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, newer)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), generation)
 	hub.Disconnect(t.Context(), key, 2, service.DisconnectClosed)
 
-	_, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, older)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, older)
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))

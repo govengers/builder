@@ -43,6 +43,16 @@ type AgentLeadership interface {
 // a reason (B82), once; later calls do nothing.
 type AgentConnection interface {
 	Close(code int, reason string)
+	Send(frame any) error
+}
+
+// AgentObserver follows the agents' current connections (the dispatch of runs to them, B83):
+// Connected answers the runs to deliver again in welcome, Received takes every frame of a
+// current connection in order, Disconnected ends a current connection. None may block long.
+type AgentObserver interface {
+	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) ([]protocol.Assign, error)
+	Received(key uuid.UUID, generation int64, frameType string, frame []byte)
+	Disconnected(key uuid.UUID, generation int64)
 }
 
 // The reasons a connection ended, the closed label set of builder_agent_disconnects_total.
@@ -88,6 +98,9 @@ type AgentHub struct {
 	connected  prometheus.GaugeFunc
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
+
+	// observer follows the connections; nil until SetObserver.
+	observer AgentObserver
 
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
@@ -168,6 +181,19 @@ func (h *AgentHub) Dials() *prometheus.CounterVec { return h.dials }
 // Disconnects are the ends of current connections by reason (builder_agent_disconnects_total).
 func (h *AgentHub) Disconnects() *prometheus.CounterVec { return h.disconnect }
 
+// SetObserver names who follows the connections (the dispatch of runs); set it before the hub
+// admits its first agent.
+func (h *AgentHub) SetObserver(observer AgentObserver) { h.observer = observer }
+
+// Receive hands a frame of an agent's connection to the observer, in order, if it is the agent's
+// current connection; a frame of an older connection is dropped (B82).
+func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, frame []byte) {
+	if h.observer == nil || !h.Current(key, generation) {
+		return
+	}
+	h.observer.Received(key, generation, frameType, frame)
+}
+
 // Grace is B85's grace, as welcome tells it.
 func (h *AgentHub) Grace() time.Duration { return h.grace }
 
@@ -200,7 +226,7 @@ func (h *AgentHub) Counted(outcome string) {
 // write the leadership's error. The agent's admission and its revocation are serialised per key,
 // and the key is checked once more before the connection is answered: a revocation never leaves
 // a connection of its key behind.
-func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, error) {
+func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, []protocol.Assign, error) {
 	unlockKey := h.lockKey(key)
 	defer unlockKey()
 	h.rows.RLock()
@@ -212,14 +238,14 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	}()
 	generation, err := h.connect(ctx, key, hello)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	h.mutex.Lock()
 	if h.closed {
 		h.mutex.Unlock()
 		h.Counted(ConnectionFailed) // its row stays connected until the next start's reconciliation
 		connection.Close(closeGoingAway, "the server stops")
-		return 0, errors.New("agent hub: the server stops")
+		return 0, nil, errors.New("agent hub: the server stops")
 	}
 	replaced := h.current[key]
 	if generation <= h.seen[key] {
@@ -227,7 +253,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.Counted(ConnectionAccepted)
 		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
 		connection.Close(protocol.CloseReplaced, "replaced")
-		return generation, nil
+		return generation, nil, nil
 	}
 	h.seen[key] = generation
 	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session}
@@ -242,7 +268,11 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	// A revocation that committed after the write found no connection of the key yet: the key
 	// is read once more, under the key's lock.
 	h.checkKeyLocked(ctx, key)
-	return generation, nil
+	if h.observer == nil {
+		return generation, []protocol.Assign{}, nil
+	}
+	assignments, err := h.observer.Connected(ctx, key, generation, hello, connection)
+	return generation, assignments, err
 }
 
 // keyLock is one agent's lock, with the holders and waiters that keep it in keyLocks.
@@ -319,6 +349,9 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 		return
 	}
 	h.disconnect.WithLabelValues(reason).Inc()
+	if h.observer != nil {
+		h.observer.Disconnected(key, generation)
+	}
 	writing, release := h.fence(context.WithoutCancel(ctx))
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)

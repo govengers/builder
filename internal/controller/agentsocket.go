@@ -130,7 +130,7 @@ func (c *AgentSocketController) serve(ginContext *gin.Context) {
 		return
 	}
 	we.UUID("agent.key", key).Int64("agent.generation", generation)
-	reason := c.follow(socket)
+	reason := c.follow(socket, key, generation)
 	c.hub.Disconnect(ctx, key, generation, reason)
 	we.String("agent.disconnect", reason).Int("agent.close_code", socket.closeCode()).Success()
 }
@@ -164,8 +164,8 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	if outcome != "" {
 		return uuid.Nil, 0, outcome
 	}
-	generation, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs,
+	generation, assignments, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: hello.HeldRuns(),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
 	}, socket)
 	if err != nil {
@@ -184,9 +184,9 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	}
 	welcome := protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: []json.RawMessage{}, PoolTargets: []json.RawMessage{},
+		Assignments: assignments, PoolTargets: []json.RawMessage{},
 	}
-	if err := socket.send(welcome); err != nil {
+	if err := socket.Send(welcome); err != nil {
 		socket.Close(websocket.CloseAbnormalClosure, "")
 	}
 	return key.ID, generation, service.ConnectionAccepted
@@ -237,7 +237,7 @@ func readHello(socket *agentSocket, timeout time.Duration) (*protocol.Hello, str
 
 // follow pings and reads the connection's frames until it ends, and answers why it ended.
 // Frames of a type this version does not handle are ignored (B82).
-func (c *AgentSocketController) follow(socket *agentSocket) string {
+func (c *AgentSocketController) follow(socket *agentSocket, key uuid.UUID, generation int64) string {
 	alive := func() { _ = socket.connection.SetReadDeadline(time.Now().Add(c.rhythm.IdleTimeout)) }
 	alive()
 	socket.connection.SetReadLimit(agentReadLimit)
@@ -257,10 +257,12 @@ func (c *AgentSocketController) follow(socket *agentSocket) string {
 		if kind != websocket.TextMessage {
 			continue // log bytes (B89) arrive with the assignments
 		}
-		if _, err := protocol.TypeOf(data); err != nil {
+		frameType, err := protocol.TypeOf(data)
+		if err != nil {
 			socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
 			return service.DisconnectMalformed
 		}
+		c.hub.Receive(key, generation, frameType, data) // a frame of an older connection is dropped
 	}
 }
 
@@ -337,8 +339,8 @@ func (s *agentSocket) closeCode() int {
 	return s.code
 }
 
-// send writes one text frame within the write timeout.
-func (s *agentSocket) send(frame any) error {
+// Send writes one text frame within the write timeout.
+func (s *agentSocket) Send(frame any) error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	_ = s.connection.SetWriteDeadline(time.Now().Add(agentWriteTimeout))
