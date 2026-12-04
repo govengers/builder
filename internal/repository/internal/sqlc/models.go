@@ -30,19 +30,27 @@ type Leadership struct {
 }
 
 type Project struct {
-	ID                  uuid.UUID
-	Name                string
-	Image               string
-	OriginUrl           *string
-	CreatedBy           uuid.UUID
-	CreatedAt           time.Time
-	UpdatedBy           uuid.UUID
-	UpdatedAt           time.Time
-	DefaultBranch       *string
-	ProtectedBranches   []string
-	WarmRecipes         []string
-	OriginGeneration    int64
-	OriginUrlGeneration int64
+	ID                             uuid.UUID
+	Name                           string
+	Image                          string
+	OriginUrl                      *string
+	CreatedBy                      uuid.UUID
+	CreatedAt                      time.Time
+	UpdatedBy                      uuid.UUID
+	UpdatedAt                      time.Time
+	DefaultBranch                  *string
+	ProtectedBranches              []string
+	WarmRecipes                    []string
+	OriginGeneration               int64
+	OriginUrlGeneration            int64
+	OriginCredential               *string
+	OriginCredentialSetAt          *time.Time
+	OriginCredentialClearedAt      *time.Time
+	OriginCredentialClearedReason  *string
+	OriginWebhookSecret            *string
+	OriginWebhookSecretRotatedAt   *time.Time
+	OriginWebhookSecretFormer      *string
+	OriginWebhookSecretFormerUntil *time.Time
 }
 
 type Recipe struct {

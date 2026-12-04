@@ -45,6 +45,27 @@ export interface KeyItem {
   revokedAt: string | null
 }
 
+/** github.com/govengers/builder/pkg/api.OriginCredential */
+export interface OriginCredential {
+  user: string
+  token: string
+}
+
+/** github.com/govengers/builder/pkg/api.OriginCredentialState */
+export interface OriginCredentialState {
+  set: boolean
+  setAt: string | null
+  clearedAt: string | null
+  reason: string | null
+}
+
+/** github.com/govengers/builder/pkg/api.OriginWebhookSecretItem */
+export interface OriginWebhookSecretItem {
+  project: string
+  secret: string
+  formerUntil: string | null
+}
+
 /** github.com/govengers/builder/pkg/api.ProjectItem */
 export interface ProjectItem {
   id: string
@@ -55,6 +76,8 @@ export interface ProjectItem {
   defaultBranch: string | null
   protectedBranches: string[] | null
   warmRecipes: string[] | null
+  originCredential: OriginCredentialState
+  originWebhookSecretRotatedAt: string | null
   createdBy: string
   updatedBy: string
   createdAt: string
@@ -188,6 +211,8 @@ export interface UpdateProjectRequest {
   defaultBranch?: string
   protectedBranches?: string[]
   warmRecipes?: string[]
+  originCredential?: OriginCredential
+  clearOriginCredential?: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.Verdict */
