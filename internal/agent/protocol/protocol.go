@@ -114,13 +114,13 @@ type Hello struct {
 	Abandoned []RunFence        `json:"abandoned"`
 }
 
-// HeldRuns are the runs of the hello's holding list (B86).
-func (h *Hello) HeldRuns() []uuid.UUID {
-	runs := make([]uuid.UUID, 0, len(h.Holding))
+// HeldRuns are the runs of the hello's holding list with their fences (B86).
+func (h *Hello) HeldRuns() []RunFence {
+	runs := make([]RunFence, 0, len(h.Holding))
 	for _, held := range h.Holding {
 		var entry RunFence
 		if json.Unmarshal(held, &entry) == nil && entry.Run != uuid.Nil {
-			runs = append(runs, entry.Run)
+			runs = append(runs, entry)
 		}
 	}
 	return runs

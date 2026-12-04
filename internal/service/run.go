@@ -502,11 +502,11 @@ func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID) (
 	})
 }
 
-// FinishOnAgent records the verdict an agent reported for its assignment of fence (B83, B86): the
-// run's own fence only, the digest of the image the agent ran.
-func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, fence int64, outcome model.Outcome, digest string) (*model.Run, error) {
+// FinishOnAgent records the verdict an agent reported for its assignment (B83, B86): the
+// run's own agent and fence only, the digest of the image the agent ran.
+func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
-		finished, err := current.FinishedOn(fence, outcome, digest)
+		finished, err := current.FinishedOn(verdict)
 		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return finished, err
 	})

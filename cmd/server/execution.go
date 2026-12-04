@@ -316,7 +316,7 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
 		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
-		Registerer: options.Metrics, Namespace: server.Namespace,
+		Disabled: values.executionMode == executionAgent, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	return executions, answers, err
 }

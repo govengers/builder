@@ -164,8 +164,8 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	if outcome != "" {
 		return uuid.Nil, 0, outcome
 	}
-	generation, assignments, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: hello.HeldRuns(),
+	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: heldRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
 	}, socket)
 	if err != nil {
@@ -184,12 +184,27 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	}
 	welcome := protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: assignments, PoolTargets: []json.RawMessage{},
+		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
 	}
 	if err := socket.Send(welcome); err != nil {
 		socket.Close(websocket.CloseAbnormalClosure, "")
 	}
+	for _, settled := range admitted.Settled {
+		if err := socket.Send(settled); err != nil {
+			socket.Close(websocket.CloseAbnormalClosure, "")
+			break
+		}
+	}
 	return key.ID, generation, service.ConnectionAccepted
+}
+
+// heldRuns are the runs a hello holds, with their fences (B86).
+func heldRuns(hello *protocol.Hello) []model.HeldRun {
+	held := make([]model.HeldRun, 0, len(hello.Holding))
+	for _, run := range hello.HeldRuns() {
+		held = append(held, model.HeldRun{Run: run.Run, Fence: run.Fence})
+	}
+	return held
 }
 
 // agentKey is the active agent key of the dial's `Authorization: Bearer`.
@@ -262,7 +277,11 @@ func (c *AgentSocketController) follow(socket *agentSocket, key uuid.UUID, gener
 			socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
 			return service.DisconnectMalformed
 		}
-		c.hub.Receive(key, generation, frameType, data) // a frame of an older connection is dropped
+		// A frame of an older connection is dropped; one the hub cannot decode ends the connection.
+		if err := c.hub.Receive(key, generation, frameType, data); err != nil {
+			socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
+			return service.DisconnectMalformed
+		}
 	}
 }
 

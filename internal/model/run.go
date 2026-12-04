@@ -144,23 +144,34 @@ func (r Run) Assigned(agent, session uuid.UUID) (Run, error) {
 	return moved, nil
 }
 
-// FinishedOn answers the run finished as its agent reported it under fence (B83): an agent's
-// report of another assignment, or of a run that is not running, is model.ErrConflict. The digest
-// is the image the agent ran (B91): an empty one leaves the run's digest unknown, so the record
-// answers nothing from it (B74).
-func (r Run) FinishedOn(fence int64, outcome Outcome, digest string) (Run, error) {
-	if r.State != RunStateRunning || r.AgentID == nil || r.AssignmentFence != fence {
-		return Run{}, fmt.Errorf("finish run %s of fence %d: it is %s with fence %d: %w", r.ID, fence, r.State, r.AssignmentFence, ErrConflict)
+// FinishedOn answers the run finished as agent reported it under fence (B83): a report of another
+// agent, of another assignment, or of a run that is not running, is model.ErrConflict. The fence
+// names one assignment and so its session; a restarted agent reports its earlier session's
+// outcome under that fence (B86). The digest is the image the agent ran (B91): an empty one
+// leaves the run's digest unknown, so the record answers nothing from it (B74).
+func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != verdict.Agent || r.AssignmentFence != verdict.Fence {
+		return Run{}, fmt.Errorf("finish run %s of fence %d for agent %s: it is %s with fence %d: %w",
+			r.ID, verdict.Fence, verdict.Agent, r.State, r.AssignmentFence, ErrConflict)
 	}
-	if digest != "" && !imageDigestPattern.MatchString(digest) {
+	if verdict.Digest != "" && !imageDigestPattern.MatchString(verdict.Digest) {
 		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
 	}
-	moved, err := r.Finished(outcome)
+	moved, err := r.Finished(verdict.Outcome)
 	if err != nil {
 		return Run{}, err
 	}
-	moved.ImageDigest = digest
+	moved.ImageDigest = verdict.Digest
 	return moved, nil
+}
+
+// AgentVerdict is an agent's report of a run's end: the agent, the fence of its assignment, the
+// outcome and the digest of the image it ran (B83).
+type AgentVerdict struct {
+	Agent   uuid.UUID
+	Fence   int64
+	Outcome Outcome
+	Digest  string
 }
 
 // The summaries of a run the server ended on its own (B66).

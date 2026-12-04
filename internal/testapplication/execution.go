@@ -396,7 +396,8 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Disabled: options.OnAgents,
+		Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 }

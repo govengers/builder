@@ -50,10 +50,22 @@ type AgentConnection interface {
 // Connected answers the runs to deliver again in welcome, Received takes every frame of a
 // current connection in order, Disconnected ends a current connection. None may block long.
 type AgentObserver interface {
-	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) ([]protocol.Assign, error)
-	Received(key uuid.UUID, generation int64, frameType string, frame []byte)
+	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error)
+	Received(key uuid.UUID, generation int64, frameType string, frame []byte) error
 	Disconnected(key uuid.UUID, generation int64)
 }
+
+// AgentWelcome is what a connection's welcome carries beside its generation: the assignments
+// delivered again, and the frames sent right after it, `settled` of the runs the agent holds that
+// ended (B83, B86).
+type AgentWelcome struct {
+	Assignments []protocol.Assign
+	Settled     []protocol.Settled
+}
+
+// closeInternalError is the close of a connection the server cannot serve (1011): the agent dials
+// again.
+const closeInternalError = 1011
 
 // The reasons a connection ended, the closed label set of builder_agent_disconnects_total.
 const (
@@ -185,11 +197,11 @@ func (h *AgentHub) SetObserver(observer AgentObserver) { h.observer = observer }
 
 // Receive hands a frame of an agent's connection to the observer, in order, if it is the agent's
 // current connection; a frame of an older connection is dropped (B82).
-func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, frame []byte) {
+func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, frame []byte) error {
 	if h.observer == nil || !h.Current(key, generation) {
-		return
+		return nil
 	}
-	h.observer.Received(key, generation, frameType, frame)
+	return h.observer.Received(key, generation, frameType, frame)
 }
 
 // Grace is B85's grace, as welcome tells it.
@@ -224,23 +236,23 @@ func (h *AgentHub) Counted(outcome string) {
 // write the leadership's error. The agent's admission and its revocation are serialised per key,
 // and the key is checked once more before the connection is answered: a revocation never leaves
 // a connection of its key behind.
-func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, []protocol.Assign, error) {
+func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, AgentWelcome, error) {
 	unlockKey, err := h.lockKey(ctx, key)
 	if err != nil {
 		h.Counted(ConnectionFailed)
-		return 0, nil, err
+		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
 	generation, err := h.connect(ctx, key, hello)
 	if err != nil {
-		return 0, nil, err
+		return 0, AgentWelcome{}, err
 	}
 	h.mutex.Lock()
 	if h.closed {
 		h.mutex.Unlock()
 		h.Counted(ConnectionFailed) // its row stays connected until the next start's reconciliation
 		connection.Close(closeGoingAway, "the server stops")
-		return 0, nil, errors.New("agent hub: the server stops")
+		return 0, AgentWelcome{}, errors.New("agent hub: the server stops")
 	}
 	replaced := h.current[key]
 	if generation <= h.seen[key] {
@@ -248,7 +260,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.Counted(ConnectionAccepted)
 		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
 		connection.Close(protocol.CloseReplaced, "replaced")
-		return generation, nil, nil
+		return generation, AgentWelcome{}, nil
 	}
 	h.seen[key] = generation
 	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session}
@@ -262,13 +274,19 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	// is read once more, under the key's lock. A connection it closed is no connection at all.
 	if err := h.checkKeyLocked(ctx, key); err != nil {
 		h.Disconnect(ctx, key, generation, err.reason)
-		return 0, nil, err
+		return 0, AgentWelcome{}, err
 	}
 	if h.observer == nil {
-		return generation, []protocol.Assign{}, nil
+		return generation, AgentWelcome{Assignments: []protocol.Assign{}}, nil
 	}
-	assignments, err := h.observer.Connected(ctx, key, generation, hello, connection)
-	return generation, assignments, err
+	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
+	if err != nil {
+		// No welcome: the connection is no connection, so nothing keeps it current.
+		connection.Close(closeInternalError, "the record could not be read")
+		h.Disconnect(ctx, key, generation, DisconnectClosed)
+		return 0, AgentWelcome{}, err
+	}
+	return generation, welcome, nil
 }
 
 // keyLock is one agent's lock, with the holders and waiters that keep it in keyLocks.

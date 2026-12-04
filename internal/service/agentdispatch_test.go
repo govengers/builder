@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 )
@@ -137,4 +139,174 @@ func TestACancelledRunIsSettledOnItsAgent(t *testing.T) {
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, settled)
+}
+
+// An assignment whose commit lands while its agent reconnects is in the new connection's welcome:
+// the welcome waits for the agent's assignments in flight (B83).
+func TestAnAssignmentCommittedAcrossAReconnectIsInTheWelcome(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+	first.Capacity(2, 1, 0) // the assignment's write waits for the row lock
+	awaitLockWaiter(t, holder)
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcomes := make(chan protocol.Welcome, 1)
+	go func() { welcomes <- again.Hello(hello) }() // the same session reconnects meanwhile
+	time.Sleep(200 * time.Millisecond)             //nolint:forbidigo // the hello reaches the hub, which waits for the write
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	select {
+	case welcome := <-welcomes:
+		require.Len(t, welcome.Assignments, 1, "the commit is the new connection's")
+		require.Equal(t, run, welcome.Assignments[0].Run)
+	case <-time.After(20 * time.Second):
+		t.Fatal("no welcome")
+	}
+}
+
+// A verdict counts only from the run's own agent: another agent's report of the run and its fence
+// changes nothing (B83).
+func TestAnotherAgentCannotFinishARun(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, otherKey := application.IssueAgentKey(t, "agent-2")
+	owner := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	owner.Hello(testapplication.NewHello())
+	other := application.DialAgent(t, testapplication.AgentDial{Key: otherKey})
+	other.Hello(testapplication.NewHello())
+	owner.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	owner.Read(protocol.TypeAssign, &assign)
+
+	red, green := 1, 0
+	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, run, func(model.Run) bool { return true }).State)
+	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's report")
+}
+
+// A repeated finished of a run that ended is answered settled, and so is a run the agent holds at
+// its hello that ended meanwhile: a settled lost with a socket comes again (B86).
+func TestARepeatedFinishedAndAHeldEndedRunAreSettled(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	agent.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	exit := 0
+	finished := protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}}
+	agent.Send(finished)
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+
+	agent.Send(finished) // its settled was lost: the agent sends it again
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "finished"}, settled)
+
+	holding := hello
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(holding)
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
+}
+
+// A capacity that does not decode closes the connection with 1007 (B82).
+func TestAMalformedCapacityCloses(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.SendRaw(`{"type":"capacity","runs":"two"}`)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())
+}
+
+// Under EXECUTION=agent the record answers nothing: the digest and the limits an agent runs under
+// are not known to the server yet (B74, B83).
+func TestTheRecordAnswersNothingUnderAgents(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	admin := asAdmin(t, application)
+	source := project.request("check", commit, false)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), project.id, commit)
+	require.NoError(t, err)
+	_, err = application.Runs.Start(admin, source, model.Start{
+		ImageDigest: testapplication.DigestOf(sandboxImage), Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: application.Execution.Policy,
+	}, model.Stages{})
+	require.NoError(t, err)
+	_, err = application.Runs.Finish(admin, source, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, model.Stages{})
+	require.NoError(t, err)
+
+	again := project.request("check", commit, false)
+	event := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": again.String()})
+	require.Equal(t, false, event["answer"].(map[string]any)["found"])
+	require.Contains(t, event["answer"].(map[string]any)["reason"], "agents")
+}
+
+// A run that went to running on the agent's session while the server was paused (an assignment
+// whose commit's answer was lost) is the agent's after the resume: never finished as a leftover,
+// delivered before anything is dispatched; a verdict sent during the pause is written after it
+// (B81, B86).
+func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	agent.Capacity(2, 1, 0)
+	_, commit := project(t, application)
+	delivered := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	agent.Capacity(2, 0, 1)
+	lost := requestRef(t, application, commit) // queued: no free slot
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	// The assignment's commit landed, its answer did not (the server's pool is paused).
+	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'running', agent_id = $2, agent_session = $3,
+		assignment_fence = assignment_fence + 1 WHERE id = $1`, lost, keyID, hello.Session)
+	require.NoError(t, err)
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // the verdict's first attempts fail on the pause
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, lost, assign.Run, "delivered at the resume")
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, lost, func(model.Run) bool { return true }).State, "not finished as a leftover")
+	finished := awaitRun(t, application, delivered, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
 }

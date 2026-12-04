@@ -20,9 +20,9 @@ import (
 // a free slot by the one formula of B84; the guarded assignment moves it to running on that
 // agent's current session with its fence raised, and `assign` follows the commit on the agent's
 // connection, numbered by the connection's sequence. The agent's `capacity` frames say its free
-// slots; its `finished` writes the verdict guarded by the fence; a run that ended in the record
-// gets `settled`. A welcome delivers again every running run of the agent's session that the
-// agent does not hold.
+// slots; its `finished` writes the verdict guarded by its agent and fence; a run that ended in the
+// record gets `settled`. A welcome waits for the agent's assignments in flight and then delivers
+// again every running run of the agent's session that the agent does not hold.
 type AgentDispatch struct {
 	hub     *AgentHub
 	runs    *RunService
@@ -33,8 +33,17 @@ type AgentDispatch struct {
 	agents  map[uuid.UUID]*dispatchedAgent
 	waiting []waitingRun
 	running map[uuid.UUID]assignment
-	paused  bool
-	retry   bool // a retry of the assignment is armed
+	// writing are the runs whose assignment is being written, by agent; inflight counts them per
+	// agent, and drained is closed (and replaced) whenever one of them ends.
+	writing  map[uuid.UUID]uuid.UUID
+	inflight map[uuid.UUID]int
+	drained  chan struct{}
+	// ended are the runs among writing that the record ended meanwhile: their assign is never sent.
+	ended map[uuid.UUID]bool
+	// verdicts are the agents' verdicts not written yet, tried again at the resume (B81).
+	verdicts map[uuid.UUID]pendingVerdict
+	paused   bool
+	retry    bool // a retry of the assignment is armed
 }
 
 // dispatchedAgent is an agent's current connection as the dispatch counts its slots (B84).
@@ -62,6 +71,13 @@ type assignment struct {
 	fence int64
 }
 
+// pendingVerdict is an agent's `finished` whose write did not succeed yet, and its connection.
+type pendingVerdict struct {
+	key        uuid.UUID
+	generation int64
+	finished   protocol.Finished
+}
+
 // The bounds of the dispatch's writes.
 const (
 	assignRetry       = time.Second
@@ -83,6 +99,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	dispatch := &AgentDispatch{
 		hub: options.AgentHub, runs: options.RunService, emitter: options.Emitter,
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
+		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
+		ended: map[uuid.UUID]bool{}, verdicts: map[uuid.UUID]pendingVerdict{},
 	}
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
@@ -104,7 +122,8 @@ func (a *dispatchedAgent) freeSlots() int {
 func (d *AgentDispatch) Offer(run uuid.UUID, queuedAt time.Time) {
 	d.mutex.Lock()
 	_, held := d.running[run]
-	if held || slices.ContainsFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run }) {
+	_, written := d.writing[run]
+	if held || written || slices.ContainsFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run }) {
 		d.mutex.Unlock()
 		return
 	}
@@ -115,10 +134,14 @@ func (d *AgentDispatch) Offer(run uuid.UUID, queuedAt time.Time) {
 }
 
 // Withdraw implements Agents: a run that ended in the record leaves the queue, and its agent gets
-// `settled` (B83).
+// `settled` (B83); one whose assignment is being written is marked, so its assign is never sent.
 func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 	d.mutex.Lock()
 	d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run })
+	if _, written := d.writing[run]; written {
+		d.ended[run] = true
+	}
+	delete(d.verdicts, run)
 	held, found := d.running[run]
 	delete(d.running, run)
 	agent := d.agents[held.agent]
@@ -196,6 +219,52 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	return nil
 }
 
+// Resumed implements Agents: after a pause the assignments are read again from the record (B81).
+// A run that went to running on a connected agent's session while the commit's answer was lost is
+// delivered now, before anything is dispatched again; the verdicts not written yet are tried again.
+func (d *AgentDispatch) Resumed(ctx context.Context) []error {
+	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	if err != nil {
+		return []error{err}
+	}
+	type delivery struct {
+		agent *dispatchedAgent
+		run   model.Run
+	}
+	var deliveries []delivery
+	d.mutex.Lock()
+	known := d.running
+	d.running = map[uuid.UUID]assignment{}
+	for _, run := range running {
+		if run.AgentID == nil {
+			continue
+		}
+		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
+		agent := d.agents[*run.AgentID]
+		_, delivered := known[run.ID]
+		_, written := d.writing[run.ID]
+		if !delivered && !written && agent != nil && run.AgentSession != nil && *run.AgentSession == agent.session {
+			deliveries = append(deliveries, delivery{agent: agent, run: run})
+		}
+	}
+	verdicts := make([]pendingVerdict, 0, len(d.verdicts))
+	for _, verdict := range d.verdicts {
+		verdicts = append(verdicts, verdict)
+	}
+	ctxRun := d.ctx
+	d.mutex.Unlock()
+	for _, next := range deliveries {
+		d.deliver(next.agent, next.run)
+	}
+	if ctxRun != nil {
+		for _, verdict := range verdicts {
+			go d.finish(ctxRun, verdict.key, verdict.generation, verdict.finished)
+		}
+	}
+	return nil
+}
+
 // Run implements Agents: the dispatch's writes run on ctx until it ends.
 func (d *AgentDispatch) Run(ctx context.Context) error {
 	d.mutex.Lock()
@@ -225,6 +294,8 @@ func (d *AgentDispatch) assign() {
 		next := d.waiting[0]
 		d.waiting = d.waiting[1:]
 		agent.pending++
+		d.writing[next.run] = agent.key
+		d.inflight[agent.key]++
 		ctx := d.ctx
 		go d.write(ctx, agent, next)
 	}
@@ -242,20 +313,44 @@ func (d *AgentDispatch) mostFree() *dispatchedAgent {
 	return best
 }
 
+// written ends an assignment's write; the caller holds the mutex. It says whether the record
+// ended the run meanwhile.
+func (d *AgentDispatch) written(agent *dispatchedAgent, run uuid.UUID) (ended bool) {
+	agent.pending--
+	ended = d.ended[run]
+	delete(d.ended, run)
+	delete(d.writing, run)
+	if d.inflight[agent.key]--; d.inflight[agent.key] <= 0 {
+		delete(d.inflight, agent.key)
+	}
+	close(d.drained)
+	d.drained = make(chan struct{})
+	return ended
+}
+
 // write moves the run to running on the agent (one guarded, fenced write) and sends `assign`
-// after the commit; a run that moved meanwhile is dropped, a failed write waits again.
+// after the commit, on the agent's connection if it is still the current one (else the next
+// welcome delivers it); a run the record ended meanwhile is never sent, a run that moved is
+// dropped, a failed write waits again.
 func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiting waitingRun) {
 	we := wideevent.Begin(d.emitter, "run.assign")
 	defer we.Emit()
 	we.UUID("run.id", waiting.run).UUID("agent.key", agent.key).Int64("agent.generation", agent.generation)
-	writing, release := d.hub.fence(wideevent.NewContext(ctx, we))
+	ctx = wideevent.NewContext(ctx, we)
+	writing, release := d.hub.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, recordAttemptTimeout)
 	defer cancel()
 	assigned, err := d.runs.Assign(bounded, waiting.run, agent.key, agent.session)
+	if errors.Is(err, model.ErrConflict) {
+		// A commit whose answer was lost (a pause, a cut connection) shows as a conflict on the
+		// next try: the record says whether the run is this agent's.
+		assigned, err = d.assignedBefore(ctx, waiting.run, agent)
+	}
 	d.mutex.Lock()
-	agent.pending--
-	if err != nil {
+	ended := d.written(agent, waiting.run)
+	switch {
+	case err != nil:
 		if !errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound) {
 			position, _ := slices.BinarySearchFunc(d.waiting, waiting, compareWaiting)
 			d.waiting = slices.Insert(d.waiting, position, waiting)
@@ -264,17 +359,71 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		d.mutex.Unlock()
 		we.Failure(err)
 		return
+	case ended:
+		d.mutex.Unlock()
+		we.Bool("assign.ended_meanwhile", true).Success() // B83: no assign for a run that ended
+		d.assign()
+		return
+	}
+	if _, delivered := d.running[assigned.ID]; delivered {
+		d.mutex.Unlock()
+		we.Bool("assign.delivered_before", true).Success()
+		return
 	}
 	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.AssignmentFence}
-	agent.seq++
-	frame := assignFrame(*assigned, agent.seq)
-	agent.assigned = append(agent.assigned, agent.seq)
-	agent.sending.Lock() // before the mutex is released: the frames go out in the order of the commits
-	d.mutex.Unlock()
-	err = agent.connection.Send(frame)
-	agent.sending.Unlock()
-	we.Int64("run.fence", assigned.AssignmentFence).Int64("assign.seq", frame.Seq).Err("assign.send_error", err).Success()
+	if d.agents[agent.key] != agent {
+		d.mutex.Unlock()
+		we.Bool("assign.in_welcome", true).Success() // the connection went: its successor's welcome delivers it
+		d.assign()
+		return
+	}
+	seq := d.sendAssign(agent, *assigned)
+	we.Int64("run.fence", assigned.AssignmentFence).Int64("assign.seq", seq).Success()
 	d.assign()
+}
+
+// assignedBefore answers the run if the record shows it running on the agent's session, as an
+// assignment whose answer was lost left it; model.ErrConflict otherwise.
+func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent *dispatchedAgent) (*model.Run, error) {
+	reading, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	run, err := d.runs.ByID(reading, id)
+	switch {
+	case err != nil:
+		return nil, err
+	case run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == agent.key &&
+		run.AgentSession != nil && *run.AgentSession == agent.session:
+		return run, nil
+	}
+	return nil, model.ErrConflict
+}
+
+// sendAssign numbers the run's assign with the agent's next sequence and sends it; the caller
+// holds the mutex, which sendAssign releases once the frame's turn is taken, so the frames go out
+// in the order of the commits. A send that fails closes the connection: the agent dials again
+// and its welcome delivers the run.
+func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 {
+	agent.seq++
+	frame := assignFrame(run, agent.seq)
+	agent.assigned = append(agent.assigned, agent.seq)
+	agent.sending.Lock()
+	d.mutex.Unlock()
+	defer agent.sending.Unlock()
+	if err := agent.connection.Send(frame); err != nil {
+		agent.connection.Close(closeInternalError, "an assignment could not be sent")
+	}
+	return frame.Seq
+}
+
+// deliver sends the assign of a run the record shows on the agent's session, if the agent's
+// connection is still current.
+func (d *AgentDispatch) deliver(agent *dispatchedAgent, run model.Run) {
+	d.mutex.Lock()
+	if d.agents[agent.key] != agent {
+		d.mutex.Unlock()
+		return
+	}
+	d.sendAssign(agent, run)
 }
 
 // retryLater arms one retry of the assignment after assignRetry; the caller holds the mutex.
@@ -309,57 +458,118 @@ func (a *dispatchedAgent) send(frame any) {
 }
 
 // Connected implements AgentObserver: the agent's current connection, with no free slot until its
-// first `capacity` (B84), and the running runs of its session it does not hold, which welcome
-// delivers again (B83, B86).
-func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) ([]protocol.Assign, error) {
+// first `capacity` (B84). It waits until no assignment of the agent is being written, so every
+// assignment committed so far is in the record it reads: welcome delivers again the running runs
+// of the agent's session it does not hold (B83, B86), and `settled` follows for every run it holds
+// that ended or went to another assignment (B86).
+func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
+	d.mutex.Lock()
+	for d.inflight[key] > 0 {
+		drained := d.drained
+		d.mutex.Unlock()
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			return AgentWelcome{}, ctx.Err()
+		}
+		d.mutex.Lock()
+	}
+	d.agents[key] = &dispatchedAgent{key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity}
+	d.mutex.Unlock()
 	reading, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
 	running, err := d.runs.RunningOfAgent(reading, key)
 	if err != nil {
-		return nil, err
+		return AgentWelcome{}, err
 	}
-	assignments := []protocol.Assign{}
+	settled, err := d.settledOfHeld(reading, key, hello.Holding, running)
+	if err != nil {
+		return AgentWelcome{}, err
+	}
+	welcome := AgentWelcome{Assignments: []protocol.Assign{}, Settled: settled}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	d.agents[key] = &dispatchedAgent{key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity}
 	for _, run := range running {
 		d.running[run.ID] = assignment{agent: key, fence: run.AssignmentFence}
-		if run.AgentSession != nil && *run.AgentSession == hello.Session && !slices.Contains(hello.Holding, run.ID) {
-			assignments = append(assignments, assignFrame(run, 0))
+		held := slices.ContainsFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == run.ID })
+		if run.AgentSession != nil && *run.AgentSession == hello.Session && !held {
+			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0))
 		}
 	}
-	return assignments, nil
+	return welcome, nil
+}
+
+// settledOfHeld answers `settled` for each run the agent holds that the record shows ended, or
+// under another agent or assignment: its `settled` was lost with an earlier connection (B86).
+func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, running []model.Run) ([]protocol.Settled, error) {
+	settled := []protocol.Settled{}
+	for _, held := range holding {
+		if slices.ContainsFunc(running, func(run model.Run) bool { return run.ID == held.Run && run.AssignmentFence == held.Fence }) {
+			continue
+		}
+		run, err := d.runs.ByID(ctx, held.Run)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
+			continue // slice C reports it (agent.unknown_run)
+		case err != nil:
+			return nil, err
+		}
+		if frame, done := settledOf(*run, key, held.Fence); done {
+			settled = append(settled, frame)
+		}
+	}
+	return settled, nil
+}
+
+// settledOf is the `settled` of a report of the agent under fence about run, if the record has
+// moved past that assignment: the run ended, or it runs under another agent or fence.
+func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, bool) {
+	ours := run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == key && run.AssignmentFence == fence
+	ended := run.State == model.RunStateFinished || run.State == model.RunStateCancelled
+	if ours || (!ended && run.AssignmentFence <= fence) {
+		return protocol.Settled{}, false
+	}
+	return protocol.Settled{Type: protocol.TypeSettled, Run: run.ID, Fence: fence, State: string(run.State)}, true
 }
 
 // Disconnected implements AgentObserver: the agent's slots go with its connection; its runs stay
-// its own (B85).
+// its own (B85); its verdicts not written yet come again after its reconnect (B86).
 func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if agent, found := d.agents[key]; found && agent.generation == generation {
 		delete(d.agents, key)
 	}
+	for run, verdict := range d.verdicts {
+		if verdict.key == key && verdict.generation == generation {
+			delete(d.verdicts, run)
+		}
+	}
 }
 
-// Received implements AgentObserver: the frames of a current connection.
-func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType string, frame []byte) {
+// Received implements AgentObserver: the frames of a current connection. A capacity or finished
+// that does not decode is an error: the connection closes with 1007 (B82).
+func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType string, frame []byte) error {
 	switch frameType {
 	case protocol.TypeCapacity:
 		var capacity protocol.CapacityReport
-		if protocol.Decode(frame, &capacity) == nil {
-			d.counted(key, generation, capacity)
+		if err := protocol.Decode(frame, &capacity); err != nil {
+			return err
 		}
+		d.counted(key, generation, capacity)
 	case protocol.TypeFinished:
 		var finished protocol.Finished
-		if protocol.Decode(frame, &finished) == nil {
-			d.mutex.Lock()
-			ctx := d.ctx
-			d.mutex.Unlock()
-			if ctx != nil {
-				go d.finish(ctx, key, generation, finished)
-			}
+		if err := protocol.Decode(frame, &finished); err != nil {
+			return err
+		}
+		d.mutex.Lock()
+		ctx := d.ctx
+		d.mutex.Unlock()
+		if ctx != nil {
+			go d.finish(ctx, key, generation, finished)
 		}
 	}
+	return nil
 }
 
 // counted takes an agent's count of its slots (B84) and assigns what it frees.
@@ -374,16 +584,25 @@ func (d *AgentDispatch) counted(key uuid.UUID, generation int64, capacity protoc
 	d.assign()
 }
 
-// finish records an agent's verdict guarded by its fence (B83, B86), tried again with backoff
-// while the connection is the agent's current one, within agentFinishBudget; the agent sends it
-// again after its next reconnect until `settled`.
+// finish records an agent's verdict guarded by its agent and fence (B83, B86), tried again with
+// backoff while the connection is the agent's current one, within agentFinishBudget; a verdict
+// still not written then is kept and tried again at the resume (B81), and the agent sends it again
+// after its next reconnect until `settled`. A verdict of an assignment the record has moved past
+// (a repeated `finished`) is answered `settled`.
 func (d *AgentDispatch) finish(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) {
 	we := wideevent.Begin(d.emitter, "run.agent_finish")
 	defer we.Emit()
 	we.UUID("run.id", finished.Run).UUID("agent.key", key).Int64("run.fence", finished.Fence).String("run.verdict", finished.Outcome.Verdict)
-	budget, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), agentFinishBudget)
+	ctx = wideevent.NewContext(ctx, we)
+	d.mutex.Lock()
+	delete(d.verdicts, finished.Run)
+	d.mutex.Unlock()
+	budget, cancel := context.WithTimeout(ctx, agentFinishBudget)
 	defer cancel()
-	outcome := model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary}
+	verdict := model.AgentVerdict{
+		Agent: key, Fence: finished.Fence, Digest: finished.Digest,
+		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
+	}
 	attempts, err := retry(budget, func() error {
 		if !d.hub.Current(key, generation) {
 			return errAgentGone
@@ -392,15 +611,49 @@ func (d *AgentDispatch) finish(ctx context.Context, key uuid.UUID, generation in
 		defer release()
 		attempt, cancelAttempt := context.WithTimeout(writing, recordAttemptTimeout)
 		defer cancelAttempt()
-		_, err := d.runs.FinishOnAgent(attempt, finished.Run, finished.Fence, outcome, finished.Digest)
+		_, err := d.runs.FinishOnAgent(attempt, finished.Run, verdict)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errAgentGone) })
 	we.Int("run.finish_attempts", attempts)
-	if err != nil {
+	switch {
+	case err == nil:
+		we.Success()
+	case errors.Is(err, model.ErrConflict):
+		d.settleRepeated(ctx, key, generation, finished)
+		we.Bool("run.finish_repeated", true).Success()
+	case errors.Is(err, errAgentGone) || ctx.Err() != nil:
 		we.Failure(err)
+	default:
+		if d.hub.Current(key, generation) {
+			d.mutex.Lock()
+			d.verdicts[finished.Run] = pendingVerdict{key: key, generation: generation, finished: finished}
+			d.mutex.Unlock()
+		}
+		we.Bool("run.finish_kept", true).Failure(err)
+	}
+}
+
+// settleRepeated answers a `finished` the record refused with `settled`, if the record has moved
+// past its assignment (B86); a report of another agent's run is answered nothing.
+func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) {
+	reading, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	run, err := d.runs.ByID(reading, finished.Run)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("run.settle_error", err)
 		return
 	}
-	we.Success()
+	frame, done := settledOf(*run, key, finished.Fence) // another agent's running run: nothing to settle
+
+	if !done {
+		return
+	}
+	d.mutex.Lock()
+	agent, found := d.agents[key]
+	d.mutex.Unlock()
+	if found && agent.generation == generation {
+		agent.send(frame)
+	}
 }
 
 // errAgentGone is a write for a connection that is no agent's current one any more.
