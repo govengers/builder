@@ -25,11 +25,12 @@ const BasePath = "/api/v1"
 // authentication learns of (server.NewObserver).
 const MutationRevokeKey = "revokeKey"
 
-// The bounds of a filterable read.
-const (
-	maximumPageSize = 100
-	countCap        = 10000
-)
+// maximumPageSize bounds a filterable read's page.
+const maximumPageSize = 100
+
+// CountCap bounds a filterable read's count (livewire D14): a total above it reads "more than".
+// Exported for the tests that plan the reads as the engine runs them.
+const CountCap = 10000
 
 // The static role gates (AUTH-005): an admin manages projects and keys, a member (or an admin)
 // requests and cancels runs, and every active key reads.
@@ -145,7 +146,7 @@ func (c *controllers) projectResource() *livewire.Resource {
 		Fields:       c.projects.Fields(),
 		DefaultSort:  []query.SortTerm{{Field: "name"}},
 		MaximumLimit: maximumPageSize,
-		CountCap:     countCap,
+		CountCap:     CountCap,
 		Item:         &livewire.ItemKey{Parameter: "name", Field: "name"},
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.ProjectItem], error) {
 			page, err := c.projects.List(ctx, listQuery)
@@ -172,7 +173,7 @@ func (c *controllers) runResource() *livewire.Resource {
 		Fields:       c.runs.Fields(),
 		DefaultSort:  []query.SortTerm{{Field: "createdAt", Descending: true}, {Field: "id", Descending: true}},
 		MaximumLimit: maximumPageSize,
-		CountCap:     countCap,
+		CountCap:     CountCap,
 		Cursor:       true,
 		Item:         &livewire.ItemKey{Parameter: "id", Field: "id"},
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.RunItem], error) {
