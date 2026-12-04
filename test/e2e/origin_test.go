@@ -62,6 +62,10 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	host, _, err := net.SplitHostPort(listener.Addr().String())
 	require.NoError(t, err)
 	server := start(t, "ORIGIN_ALLOWED_NETWORKS="+host+"/32", "SSL_CERT_FILE="+certificates)
+	check := server.events.await(t, time.Minute, func(event map[string]any) bool { return event["name"] == "startup.mirror" })
+	if mirror := check["mirror"].(map[string]any); mirror["available"] != true {
+		t.Skipf("the server's git cannot mirror here (B111's start check): %v", mirror["error"])
+	}
 	admin := server.client(t, adminKey)
 
 	project, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
