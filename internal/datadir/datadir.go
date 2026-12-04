@@ -51,7 +51,14 @@ func Lock(ctx context.Context, directory, name string, waiting func(path string)
 func waitForLock(ctx context.Context, file *os.File) error {
 	locked := make(chan error, 1)
 	descriptor := int(file.Fd())
-	go func() { locked <- syscall.Flock(descriptor, syscall.LOCK_EX) }()
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				locked <- fmt.Errorf("the lock's wait panicked: %v", recovered)
+			}
+		}()
+		locked <- syscall.Flock(descriptor, syscall.LOCK_EX)
+	}()
 	select {
 	case err := <-locked:
 		return err

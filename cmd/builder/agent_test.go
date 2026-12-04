@@ -10,11 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// agentReady serves /ready with status on a loopback port and points METRICS_ADDRESS at it.
+// agentReady serves /api/ready with status on a loopback port and points METRICS_ADDRESS at it.
 func agentReady(t *testing.T, status int) {
 	t.Helper()
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ready", func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(status) })
+	mux.HandleFunc("GET /api/ready", func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(status) })
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	t.Setenv("DATA_DIRECTORY", t.TempDir())

@@ -27,7 +27,7 @@ const agentUsage = "usage: builder agent [probe]"
 const agentProbeTimeout = 3 * time.Second
 
 // runAgent is `builder agent` (design B80): the agent of this host, until SIGTERM; `builder agent
-// probe` asks a running agent's /ready (B101).
+// probe` asks a running agent's /api/ready (B101).
 func runAgent(arguments []string, stderr io.Writer) int {
 	switch {
 	case len(arguments) == 0:
@@ -93,13 +93,13 @@ func serveAgent() error {
 // errNotConnected is the readiness of an agent without a connection to the server.
 var errNotConnected = errors.New("no connection to the server")
 
-// probeAgent asks the agent in the same container for /ready and answers the exit code: 0 when it
+// probeAgent asks the agent in the same container for /api/ready and answers the exit code: 0 when it
 // answers 200 within timeout, 1 otherwise with the reason on stderr. It reads the agent's settings
 // from the environment only, never a .env file: the probe judges the agent as it runs.
 func probeAgent(stderr io.Writer, timeout time.Duration) int {
 	values, err := loadAgentSettings(&config.LoadConfigOptions{DisableDotEnv: true})
 	if err == nil {
-		err = probe.Ready("METRICS_ADDRESS", values.metricsAddress, agent.ReadyRoute, timeout)
+		err = probe.Ready("METRICS_ADDRESS", values.metricsAddress, health.ReadinessRoute, timeout)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "builder agent probe:", err)

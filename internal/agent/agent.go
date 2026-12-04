@@ -2,7 +2,7 @@
 // container runtime's socket and runs the sandboxes the leading server assigns over the agent
 // socket (B82 to B86). This file is its life: its directory `<data>/agent` with the lock that
 // admits one agent per data directory, its instance and session (B82), and its internal listener
-// with `/metrics`, `/health` and `/ready` (B101).
+// with `/metrics`, `/api/health` and `/api/ready` (B101, LAY-004).
 package agent
 
 import (
@@ -23,12 +23,9 @@ import (
 	"github.com/govengers/builder/internal/datadir"
 )
 
-// The agent's routes on its internal listener (B101): `builder agent probe` asks ReadyRoute.
-const (
-	MetricsRoute = "/metrics"
-	HealthRoute  = "/health"
-	ReadyRoute   = "/ready"
-)
+// MetricsRoute is the agent's metrics on its internal listener (B101), beside telemetry's
+// health.LivenessRoute and health.ReadinessRoute, which `builder agent probe` asks (LAY-004).
+const MetricsRoute = "/metrics"
 
 // The agent's files in its directory (B82).
 const (
@@ -69,7 +66,13 @@ func New(options *Options) (*Agent, error) {
 		options.Emitter == nil || options.Version == "" {
 		return nil, errors.New("agent: an absolute DataDirectory, the MetricsListener, the Registry, the Emitter and the Version are required")
 	}
-	probes, err := health.New(&health.Options{Checks: options.Checks})
+	emitter := options.Emitter
+	probes, err := health.New(&health.Options{Checks: options.Checks, OnCheckFailure: func(name string, err error) {
+		// an unready agent says why (LAY-004); the body says only the check's status
+		we := wideevent.Begin(emitter, "agent.unready")
+		we.String("check.name", name).Failure(err)
+		we.Emit()
+	}})
 	if err != nil {
 		return nil, fmt.Errorf("agent: %w", err)
 	}
@@ -81,19 +84,58 @@ func New(options *Options) (*Agent, error) {
 
 // Run serves the internal listener at once, so liveness answers while the agent waits as a
 // standby for its directory's lock, then takes the lock and its identity, and serves until ctx
-// ends. The lock is held until Run returns.
+// ends (nil, a standby's stop among it) or the listener fails (its error, LAY-003). The lock is
+// held until Run returns: an agent without its listener gives the directory to a standby.
 func (a *Agent) Run(ctx context.Context) error {
 	served := a.serve()
-	unlock, err := a.establish(ctx)
-	if err == nil {
-		defer unlock()
-		<-ctx.Done()
+	starting, cancel := context.WithCancel(ctx)
+	defer cancel()
+	established := make(chan establishment, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				established <- establishment{err: fmt.Errorf("agent: the start panicked: %v", recovered)}
+			}
+		}()
+		unlock, err := a.establish(starting)
+		established <- establishment{unlock: unlock, err: err}
+	}()
+	var started establishment
+	select {
+	case started = <-established:
+	case err := <-served.ended:
+		cancel() // the lock's wait ends with the start
+		if started = <-established; started.unlock != nil {
+			started.unlock()
+		}
+		return fmt.Errorf("agent: the internal listener: %w", err)
 	}
-	return errors.Join(err, a.stop(served))
+	if started.err != nil {
+		if errors.Is(started.err, errStopped) {
+			return a.stop(served)
+		}
+		return errors.Join(started.err, a.stop(served))
+	}
+	defer started.unlock()
+	select {
+	case <-ctx.Done():
+		return a.stop(served)
+	case err := <-served.ended:
+		return fmt.Errorf("agent: the internal listener: %w", err)
+	}
 }
 
-// serve starts the internal listener with /metrics, /health and /ready, and answers the
-// server's end.
+// establishment is how the start ended: the release of the lock, or why it did not start.
+type establishment struct {
+	unlock func()
+	err    error
+}
+
+// errStopped is a start that its context ended while it waited for the lock: a standby's stop.
+var errStopped = errors.New("agent: stopped while it waited for the data directory")
+
+// serve starts the internal listener with /metrics, /api/health and /api/ready (LAY-004), and
+// answers the server's end.
 func (a *Agent) serve() *listening {
 	server, err := telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: a.registry})
 	served := &listening{server: server, ended: make(chan error, 1)}
@@ -103,10 +145,17 @@ func (a *Agent) serve() *listening {
 	}
 	routes := http.NewServeMux()
 	routes.Handle("GET "+MetricsRoute, server.Handler)
-	routes.Handle("GET "+HealthRoute, a.health.LivenessHandler())
-	routes.Handle("GET "+ReadyRoute, a.health.ReadinessHandler())
+	routes.Handle("GET "+health.LivenessRoute, a.health.LivenessHandler())
+	routes.Handle("GET "+health.ReadinessRoute, a.health.ReadinessHandler())
 	server.Handler = routes
-	go func() { served.ended <- server.Serve(a.listener) }()
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				served.ended <- fmt.Errorf("the internal listener panicked: %v", recovered)
+			}
+		}()
+		served.ended <- server.Serve(a.listener)
+	}()
 	return served
 }
 
@@ -143,6 +192,10 @@ func (a *Agent) establish(ctx context.Context) (func(), error) {
 		waiting.String("agent_lock.file", path).String("agent_lock.state", "another builder agent uses the data directory; waiting for it to end").Success()
 		waiting.Emit()
 	})
+	if err != nil && ctx.Err() != nil {
+		we.String("agent.state", "stopped while it waited for the data directory").Success()
+		return nil, errStopped
+	}
 	if err != nil {
 		we.Failure(err)
 		return nil, err

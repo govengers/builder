@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,9 +20,14 @@ import (
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/govengers/builder/internal/agent"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 // events keeps the wide events of an agent by name.
 type events struct {
@@ -62,11 +68,15 @@ func (e *events) await(t *testing.T, name string) map[string]any {
 	}
 }
 
-// started is an agent running on data, with its internal listener's address and its stop.
+// started is an agent running on data, with its internal listener, its events, its end and its
+// stop.
 type started struct {
-	address string
-	events  *events
-	stop    func() error
+	address  string
+	listener net.Listener
+	events   *events
+	done     <-chan struct{} // closed when Run returned, with err
+	err      *error
+	stop     func() error
 }
 
 // start runs an agent on data whose readiness is ready's answer.
@@ -81,11 +91,15 @@ func start(t *testing.T, data string, ready func() error) *started {
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
-	ended := make(chan error, 1)
-	go func() { ended <- running.Run(ctx) }()
-	once := sync.OnceValue(func() error { cancel(); return <-ended })
+	done := make(chan struct{})
+	var ended error
+	go func() {
+		defer close(done)
+		ended = running.Run(ctx)
+	}()
+	once := sync.OnceValue(func() error { cancel(); <-done; return ended })
 	t.Cleanup(func() { _ = once() })
-	return &started{address: listener.Addr().String(), events: recorded, stop: once}
+	return &started{address: listener.Addr().String(), listener: listener, events: recorded, done: done, err: &ended, stop: once}
 }
 
 // get answers the status and body of GET route on the agent's internal listener.
@@ -117,16 +131,16 @@ func TestTheAgentServesItsMetricsHealthAndReadiness(t *testing.T) {
 	status, body := running.get(t, agent.MetricsRoute)
 	require.Equal(t, http.StatusOK, status)
 	require.Contains(t, body, "go_goroutines")
-	status, _ = running.get(t, agent.HealthRoute)
+	status, _ = running.get(t, health.LivenessRoute)
 	require.Equal(t, http.StatusOK, status)
-	status, body = running.get(t, agent.ReadyRoute)
+	status, body = running.get(t, health.ReadinessRoute)
 	require.Equal(t, http.StatusServiceUnavailable, status)
 	require.Contains(t, body, `"server":"failed"`)
 
 	mutex.Lock()
 	readiness = nil
 	mutex.Unlock()
-	require.Eventually(t, func() bool { status, _ := running.get(t, agent.ReadyRoute); return status == http.StatusOK },
+	require.Eventually(t, func() bool { status, _ := running.get(t, health.ReadinessRoute); return status == http.StatusOK },
 		5*time.Second, 50*time.Millisecond, "ready once its checks pass (a result is kept for a second)")
 	require.NoError(t, running.stop())
 }
@@ -162,7 +176,7 @@ func TestASecondAgentWaitsForTheFirst(t *testing.T) {
 	first.events.await(t, "startup.agent")
 	second := start(t, data, func() error { return nil })
 	second.events.await(t, "startup.agent_lock")
-	status, _ := second.get(t, agent.HealthRoute)
+	status, _ := second.get(t, health.LivenessRoute)
 	require.Equal(t, http.StatusOK, status, "a standby is alive")
 	require.NoError(t, first.stop())
 	require.Equal(t, "success", second.events.await(t, "startup.agent")["outcome"], "it takes over once the first ended")
@@ -179,4 +193,84 @@ func field(fields map[string]any, path ...string) any {
 		value = nested[name]
 	}
 	return value
+}
+
+// An agent whose internal listener fails ends with that error and releases its directory's lock,
+// so a standby takes over (LAY-003).
+func TestAnAgentWithoutItsListenerEndsAndReleasesTheLock(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	running := start(t, data, func() error { return nil })
+	running.events.await(t, "startup.agent")
+	require.NoError(t, running.listener.Close())
+	select {
+	case <-running.done:
+		require.ErrorContains(t, *running.err, "the internal listener")
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "an agent without its listener kept running")
+	}
+	lock, err := os.OpenFile(filepath.Join(data, "agent", "lock"), os.O_RDWR, 0) //nolint:gosec // G304: the test's own directory
+	require.NoError(t, err)
+	defer func() { require.NoError(t, lock.Close()) }()
+	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "the lock is free for a standby")
+}
+
+// A standby whose internal listener fails while it waits for the lock ends with that error at
+// once, not when the lock comes (LAY-003).
+func TestAStandbyWithoutItsListenerEnds(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	first := start(t, data, func() error { return nil })
+	first.events.await(t, "startup.agent")
+	standby := start(t, data, func() error { return nil })
+	standby.events.await(t, "startup.agent_lock")
+	require.NoError(t, standby.listener.Close())
+	select {
+	case <-standby.done:
+		require.ErrorContains(t, *standby.err, "the internal listener")
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "a standby without its listener kept waiting")
+	}
+}
+
+// A standby stopped while it waits for the lock ends without an error: a rollout or a stop of a
+// standby is no failure (B82).
+func TestAStandbyStoppedWhileItWaitsEndsWithoutAnError(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	first := start(t, data, func() error { return nil })
+	first.events.await(t, "startup.agent")
+	standby := start(t, data, func() error { return nil })
+	standby.events.await(t, "startup.agent_lock")
+	require.NoError(t, standby.stop())
+	stopped := standby.events.await(t, "startup.agent")
+	require.Equal(t, "success", stopped["outcome"])
+	require.Equal(t, "stopped while it waited for the data directory", field(stopped, "agent", "state"))
+}
+
+// An unready agent says why on a wide event of its own; /api/ready's body names only the check
+// (LAY-004).
+func TestAnUnreadyAgentSaysWhy(t *testing.T) {
+	t.Parallel()
+	running := start(t, t.TempDir(), func() error { return errors.New("no connection to the server") })
+	status, _ := running.get(t, health.ReadinessRoute)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	unready := running.events.await(t, "agent.unready")
+	require.Equal(t, "server", field(unready, "check", "name"))
+	require.Contains(t, fmt.Sprint(unready["error"]), "no connection to the server")
+}
+
+// An instance-id that holds no id is replaced with a new one, said on startup.agent (B82).
+func TestABrokenInstanceIDIsReplacedLoudly(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "agent"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(data, "agent", "instance-id"), []byte("not an id\n"), 0o600))
+	running := start(t, data, func() error { return nil })
+	started := running.events.await(t, "startup.agent")
+	require.Equal(t, "success", started["outcome"])
+	require.Equal(t, true, started["degraded"])
+	require.Contains(t, fmt.Sprint(field(started, "agent", "instance_error")), "holds no id")
+	_, err := uuid.Parse(fmt.Sprint(field(started, "agent", "instance")))
+	require.NoError(t, err, "a new instance")
 }
