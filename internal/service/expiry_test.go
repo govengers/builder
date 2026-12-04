@@ -1,0 +1,216 @@
+package service_test
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+)
+
+// stuckSnapshots is troubledRemote whose snapshot reads, while stuck is set, wait for their
+// context's end, saying so on entered.
+type stuckSnapshots struct {
+	troubledRemote
+	stuck   *atomic.Bool
+	entered chan struct{}
+}
+
+func (s stuckSnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if s.stuck.Load() {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return model.Snapshot{}, ctx.Err()
+	}
+	return s.troubledRemote.Snapshot(ctx, project, run)
+}
+
+// expiryRig is an idle test application whose git remote fails while fail is set, and a waiting
+// run of it; restart starts the next server's dispatcher on the same record.
+type expiryRig struct {
+	application *testapplication.Application
+	fail        *atomic.Bool
+	stuck       *atomic.Bool
+	entered     chan struct{}
+	run         uuid.UUID
+}
+
+// newExpiryRig requests a pushed run whose push landed but was never taken, or, with ref, a run
+// of the project's commit whose intake was never taken; every read of the remote fails from then
+// on.
+func newExpiryRig(t *testing.T, withRef bool) *expiryRig {
+	t.Helper()
+	rig := &expiryRig{fail: &atomic.Bool{}, stuck: &atomic.Bool{}, entered: make(chan struct{}, 1)}
+	rig.application = testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return stuckSnapshots{troubledRemote: troubledRemote{Repositories: remote, fail: rig.fail, lasting: true}, stuck: rig.stuck, entered: rig.entered}
+		},
+	})
+	projectID, commit := project(t, rig.application)
+	request := api.RequestRunRequest{Project: "builder", Recipe: "check"}
+	if withRef {
+		request.Ref = &commit
+	}
+	requested, err := rig.application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), request, nil)
+	require.NoError(t, err)
+	if !withRef {
+		pushDirectly(t, rig.application, projectID, requested.RefName) // landed, never taken: the idle server
+	}
+	rig.run = requested.ID
+	rig.fail.Store(true)
+	return rig
+}
+
+// restart runs the next server's dispatcher on the record, with now as its clock and afterFunc
+// arming its deadlines; the returned function stops it and waits for its end.
+func (r *expiryRig) restart(t *testing.T, now func() time.Time, afterFunc func(time.Duration, func()) func() bool) (*prometheus.Registry, func()) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	application := r.application
+	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
+		ChangeFeed: silentFeed{}, Emitter: application.Events, Slots: 1, WaitingDeadline: 10 * time.Minute, Registerer: registry,
+		Now: now, AfterFunc: afterFunc,
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- dispatcher.Run(ctx) }()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			require.NoError(t, <-stopped)
+		})
+	}
+	t.Cleanup(stop)
+	return registry, stop
+}
+
+// awaitArmed waits for the next deadline the clock arms.
+func awaitArmed(t *testing.T, timer *clock) time.Duration {
+	t.Helper()
+	select {
+	case delay := <-timer.armed:
+		return delay
+	case <-time.After(30 * time.Second):
+		t.Fatal("no deadline was armed")
+		return 0
+	}
+}
+
+// A run with ref whose intake keeps failing past the bound ends as not taken, cancelled "its
+// commit could not be taken", also when a collection's window once moved its deadline (a
+// maintenance end the record holds across a restart): not errored as a run that only the
+// window kept from its push (B66, B117).
+func TestAnExhaustedRunWithRefUnderARecordedWindowIsNotTaken(t *testing.T) {
+	t.Parallel()
+	rig := newExpiryRig(t, true)
+	require.NoError(t, rig.application.Runs.RecordMaintenance(t.Context(), rig.run, time.Now()))
+	timer := newClock()
+	var offset atomic.Int64
+	rig.restart(t, func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }, timer.AfterFunc)
+	awaitArmed(t, timer)
+
+	offset.Store(int64(10*time.Minute + time.Hour + time.Minute)) // past the deadline's hour
+	timer.fireLast()
+	ended := rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": model.SummaryNotTaken})
+	require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
+	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, run.State)
+	require.Equal(t, model.SummaryNotTaken, run.Summary)
+}
+
+// An expiry that fires at once and arms its retry before the scheduling that armed it stored its
+// timer's handle keeps the retry's handle: the server's stop stops the retry's timer.
+func TestARetryArmedBeforeItsExpirysHandleWasStoredIsStopped(t *testing.T) {
+	t.Parallel()
+	rig := newExpiryRig(t, false)
+	retried := make(chan struct{})
+	var calls atomic.Int32
+	var retryStopped atomic.Bool
+	afterFunc := func(_ time.Duration, work func()) func() bool {
+		switch calls.Add(1) {
+		case 1: // the start's deadline: it fires at once, before its handle is stored
+			work()
+			select {
+			case <-retried:
+			case <-time.After(30 * time.Second):
+			}
+			return func() bool { return false }
+		case 2: // the retry its failed takeover arms
+			close(retried)
+			return func() bool { retryStopped.Store(true); return true }
+		default:
+			return func() bool { return false }
+		}
+	}
+	_, stop := rig.restart(t, nil, afterFunc)
+	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": "its intake failed for a moment; tried again"})
+	select {
+	case <-retried:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the failed takeover armed no retry")
+	}
+
+	stop()
+	require.True(t, retryStopped.Load(), "the stop stopped the retry's timer, not only the fired one's")
+}
+
+// After an outage longer than the bound, a deadline long past is no exhausted one: the bound
+// counts from this server's start, so the first failure of its takeover is tried again (B66).
+func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
+	t.Parallel()
+	rig := newExpiryRig(t, false)
+	timer := newClock()
+	later := 2 * time.Hour // the outage: the run's deadline lies 1 h 50 min in the past
+	rig.restart(t, func() time.Time { return time.Now().Add(later) }, timer.AfterFunc)
+	require.Zero(t, awaitArmed(t, timer), "a deadline in the past fires at once")
+
+	timer.fireLast()
+	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": "its intake failed for a moment; tried again"})
+	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, run.State)
+}
+
+// A takeover that the server's stop ends is no failure of the run's intake: nothing is counted,
+// nothing tried again, nothing ended; the next start reconciles the run (B81).
+func TestATakeoverTheStopEndsIsNoFailure(t *testing.T) {
+	t.Parallel()
+	rig := newExpiryRig(t, false)
+	timer := newClock()
+	registry, stop := rig.restart(t, nil, timer.AfterFunc)
+	awaitArmed(t, timer)
+	rig.fail.Store(false)
+	rig.stuck.Store(true)
+
+	timer.fireLast()
+	select {
+	case <-rig.entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the takeover read no snapshot")
+	}
+	stop()
+	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": "ended by a pause or the server's stop"})
+	require.Zero(t, counted(t, registry, "runs_expiry_retries_total"), "no retry counted")
+	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, run.State)
+}
