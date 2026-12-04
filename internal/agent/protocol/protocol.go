@@ -42,12 +42,13 @@ var ErrMalformed = errors.New("a malformed frame")
 // maximumVersionLength bounds the agent's version string, as the record does.
 const maximumVersionLength = 100
 
-// TypeOf answers the type of a text frame, or ErrMalformed.
+// TypeOf answers the type of a text frame, or ErrMalformed: not UTF-8, not a JSON object, no
+// type.
 func TypeOf(frame []byte) (string, error) {
 	var envelope struct {
 		Type *string `json:"type"`
 	}
-	if !json.Valid(frame) || bytes.TrimSpace(frame)[0] != '{' {
+	if !utf8.Valid(frame) || !json.Valid(frame) || bytes.TrimSpace(frame)[0] != '{' {
 		return "", ErrMalformed
 	}
 	if err := json.Unmarshal(frame, &envelope); err != nil || envelope.Type == nil || *envelope.Type == "" {
@@ -58,6 +59,10 @@ func TypeOf(frame []byte) (string, error) {
 
 // Decode reads a text frame of the given type into frame and checks it.
 func Decode(data []byte, frame interface{ validate() error }) error {
+	// encoding/json replaces invalid UTF-8 with U+FFFD: a frame is checked before it is parsed.
+	if !utf8.Valid(data) {
+		return fmt.Errorf("%w: not UTF-8", ErrMalformed)
+	}
 	if err := json.Unmarshal(data, frame); err != nil {
 		return fmt.Errorf("%w: %w", ErrMalformed, err)
 	}

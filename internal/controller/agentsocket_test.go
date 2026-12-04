@@ -2,6 +2,7 @@ package controller_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,10 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
 		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
 		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
+		"a key that does not authenticate with another version": {
+			dial: testapplication.AgentDial{Key: memberKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseUnauthorized,
+		},
+		"a first frame that is not UTF-8": {dial: testapplication.AgentDial{Key: agentKey}, hello: "{\"type\":\"hello\",\"version\":\"\xff\"}", code: websocket.CloseInvalidFramePayloadData},
 		"a version with a NUL": {
 			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
 			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1\u0000","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
@@ -172,4 +177,56 @@ func TestAKeyRevokedBeforeItsHelloGetsNoConnection(t *testing.T) {
 	require.Equal(t, protocol.CloseUnauthorized, agent.AwaitClose())
 	require.False(t, application.Agents.Current(keyID, 1))
 	require.Empty(t, agents(t, application), "nothing recorded")
+}
+
+// oversizedHello is a hello of 5 MiB, over the socket's read limit of 4 MiB.
+func oversizedHello() string {
+	return `{"type":"hello","version":"` + strings.Repeat("v", 5<<20) + `"}`
+}
+
+func TestAHelloInSeveralFramesIsOneHello(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WriteBufferSize: 64})
+	require.Equal(t, int64(1), agent.Hello(testapplication.NewHello()).Generation, "the frames of one message are read as one")
+}
+
+// A revocation that races a replacement leaves no connection of its key: the old one and the
+// pending one both close with 4401 (B82).
+func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	connected.Hello(testapplication.NewHello())
+	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // authenticated, no hello yet
+
+	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	pending.Send(testapplication.NewHello())
+	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose())
+	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
+	require.False(t, application.Agents.Current(keyID, 1))
+	require.False(t, application.Agents.Current(keyID, 2))
+}
+
+func TestAFrameThatIsNotUTF8Closes(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.SendRaw("{\"type\":\"x\",\"y\":\"\xff\"}")
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())
+}
+
+// A hello is read within the socket's read limit, never into unbounded memory.
+func TestAHelloOverTheReadLimitCloses(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	_ = agent.Connection.WriteMessage(websocket.TextMessage, []byte(oversizedHello())) // the server may close before it is written
+	require.Equal(t, websocket.CloseMessageTooBig, agent.AwaitClose())
 }

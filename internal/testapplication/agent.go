@@ -72,6 +72,9 @@ type FakeAgent struct {
 type AgentDial struct {
 	Key          string
 	Subprotocols []string
+	// WriteBufferSize, when set, bounds the dialer's write buffer: a larger message goes out in
+	// several frames.
+	WriteBufferSize int
 }
 
 // DialAgent dials the agents' socket of the application as dial says.
@@ -81,7 +84,7 @@ func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
 	if subprotocols == nil {
 		subprotocols = []string{protocol.Subprotocol}
 	}
-	dialer := websocket.Dialer{Subprotocols: subprotocols, HandshakeTimeout: 5 * time.Second}
+	dialer := websocket.Dialer{Subprotocols: subprotocols, HandshakeTimeout: 5 * time.Second, WriteBufferSize: dial.WriteBufferSize}
 	header := http.Header{}
 	if dial.Key != "" {
 		header.Set("Authorization", "Bearer "+dial.Key)

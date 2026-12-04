@@ -933,6 +933,8 @@ func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: key}).AwaitClose())
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: "bld_unknown", Subprotocols: []string{"builder-agent.2"}}).AwaitClose(),
+		"the leadership is checked first, before the key and the version")
 	require.True(t, application.Agents.Current(keyID, welcome.Generation), "the connection stays through the pause")
 
 	resumes <- struct{}{}
@@ -969,4 +971,7 @@ func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T
 	application.Events.AwaitFields(t, map[string]string{"name": "agent.reconcile", "outcome": "success", "agents.marked_disconnected": "1"})
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))
 	require.NotNil(t, disconnected, "the resume marked it")
+	var audited int
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_audit WHERE mutation = 'disconnectAgent' AND parameters->>'agent' = $1", keyID.String()).Scan(&audited))
+	require.Equal(t, 1, audited, "with its audit row")
 }

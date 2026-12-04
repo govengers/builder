@@ -135,14 +135,10 @@ func (c *AgentSocketController) serve(ginContext *gin.Context) {
 	we.String("agent.disconnect", reason).Int("agent.close_code", socket.closeCode()).Success()
 }
 
-// open runs the handshake (B82): the subprotocol, an active agent key, the leadership, the hello
+// open runs the handshake (B82): the leadership, an active agent key, the subprotocol, the hello
 // within 10 s, the hub's record of the connection and welcome. It answers the dial's outcome;
 // a refused dial is closed with its code.
 func (c *AgentSocketController) open(ctx context.Context, request *http.Request, socket *agentSocket) (uuid.UUID, int64, string) {
-	if socket.connection.Subprotocol() != protocol.Subprotocol {
-		socket.Close(protocol.CloseVersion, "the server speaks "+protocol.Subprotocol)
-		return uuid.Nil, 0, service.ConnectionVersion
-	}
 	// The leadership first: a paused server reads no key (B81).
 	if err := c.hub.Admit(); err != nil {
 		socket.Close(protocol.CloseNotLeader, "not the leader")
@@ -158,6 +154,10 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		wideevent.FromContext(ctx).Err("agent.key_error", err)
 		socket.Close(websocket.CloseTryAgainLater, "the key could not be read")
 		return uuid.Nil, 0, service.ConnectionFailed
+	}
+	if socket.connection.Subprotocol() != protocol.Subprotocol {
+		socket.Close(protocol.CloseVersion, "the server speaks "+protocol.Subprotocol)
+		return uuid.Nil, 0, service.ConnectionVersion
 	}
 	socket.connection.SetReadLimit(agentReadLimit) // the hello's too
 	hello, outcome := readHello(socket, c.rhythm.HelloTimeout)

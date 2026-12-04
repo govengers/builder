@@ -72,19 +72,51 @@ func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams
 	return result.RowsAffected(), nil
 }
 
-const disconnectAgentsBut = `-- name: DisconnectAgentsBut :execrows
-UPDATE agents SET disconnected_at = now()
-WHERE disconnected_at IS NULL AND key_id <> ALL($1::uuid[])
+const disconnectAgentsBut = `-- name: DisconnectAgentsBut :many
+WITH stale AS (
+    SELECT key_id FROM agents
+    WHERE disconnected_at IS NULL
+      AND coalesce(($1::bigint[])[array_position($2::uuid[], key_id)], 0) <> generation
+    ORDER BY key_id LIMIT 1000
+    FOR UPDATE
+)
+UPDATE agents a SET disconnected_at = now()
+FROM stale WHERE a.key_id = stale.key_id
+RETURNING a.key_id, a.generation
 `
 
-// Every agent marked connected but those of keys a current connection of this server holds or
-// is being made: a disconnect a pause or a stop lost, a process that died (B82).
-func (q *Queries) DisconnectAgentsBut(ctx context.Context, kept []uuid.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, disconnectAgentsBut, kept)
+type DisconnectAgentsButParams struct {
+	KeptGenerations []int64
+	KeptKeys        []uuid.UUID
+}
+
+type DisconnectAgentsButRow struct {
+	KeyID      uuid.UUID
+	Generation int64
+}
+
+// Every agent marked connected but the connections a server holds or is making, each by its key
+// and generation: a disconnect a pause or a stop lost, a process that died (B82). A connection of
+// a later generation than the one kept is marked too: none of this server holds it.
+// At most 1000 a pass; the next resynchronisation takes the rest.
+func (q *Queries) DisconnectAgentsBut(ctx context.Context, arg DisconnectAgentsButParams) ([]DisconnectAgentsButRow, error) {
+	rows, err := q.db.Query(ctx, disconnectAgentsBut, arg.KeptGenerations, arg.KeptKeys)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	items := []DisconnectAgentsButRow{}
+	for rows.Next() {
+		var i DisconnectAgentsButRow
+		if err := rows.Scan(&i.KeyID, &i.Generation); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listAgents = `-- name: ListAgents :many
