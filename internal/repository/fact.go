@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
@@ -37,7 +38,7 @@ func NewFactRepository(options *FactRepositoryOptions) (*FactRepository, error) 
 	return &FactRepository{pool: options.Pool}, nil
 }
 
-// Record writes the facts of the finished runs among runs in one round trip (B5); a run that is
+// Record writes the facts of the finished runs among runs in one round trip and one transaction (B5, B81); a run that is
 // not finished gets none, a fact that exists stays. It answers how many runs were finished.
 func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, error) {
 	facts := make([]sqlc.InsertRunFactParams, 0, len(runs))
@@ -49,13 +50,20 @@ func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, err
 	if len(facts) == 0 {
 		return 0, nil
 	}
-	var failures []error
-	sqlc.New(r.pool).InsertRunFact(ctx, facts).Exec(func(_ int, err error) {
-		if err != nil {
-			failures = append(failures, err)
-		}
+	// One transaction (B81): its commit runs on database.CommitContext, and one without an answer
+	// is a loss of unknown outcome the leadership settles; every statement's failure and the
+	// batch's own (a connection lost after the last statement) fail the write.
+	err := database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
+		var failures []error
+		results := sqlc.New(transaction).InsertRunFact(ctx, facts)
+		results.Exec(func(_ int, err error) {
+			if err != nil {
+				failures = append(failures, err)
+			}
+		})
+		return errors.Join(append(failures, results.Close())...)
 	})
-	if err := errors.Join(failures...); err != nil {
+	if err != nil {
 		return 0, fmt.Errorf("record %d run facts: %w", len(facts), err)
 	}
 	return len(facts), nil
@@ -114,16 +122,31 @@ func (r *FactRepository) Maintain(ctx context.Context, policy MaintenancePolicy)
 	if !locked {
 		return false, nil
 	}
-	defer func() {
-		// The session ends the lock as well, should the unlock fail: the connection goes back to the pool closed then.
-		if _, err := connection.Exec(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock(hashtext('builder_run_facts_maintain'))"); err != nil {
-			_ = connection.Conn().Close(context.WithoutCancel(ctx)) // the lock ends with the session
-		}
-	}()
+	defer unlockMaintenance(ctx, connection)
 	if err := maintainSteps(ctx, connection.Conn(), policy); err != nil {
 		return false, fmt.Errorf("maintain the run facts: %w", err)
 	}
 	return true, nil
+}
+
+// unlockTimeout bounds the maintenance's unlock and, when that fails, the close of its session:
+// neither waits for the caller's cancel, and neither may hold up the start or the stop (B81,
+// LAY-003).
+var unlockTimeout = 5 * time.Second
+
+// unlockMaintenance releases the maintenance's session lock within unlockTimeout. An unlock that
+// fails or runs out of time closes the session instead, which ends the lock with it; Maintain's
+// release then hands the closed connection back, and the pool destroys it, with its BeforeClose
+// (the leadership forgets the session).
+func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn) {
+	unlocking, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
+	defer cancel()
+	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext('builder_run_facts_maintain'))"); err == nil {
+		return
+	}
+	closing, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
+	defer cancelClose()
+	_ = connection.Conn().Close(closing) // the lock ends with the session
 }
 
 func maintainSteps(ctx context.Context, connection *pgx.Conn, policy MaintenancePolicy) error {
@@ -225,9 +248,10 @@ func inBatches(ctx context.Context, connection *pgx.Conn, batch, most int32, wor
 	return nil
 }
 
-// step runs one maintenance step in a transaction of its own with bounded waits.
+// step runs one maintenance step in a transaction of its own with bounded waits; it commits on
+// database.CommitContext (B81).
 func step(ctx context.Context, connection *pgx.Conn, work func(queries *sqlc.Queries) error) error {
-	return pgx.BeginFunc(ctx, connection, func(transaction pgx.Tx) error {
+	return database.InTransaction(ctx, connection, func(transaction pgx.Tx) error {
 		if _, err := transaction.Exec(ctx, "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true)",
 			maintenanceStatementTimeout, maintenanceLockTimeout); err != nil {
 			return err
