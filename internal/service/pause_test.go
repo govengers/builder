@@ -31,6 +31,7 @@ import (
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
 	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // The tests of this file take the database away from a leading server under a running run and
@@ -817,4 +818,66 @@ func TestAResumeWhoseAttemptEndedLeavesTheDispatcherPaused(t *testing.T) {
 
 	require.NoError(t, dispatcher.Resume(t.Context()))
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict)
+}
+
+// A subscribe with an inline filter saves the filter in a transaction of livewire's own, on the
+// socket's context; a socket that closes during that commit leaves the server leading
+// (database.NewFilterStore, B81).
+func TestAFilteredSubscribeWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	holdCommits(t, observer, "AFTER INSERT ON livewire_filters", "true")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := application.Client(t, testapplication.AdminKey).SubscribeRuns(ctx, apiclient.RunsListQuery{Filter: &apiclient.RunsFilter{Search: "builder"}})
+	require.NoError(t, err)
+	awaitHeldCommit(t, observer)
+
+	cancel() // the only subscription ends: the client closes its socket
+	application.Events.AwaitFields(t, map[string]string{"livewire.kind": "close"})
+	_, err = observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
+	require.NoError(t, err)
+	awaitFilters(t, observer, 1)
+	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
+	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}
+
+// awaitHeldCommit waits until a commit waits for the advisory lock 4242 of holdCommits in the
+// test's database (pg_locks shows every database's locks).
+func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
+	t.Helper()
+	for {
+		var waiting bool
+		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting))
+		if waiting {
+			return
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatal("no commit waits")
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
+		}
+	}
+}
+
+// awaitFilters waits until the record holds count stored filters.
+func awaitFilters(t *testing.T, observer *pgx.Conn, count int) {
+	t.Helper()
+	for {
+		var stored int
+		require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_filters").Scan(&stored))
+		if stored == count {
+			return
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatalf("%d filters stored, not %d", stored, count)
+		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // a commit of another session has no event here
+		}
+	}
 }

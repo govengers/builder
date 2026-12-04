@@ -113,6 +113,39 @@ func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, da
 	}
 }
 
+// TraceCopyFromStart implements pgx.CopyFromTracer.
+func (queryTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceCopyFromStartData) context.Context {
+	return ctx
+}
+
+// TraceCopyFromEnd marks the open transaction as one that changed a row when a COPY copied any.
+func (queryTracer) TraceCopyFromEnd(_ context.Context, connection *pgx.Conn, data pgx.TraceCopyFromEndData) {
+	if data.Err == nil && data.CommandTag.RowsAffected() > 0 {
+		connection.PgConn().CustomData()[wroteKey] = true
+	}
+}
+
+// TraceBatchStart implements pgx.BatchTracer.
+func (queryTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+// TraceBatchQuery marks the open transaction as one that changed a row when a statement of a
+// batch changed any.
+func (queryTracer) TraceBatchQuery(_ context.Context, connection *pgx.Conn, data pgx.TraceBatchQueryData) {
+	if data.Err == nil && changedRows(data.CommandTag) {
+		connection.PgConn().CustomData()[wroteKey] = true
+	}
+}
+
+// TraceBatchEnd implements pgx.BatchTracer.
+func (queryTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+var (
+	_ pgx.CopyFromTracer = queryTracer{}
+	_ pgx.BatchTracer    = queryTracer{}
+)
+
 // kindOf tells a transaction's bounds, as pgx sends them, from any other statement.
 func kindOf(sql string) statement {
 	sql = strings.ToLower(strings.TrimSpace(sql))

@@ -196,7 +196,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	require.NoError(t, errors.Join(transactorError, filtersError, idempotencyError, listenerError))
 	engine, err := livewire.NewEngine(&livewire.EngineOptions{
 		Registry: registry, ChangeFeed: application.feed(listener), IdentitySource: identities, Transactor: transactor,
-		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, SameHostOnly: true,
+		FilterStore: database.NewFilterStore(filters), IdempotencyStore: idempotency, AuditStore: application.Audit, SameHostOnly: true,
 	})
 	require.NoError(t, err)
 	return engine
@@ -338,6 +338,43 @@ func (o LeadingOptions) metrics(t *testing.T) *leadership.Metrics {
 type observingTracer struct {
 	pgx.QueryTracer
 	before func(connection *pgx.Conn, statement string)
+}
+
+// TraceCopyFromStart forwards to the inner tracer, which marks a COPY's writes.
+func (t observingTracer) TraceCopyFromStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
+	if inner, traces := t.QueryTracer.(pgx.CopyFromTracer); traces {
+		return inner.TraceCopyFromStart(ctx, connection, data)
+	}
+	return ctx
+}
+
+// TraceCopyFromEnd forwards to the inner tracer.
+func (t observingTracer) TraceCopyFromEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceCopyFromEndData) {
+	if inner, traces := t.QueryTracer.(pgx.CopyFromTracer); traces {
+		inner.TraceCopyFromEnd(ctx, connection, data)
+	}
+}
+
+// TraceBatchStart forwards to the inner tracer, which marks a batch's writes.
+func (t observingTracer) TraceBatchStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	if inner, traces := t.QueryTracer.(pgx.BatchTracer); traces {
+		return inner.TraceBatchStart(ctx, connection, data)
+	}
+	return ctx
+}
+
+// TraceBatchQuery forwards to the inner tracer.
+func (t observingTracer) TraceBatchQuery(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchQueryData) {
+	if inner, traces := t.QueryTracer.(pgx.BatchTracer); traces {
+		inner.TraceBatchQuery(ctx, connection, data)
+	}
+}
+
+// TraceBatchEnd forwards to the inner tracer.
+func (t observingTracer) TraceBatchEnd(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchEndData) {
+	if inner, traces := t.QueryTracer.(pgx.BatchTracer); traces {
+		inner.TraceBatchEnd(ctx, connection, data)
+	}
 }
 
 func (t observingTracer) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {

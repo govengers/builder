@@ -56,7 +56,11 @@ func (t committingTransactor) Begin(ctx context.Context, details livewire.Transa
 	if err != nil {
 		return nil, err
 	}
-	return committingTransaction{Transaction: transaction}, nil
+	committing := committingTransaction{Transaction: transaction}
+	if describer, describes := transaction.(livewire.CallDescriber); describes {
+		return describingTransaction{committingTransaction: committing, describer: describer}, nil
+	}
+	return committing, nil
 }
 
 type committingTransaction struct {
@@ -67,4 +71,34 @@ func (t committingTransaction) Commit(ctx context.Context) error {
 	committing, cancel := CommitContext(ctx)
 	defer cancel()
 	return t.Transaction.Commit(committing)
+}
+
+// describingTransaction is a committingTransaction whose inner transaction describes each call of
+// a batch (livewire.CallDescriber: its own livewire.actor, D58), which the wrapper must not hide.
+type describingTransaction struct {
+	committingTransaction
+	describer livewire.CallDescriber
+}
+
+var _ livewire.CallDescriber = describingTransaction{}
+
+func (t describingTransaction) DescribeCall(ctx context.Context, details livewire.TransactionDetails) error {
+	return t.describer.DescribeCall(ctx, details)
+}
+
+// NewFilterStore makes livewire's saves of filters commit as CommitContext says: a socket's
+// subscribe with an inline filter, and a REST save of a filter, run Save on the socket's or the
+// request's context, which the client ends at will, and Save takes a transaction of its own.
+func NewFilterStore(store livewire.FilterStore) livewire.FilterStore {
+	return committingFilterStore{FilterStore: store}
+}
+
+type committingFilterStore struct {
+	livewire.FilterStore
+}
+
+func (s committingFilterStore) Save(ctx context.Context, filter *livewire.StoredFilter) (*livewire.StoredFilter, error) {
+	saving, cancel := CommitContext(ctx)
+	defer cancel()
+	return s.FilterStore.Save(saving, filter)
 }

@@ -432,7 +432,9 @@ func newEngine(
 	}
 	return livewire.NewEngine(&livewire.EngineOptions{
 		Registry: registry, ChangeFeed: livewireStores.feed, IdentitySource: identities, Transactor: livewireStores.transactor,
-		FilterStore: livewireStores.filters, IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
+		// Saves of filters commit on database.CommitContext (B81); the job controller's sweeps
+		// take the store itself.
+		FilterStore: database.NewFilterStore(livewireStores.filters), IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,
 		AllowedOrigins: options.AllowedOrigins, SameHostOnly: len(options.AllowedOrigins) == 0,
 	})
 }

@@ -813,3 +813,45 @@ func TestAStoppingServerPausesForNoCommitOfUnknownOutcome(t *testing.T) {
 	require.Zero(t, sessions, "no session of the stopped server is left: the commit's outcome is settled")
 	require.Zero(t, marks(t, test), "and the write never landed (its lock was never granted)")
 }
+
+// COPY and batches change rows too (sqlc's InsertRecipes copies, livewire batches its
+// statements): a commit of a transaction that changed rows only that way, cut by its caller,
+// pauses the server like any write's.
+func TestACommitOfACopyOrABatchItsCallerCutPauses(t *testing.T) {
+	t.Parallel()
+	writes := map[string]func(ctx context.Context, transaction pgx.Tx) error{
+		"copy": func(ctx context.Context, transaction pgx.Tx) error {
+			_, err := transaction.CopyFrom(ctx, pgx.Identifier{"marks"}, []string{"id"}, pgx.CopyFromRows([][]any{{1}}))
+			return err
+		},
+		"batch": func(ctx context.Context, transaction pgx.Tx) error {
+			batch := &pgx.Batch{}
+			batch.Queue("INSERT INTO marks VALUES (1)")
+			return transaction.SendBatch(ctx, batch).Close()
+		},
+	}
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			url := postgres.Database(t)
+			_, err := administration(t, url).Exec(t.Context(), "CREATE TABLE marks (id int)")
+			require.NoError(t, err)
+			leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+			var cutter commitCutter
+			pool := newPoolDialing(t, leader.candidate, cutter.wrap)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			transaction, err := pool.Begin(ctx)
+			require.NoError(t, err)
+			require.NoError(t, write(ctx, transaction))
+			cutter.arm(cancel)
+
+			require.Error(t, transaction.Commit(ctx))
+			require.Equal(t, leadership.StatePaused, state(leader.candidate), "its commit without an answer may have landed")
+			<-leader.paused
+			leader.resumes <- struct{}{}
+			<-leader.resumed
+			awaitState(t, leader.candidate, leadership.StateLeading)
+		})
+	}
+}
