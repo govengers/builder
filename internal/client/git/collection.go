@@ -367,20 +367,42 @@ func removeTree(ctx context.Context, path string) error {
 		return err
 	}
 	if info.IsDir() {
-		entries, err := os.ReadDir(path)
-		if err != nil {
+		if err := removeEntries(ctx, path); err != nil {
 			return err
-		}
-		for _, entry := range entries {
-			if err := removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
-				return err
-			}
 		}
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
+}
+
+// removeBatch is how many entries of a directory removeEntries reads at a time: a whole listing
+// of a large quarantine is a read no context can cut (tens of milliseconds for 30 000 files, many
+// times that on a loaded host).
+const removeBatch = 256
+
+// removeEntries removes everything below the directory path, its entries read a batch at a time.
+func removeEntries(ctx context.Context, path string) error {
+	directory, err := os.Open(path) //nolint:gosec // G304: a leftover of the repository's own object directory
+	if err != nil {
+		return err
+	}
+	defer func() { _ = directory.Close() }()
+	for {
+		entries, err := directory.ReadDir(removeBatch)
+		for _, entry := range entries {
+			if err := removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
+				return err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose
