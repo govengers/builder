@@ -76,8 +76,12 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	if err := created.remote.Prepare(); err != nil {
 		return nil, err
 	}
+	socket, err := engineSocket(values)
+	if err != nil {
+		return nil, err
+	}
 	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, Instance: installation.String(), CPUs: values.sandboxCPUs,
+		Runner: process.Exec{}, Program: values.dockerProgram, Socket: socket, Instance: installation.String(), CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	})
 	if err != nil {
@@ -86,6 +90,24 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	created.room = service.NewRoomLedger(values.dataDirectory)
 	created.logs, err = runlog.New(&runlog.Options{DataDirectory: values.dataDirectory})
 	return &created, err
+}
+
+// engineSocket is the one engine of DOCKER_ENGINE_API, resolved at the start (docker.EngineSocket)
+// and pinned for the Engine API and every command line alike (B74). Only Docker's command line is
+// pinned by DOCKER_HOST: another (Podman follows its own connections) refuses the start. Empty
+// without DOCKER_ENGINE_API: the command line only.
+func engineSocket(values executionConfiguration) (string, error) {
+	if !values.dockerEngineAPI {
+		return "", nil
+	}
+	if filepath.Base(values.dockerProgram) != "docker" {
+		return "", fmt.Errorf("DOCKER_ENGINE_API: %w: DOCKER_BINARY %s is not Docker's command line", docker.ErrEngineUnreachable, values.dockerProgram)
+	}
+	socket, err := docker.EngineSocket(os.Environ())
+	if err != nil {
+		return "", fmt.Errorf("DOCKER_ENGINE_API: %w", err)
+	}
+	return socket, nil
 }
 
 // engineReadTimeout bounds the start's one read of the engine's version.

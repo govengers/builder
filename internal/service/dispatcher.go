@@ -57,6 +57,11 @@ type Dispatcher struct {
 	lookupOrder []*lookup
 	lookingUp   int
 	offered     map[uuid.UUID]bool
+	// timedQueues are the queued runs whose first read after their queue recorded how long it
+	// came after it (run.since_queued), until they end; only runs queued after createdAt are
+	// timed, so a restart never reports the wait of a run an earlier process queued.
+	timedQueues map[uuid.UUID]bool
+	createdAt   time.Time
 	// toOffer are the runs released for their offer, in order; offering says one caller drains it.
 	toOffer  []model.Run
 	offering bool
@@ -143,7 +148,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		sandboxes: options.Sandboxes,
 		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
-		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
+		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
 		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread, unreadable: map[uuid.UUID]error{},
 		readFailures: prometheus.NewCounter(prometheus.CounterOpts{
@@ -154,6 +159,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if dispatcher.now == nil {
 		dispatcher.now = time.Now
 	}
+	dispatcher.createdAt = dispatcher.now()
 	dispatcher.leader, dispatcher.led = options.Leadership, options.Leadership != nil
 	dispatcher.paused = dispatcher.led
 	dispatcher.lookupDeadline = options.LookupDeadline
@@ -861,14 +867,34 @@ func (d *Dispatcher) read(ctx context.Context, id uuid.UUID) (model.Run, error) 
 	defer we.Emit()
 	we.UUID("run.id", id)
 	ctx = wideevent.NewContext(ctx, we)
-	run, err := d.byID(ctx, id)
+	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	run, readAt, err := d.runs.ByIDAt(read, id)
 	if err != nil {
 		we.Failure(err)
 		d.readFailed(ctx, err, false, id)
 		return model.Run{}, err
 	}
-	we.String("run.state", string(run.State)).Success()
+	we.String("run.state", string(run.State))
+	if run.State == model.RunStateQueued && run.QueuedAt != nil && run.QueuedAt.After(d.createdAt) && d.firstReadOfQueue(run.ID) {
+		// The change feed's delivery and this read, from the queue's commit to the read, both by
+		// the database's clock: B99's queue stage before the answer lookup, once per run. Which
+		// runs are timed compares the database's clock with the server's start, both the host's.
+		we.Duration("run.since_queued", readAt.Sub(*run.QueuedAt))
+	}
+	we.Success()
 	return *run, nil
+}
+
+// firstReadOfQueue says whether this is the first read of the queued run since its queue.
+func (d *Dispatcher) firstReadOfQueue(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.timedQueues[run] {
+		return false
+	}
+	d.timedQueues[run] = true
+	return true
 }
 
 // byID reads one run within recordAttemptTimeout: a hung statement must not hold the
@@ -1136,6 +1162,7 @@ func (d *Dispatcher) forget(run uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	delete(d.offered, run)
+	delete(d.timedQueues, run)
 	if pending, found := d.lookups[run]; found {
 		pending.ended = true
 	}
