@@ -1,8 +1,12 @@
 -- name: ConnectAgent :one
 -- An agent's hello (design B82): its row with the hello's session, version, limits and slots,
 -- and the generation raised; the connection of that generation is the current one.
+-- Only for an active agent key, which the insert locks (FOR SHARE): a revocation either precedes
+-- it, and nothing is inserted, or waits for its commit and then reaches the hub's feed.
 INSERT INTO agents (key_id, session, version, cpus, memory_bytes, processes, capacity, generation, connected_at)
-VALUES (@key_id, @session, @version, @cpus, @memory_bytes, @processes, @capacity, 1, now())
+SELECT k.id, @session, @version, @cpus, @memory_bytes, @processes, @capacity, 1, now()
+FROM api_keys k WHERE k.id = @key_id AND k.role = 'agent' AND k.revoked_at IS NULL
+FOR SHARE
 ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
@@ -19,3 +23,9 @@ SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.process
     a.connected_at, a.disconnected_at
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000;
+
+-- name: DisconnectAgentsBut :execrows
+-- Every agent marked connected but those of keys a current connection of this server holds or
+-- is being made: a disconnect a pause or a stop lost, a process that died (B82).
+UPDATE agents SET disconnected_at = now()
+WHERE disconnected_at IS NULL AND key_id <> ALL(@kept::uuid[]);

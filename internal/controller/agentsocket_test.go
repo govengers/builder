@@ -90,6 +90,10 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
 		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
 		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
+		"a version with a NUL": {
+			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
+			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1\u0000","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
+		},
 		"a hello with free slots": {
 			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
 			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":2}}`,
@@ -152,4 +156,20 @@ func TestAnAgentKeyMayDoNothingButDialTheAgentsSocket(t *testing.T) {
 	requireRefusal(t, err, http.StatusUnauthorized)
 	_, err = application.Client(t, key).GetAgents(t.Context())
 	requireRefusal(t, err, http.StatusUnauthorized)
+}
+
+// A key revoked while its agent's dial waits for the hello never gets a connection: the record
+// takes the hello only of an active agent key (B82).
+func TestAKeyRevokedBeforeItsHelloGetsNoConnection(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+
+	agent.Send(testapplication.NewHello())
+	require.Equal(t, protocol.CloseUnauthorized, agent.AwaitClose())
+	require.False(t, application.Agents.Current(keyID, 1))
+	require.Empty(t, agents(t, application), "nothing recorded")
 }

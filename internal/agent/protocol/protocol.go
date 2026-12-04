@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -104,8 +106,8 @@ func (h *Hello) validate() error {
 		return fmt.Errorf("type %q, not %q", h.Type, TypeHello)
 	case h.Session == uuid.Nil:
 		return errors.New("no session")
-	case h.Version == "" || len(h.Version) > maximumVersionLength || !utf8.ValidString(h.Version):
-		return errors.New("version: 1 to 100 bytes of UTF-8")
+	case h.Version == "" || len(h.Version) > maximumVersionLength || !utf8.ValidString(h.Version) || strings.IndexFunc(h.Version, unicode.IsControl) >= 0:
+		return errors.New("version: 1 to 100 bytes of UTF-8 without control characters")
 	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0:
 		return errors.New("limits: cpus, memory and processes above 0")
 	case h.Capacity.Runs < 0:

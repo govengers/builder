@@ -14,7 +14,9 @@ import (
 
 const connectAgent = `-- name: ConnectAgent :one
 INSERT INTO agents (key_id, session, version, cpus, memory_bytes, processes, capacity, generation, connected_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, 1, now())
+SELECT k.id, $1, $2, $3, $4, $5, $6, 1, now()
+FROM api_keys k WHERE k.id = $7 AND k.role = 'agent' AND k.revoked_at IS NULL
+FOR SHARE
 ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
@@ -23,26 +25,28 @@ RETURNING generation
 `
 
 type ConnectAgentParams struct {
-	KeyID       uuid.UUID
 	Session     uuid.UUID
 	Version     string
 	Cpus        float64
 	MemoryBytes int64
 	Processes   int64
 	Capacity    int64
+	KeyID       uuid.UUID
 }
 
 // An agent's hello (design B82): its row with the hello's session, version, limits and slots,
 // and the generation raised; the connection of that generation is the current one.
+// Only for an active agent key, which the insert locks (FOR SHARE): a revocation either precedes
+// it, and nothing is inserted, or waits for its commit and then reaches the hub's feed.
 func (q *Queries) ConnectAgent(ctx context.Context, arg ConnectAgentParams) (int64, error) {
 	row := q.db.QueryRow(ctx, connectAgent,
-		arg.KeyID,
 		arg.Session,
 		arg.Version,
 		arg.Cpus,
 		arg.MemoryBytes,
 		arg.Processes,
 		arg.Capacity,
+		arg.KeyID,
 	)
 	var generation int64
 	err := row.Scan(&generation)
@@ -62,6 +66,21 @@ type DisconnectAgentParams struct {
 // The end of the connection of a generation; a newer one's row stays as it is.
 func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams) (int64, error) {
 	result, err := q.db.Exec(ctx, disconnectAgent, arg.KeyID, arg.Generation)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const disconnectAgentsBut = `-- name: DisconnectAgentsBut :execrows
+UPDATE agents SET disconnected_at = now()
+WHERE disconnected_at IS NULL AND key_id <> ALL($1::uuid[])
+`
+
+// Every agent marked connected but those of keys a current connection of this server holds or
+// is being made: a disconnect a pause or a stop lost, a process that died (B82).
+func (q *Queries) DisconnectAgentsBut(ctx context.Context, kept []uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, disconnectAgentsBut, kept)
 	if err != nil {
 		return 0, err
 	}
