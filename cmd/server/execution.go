@@ -250,15 +250,15 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 		return nil, err
 	}
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
-	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: businessServices.runs, ProjectRepository: businessServices.projectRecords, Consolidations: businessServices.housekeepingRecords,
-		Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
-		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
-	})
+	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
 		return nil, err
 	}
-	executions, answers, err := newExecutors(options, businessServices, reached)
+	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
+		RunService: businessServices.runs, Failures: executions, ProjectRepository: businessServices.projectRecords,
+		Consolidations: businessServices.housekeepingRecords, Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
+		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -281,10 +281,12 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, AnswerService: answers, Sandboxes: sandboxes,
 		Logs: logs, ChangeFeed: feed, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace,
+		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
 	})
 	if err != nil {
 		return nil, err
 	}
+	businessServices.slots.dispatcher = dispatcher
 	gitController, err := controller.NewGitController(&controller.GitControllerOptions{IntakeService: intake, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte})
 	if err != nil {
 		return nil, err

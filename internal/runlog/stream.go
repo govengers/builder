@@ -49,6 +49,13 @@ func (w *Writer) Write(data []byte) (int, error) {
 	return accepted, nil
 }
 
+// Size is the bytes the log file holds: after Close, the whole log (B8).
+func (w *Writer) Size() int64 {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	return w.written
+}
+
 // Close writes what the window holds, after the line that says how much was cut, and wakes the
 // followers; closing twice is harmless. The log stays.
 func (w *Writer) Close() error {

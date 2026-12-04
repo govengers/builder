@@ -72,6 +72,9 @@ func (h *humanReporter) log(string) io.WriteCloser {
 
 func (h *humanReporter) ended(outcome runOutcome) {
 	h.line("%s", humanSummary(outcome))
+	for _, line := range stageTable(outcome.Run.StageDurations) {
+		h.line("%s", line)
+	}
 }
 
 func (h *humanReporter) detached(runID string) {
@@ -138,6 +141,23 @@ func humanSummary(outcome runOutcome) string {
 	return line
 }
 
+// stageTable is the server's stage times of a run (design B8), one aligned line per stage, under a
+// heading; none without stages.
+func stageTable(stages []StageDuration) []string {
+	if len(stages) == 0 {
+		return nil
+	}
+	width := len("stage")
+	for _, stage := range stages {
+		width = max(width, len(stage.Stage))
+	}
+	lines := []string{fmt.Sprintf("  %-*s  %10s", width, "stage", "time")}
+	for _, stage := range stages {
+		lines = append(lines, fmt.Sprintf("  %-*s  %10s", width, stage.Stage, roundDuration(time.Duration(stage.Milliseconds)*time.Millisecond)))
+	}
+	return lines
+}
+
 func roundDuration(duration time.Duration) time.Duration {
 	if duration < time.Second {
 		return duration.Round(time.Millisecond)
@@ -193,6 +213,7 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"event": "end", "run": run.ID, "state": run.State, "verdict": nullable(string(run.Verdict)),
 		"exitCode": run.ExitCode, "summary": run.Summary, "exit": outcome.Exit,
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
+		"stages":      stagesOrEmpty(run.StageDurations),
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	j.emit(event)
@@ -240,6 +261,14 @@ func nullable(value string) any {
 		return nil
 	}
 	return value
+}
+
+// stagesOrEmpty is the stage times of the end event, an empty list rather than null.
+func stagesOrEmpty(stages []StageDuration) []StageDuration {
+	if stages == nil {
+		return []StageDuration{}
+	}
+	return stages
 }
 
 func durationsInMilliseconds(measured durations) map[string]any {

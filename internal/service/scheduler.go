@@ -16,6 +16,7 @@ import (
 type Scheduler struct {
 	slots   int
 	start   func(run uuid.UUID)
+	changed func()
 	mutex   sync.Mutex
 	running map[uuid.UUID]bool
 	waiting []waitingRun
@@ -29,10 +30,13 @@ type waitingRun struct {
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start
-// is called once per run that got a slot and must not block.
+// is called once per run that got a slot and must not block; Changed, when set, after every
+// change of the slots in use or of the runs waiting for one, outside the Scheduler's lock, and
+// must not block either.
 type SchedulerOptions struct {
-	Slots int
-	Start func(run uuid.UUID)
+	Slots   int
+	Start   func(run uuid.UUID)
+	Changed func()
 }
 
 // NewScheduler checks the options.
@@ -40,7 +44,11 @@ func NewScheduler(options *SchedulerOptions) (*Scheduler, error) {
 	if options == nil || options.Slots < 1 || options.Start == nil {
 		return nil, errors.New("scheduler: Options needs at least one slot and Start")
 	}
-	return &Scheduler{slots: options.Slots, start: options.Start, running: map[uuid.UUID]bool{}}, nil
+	changed := options.Changed
+	if changed == nil {
+		changed = func() {}
+	}
+	return &Scheduler{slots: options.Slots, start: options.Start, changed: changed, running: map[uuid.UUID]bool{}}, nil
 }
 
 // Offer takes a queued run: it starts at once when a slot is free, else it waits for one. A run
@@ -54,20 +62,23 @@ func (s *Scheduler) Offer(run uuid.UUID, queuedAt time.Time) {
 	if len(s.running) < s.slots && !s.blocked {
 		s.running[run] = true
 		s.mutex.Unlock()
+		s.changed()
 		s.start(run)
 		return
 	}
 	position, _ := slices.BinarySearchFunc(s.waiting, waitingRun{run: run, queuedAt: queuedAt}, compareWaiting)
 	s.waiting = slices.Insert(s.waiting, position, waitingRun{run: run, queuedAt: queuedAt})
 	s.mutex.Unlock()
+	s.changed()
 }
 
 // Reserve takes a slot for something that is not a run but occupies the runtime: a leftover
 // sandbox that could not be removed yet. Done frees it.
 func (s *Scheduler) Reserve(holder uuid.UUID) {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
 	s.running[holder] = true
+	s.mutex.Unlock()
+	s.changed()
 }
 
 // Block holds every free slot while blocked, and on release starts the oldest waiting runs in
@@ -83,6 +94,9 @@ func (s *Scheduler) Block(blocked bool) {
 		starts = append(starts, next)
 	}
 	s.mutex.Unlock()
+	if len(starts) > 0 {
+		s.changed()
+	}
 	for _, run := range starts {
 		s.start(run)
 	}
@@ -98,12 +112,14 @@ func (s *Scheduler) Done(run uuid.UUID) {
 	delete(s.running, run)
 	if len(s.waiting) == 0 || s.blocked || len(s.running) >= s.slots {
 		s.mutex.Unlock()
+		s.changed()
 		return
 	}
 	next := s.waiting[0].run
 	s.waiting = s.waiting[1:]
 	s.running[next] = true
 	s.mutex.Unlock()
+	s.changed()
 	s.start(next)
 }
 
@@ -120,6 +136,9 @@ func (s *Scheduler) Counts() (executing, waiting int) {
 	defer s.mutex.Unlock()
 	return len(s.running), len(s.waiting)
 }
+
+// Slots is how many runs execute at once at most.
+func (s *Scheduler) Slots() int { return s.slots }
 
 func compareWaiting(left, right waitingRun) int {
 	if order := left.queuedAt.Compare(right.queuedAt); order != 0 {

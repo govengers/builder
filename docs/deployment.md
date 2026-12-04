@@ -30,9 +30,11 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
+| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
+| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that are older. |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
-| `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75). A pass also runs after every start, once the reconciliation is done. |
+| `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
 
 ## Endpoints
 
@@ -44,6 +46,42 @@ health check of the compose deployment.
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
+
+## Metrics
+
+`/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to
+start from (MET-008). The series that say how builder is doing, all prefixed `builder_`:
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
+| `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `record`), and `verdict`: from its request to its verdict |
+| `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
+| `runs_log_bytes` | | a finished run's log size |
+| `runs_executing`, `runs_waiting_for_slot`, `runs_slots` | | slots in use, queued runs without a slot (the queue depth), and `RUNS_AT_ONCE` |
+| `git_pushes_total` | `outcome` | pushes by outcome: `accepted`, `refused`, `late`, `failed` |
+| `git_push_bytes` | | the bytes of an accepted push |
+| `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
+| `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
+
+## Fact records
+
+Every finished run gets one row in `run_facts` (design B41) after its verdict is out: its project, recipe, kind,
+caller key, verdict, whether it was answered from the record, image digest and server version, and the
+milliseconds of every stage with the pack, checkout and log sizes. The table is partitioned by the UTC day the run
+finished; the server creates today's partition and the next seven days' at its start and daily at `HOUSEKEEPING_AT`, and drops the days
+past `FACT_RETENTION_DAYS`, at most seven a run, one maintenance at a time (an advisory lock), its waits bounded.
+It works in steps of at most 10 000 rows, each a transaction of its own: the default partition's expired rows go
+first; then each day whose rows the default partition caught is staged in its own table, not attached yet (a new
+row of that day goes straight into it), its rows move there in batches, the default partition gets a CHECK that
+excludes the day and has it validated under a lock writers pass, and the day is attached under a short lock that
+scans nothing; then the expired days are dropped. A maintenance that stops keeps what it finished, and the next one
+resumes there; a day that fails leaves the other days to go on. The facts are written by a writer of their own,
+never on the dispatcher's way; a fact it could not write (a failed batch, a stopped server, a lost change) is written
+by the catch-up, which looks for every finished run within the retention without one, at the start, after every
+reconnect to the database's change feed and daily; a staged day counts as holding its facts until it is attached.
+A run whose fact still fails is skipped and logged (`facts.skipped` on the `facts.catch_up` event); the catch-up goes
+on with the others, fails, and runs again after a backoff of ten seconds up to ten minutes. Read the view `run_facts_all` (`run_facts` and the days staged at that moment, each fact once) from a read-only role granted `SELECT ON run_facts_all` and `EXECUTE ON FUNCTION builder_run_facts_staged_rows()`, nothing else: the staged days are read as the view's owner, and no other role may call the function. A read concurrent with a day's maintenance can miss rows of that day, never count one twice: a statement planned before the day's attach commits and run after it, and a `REPEATABLE READ` transaction whose snapshot predates the day's drain and that reads it after its attach (PostgreSQL prunes the default partition, which that snapshot still sees the rows in, for a filter on `finished_on`); a statement or transaction that starts after the attach sees the whole day. Nothing in builder reads it back.
 
 ## What the server's container needs
 

@@ -18,11 +18,20 @@ WHERE runs.id = @id;
 -- One guarded statement per transition (design B62): it writes only while the run is still in
 -- the state its move was decided on, so of a cancel and a start that race exactly one wins and a
 -- terminal state never changes. The time of the state it enters is the database's clock at the
--- statement, so two moves in one transaction keep their order (a refusal at intake, B92).
+-- statement, so two moves in one transaction keep their order (a refusal at intake, B92); the
+-- stages a run passed before it (B8) travel with the transition, never in a statement of their
+-- own (B5).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
     tree_files = sqlc.narg(tree_files), tree_bytes = sqlc.narg(tree_bytes), tree_submodules = sqlc.narg(tree_submodules),
+    push_began_at = @push_began_at, push_received_at = @push_received_at, pack_bytes = @pack_bytes, pack_objects = @pack_objects,
+    slot_granted_at = @slot_granted_at, checkout_began_at = @checkout_began_at, checkout_ended_at = @checkout_ended_at,
+    checkout_files = @checkout_files, checkout_bytes = @checkout_bytes, sandbox_prepared_at = @sandbox_prepared_at,
+    image_ready_at = @image_ready_at, network_created_at = @network_created_at, container_created_at = @container_created_at,
+    sandbox_created_at = @sandbox_created_at,
+    command_started_at = @command_started_at, command_ended_at = @command_ended_at, sandbox_removed_at = @sandbox_removed_at,
+    log_bytes = @log_bytes, server_version = @server_version,
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
@@ -49,6 +58,54 @@ WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
 
+-- name: ListRunsForFigures :many
+-- What the live figures are rebuilt from (internal/service/figures.go): the open runs, the runs
+-- that ended since @ended_since, and those that got their slot since @slot_since; a page in id
+-- order after the run @after_id, read in one snapshot (RunRepository.ForFigures).
+SELECT sqlc.embed(runs), projects.name AS project
+FROM runs JOIN projects ON projects.id = runs.project_id
+WHERE runs.id > @after_id::uuid
+  AND (runs.state IN ('waiting', 'queued', 'running')
+       OR runs.finished_at >= @ended_since::timestamptz
+       OR runs.cancelled_at >= @ended_since::timestamptz
+       OR runs.slot_granted_at >= @slot_since::timestamptz)
+ORDER BY runs.id
+LIMIT @maximum;
+
+-- name: RecordCancelledRunStages :execrows
+-- The stages a cancelled run's execution passed before it stopped (B8): only the measurements,
+-- and only while the run is cancelled, so no state ever changes (B62); a stage known already stays,
+-- and a write that adds nothing touches no row. The casts type the parameters the WHERE reads alone.
+UPDATE runs SET
+    slot_granted_at = COALESCE(slot_granted_at, sqlc.narg(slot_granted_at)),
+    checkout_began_at = COALESCE(checkout_began_at, sqlc.narg(checkout_began_at)),
+    checkout_ended_at = COALESCE(checkout_ended_at, sqlc.narg(checkout_ended_at)),
+    checkout_files = COALESCE(checkout_files, sqlc.narg(checkout_files)),
+    checkout_bytes = COALESCE(checkout_bytes, sqlc.narg(checkout_bytes)),
+    sandbox_prepared_at = COALESCE(sandbox_prepared_at, sqlc.narg(sandbox_prepared_at)),
+    image_ready_at = COALESCE(image_ready_at, sqlc.narg(image_ready_at)),
+    network_created_at = COALESCE(network_created_at, sqlc.narg(network_created_at)),
+    container_created_at = COALESCE(container_created_at, sqlc.narg(container_created_at)),
+    sandbox_created_at = COALESCE(sandbox_created_at, sqlc.narg(sandbox_created_at)),
+    command_started_at = COALESCE(command_started_at, sqlc.narg(command_started_at)),
+    command_ended_at = COALESCE(command_ended_at, sqlc.narg(command_ended_at)),
+    sandbox_removed_at = COALESCE(sandbox_removed_at, sqlc.narg(sandbox_removed_at)),
+    log_bytes = COALESCE(log_bytes, sqlc.narg(log_bytes))
+WHERE id = @id AND state = 'cancelled'
+  AND (slot_granted_at IS NULL AND sqlc.narg(slot_granted_at)::timestamptz IS NOT NULL
+    OR checkout_began_at IS NULL AND sqlc.narg(checkout_began_at)::timestamptz IS NOT NULL
+    OR checkout_ended_at IS NULL AND sqlc.narg(checkout_ended_at)::timestamptz IS NOT NULL
+    OR checkout_files IS NULL AND sqlc.narg(checkout_files)::bigint IS NOT NULL
+    OR checkout_bytes IS NULL AND sqlc.narg(checkout_bytes)::bigint IS NOT NULL
+    OR sandbox_prepared_at IS NULL AND sqlc.narg(sandbox_prepared_at)::timestamptz IS NOT NULL
+    OR image_ready_at IS NULL AND sqlc.narg(image_ready_at)::timestamptz IS NOT NULL
+    OR network_created_at IS NULL AND sqlc.narg(network_created_at)::timestamptz IS NOT NULL
+    OR container_created_at IS NULL AND sqlc.narg(container_created_at)::timestamptz IS NOT NULL
+    OR sandbox_created_at IS NULL AND sqlc.narg(sandbox_created_at)::timestamptz IS NOT NULL
+    OR command_started_at IS NULL AND sqlc.narg(command_started_at)::timestamptz IS NOT NULL
+    OR command_ended_at IS NULL AND sqlc.narg(command_ended_at)::timestamptz IS NOT NULL
+    OR sandbox_removed_at IS NULL AND sqlc.narg(sandbox_removed_at)::timestamptz IS NOT NULL
+    OR log_bytes IS NULL AND sqlc.narg(log_bytes)::bigint IS NOT NULL);
 -- name: GetTreeTotals :one
 -- The totals of a tree of the project, from any run that counted it (design B92): equal trees
 -- have equal totals, so the run of a base that is pruned or forgotten is not needed.
@@ -84,7 +141,7 @@ UPDATE runs SET
     state = 'finished', verdict = 'green', exit_code = 0, summary = @summary,
     tree_hash = @tree_hash, image_digest = @image_digest, workspace_commit = @workspace_commit,
     execution_policy = @execution_policy, answered_from = @answered_from, saved_seconds = @saved_seconds,
-    finished_at = clock_timestamp()
+    server_version = @server_version, finished_at = clock_timestamp()
 WHERE runs.id = @id AND runs.state = 'queued'
   AND @answered_from::uuid = (
     SELECT judged.id FROM runs AS judged

@@ -15,9 +15,10 @@ import (
 	"github.com/govengers/builder/internal/testapplication"
 )
 
-// schedules are the schedules with the daily pass at 03:30 UTC, the default of HOUSEKEEPING_AT.
+// schedules are the schedules with the daily pass and the facts' maintenance at 03:30 UTC, the
+// default of HOUSEKEEPING_AT.
 func schedules() []jobs.Schedule {
-	return controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: jobs.DailyAt(3, 30, time.UTC)})
+	return controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: jobs.DailyAt(3, 30, time.UTC), FactsAt: jobs.DailyAt(3, 30, time.UTC)})
 }
 
 func TestMaintenanceJobsRun(t *testing.T) {
@@ -28,10 +29,13 @@ func TestMaintenanceJobsRun(t *testing.T) {
 	require.NoError(t, err)
 	idempotency, err := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	require.NoError(t, err)
-	_, err = controller.NewJobController(&controller.JobControllerOptions{FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit})
-	require.Error(t, err, "the HousekeepingService is required")
+	_, err = controller.NewJobController(&controller.JobControllerOptions{
+		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, HousekeepingService: application.Execution.Housekeeping,
+	})
+	require.Error(t, err, "the FactService is required")
 	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
 		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, HousekeepingService: application.Execution.Housekeeping,
+		FactService: application.Facts,
 	})
 	require.NoError(t, err)
 
@@ -54,16 +58,18 @@ func TestMaintenanceJobsRun(t *testing.T) {
 	require.Equal(t, len(scheduled), jobstest.Drain(t, worker), "every maintenance job and the housekeeping pass ran and succeeded")
 }
 
-func TestTheHousekeepingPassRunsDailyAtItsTime(t *testing.T) {
+func TestTheHousekeepingPassAndTheFactsMaintenanceRunDailyAtTheirTime(t *testing.T) {
 	t.Parallel()
-	var daily jobs.Schedule
-	for _, schedule := range schedules() {
-		if schedule.Name == model.HousekeepingPassKind.Name() {
-			daily = schedule
+	for _, name := range []string{model.HousekeepingPassKind.Name(), "facts.maintain"} {
+		var daily jobs.Schedule
+		for _, schedule := range schedules() {
+			if schedule.Name == name {
+				daily = schedule
+			}
 		}
+		require.NotNil(t, daily.Next, "%s has a schedule (B41, B75)", name)
+		now := time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC)
+		require.Equal(t, time.Date(2026, 12, 4, 3, 30, 0, 0, time.UTC), daily.Next(now))
+		require.Equal(t, time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC), daily.Next(now.Add(-time.Minute)))
 	}
-	require.NotNil(t, daily.Next, "the housekeeping pass has a schedule (B75)")
-	now := time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC)
-	require.Equal(t, time.Date(2026, 12, 4, 3, 30, 0, 0, time.UTC), daily.Next(now))
-	require.Equal(t, time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC), daily.Next(now.Add(-time.Minute)))
 }
