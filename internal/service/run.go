@@ -279,14 +279,17 @@ func (s *RunService) counting(ctx context.Context, project uuid.UUID, tree strin
 }
 
 // lead counts for every caller that waits for the count of key. Its answer is shared only when it
-// is the tree's own (totals, a refusal, a count out of time); any other end (the caller's
-// context, an error of its own commit, a panic) sends the waiters back to count themselves.
+// is the tree's own (totals, a refusal, a count out of its own time); any other end (the caller's
+// context or deadline, an error of its own commit, a panic) sends the waiters back to count
+// themselves.
 func (s *RunService) lead(ctx context.Context, key flightKey, current *flight, count func(ctx context.Context) (model.TreeTotals, error)) (counted TreeCount, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("count of tree %s: panic: %v", key.tree, recovered)
 		}
-		shared := ctx.Err() == nil && (err == nil || errors.Is(err, model.ErrNotCounted))
+		// A count its caller's deadline cut (ErrCountCut) is that caller's time, not the tree's
+		// answer: the waiters count again.
+		shared := ctx.Err() == nil && (err == nil || errors.Is(err, model.ErrNotCounted) && !errors.Is(err, ErrCountCut))
 		s.land(key, current, counted, err, shared)
 	}()
 	return s.count(ctx, key.project, key.tree, count)
@@ -357,12 +360,16 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	// taking keeps part of its window for keeping the push, B66): either one passing is a count
 	// that ran out of time, B92's errored run, never a failed taking that leaves the run waiting.
 	// Only a cancel of the caller (the server's stop) is no answer.
-	limit := s.countTimeout
-	if deadline, bounded := ctx.Deadline(); bounded {
-		limit = min(limit, max(0, time.Until(deadline)).Round(time.Millisecond))
-	}
-	bounded, cancel := context.WithTimeout(ctx, limit)
+	// The caller's own deadline stays exact: the count's context ends with the caller's, never
+	// before it, so a count the caller's deadline cut is always one whose caller ran out of time.
+	started := time.Now()
+	bounded, cancel := context.WithTimeout(ctx, s.countTimeout)
 	defer cancel()
+	// The count's context keeps the caller's deadline when that comes first: comparing the two
+	// says which one bounds the count, with no clock read of its own between them.
+	own, _ := bounded.Deadline()
+	caller, hasCaller := ctx.Deadline()
+	callerFirst := hasCaller && own.Equal(caller)
 	totals, err := count(bounded)
 	switch {
 	case model.Refused(err):
@@ -370,12 +377,13 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 		return TreeCount{Refusal: err}, nil
 	case err != nil && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(bounded.Err(), context.DeadlineExceeded):
 		wideevent.FromContext(ctx).String("tree.count", "timed out")
-		if limit < s.countTimeout {
+		if callerFirst {
 			// The caller's deadline, not the count's own timeout, ended it: the caller says
-			// whether that is the tree's (ErrCountCut, see IntakeService.take).
-			return TreeCount{}, fmt.Errorf("%w: %w: not within %s", model.ErrNotCounted, ErrCountCut, limit)
+			// whether that is the tree's (ErrCountCut, see IntakeService.take); it is never
+			// another caller's answer (lead).
+			return TreeCount{}, fmt.Errorf("%w: %w: not within %s", model.ErrNotCounted, ErrCountCut, time.Since(started).Round(time.Millisecond))
 		}
-		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, limit)
+		return TreeCount{}, fmt.Errorf("%w: not within %s", model.ErrNotCounted, s.countTimeout)
 	case err != nil:
 		return TreeCount{}, err
 	}
