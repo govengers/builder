@@ -407,12 +407,19 @@ func TestReconcileErrorsARunWhoseCountItsDeadlineEnds(t *testing.T) {
 }
 
 // The intake of a run whose push landed but was never taken (Reconcile, at its deadline or the
-// next start) keeps nothing for later, so its count may use its caller's whole window: with 2 s
-// left of it, less than the keep's reserve of a 30 s window, the run is still taken (review of
-// PR #30).
+// next start) keeps nothing for later, so its count may use its caller's whole window: the count's
+// context ends at the caller's own deadline, not the keep's reserve (3 s of the default window)
+// before it (review of PR #30). The count answers at once, so no wall-clock budget is at stake.
 func TestReconcileCountsWithinItsCallersWholeWindow(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	trees := &deadlineTrees{deadlines: make(chan time.Time, 1)}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: heldCountTimeout,
+		Trees: func(remote *git.Repositories) service.Trees {
+			trees.Repositories = remote
+			return trees
+		},
+	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
@@ -422,11 +429,13 @@ func TestReconcileCountsWithinItsCallersWholeWindow(t *testing.T) {
 	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	defer cancel()
 	taken, err := application.Execution.Intake.Reconcile(ctx, *waiting)
 	require.NoError(t, err)
 	require.True(t, taken)
+	require.Equal(t, deadline, <-trees.deadlines, "the count's context ends at the caller's deadline, no reserve kept")
 	queued, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
