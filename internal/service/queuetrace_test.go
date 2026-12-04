@@ -1,0 +1,76 @@
+package service_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+)
+
+// TestTraceTheQueueStage splits the queue stage (queued to slot granted, B8) of pushed runs on an
+// idle server into its parts: the change feed's delivery and the dispatcher's read of the run, the
+// answer lookup (B74), and the handoff to the slot. QUEUE_TRACE=<runs> runs it; it prints medians.
+func TestTraceTheQueueStage(t *testing.T) {
+	runs, _ := strconv.Atoi(os.Getenv("QUEUE_TRACE"))
+	if runs == 0 {
+		t.Skip("QUEUE_TRACE=<runs> traces the queue stage")
+	}
+	application := testapplication.New(t, postgres)
+	project(t, application)
+	if delay, err := time.ParseDuration(os.Getenv("QUEUE_TRACE_DIGEST")); err == nil {
+		application.Execution.Sandboxes.OnDigest(func(ctx context.Context, _ string) { time.Sleep(delay) }) // the runtime's CLI
+	}
+	var queue, read, answer, rest []float64
+	for index := range runs {
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		caller := testapplication.NewCheckout(t)
+		caller.Write("main.go", fmt.Sprintf("package main // %d\n", index))
+		output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+		require.NoError(t, err, output)
+		run := awaitExecution(t, application, requested.ID)
+		require.Equal(t, model.VerdictGreen, run.Verdict)
+		queued, granted := *run.QueuedAt, *run.Stages.SlotGranted
+		readEnds := matchingAt(application, "run.change", requested.ID.String(), queued)
+		answerEnds := matchingAt(application, "run.answer", requested.ID.String(), queued)
+		require.NotEmpty(t, readEnds)
+		require.NotEmpty(t, answerEnds)
+		queue = append(queue, ms(granted.Sub(queued)))
+		read = append(read, ms(readEnds[0].Sub(queued)))
+		answer = append(answer, ms(answerEnds[0].Sub(readEnds[0])))
+		rest = append(rest, ms(granted.Sub(answerEnds[0])))
+	}
+	t.Logf("runs %d; medians, ms: queue %.1f = feed+read %.1f + answer %.1f + offer to slot %.1f; queue p90 %.1f min %.1f",
+		runs, median(queue), median(read), median(answer), median(rest), percentile(queue, 0.9), slices.Min(queue))
+}
+
+// matchingAt answers when the events of name for the run were emitted after since.
+func matchingAt(application *testapplication.Application, name, run string, since time.Time) []time.Time {
+	var times []time.Time
+	emitted := application.Events.EmittedAt("run.id", run)
+	for index, fields := range application.Events.Matching("run.id", run) {
+		if fields["name"] == name && emitted[index].After(since) {
+			times = append(times, emitted[index])
+		}
+	}
+	return times
+}
+
+func ms(duration time.Duration) float64 { return float64(duration.Microseconds()) / 1000 }
+
+func median(values []float64) float64 { return percentile(values, 0.5) }
+
+func percentile(values []float64, rank float64) float64 {
+	sorted := slices.Clone(values)
+	slices.Sort(sorted)
+	return sorted[int(rank*float64(len(sorted)-1)+0.5)]
+}
