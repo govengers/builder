@@ -183,6 +183,7 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) {
 	we.Int("run.give_up_attempts", attempts)
 	switch {
 	case err == nil:
+		d.metrics.lost.WithLabelValues(lostReasons[summary]).Inc()
 		we.Success()
 	case errors.Is(err, model.ErrConflict), errors.Is(err, errStopped):
 		we.Bool("run.give_up_moot", true).Success() // the run ended or moved meanwhile

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -66,10 +68,14 @@ type AgentDispatch struct {
 	graces    map[uuid.UUID]func() bool
 	backstops map[uuid.UUID]func() bool
 	afterFunc func(delay time.Duration, work func()) func() bool
-	// copies are the runs' log copies being written (agentlog.go).
-	copies map[uuid.UUID]*runCopy
-	paused bool
-	retry  bool // a retry of the assignment is armed
+	// copies are the runs' log copies being written (agentlog.go); tracks what the runs' launches
+	// say (agentmetrics.go).
+	copies  map[uuid.UUID]*runCopy
+	tracks  map[uuid.UUID]*runTrack
+	metrics dispatchMetrics
+	stages  StageObserver
+	paused  bool
+	retry   bool // a retry of the assignment is armed
 }
 
 // assignment is a run an agent owns: its agent and fence.
@@ -92,15 +98,31 @@ type AgentDispatchOptions struct {
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
 	AfterFunc            func(delay time.Duration, work func()) func() bool
+	// Stages observes a verdict's stage durations (the execution's, B8); Registerer and Namespace
+	// take the dispatch's metrics.
+	Stages     StageObserver
+	Registerer prometheus.Registerer
+	Namespace  string
+}
+
+// StageObserver observes the stage durations of a run that finished (ExecutionService).
+type StageObserver interface {
+	ObserveStages(we *wideevent.Event, run *model.Run)
 }
 
 // NewAgentDispatch checks the options and follows the hub's connections.
 func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
-	if options == nil || options.AgentHub == nil || options.RunService == nil || options.Logs == nil || options.Emitter == nil {
-		return nil, errors.New("agent dispatch: AgentHub, RunService, Logs and Emitter are required")
+	if options == nil || options.AgentHub == nil || options.RunService == nil || options.Logs == nil || options.Emitter == nil ||
+		options.Stages == nil || options.Registerer == nil {
+		return nil, errors.New("agent dispatch: AgentHub, RunService, Logs, Emitter, Stages and Registerer are required")
+	}
+	metrics, err := newDispatchMetrics(options.Registerer, options.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("agent dispatch: register metrics: %w", err)
 	}
 	dispatch := &AgentDispatch{
 		hub: options.AgentHub, runs: options.RunService, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
+		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout),
 		agents:         map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
@@ -152,6 +174,7 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 	if found {
 		d.endCopy(run, held)
 	}
+	delete(d.tracks, run)
 	delete(d.running, run)
 	agent := d.agents[held.agent]
 	d.mutex.Unlock()
@@ -223,6 +246,7 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	for _, run := range running {
 		if run.AgentID != nil {
 			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+			d.track(run)
 		}
 	}
 	d.armFromRecord(running)
@@ -256,6 +280,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 		}
 		delete(d.settling, run.ID)
 		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+		d.track(run)
 		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
 		agent := d.agents[*run.AgentID]
 		_, written := d.writing[run.ID]
@@ -405,17 +430,23 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	defer we.Emit()
 	we.UUID("run.id", waiting.run).UUID("agent.key", agent.key).Int64("agent.generation", agent.generation)
 	ctx = wideevent.NewContext(ctx, we)
+	taken := time.Now()
 	writing, release := d.hub.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	assigned, err := d.runs.Assign(bounded, waiting.run, agent.key, agent.session)
+	assigned, err := d.runs.Assign(bounded, waiting.run, agent.key, agent.session, taken)
 	if errors.Is(err, model.ErrConflict) {
 		// A commit whose answer was lost (a pause, a cut connection) shows as a conflict on the
 		// next try: the record says whether the run is this agent's.
 		assigned, err = d.assignedBefore(ctx, waiting.run, agent)
 	}
 	outcome, seq := d.afterWrite(agent, waiting, assigned, err)
+	counted := outcome
+	if outcome == assignFailed && (errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound)) {
+		counted = assignMoved
+	}
+	d.metrics.assignments.WithLabelValues(counted).Inc()
 	switch outcome {
 	case assignFailed:
 		we.Failure(err)
@@ -455,6 +486,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		return assignEnded, 0
 	}
 	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.AssignmentFence}
+	d.track(*assigned)
 	d.armBackstop(*assigned)
 	if d.agents[agent.key] != agent || agent.delivered[assigned.ID] {
 		d.mutex.Unlock()

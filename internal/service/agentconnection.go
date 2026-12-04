@@ -135,8 +135,18 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	actions := reconcileHello(hello, running)
-	welcome := AgentWelcome{Assignments: []protocol.Assign{}, Settled: settled, Sent: agent.open}
+	welcome := AgentWelcome{Assignments: d.redeliver(agent, hello, running, actions), Settled: settled, Sent: agent.open}
+	d.act(key, generation, actions)
+	return welcome, nil
+}
+
+// redeliver takes the agent's running runs as its own and answers the assignments its welcome
+// delivers again: the runs of its session it does not hold, none a hello decision ends, none the
+// record ended meanwhile.
+func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConnection, running []model.Run, actions helloActions) []protocol.Assign {
 	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	assignments := []protocol.Assign{}
 	for _, held := range hello.Holding {
 		agent.delivered[held.Run] = true
 	}
@@ -144,16 +154,15 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		if d.endedMeanwhile[run.ID] {
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
-		d.running[run.ID] = assignment{agent: key, fence: run.AssignmentFence}
+		d.running[run.ID] = assignment{agent: agent.key, fence: run.AssignmentFence}
+		d.track(run)
 		d.armBackstop(run)
 		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] && !actions.excluded[run.ID] {
-			welcome.Assignments = append(welcome.Assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
+			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = true
 		}
 	}
-	d.mutex.Unlock()
-	d.act(key, generation, actions)
-	return welcome, nil
+	return assignments
 }
 
 // awaitAssignments waits until no assignment of the agent is being written, at most
@@ -261,6 +270,12 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.report(key, generation, finished)
+	case protocol.TypeAccepted, protocol.TypeStarted:
+		var event protocol.RunEvent
+		if err := protocol.Decode(frame, &event); err != nil {
+			return err
+		}
+		d.event(key, event)
 	case protocol.TypeLogEnd:
 		var end protocol.LogEnd
 		if err := protocol.Decode(frame, &end); err != nil {

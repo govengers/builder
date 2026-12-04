@@ -77,6 +77,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		tracks: map[uuid.UUID]*runTrack{},
 	}, agent
 }
 

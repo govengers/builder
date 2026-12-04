@@ -556,9 +556,9 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 
 // Assign moves a queued run to running on the agent of key and session, with its fence raised
 // (B83): one guarded move.
-func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID) (*model.Run, error) {
+func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID, taken time.Time) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
-		assigned, err := current.Assigned(agent, session)
+		assigned, err := current.Assigned(agent, session, taken)
 		assigned.ServerVersion = s.version
 		return assigned, err
 	})

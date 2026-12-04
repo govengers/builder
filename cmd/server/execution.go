@@ -274,7 +274,7 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	if err != nil {
 		return nil, err
 	}
-	onAgents, err := agentsOf(options, businessServices, with.reached)
+	onAgents, err := agentsOf(options, businessServices, with)
 	if err != nil {
 		return nil, err
 	}
@@ -288,12 +288,13 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 }
 
 // agentsOf are the dispatcher's Agents of EXECUTION=agent, nil for M1's executor (B80).
-func agentsOf(options *applicationOptions, businessServices *services, reached *clients) (service.Agents, error) {
+func agentsOf(options *applicationOptions, businessServices *services, with *dispatching) (service.Agents, error) {
 	if options.Execution.executionMode != executionAgent {
 		return nil, nil //nolint:nilnil // nil Agents: M1's executor
 	}
 	return service.NewAgentDispatch(&service.AgentDispatchOptions{
-		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: reached.logs, Emitter: options.Emitter,
+		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
+		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 }
 

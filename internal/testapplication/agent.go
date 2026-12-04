@@ -19,7 +19,6 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
-	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 )
@@ -55,13 +54,14 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 
 // agentDispatch is the dispatcher's Agents of an application that dispatches to agents, nil for
 // M1's executor.
-func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, logs *runlog.Logs) service.Agents {
+func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, execution *Execution, metrics prometheus.Registerer) service.Agents {
 	t.Helper()
 	if !options.OnAgents {
 		return nil
 	}
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
-		AgentHub: a.Agents, RunService: a.Runs, Logs: logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
+		AgentHub: a.Agents, RunService: a.Runs, Logs: execution.Logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
+		Stages: execution.Executions, Registerer: metrics, Namespace: server.Namespace,
 		AfterFunc: options.AgentAfterFunc,
 	})
 	require.NoError(t, err)

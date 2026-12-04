@@ -1,9 +1,11 @@
 package model_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -45,7 +47,9 @@ func TestStageDurations(t *testing.T) {
 		stages = append(stages, duration.Stage)
 		byStage[duration.Stage] = duration.Duration
 	}
-	require.Equal(t, model.AllStages(), stages, "every stage, in the order a run passes them")
+	agentStages := []model.Stage{model.StageAssign, model.StageDeliver, model.StageReport}
+	require.Equal(t, slices.DeleteFunc(model.AllStages(), func(stage model.Stage) bool { return slices.Contains(agentStages, stage) }), stages,
+		"every stage of a run of M1, in the order a run passes them")
 	require.Equal(t, map[model.Stage]time.Duration{
 		model.StageRequest: time.Second, model.StagePush: time.Second, model.StageIntake: time.Second, model.StageQueue: 2 * time.Second,
 		model.StageSlot: time.Second, model.StageCheckout: time.Second, model.StagePrepare: time.Second, model.StageImage: time.Second,
@@ -71,6 +75,29 @@ func TestStageDurations(t *testing.T) {
 	skewed := model.Run{CreatedAt: base, QueuedAt: at(base, 3), Stages: model.Stages{SlotGranted: at(base, 2)}}
 	require.Equal(t, []model.StageDuration{{Stage: model.StageIntake, Duration: 3 * time.Second}, {Stage: model.StageQueue, Duration: 0}}, skewed.StageDurations(),
 		"a stage whose ends two clocks put in the wrong order is zero, and a run without a verdict has no time to verdict")
+}
+
+// An agent's run passes the agent's stages: the queue to its agent taken, the assignment's commit,
+// the agent's receipt of the assign and the leader's receipt of the verdict (B99).
+func TestTheStagesOfAnAgentsRun(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	agent := uuid.New()
+	run := model.Run{
+		CreatedAt: base, QueuedAt: at(base, 3), StartedAt: at(base, 5), FinishedAt: at(base, 30), AgentID: &agent,
+		Stages: model.Stages{PushBegan: at(base, 1), PushReceived: at(base, 2), SlotGranted: at(base, 4), Delivered: at(base, 6), Reported: at(base, 29)},
+	}
+	require.Equal(t, []model.StageDuration{
+		{Stage: model.StageRequest, Duration: time.Second},
+		{Stage: model.StagePush, Duration: time.Second},
+		{Stage: model.StageIntake, Duration: time.Second},
+		{Stage: model.StageQueue, Duration: time.Second},
+		{Stage: model.StageAssign, Duration: time.Second},
+		{Stage: model.StageDeliver, Duration: time.Second},
+		{Stage: model.StageReport, Duration: 23 * time.Second},
+		{Stage: model.StageRecord, Duration: time.Second},
+		{Stage: model.StageTimeToVerdict, Duration: 30 * time.Second},
+	}, run.StageDurations())
 }
 
 func TestPercentile(t *testing.T) {
