@@ -25,7 +25,10 @@ type Remote interface {
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error
-	RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context) (map[uuid.UUID]bool, error)) error
+	RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID]bool, error)) error
+	Unpin(ctx context.Context, project, run uuid.UUID) error
+	// Hold takes a shared hold of the project's objects for a span of git work (B117).
+	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
@@ -691,7 +694,12 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	if err != nil {
 		return nil, err
 	}
-	return s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
+	decided, err := s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
+	if errors.Is(err, model.ErrConflict) {
+		// It stopped waiting after its pin: the pin goes with it, not with its retention (B117).
+		return nil, errors.Join(err, s.remote.Unpin(ctx, run.ProjectID, run.ID))
+	}
+	return decided, err
 }
 
 // decide queues a run with its snapshot, its tree's totals and the stages of its push (B8), or,
@@ -854,18 +862,8 @@ func (s *IntakeService) accept(ctx context.Context, push Push, snapshot model.Sn
 // of every open run, its P(T) (B117). A failure leaves more bases than the bound until the next
 // accept; it is recorded, never the push's failure.
 func (s *IntakeService) retireBases(ctx context.Context, project uuid.UUID) {
-	err := s.remote.RetireBases(ctx, project, func(ctx context.Context) (map[uuid.UUID]bool, error) {
-		open, err := s.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
-		if err != nil {
-			return nil, err
-		}
-		ids := map[uuid.UUID]bool{}
-		for _, run := range open {
-			if run.ProjectID == project {
-				ids[run.ID] = true
-			}
-		}
-		return ids, nil
+	err := s.remote.RetireBases(ctx, project, func(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID]bool, error) {
+		return s.runs.OpenRunsAmong(ctx, project, runs)
 	})
 	if err != nil {
 		wideevent.FromContext(ctx).Err("git.retire_error", err).Bool("degraded", true)

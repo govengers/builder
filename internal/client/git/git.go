@@ -215,6 +215,11 @@ func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (mo
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.Snapshot{}, err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+	defer release()
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{
 		"for-each-ref", "--format=%(objecttype) %(objectname) %(tree)", acceptedRefs + run.String(), runRefs + run.String(),
 	}})
@@ -250,15 +255,11 @@ func BaseCommit(tree string) []byte {
 // second accept that names base. Accepting a run that has neither a pushed nor an accepted ref
 // (never pushed, or its refs gone with its retention) changes nothing.
 func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
-	// The project's lock is a channel, so waiting for it ends with ctx (CON-003).
-	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
-	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
-	select {
-	case held <- struct{}{}:
-	case <-ctx.Done():
-		return fmt.Errorf("accept the push of run %s: wait for the project's repository: %w", run, ctx.Err())
+	unlock, err := r.lockBases(ctx, project)
+	if err != nil {
+		return fmt.Errorf("accept the push of run %s: %w", run, err)
 	}
-	defer func() { <-held }()
+	defer unlock()
 	ctx, release, err := r.Hold(ctx, project)
 	if err != nil {
 		return err
@@ -293,25 +294,24 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	return err
 }
 
-// RetireBases keeps the newest MaximumBaseRefs base refs of the project and the base of every run
-// open says is still open (B68, B117: a base is its run's workspace commit P(T) while the run is
-// `waiting`, `queued` or `running`): run ids are UUIDv7, so their names sort by age. A base that
-// leaves the newest is retired, not deleted: a push that passed the hook leaning on it may still
-// be moving its objects in, and housekeeping deletes a retired ref only once no push can (B75).
-// The refs move in one transaction; open is asked only when there are more bases than kept.
-func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context) (map[uuid.UUID]bool, error)) error {
+// lockBases takes the project's lock of its base refs, a channel, so a wait ends with ctx
+// (CON-003); the returned function gives it back.
+func (r *Repositories) lockBases(ctx context.Context, project uuid.UUID) (func(), error) {
 	lock, _ := r.bases.LoadOrStore(project, make(chan struct{}, 1))
 	held := lock.(chan struct{}) //nolint:forcetypeassert // the map holds these channels only
 	select {
 	case held <- struct{}{}:
+		return func() { <-held }, nil
 	case <-ctx.Done():
-		return fmt.Errorf("retire the bases of %s: wait for the project's repository: %w", project, ctx.Err())
+		return nil, fmt.Errorf("wait for the project's repository: %w", ctx.Err())
 	}
-	defer func() { <-held }()
-	path := r.Path(project)
+}
+
+// baseRefs answers the base refs of the repository at path with the objects they name.
+func (r *Repositories) baseRefs(ctx context.Context, path string) (map[string]string, error) {
 	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", baseRefs}})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bases := map[string]string{}
 	for line := range strings.Lines(string(output)) {
@@ -319,18 +319,52 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 			bases[ref] = object
 		}
 	}
-	if len(bases) <= r.maximumBases {
-		return nil
+	return bases, nil
+}
+
+// RetireBases keeps the newest MaximumBaseRefs base refs of the project and the base of every run
+// open says is still open (B68, B117: a base is its run's workspace commit P(T) while the run is
+// `waiting`, `queued` or `running`): run ids are UUIDv7, so their names sort by age. A base that
+// leaves the newest is retired, not deleted: a push that passed the hook leaning on it may still
+// be moving its objects in, and housekeeping deletes a retired ref only once no push can (B75).
+// The refs move in one transaction; open is asked only when there are more bases than kept, and
+// only about the runs of the bases beyond the newest.
+func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID]bool, error)) error {
+	unlock, err := r.lockBases(ctx, project)
+	if err != nil {
+		return fmt.Errorf("retire the bases of %s: %w", project, err)
 	}
-	opened, err := open(ctx)
+	defer unlock()
+	// A retirement writes refs naming objects: a git work like any other (B117).
+	ctx, release, err := r.Hold(ctx, project)
 	if err != nil {
 		return err
 	}
+	defer release()
+	path := r.Path(project)
+	bases, err := r.baseRefs(ctx, path)
+	if err != nil {
+		return err
+	}
+	if len(bases) <= r.maximumBases {
+		return nil
+	}
 	names := slices.Sorted(maps.Keys(bases))
+	candidates := names[:len(names)-r.maximumBases]
+	runs := make([]uuid.UUID, 0, len(candidates))
+	for _, ref := range candidates {
+		if run, err := uuid.Parse(strings.TrimPrefix(ref, baseRefs)); err == nil {
+			runs = append(runs, run)
+		}
+	}
+	opened, err := open(ctx, runs)
+	if err != nil {
+		return err
+	}
 	var commands strings.Builder
 	commands.WriteString("start\n")
 	retiredAt := strconv.FormatInt(time.Now().Unix(), 10)
-	for _, ref := range names[:len(names)-r.maximumBases] {
+	for _, ref := range candidates {
 		run, err := uuid.Parse(strings.TrimPrefix(ref, baseRefs))
 		if err == nil && opened[run] {
 			continue // its run's P(T) while it is open (B117)

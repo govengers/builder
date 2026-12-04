@@ -2,8 +2,10 @@ package git_test
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -110,4 +112,85 @@ func TestAGitProcessThatOutlivesItsCallKeepsTheHold(t *testing.T) {
 	require.False(t, lockedBy(t, lock, syscall.LOCK_EX), "the child that outlived TreeOf holds it")
 	require.Eventually(t, func() bool { return lockedBy(t, lock, syscall.LOCK_EX) }, 10*time.Second, 50*time.Millisecond,
 		"given back when the child exits")
+}
+
+// closeGate holds the project's gate exclusive, as a collection's window does, until the test
+// ends or the returned function opens it.
+func closeGate(t *testing.T, repositories *git.Repositories, project uuid.UUID) func() {
+	t.Helper()
+	gatePath, _ := repositories.CollectionFiles(project)
+	gate, err := os.OpenFile(gatePath, os.O_RDWR, 0) //nolint:gosec // G304: the test's own repository
+	require.NoError(t, err)
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX))
+	opened := false
+	open := func() {
+		if !opened {
+			opened = true
+			require.NoError(t, gate.Close())
+		}
+	}
+	t.Cleanup(open)
+	return open
+}
+
+// Every method that reads objects or writes objects or refs holds the repository's objects: with
+// the gate closed by a window, each waits and ends with its context (B117).
+func TestEveryObjectMethodWaitsForAWindow(t *testing.T) {
+	t.Parallel()
+	served := newRemote(t)
+	caller := newCheckout(t)
+	caller.write("a", "a")
+	tree := caller.tree()
+	commit := caller.commit(tree)
+	output, err := caller.push(served.url(), commit+":refs/runs/"+served.run.String())
+	require.NoError(t, err, output)
+	repositories, project, run := served.repositories, served.project, served.run
+	snapshot := model.Snapshot{Commit: commit, Tree: tree}
+	bounds := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 1 << 20}
+	closeGate(t, repositories, project)
+	methods := map[string]func(ctx context.Context) error{
+		"Receive": func(ctx context.Context) error {
+			return repositories.Receive(ctx, project, run, strings.NewReader(""), io.Discard)
+		},
+		"Accept": func(ctx context.Context) error { return repositories.Accept(ctx, project, run, snapshot, true) },
+		"RetireBases": func(ctx context.Context) error {
+			return repositories.RetireBases(ctx, project, noOpenRuns)
+		},
+		"Pin":      func(ctx context.Context) error { return repositories.Pin(ctx, project, run, commit) },
+		"Snapshot": func(ctx context.Context) error { _, err := repositories.Snapshot(ctx, project, run); return err },
+		"TreeOf":   func(ctx context.Context) error { _, err := repositories.TreeOf(ctx, project, commit); return err },
+		"SnapshotCommit": func(ctx context.Context) error {
+			_, err := repositories.SnapshotCommit(ctx, project, tree)
+			return err
+		},
+		"Checkout": func(ctx context.Context) error {
+			_, err := repositories.Checkout(ctx, project, commit, filepath.Join(t.TempDir(), "workspace"))
+			return err
+		},
+		"ParentTree": func(ctx context.Context) error { _, err := repositories.ParentTree(ctx, project, commit); return err },
+		"Walk":       func(ctx context.Context) error { _, err := repositories.Walk(ctx, project, tree, bounds); return err },
+		"Difference": func(ctx context.Context) error {
+			_, err := repositories.Difference(ctx, project, tree, tree, bounds)
+			return err
+		},
+	}
+	for name, method := range methods {
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		err := method(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded, "%s waits for the window", name)
+	}
+}
+
+// A hold asked for with a context that ended already is refused, even when no one holds the
+// repository (B117: each attempt checks its context).
+func TestAHoldWithAnEndedContextIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := repositories.Hold(ended, project)
+	require.ErrorIs(t, err, context.Canceled)
 }

@@ -3,10 +3,13 @@ package service_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -898,4 +901,25 @@ func TestTheIntakeOfARunWithARefPinsItsCommit(t *testing.T) {
 	queued := application.AwaitIntake(t, run.ID)
 	require.Equal(t, model.RunStateQueued, queued.State)
 	require.True(t, pinned(run.ID), "the intake pinned its commit")
+}
+
+// A count that waits for a collection's window is no count that ran out of time: its end is
+// ErrNoCount, which the intake takes again, never ErrNotCounted, which errors the run (B117).
+func TestACountWaitingForAWindowIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, CountTimeout: 100 * time.Millisecond})
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+	gate, err := os.OpenFile(filepath.Join(application.Execution.Remote.Path(projectID), "builder-collection.gate"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, gate.Close()) }()
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX), "a window closed the gate")
+
+	waiting, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, err = application.Runs.CountTree(waiting, projectID, tree)
+
+	require.ErrorIs(t, err, service.ErrNoCount, "taken again")
+	require.NotErrorIs(t, err, model.ErrNotCounted, "the count's own 100 ms never started")
 }

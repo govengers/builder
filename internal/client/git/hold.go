@@ -95,7 +95,9 @@ func (r *Repositories) Hold(ctx context.Context, project uuid.UUID) (context.Con
 // openLockFile opens one of a repository's lock files, creating it for a repository from before
 // W17b.
 func openLockFile(path string) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
+	// 0644 as git's own files: the agent opens it read-only through its read-only mount, whatever
+	// its uid (B117).
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // G302, G304: the path is builder's own and readable by the agent on purpose
 	if err != nil {
 		return nil, fmt.Errorf("git: open %s: %w", path, err)
 	}
@@ -106,6 +108,9 @@ func openLockFile(path string) (*os.File, error) {
 func waitForLock(ctx context.Context, file *os.File, how int) error {
 	wait := lockWaitFirst
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB)
 		if err == nil {
 			return nil

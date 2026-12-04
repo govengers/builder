@@ -358,7 +358,7 @@ func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
 }
 
 // noOpenRuns is RetireBases's answer of a project without open runs.
-func noOpenRuns(context.Context) (map[uuid.UUID]bool, error) { return nil, nil }
+func noOpenRuns(context.Context, []uuid.UUID) (map[uuid.UUID]bool, error) { return nil, nil }
 
 // Bases are P(T) of the newest 50 accepted trees and never chain: after 60 runs whose snapshots
 // each sit on the newest base, the base refs reach at most 50 commits in all (B68), and the base
@@ -383,7 +383,8 @@ func TestBaseRefsKeepTheNewestFiftyTreesWithoutChains(t *testing.T) {
 		output, err := caller.push(served.url(), pushed+":refs/runs/"+served.run.String())
 		require.NoError(t, err, output)
 		require.NoError(t, served.repositories.Accept(t.Context(), served.project, served.run, model.Snapshot{Commit: pushed, Tree: tree}, true))
-		require.NoError(t, served.repositories.RetireBases(t.Context(), served.project, func(context.Context) (map[uuid.UUID]bool, error) {
+		require.NoError(t, served.repositories.RetireBases(t.Context(), served.project, func(_ context.Context, asked []uuid.UUID) (map[uuid.UUID]bool, error) {
+			require.LessOrEqual(t, len(asked), 2, "asked only about the bases beyond the newest")
 			return map[uuid.UUID]bool{runs[0]: true}, nil // still queued
 		}))
 		parent = caller.commit(tree) // P(T), the base the server now advertises

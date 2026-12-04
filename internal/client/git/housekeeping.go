@@ -106,6 +106,12 @@ func (r *Repositories) updateRefs(ctx context.Context, project uuid.UUID, comman
 	return err
 }
 
+// Unpin drops the pin of a run whose intake pinned it after the run stopped waiting (B117).
+func (r *Repositories) Unpin(ctx context.Context, project, run uuid.UUID) error {
+	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", pinRefs + run.String()}})
+	return err
+}
+
 // Pin holds the commit of a run with ref in the project's repository with refs/pins/<run id>,
 // until housekeeping releases it with the run's other refs (B69, B75). It answers
 // model.ErrCommitNotFound only when git confirms the repository has no such commit; any other

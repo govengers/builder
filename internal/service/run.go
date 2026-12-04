@@ -70,6 +70,8 @@ type Trees interface {
 	Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error)
 	ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error)
+	// Hold takes a shared hold of the project's objects for a count's git work (B117).
+	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
 }
 
 // The bounds of the counts at intake (B92): at most countsAtOnce of them, each within the count
@@ -163,6 +165,11 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	}
 	wideevent.FromContext(ctx).UUID("run.id", created.ID).String("run.state", string(created.State))
 	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
+}
+
+// OpenRunsAmong answers which of the project's runs ids are still open (B68, B117).
+func (s *RunService) OpenRunsAmong(ctx context.Context, project uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	return s.runs.OpenRunsAmong(ctx, project, ids)
 }
 
 // Pin holds the commit of a run with ref by its intake (B75, B117): model.ErrCommitNotFound when
@@ -339,6 +346,13 @@ func (s *RunService) count(ctx context.Context, project uuid.UUID, tree string, 
 	if counted, found, err := s.stored(ctx, project, tree); err != nil || found {
 		return counted, err
 	}
+	// The hold after the slot and before the count's time (B117): a wait for a collection's window
+	// is no part of a count, and its end is no count that ran out of time but one to try again.
+	ctx, release, err := s.trees.Hold(ctx, project)
+	if err != nil {
+		return TreeCount{}, fmt.Errorf("hold the objects of %s: %w: %w", tree, ErrNoCount, err)
+	}
+	defer release()
 	// The count's time is its timeout, or less when the caller's deadline comes first (a push's
 	// taking keeps part of its window for keeping the push, B66): either one passing is a count
 	// that ran out of time, B92's errored run, never a failed taking that leaves the run waiting.
