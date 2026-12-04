@@ -5,6 +5,7 @@ package process_test
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -20,16 +21,32 @@ import (
 // patience only ends a test that would otherwise hang; nothing waits for it to pass.
 const patience = 2 * time.Minute
 
-// gone waits until the process pid is dead: gone, or a zombie its new parent has not reaped yet
-// (a test that runs as a container's PID 1 reaps nobody). A child that outlived its group would
-// sleep for 300 s and stay alive well past the 30 s this waits.
+// gone waits until the process pid is dead: gone (ps finds no such process: exit status 1, no
+// output), or a zombie its new parent has not reaped yet (a test that runs as a container's PID
+// 1 reaps nobody). Any other answer of ps, its absence included, fails the test rather than
+// passing as dead. A child that outlived its group would sleep for 300 s and stay alive well past
+// the 30 s this waits. Liveness has no event to wait on, so it is looked at every 10 ms.
 func gone(t *testing.T, pid int) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		state, _ := exec.CommandContext(t.Context(), "ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-		trimmed := strings.TrimSpace(string(state))
-		return trimmed == "" || strings.HasPrefix(trimmed, "Z")
-	}, 30*time.Second, 10*time.Millisecond, "the child %d died with its group", pid)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		output, err := exec.CommandContext(t.Context(), "ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+		state := strings.TrimSpace(string(output))
+		var exited *exec.ExitError
+		switch {
+		case err == nil && strings.HasPrefix(state, "Z"):
+			return
+		case err == nil: // alive
+		case errors.As(err, &exited) && exited.ExitCode() == 1 && state == "":
+			return
+		default:
+			t.Fatalf("ps -p %d: %v (%q)", pid, err, state)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the child %d did not die with its group (%s)", pid, state)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestAProgramInAGroupOfItsOwnLeavesNoChildBehind(t *testing.T) {
