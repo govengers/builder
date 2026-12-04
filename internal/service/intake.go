@@ -273,6 +273,9 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	recovering, stopRecovering := s.recovery(ctx)
 	defer stopRecovering()
 	queued, err := s.take(recovering, push)
+	if err == nil || errors.Is(err, model.ErrConflict) {
+		s.LeftWaiting(push.Run) // the run left waiting: no landed push of it waits for a count
+	}
 	return s.answer(ctx, push, queued, err, receiveError)
 }
 
@@ -344,6 +347,14 @@ func (s *IntakeService) keepForCount(ctx context.Context, push Push) error {
 		later(push.Run)
 	}
 	return nil
+}
+
+// LeftWaiting forgets the landed push of a run that waited for a free count: the run left
+// `waiting`, whichever way (queued by its intake or a retried push, finished, cancelled).
+func (s *IntakeService) LeftWaiting(run uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.waitingCounts, run)
 }
 
 // waitingCount is the push a run's intake takes: the landed push that waits for a free count, with
@@ -483,9 +494,7 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 	}
 	_, err = s.take(ctx, s.waitingCount(run))
 	if !errors.Is(err, ErrNoCount) {
-		s.mutex.Lock()
-		delete(s.waitingCounts, run.ID)
-		s.mutex.Unlock()
+		s.LeftWaiting(run.ID)
 	}
 	if errors.Is(err, model.ErrNotFound) {
 		return false, nil

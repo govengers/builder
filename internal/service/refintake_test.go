@@ -460,3 +460,76 @@ func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, late.State)
 }
+
+// A landed push kept for a later count is forgotten once its run leaves `waiting`, whichever way:
+// cancelled by its user while it waits, or queued by a retried push (review of W8c).
+func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
+	t.Parallel()
+	t.Run("cancelled while it waits", func(t *testing.T) {
+		t.Parallel()
+		trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
+		defer close(trees.release)
+		application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{RecoveryTimeout: time.Second}))
+		projectID, _ := project(t, application)
+		for index := range service.CountsAtOnce {
+			requestWaiting(t, application, newCommit(t, application, projectID, strconv.Itoa(index)))
+		}
+		require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond)
+		client := application.Client(t, testapplication.AdminKey)
+		requested, err := client.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		caller := testapplication.NewCheckout(t)
+		caller.Write("pushed.go", "package pushed\n")
+		output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+		require.NoError(t, err, output)
+		require.Equal(t, 1, application.Execution.Intake.WaitingCounts(), "kept for a later count")
+
+		_, err = client.CancelRun(t.Context(), apiclient.CancelRunParameters{ID: requested.ID}, nil)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return application.Execution.Intake.WaitingCounts() == 0 }, 10*time.Second, time.Millisecond,
+			"forgotten once the run is cancelled")
+	})
+	t.Run("queued by a retried push", func(t *testing.T) {
+		t.Parallel()
+		application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+		projectID, _ := project(t, application)
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		caller := testapplication.NewCheckout(t)
+		caller.Write("pushed.go", "package pushed\n")
+		snapshot := caller.Snapshot()
+		caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), snapshot+":"+requested.RefName)
+		require.NoError(t, application.Execution.Intake.KeepForCount(t.Context(), service.Push{
+			Project: projectID, Run: requested.ID, Deadline: time.Now().Add(time.Hour), Began: time.Now(),
+		}))
+		require.Equal(t, 1, application.Execution.Intake.WaitingCounts())
+
+		// the hook refuses a second ref, and the take of the retry finds the kept snapshot
+		output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, snapshot+":"+requested.RefName)
+		require.Error(t, err, "a run takes one push: %s", output)
+
+		queued, err := application.Runs.ByID(t.Context(), requested.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateQueued, queued.State, "the retry's take queued it")
+		require.Zero(t, application.Execution.Intake.WaitingCounts(), "and its kept push is forgotten")
+	})
+	t.Run("queued by its later intake", func(t *testing.T) {
+		t.Parallel()
+		application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+		projectID, _ := project(t, application)
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+		require.NoError(t, err)
+		caller := testapplication.NewCheckout(t)
+		caller.Write("pushed.go", "package pushed\n")
+		caller.Git("push", "--quiet", application.Execution.Remote.Path(projectID), caller.Snapshot()+":"+requested.RefName)
+		require.NoError(t, application.Execution.Intake.KeepForCount(t.Context(), service.Push{
+			Project: projectID, Run: requested.ID, Deadline: time.Now().Add(time.Hour), Began: time.Now(),
+		}))
+		waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+		require.NoError(t, err)
+		taken, err := application.Execution.Intake.Reconcile(t.Context(), *waiting)
+		require.NoError(t, err)
+		require.True(t, taken)
+		require.Zero(t, application.Execution.Intake.WaitingCounts())
+	})
+}

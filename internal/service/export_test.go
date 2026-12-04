@@ -71,3 +71,10 @@ func (s *RunService) CountWaiters(project uuid.UUID, tree string) int {
 func (s *IntakeService) KeepForCount(ctx context.Context, push Push) error {
 	return s.keepForCount(ctx, push)
 }
+
+// WaitingCounts is how many landed pushes wait for a free count.
+func (s *IntakeService) WaitingCounts() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return len(s.waitingCounts)
+}

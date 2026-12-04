@@ -634,6 +634,9 @@ func queuedAt(run model.Run) time.Time {
 
 // dispatch acts on a run's state.
 func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
+	if run.State != model.RunStateWaiting {
+		d.intake.LeftWaiting(run.ID)
+	}
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)
@@ -884,8 +887,11 @@ func (d *Dispatcher) countLater(ctx context.Context, id uuid.UUID) {
 				current, err = d.runs.ByID(read, id)
 				return err
 			}, finalError)
-			if err == nil && current.State == model.RunStateWaiting {
+			switch {
+			case err == nil && current.State == model.RunStateWaiting:
 				d.takeRef(ctx, *current)
+			case err == nil:
+				d.intake.LeftWaiting(id)
 			}
 		})
 	})
