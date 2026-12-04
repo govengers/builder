@@ -5,10 +5,10 @@
 // runs that ended today are live subscriptions of the runs list: each starts with one snapshot per
 // page and then takes diffs; the sparklines draw the shape of the day from the newest page of
 // ended runs (runs/figures.ts).
-// The only timers are the clock that redraws the elapsed times and the deadline at midnight,
-// which moves the day's filter; neither fetches.
+// The only timer is the clock that redraws the elapsed times; the day's filter moves with it at
+// midnight. It fetches nothing.
 import { describeError } from '@/errors'
-import { computed, onScopeDispose, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { live } from '@/api/api'
 import type { RunsFilter } from '@/api/filters'
 import { useLive, useLiveConnection, useLiveList } from '@/api/vue'
@@ -20,7 +20,7 @@ import VerdictBar from '@/charts/VerdictBar.vue'
 import { daySeries } from '@/runs/figures'
 import { useOpenRuns } from '@/runs/openRuns'
 import { replaceSockets } from '@/socket'
-import { formatClock, startOfDay, startOfNextDay } from '@/runs/time'
+import { formatClock, startOfDay } from '@/runs/time'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
 import EmptyState from '@/ui/EmptyState/EmptyState.vue'
@@ -46,19 +46,15 @@ const ended = useLiveList(live.runs, { filter: todayFilter(dayStart.value), sort
 const figuresRead = useLive(live.runFigures, {})
 const figures = computed(() => figuresRead.data.value)
 
-// The deadline at the next midnight moves the day (design B1: a timer is a deadline, never a
-// poll); the next midnight comes from the calendar, so a day of 23 or 25 hours ends on time.
-// The figures' day is the server's (TIME_ZONE); its push at midnight moves them.
-let midnight: ReturnType<typeof setTimeout> | undefined
-function scheduleMidnight(): void {
-  midnight = setTimeout(() => {
-    dayStart.value = startOfDay(Date.now())
-    ended.filter.value = todayFilter(dayStart.value)
-    scheduleMidnight()
-  }, Math.max(1000, startOfNextDay(Date.now()) - Date.now() + 1000))
-}
-scheduleMidnight()
-onScopeDispose(() => clearTimeout(midnight))
+// The day follows the clock that already ticks for the elapsed times: a setTimeout to midnight
+// would fire late after the machine slept across it, keeping yesterday's runs as today's. The
+// local midnight comes from the calendar, so a day of 23 or 25 hours ends on time. The figures'
+// day is the server's (TIME_ZONE); its push at midnight moves them.
+watch(() => startOfDay(now.value), (start) => {
+  if (start === dayStart.value) return
+  dayStart.value = start
+  ended.filter.value = todayFilter(start)
+})
 
 const series = computed(() => daySeries(ended.items.value, dayStart.value, now.value))
 const endedTotal = computed(() => ended.total.value ?? ended.items.value.length)

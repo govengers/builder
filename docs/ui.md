@@ -96,8 +96,9 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
 
-No page polls (B43). The only timers redraw the ticking clocks and move the Live page's day at
-the next local midnight; neither fetches. Live loads at most the 1 000 oldest open runs (ten
+No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
+that clock at the local midnight (a timer set for midnight would fire late after the machine slept
+across it); it fetches nothing. Live loads at most the 1 000 oldest open runs (ten
 offset pages, each one of the engine's subscriptions, which are bounded per socket). The pages are
 one state machine (`ui/src/runs/openRuns.ts`): one subscribe in flight at most, a page no longer
 wanted cancelled only once it answered, a refused page retried only on Retry and one at a time, a
