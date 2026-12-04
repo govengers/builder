@@ -115,6 +115,11 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return err
+	}
+	defer release()
 	path := r.Path(project)
 	if _, err := r.git(ctx, path, gitCall{arguments: []string{"update-ref", pinRefs + run.String(), commit}}); err != nil {
 		exists, checkError := r.objectExists(ctx, path, commit)

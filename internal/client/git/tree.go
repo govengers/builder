@@ -67,6 +67,11 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.TreeTotals{}, err
 	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	defer release()
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"rev-parse", "--verify", "--quiet", revision + "^{tree}"}})
 	if process.ExitCode(err) > 0 {
 		return model.TreeTotals{}, fmt.Errorf("count %s: %w", revision, model.ErrCommitNotFound)
@@ -135,6 +140,14 @@ func (r *Repositories) difference(ctx context.Context, project uuid.UUID, base, 
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
+	if err := r.Ensure(ctx, project); err != nil {
+		return model.TreeTotals{}, err
+	}
+	ctx, release, err := r.Hold(ctx, project)
+	if err != nil {
+		return model.TreeTotals{}, err
+	}
+	defer release()
 	counting, err := r.openCounter(ctx, project, limit, true)
 	if err != nil {
 		return model.TreeTotals{}, err
