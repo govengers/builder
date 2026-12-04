@@ -30,6 +30,19 @@ func (d *Dispatcher) TurnAway(ctx context.Context, run uuid.UUID) {
 	d.turnAway(ctx, run)
 }
 
+// OfferQueued offers a queued run as its change does: its lookup of an answer first.
+func (d *Dispatcher) OfferQueued(ctx context.Context, run model.Run) {
+	d.offer(ctx, run)
+}
+
+// LookupOf says whether the run's lookup waits in the order and whether it began.
+func (d *Dispatcher) LookupOf(run uuid.UUID) (waiting, started bool) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	pending, waiting := d.lookups[run]
+	return waiting, waiting && pending.started
+}
+
 // HoldRebuilds makes every rebuild's read wait: started gets a value as a read begins, and the
 // read ends, with no runs, at a value sent to release. Set it before Run.
 func (s *FiguresService) HoldRebuilds() (started <-chan struct{}, release chan<- struct{}) {
@@ -114,7 +127,7 @@ func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, o
 
 // FinishRecovered writes a verdict a stopped server left to the record, as the startup does.
 func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
-	return d.finishRecovered(ctx, run, keptOutcome{Outcome: outcome})
+	return d.finishRecovered(ctx, ctx, run, keptOutcome{Outcome: outcome})
 }
 
 // Stop stops what the dispatcher started and waits for it, as the end of Run does.

@@ -30,6 +30,11 @@ func (s *ExecutionService) recordCancelledStages(server context.Context, run uui
 	defer cancel()
 	synced := false
 	attempts, err := retry(budget, func() error {
+		// A paused server writes nothing (B81): the attempt waits for the leader within the
+		// budget; past it the file keeps the stages for the next contact with the record.
+		if err := awaitLeader(budget, s.leader); err != nil {
+			return err
+		}
 		err := s.writeCancelledStages(budget, run, stages)
 		if !synced && s.keepOutcome(budget, directory, err) {
 			synced = true
@@ -49,10 +54,13 @@ func (s *ExecutionService) recordCancelledStages(server context.Context, run uui
 	removeOutcome(directory)
 }
 
-// writeCancelledStages is one bounded attempt of the guarded write: only while the run is
-// cancelled, only columns still empty (RunService.RecordCancelledStages).
+// writeCancelledStages is one bounded attempt of the guarded write, fenced by the leadership (a
+// pause ends it, B81): only while the run is cancelled, only columns still empty
+// (RunService.RecordCancelledStages).
 func (s *ExecutionService) writeCancelledStages(ctx context.Context, run uuid.UUID, stages model.Stages) error {
-	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	fenced, release := fence(ctx, s.leader)
+	defer release()
+	attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 	defer cancel()
 	return s.runs.RecordCancelledStages(attempt, run, stages)
 }

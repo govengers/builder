@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
@@ -207,7 +208,7 @@ func (r *HousekeepingRepository) RequestConsolidation(ctx context.Context, proje
 // error, and the caller leaves the outcome open.
 func (r *HousekeepingRepository) SettledMarks(ctx context.Context, runs []uuid.UUID, lockTimeout time.Duration) (map[uuid.UUID]bool, error) {
 	marked := map[uuid.UUID]bool{}
-	err := pgx.BeginFunc(ctx, r.transactions.pool, func(transaction pgx.Tx) error {
+	err := database.InTransaction(ctx, r.transactions.pool, func(transaction pgx.Tx) error {
 		queries := sqlc.New(transaction)
 		if err := queries.SetLocalLockTimeout(ctx, strconv.FormatInt(lockTimeout.Milliseconds(), 10)+"ms"); err != nil {
 			return err

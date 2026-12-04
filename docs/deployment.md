@@ -4,7 +4,9 @@
 with git and the Docker client, running as uid 1000, configured only through the environment. The image is published
 for linux/amd64 only, the one host of version 1 (design B50): on an arm64 host `docker compose pull` fails with "no
 matching manifest". It needs PostgreSQL 18
-and migrates the schema itself at start, under goose's lock; `cmd/migrate` does the same without serving.
+and migrates the schema itself at start, on its leadership's lock session (below); `cmd/migrate` does the same
+without serving, holding the same lock: it refuses with "a builder server leads this database" while a server
+runs, and a server that starts meanwhile waits for it.
 `server probe` asks the running server's `/api/ready` from inside its container and exits 0 when it is ready: the
 health check of the compose deployment.
 
@@ -99,16 +101,17 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   git/<project id>.git         bare repository of a project's git remote
   hooks/pre-receive            the hook the server writes at every start (design B65)
   installation-id              this installation's id, written at the first start; containers carry it
-  lock                         held by the one server that uses the directory; a second one fails its start
+  lock                         held by the one server that uses the directory; a second one waits for it, a standby
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
   cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
-A restored or copied data directory carries the original's `installation-id`: before a copy is started beside
-the original on the same Docker daemon, delete its `installation-id`, so it gets an id of its own. Two servers with
-one id remove each other's sandboxes at their starts.
+A restored or copied data directory carries the original's `installation-id`. A copy must never run beside the
+original: delete the copy's `installation-id`, so it gets an id of its own, and give it a database of its own (the
+database refuses a server of another installation, design B81). Two servers with one id would remove each other's
+sandboxes and end each other's database sessions.
 
 - **Egress of the sandboxes is open** in M1 (design B70): do not publish PostgreSQL or another private service on
   a network the sandboxes reach.
@@ -149,6 +152,62 @@ meanwhile, so a runtime that cannot remove containers at all ends with every slo
 every container and network of this server (labels `builder.run` and `builder.instance`) before it dispatches
 anything; a leftover it cannot remove keeps a slot, is tried again on a timer, and `/api/ready` answers 503 with
 the check `sandboxes` failing until it is gone.
+
+## The database and the leadership (design B81)
+
+Prerequisites of version 1:
+
+- **A direct connection to PostgreSQL**, 14 or later (builder's schema needs 18). No connection pooler in between:
+  a pooler in transaction or statement mode shares sessions between processes, renames or drops their
+  `application_name` and breaks the session advisory lock the leader holds.
+- **A database that never loses an acknowledged commit**: one instance, or synchronous replication. A failover
+  to an asynchronous replica can lose the epoch's raise and a run's assignment.
+- The server's role may end its own sessions (`pg_terminate_backend`): every session of the server carries
+  `application_name = builder:<installation id>:<process id>`, and the leader ends those of a former process
+  before it reconciles.
+
+Leadership: one server per data directory leads one database. The data directory's flock admits one process;
+a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
+answers `/api/health` with 200 and `/api/ready` and every other route with 503 until the first one ended. Then it
+takes the session advisory lock on a connection of its own, refuses a database whose `leadership` row names
+another installation ("the database belongs to installation <id>": the start fails), migrates, raises the
+epoch, ends every session of its installation but its lock session, opens its pool and reconciles. Only once that
+reconciliation completed do readiness and the API serve; a database lost during it pauses the start like any
+loss (below) instead of ending the process.
+
+A lost database pauses the leader instead of stopping it: no run is dispatched, nothing is written, the API
+answers 503 with `Retry-After: 5`, readiness fails (check `leadership`) and liveness stays 200, so an
+orchestrator does not restart it. Running sandboxes, open WebSockets and log streams go on; a verdict waits for
+the database. When the database answers again the leader takes its lock on a fresh connection (waiting up to
+about 10 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends
+its own sessions of before the pause, reconciles and serves. A row with a raised epoch means another process led
+meanwhile: the server exits (fail-stop). A write's commit whose outcome the server cannot know (sent, then a
+timeout of 15 s or a lost connection; a client that goes does not cut a commit) pauses the server as well, so the drain settles it; such a pause keeps the lock
+session, so `cmd/migrate` stays refused while the server is paused. On SIGTERM the server keeps its leadership
+while it drains, and releases the lock last. The compose health check (`server probe`) reports a paused server
+unhealthy; compose does not restart it for that.
+
+Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
+`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`) and
+`builder_leadership_drained_sessions_total`. A server paused for minutes, or one that stays a standby, wants an
+operator.
+
+The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of
+`just check` and runs in no CI job yet.
+
+### Restoring the database from a backup
+
+A restore rolls the record back: runs it showed running or queued may have ended since, and the leadership row
+may hold an older epoch. In this order:
+
+1. Stop the agents (from W8g on; in M1 there are none), then the server.
+2. Restore the database. Keep the `leadership` row of the backup: it names this installation.
+3. Start the server on the same data directory. It raises the epoch and reconciles from the restored record; a
+   run the restored record shows running is finished as at every start (B66; from W8 at the agents' hellos, B86).
+4. Start the agents.
+
+A restored or copied data directory keeps the original's `installation-id` (see "What the server's container
+needs").
 
 ## Shutdown
 

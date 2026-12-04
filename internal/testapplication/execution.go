@@ -316,6 +316,11 @@ type ExecutionOptions struct {
 	IntakeRemote func(remote *git.Repositories) service.Remote
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
 	BeforeOpen func(name string)
+	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
+	RecordAttemptTimeout time.Duration
+	// DataDirectory is the data directory of a test that starts a second server on the first
+	// one's (a restart); empty for one of the test's own.
+	DataDirectory string
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
@@ -352,7 +357,10 @@ func (e *Execution) registerer(options ExecutionOptions) prometheus.Registerer {
 // which the run service pins with and counts in before the rest exists.
 func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	t.Helper()
-	data := t.TempDir()
+	data := options.DataDirectory
+	if data == "" {
+		data = t.TempDir()
+	}
 	remote, err := git.New(&git.Options{
 		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
 	})
@@ -374,7 +382,8 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	var err error
 	e.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
 		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.Sandboxes, Logs: e.Logs, DataDirectory: e.DataDirectory,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Leadership: application.leadership(), RecordAttemptTimeout: options.RecordAttemptTimeout,
+		Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	maximumAge := options.AnswerMaximumAge
@@ -401,10 +410,12 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
-		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve,
+		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
-	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{RunService: application.Runs, Logs: execution.Logs, Registerer: metrics, Namespace: server.Namespace})
+	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
+		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace,
+	})
 	require.NoError(t, err)
 	pool := application.Pool
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -422,7 +433,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	}
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
-		Logs: execution.Logs, ChangeFeed: feed, Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
+		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
 			application.Figures.SlotsChanged()
@@ -430,7 +441,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 				options.SlotsChanged()
 			}
 		},
-		LookupDeadline: options.LookupDeadline,
+		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})
