@@ -60,8 +60,11 @@ type AgentDispatch struct {
 	settlingTries int
 	settleArmed   bool        // one retry of settleEnded is armed, at most
 	settleStop    func() bool // its timer's stop, for Stop
-	// readRun reads a run of the record (the RunService's ByID; a test's to fail).
-	readRun func(ctx context.Context, id uuid.UUID) (*model.Run, error)
+	// readRun reads a run of the record, runningOf an agent's running runs, giveUpOn ends one (the
+	// RunService's ByID, RunningOfAgent and GiveUpOnAgent; a test's to drive).
+	readRun   func(ctx context.Context, id uuid.UUID) (*model.Run, error)
+	runningOf func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
+	giveUpOn  func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them and the settlements' retry.
 	// revoking are the agents whose revocation a check found before Run: their runs end once
@@ -111,6 +114,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
+		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent,
 		graces: map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
 	}
 	if dispatch.afterFunc == nil {
