@@ -277,3 +277,27 @@ func TestAFinalSettledRemovesTheLogBeforeItReturns(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "gone when Settled returned")
 	fixture.relay.Settled(runs.Pair{Run: uuid.New(), Fence: 1}, true) // an unknown pair is ignored
 }
+
+// The removal after a leader's settled, apart from the machine's worker, never takes a log a newer
+// fence of the run wrote at the same path in the meantime (B89).
+func TestASettledRemovalLeavesANewerFencesLog(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, 50*time.Millisecond)
+	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(older, false)
+	fixture.write(t, older.Run, []byte("of the older fence"))
+	fixture.connect(1, nil)
+	fixture.awaitCopy(t, 0, []byte("of the older fence"), 0)
+	fixture.sender.deliver(0) // the logEnd fails: the copy waits out the settled bound
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
+	writer, err := fixture.logs.Create(older.Run) // the newer fence's log at the same path
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("of the newer fence"))
+	require.NoError(t, err)
+	fixture.relay.Settled(older, false)
+	time.Sleep(200 * time.Millisecond) // past the bound: the older copy removed what it could
+	require.NoError(t, writer.Close())
+	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	require.NoError(t, err)
+	require.Equal(t, "of the newer fence", string(kept))
+}

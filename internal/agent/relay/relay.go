@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -227,9 +228,10 @@ type copier struct {
 	settledAt time.Time
 
 	// the copy's own
-	sentGeneration int64 // the generation offset counts for
-	offset         int64 // the next byte to send
-	ended          bool  // logEnd went out on sentGeneration
+	identity       os.FileInfo // the log file the copy read, so a removal never takes a newer fence's
+	sentGeneration int64       // the generation offset counts for
+	offset         int64       // the next byte to send
+	ended          bool        // logEnd went out on sentGeneration
 }
 
 // state is what a copy reads of the relay for one step.
@@ -304,6 +306,9 @@ func (c *copier) step(generation int64) int {
 		if err != nil || read == 0 {
 			return waitChange
 		}
+		if c.identity == nil {
+			c.identity, _ = os.Stat(c.relay.options.Logs.Path(c.pair.Run))
+		}
 		frame := protocol.EncodeLog(protocol.LogBytes{Run: c.pair.Run, Fence: c.pair.Fence, Offset: c.offset, Data: data[:read]})
 		if c.relay.options.Sender.SendBinary(generation, frame) != nil {
 			return waitChange // the connection changed: the next welcome says where to go on
@@ -348,9 +353,14 @@ func (c *copier) wait(current state, next int) bool {
 	return !c.relay.closed()
 }
 
-// remove removes the pair's log and forgets the copy.
+// remove removes the pair's log and forgets the copy. It runs after the leader's settled, apart
+// from the machine's worker: a log at the run's path that is not the file the copy read belongs to
+// a newer fence of the run and stays, and the run's directory goes only when empty (B89).
 func (c *copier) remove() {
-	_ = execute.RemoveLog(c.relay.options.Logs.Directory(c.pair.Run)) // a failure leaves it for the next process
+	current, err := os.Stat(c.relay.options.Logs.Path(c.pair.Run))
+	if err == nil && (c.identity == nil || os.SameFile(c.identity, current)) {
+		_ = execute.RemoveLog(c.relay.options.Logs.Directory(c.pair.Run)) // a failure leaves it for the next process
+	}
 	c.relay.mutex.Lock()
 	defer c.relay.mutex.Unlock()
 	delete(c.relay.copies, c.pair)

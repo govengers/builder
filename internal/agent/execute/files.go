@@ -55,12 +55,9 @@ func writeDurably(directory, name string, value any) error {
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)
 	}
-	if err := os.MkdirAll(directory, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", directory, err)
-	}
-	temporary, err := os.CreateTemp(directory, name+".*")
+	temporary, err := createIn(directory, name)
 	if err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
+		return err
 	}
 	_, err = temporary.Write(data)
 	err = errors.Join(err, temporary.Sync(), temporary.Close())
@@ -72,6 +69,36 @@ func writeDurably(directory, name string, value any) error {
 		return fmt.Errorf("write %s: %w", name, err)
 	}
 	return syncUp(directory)
+}
+
+// createAttempts bounds how often a run's directory is made again when it went between its
+// creation and the temporary file's: a removal of the run's last file removes its empty directory
+// (removeDurably), and a newer fence of the run may write in it meanwhile (B89).
+const createAttempts = 3
+
+// directoryMade, nil outside tests, is called between a run's directory and its temporary file.
+var directoryMade func()
+
+// createIn makes the directory and a temporary file for name in it, making the directory again
+// when it was removed in between; once the file is in it, no removal of an empty directory takes it.
+func createIn(directory, name string) (*os.File, error) {
+	var err error
+	for range createAttempts {
+		if err = os.MkdirAll(directory, 0o750); err != nil {
+			return nil, fmt.Errorf("create %s: %w", directory, err)
+		}
+		if directoryMade != nil {
+			directoryMade()
+		}
+		var temporary *os.File
+		if temporary, err = os.CreateTemp(directory, name+".*"); err == nil {
+			return temporary, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	return nil, fmt.Errorf("write %s: %w", name, err)
 }
 
 // durableAncestors is how many ancestors of a run's directory a write syncs: `runs/`, the agent's
