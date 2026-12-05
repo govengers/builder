@@ -458,3 +458,36 @@ func TestALeftoverKeepsItsSlotUntilItIsRemoved(t *testing.T) {
 	require.Zero(t, agent.Leftovers())
 	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free)
 }
+
+// The agent's stop reports no free slot, ends every executing pair with finished errored "the
+// agent stopped", removes and releases its sandbox, starts nothing more, and returns once the
+// leader settled the verdict: one it had not written would be dropped with the connection (B86).
+func TestTheAgentsStopEndsItsRunsErrored(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 2, nil)
+	run, waiting := uuid.New(), uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		agent.Stop(ctx)
+		close(stopped)
+	}()
+	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+	select {
+	case <-stopped:
+		require.FailNow(t, "the stop returned before the leader settled the verdict")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
+	<-stopped
+	require.Equal(t, "errored", finished.Outcome.Verdict)
+	require.Equal(t, runs.SummaryAgentStopped, finished.Outcome.Summary)
+	agent.wire.await(t, releasedOf(run))
+	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free, "no free slot once stopping")
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, waiting, 1, 2)))
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, agent.executions.callsOf(), 1, "nothing starts after the stop")
+}

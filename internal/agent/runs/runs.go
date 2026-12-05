@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -117,6 +119,8 @@ type Machine struct {
 	leftovers int
 	closing   chan struct{}
 	closeOnce sync.Once
+	// reported is closed and replaced whenever a decided pair's finished went out or it was settled.
+	reported chan struct{}
 }
 
 // pair is one {run, fence}.
@@ -142,6 +146,7 @@ func New(options Options) (*Machine, error) {
 	}
 	return &Machine{
 		options: options, pairs: map[uuid.UUID]*pair{}, retiring: map[*pair]bool{}, abandoned: map[uuid.UUID]int64{}, closing: make(chan struct{}),
+		reported: make(chan struct{}),
 	}, nil
 }
 
@@ -231,7 +236,10 @@ func (m *Machine) Deliver() {
 		kept := m.pairs[run]
 		if kept.held != nil && (kept.state == Decided || kept.state == Reported) {
 			frames = append(frames, finished(*kept.held))
-			kept.state = Reported
+			if kept.state == Decided {
+				kept.state = Reported
+				m.signalReported()
+			}
 		}
 		if kept.released != nil {
 			frames = append(frames, *kept.released)
@@ -315,6 +323,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 		}
 	case kept.state == Decided || kept.state == Reported:
 		kept.state = Settled
+		m.signalReported()
 		if err := m.options.Store.RemoveOutcome(settled.Run); err != nil {
 			m.report("runs.remove_outcome", settled.Run, err)
 		}
@@ -379,6 +388,12 @@ func (m *Machine) ended(kept *pair, execution Execution) {
 	assign := kept.assign
 	m.mutex.Unlock()
 	if decide {
+		m.mutex.Lock()
+		if m.stopped {
+			// the agent's stop ended it: its verdict says so, whatever the executor saw (B86)
+			execution.Outcome = protocol.Outcome{Verdict: "errored", Summary: SummaryAgentStopped}
+		}
+		m.mutex.Unlock()
 		m.decide(kept, assign, execution)
 	}
 	release, removed := m.release(assign, execution)
@@ -482,7 +497,14 @@ func (m *Machine) decide(kept *pair, assign protocol.Assign, execution Execution
 	defer m.mutex.Unlock()
 	if kept.state == Decided {
 		kept.state = Reported
+		m.signalReported()
 	}
+}
+
+// signalReported wakes a stop that waits for its verdicts to go out; the lock is held.
+func (m *Machine) signalReported() {
+	close(m.reported)
+	m.reported = make(chan struct{})
 }
 
 // Fence is the self-fence (B85): every pair that executes stops at once and is abandoned until a
@@ -495,6 +517,53 @@ func (m *Machine) Fence() {
 			kept.state = Abandoned
 			kept.stop()
 			m.abandoned[run] = kept.assign.Fence
+		}
+	}
+}
+
+// SummaryAgentStopped is the verdict of a run the agent's stop ended (B86).
+const SummaryAgentStopped = "the agent stopped"
+
+// Stop is the agent's stop (B86): it reports no free slot, starts nothing more, stops every
+// executing pair, which reports `finished` errored "the agent stopped", removes and releases its
+// sandbox, and returns once every execution ended and every verdict was settled, or ctx ended.
+func (m *Machine) Stop(ctx context.Context) {
+	m.mutex.Lock()
+	m.stopped = true
+	for _, kept := range m.pairs {
+		if (kept.state == Preparing || kept.state == Running) && kept.stop != nil {
+			kept.stop()
+		}
+	}
+	capacity := m.capacity()
+	m.mutex.Unlock()
+	m.sendAll(capacity)
+	ended := make(chan struct{})
+	go func() {
+		m.wait.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-ctx.Done():
+		return
+	}
+	// The leader may drop a verdict it has not written when the connection ends (B86): the stop
+	// waits until each is settled, one that found no connection going at the next Deliver.
+	for {
+		m.mutex.Lock()
+		pending := slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), func(kept *pair) bool {
+			return kept.state == Decided || kept.state == Reported
+		})
+		signal := m.reported
+		m.mutex.Unlock()
+		if !pending {
+			return
+		}
+		select {
+		case <-signal:
+		case <-ctx.Done():
+			return
 		}
 	}
 }

@@ -2,13 +2,12 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
-	"github.com/google/uuid"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/moby/moby/api/types/events"
@@ -16,13 +15,17 @@ import (
 
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
 )
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
-// container runtime (B80, B82); every field is required but Rhythm. ServerURL is BUILDER_URL, Key
-// BUILDER_AGENT_KEY, DockerSocket DOCKER_SOCKET; Runs and Limits are what the hello offers
-// (RUNS_AT_ONCE, SANDBOX_*).
+// container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
+// Rhythm and RemoveLeftovers. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
+// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executor
+// executes the assignments and Store keeps their outcomes and releases (W8f's executor and
+// files). RemoveLeftovers removes, after the first hello, what an earlier process of the agent
+// left in the runtime (B86).
 type HostOptions struct {
 	ServerURL    string
 	Key          string
@@ -34,23 +37,30 @@ type HostOptions struct {
 	Registerer   prometheus.Registerer
 	Namespace    string
 	// Rhythm is the socket's timing, zero for B82's and B85's.
-	Rhythm socket.Rhythm
+	Rhythm          socket.Rhythm
+	Executor        runs.Executor
+	Store           runs.Store
+	RemoveLeftovers func(ctx context.Context) error
 }
 
-// Host is the agent's work as who it is: the socket to the leading server and the runtime's
-// client with its event stream. Executions come with W8e's state machine and W8f.
+// Host is the agent's work as who it is: the socket to the leading server, the runtime's client
+// with its event stream, and the state machine of its assignments.
 type Host struct {
 	options HostOptions
 	socket  atomic.Pointer[socket.Socket]
 	engine  atomic.Pointer[engine.Engine]
+	machine atomic.Pointer[runs.Machine]
+	// cleaned is the start's removal of what an earlier process left, done (B86).
+	cleaned atomic.Bool
 }
 
 // NewHost checks the options.
 func NewHost(options *HostOptions) (*Host, error) {
 	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
 		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
-		options.Emitter == nil || options.Registerer == nil {
-		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter and the Registerer are required")
+		options.Emitter == nil || options.Registerer == nil || options.Executor == nil || options.Store == nil {
+		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
+			"the Executor and the Store are required")
 	}
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
@@ -82,19 +92,46 @@ func (h *Host) Checks() map[string]health.Check {
 			}
 			return runtime.Ping(ctx)
 		},
+		// B86, B101: no leftover held, neither of an earlier process nor of a run
+		"leftovers": func(context.Context) error {
+			machine := h.machine.Load()
+			switch {
+			case machine == nil:
+				return errNotStarted
+			case !h.cleaned.Load():
+				return errors.New("what an earlier process of the agent left is not removed yet")
+			case machine.Leftovers() > 0:
+				return fmt.Errorf("%d sandboxes are left; their removal is tried again", machine.Leftovers())
+			}
+			return nil
+		},
 	}
 }
 
-// Start runs the socket and the runtime's event stream as identity until ctx ends. The socket
-// starts first, and the event stream, whose hooks are where the agent follows and cleans up its
-// containers (W8f), opens only once the first hello went out (socket.Greeted): the hello comes
-// before any cleanup (B86's start order). W8f's cleanup at the start goes behind the same gate.
+// Start runs the agent as identity until ctx ends. Its kept outcomes and releases come back first,
+// then the socket starts: the hello goes out before anything is touched (B86's start order). The
+// removal of what an earlier process left and the runtime's event stream, whose hooks are where the
+// agent follows and cleans up its containers (W8f), begin only behind socket.Greeted. At ctx's end
+// the agent stops as B86 says while its socket still delivers: no free slot, its runs finished
+// errored "the agent stopped", their sandboxes removed and released; then the socket closes.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
-	connection, err := socket.New(&socket.Options{
-		ServerURL: h.options.ServerURL, Key: h.options.Key, Hello: h.hello(identity.Session),
-		Welcomed: func(protocol.Welcome) {}, // the state machine (W8e) reads the assignments
-		Fence:    h.fence, Emitter: h.options.Emitter, Registerer: h.options.Registerer, Namespace: h.options.Namespace,
-		Rhythm: h.options.Rhythm,
+	var connection *socket.Socket
+	machine, err := runs.New(runs.Options{
+		Runs: h.options.Runs, Executor: h.options.Executor, Store: h.options.Store, Emitter: h.options.Emitter,
+		Send: func(frame any) error { return connection.Send(frame) },
+	})
+	if err != nil {
+		return err
+	}
+	if err := machine.Restore(); err != nil {
+		return err
+	}
+	connection, err = socket.New(&socket.Options{
+		ServerURL: h.options.ServerURL, Key: h.options.Key,
+		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
+		Welcomed: machine.Welcomed, Frame: machine.Frame, Delivering: machine.Deliver, Holding: machine.Holding,
+		Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter, Registerer: h.options.Registerer,
+		Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
 	if err != nil {
 		return err
@@ -108,28 +145,62 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		return err
 	}
 	defer func() { _ = runtime.Close() }()
+	h.machine.Store(machine)
 	h.socket.Store(connection)
 	h.engine.Store(runtime)
-	return runBoth(ctx, connection.Run, connection.Greeted(), runtime.Watch)
+	// The socket outlives ctx by the stop: the stop's frames go out on it.
+	delivering, closeSocket := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeSocket()
+	stopping := context.AfterFunc(ctx, func() {
+		bounded, cancel := context.WithTimeout(context.Background(), stopBound)
+		defer cancel()
+		machine.Stop(bounded)
+		machine.Close()
+		closeSocket()
+	})
+	defer stopping()
+	return runBoth(delivering, connection.Run, connection.Greeted(), func(running context.Context) error {
+		go h.removeLeftovers(running)
+		return runtime.Watch(running)
+	})
 }
 
-// hello is the hello of each connection (B82): the session, the version, the limits and the
-// slots, none free, nothing occupied, held or abandoned before W8e's state machine.
-func (h *Host) hello(session uuid.UUID) func() protocol.Hello {
-	return func() protocol.Hello {
-		return protocol.Hello{
-			Type: protocol.TypeHello, Session: session, Version: h.options.Version, Limits: h.options.Limits,
-			Capacity: protocol.Capacity{Runs: h.options.Runs}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{},
-			Abandoned: []protocol.RunFence{},
+// stopBound bounds the agent's stop (B86): its runs' verdicts and removals within a container's
+// usual termination grace.
+const stopBound = 25 * time.Second
+
+// removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
+// with backoff while something is left; the agent is not ready until it is done.
+func (h *Host) removeLeftovers(ctx context.Context) {
+	if h.options.RemoveLeftovers == nil {
+		h.cleaned.Store(true)
+		return
+	}
+	wait := 500 * time.Millisecond
+	for {
+		err := h.options.RemoveLeftovers(ctx)
+		if err == nil {
+			h.cleaned.Store(true)
+			return
 		}
+		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
+		we.Bool("degraded", true).Failure(err)
+		we.Emit()
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		wait = min(2*wait, 30*time.Second)
 	}
 }
 
-// fence is the self-fence (B85): the agent stops every running sandbox and keeps those runs
-// abandoned; it holds none before W8f, so it says so.
+// fence says that the self-fence stops the running sandboxes and keeps those runs abandoned (B85).
 func (h *Host) fence() {
 	we := wideevent.Begin(h.options.Emitter, "agent.fence")
-	we.String("agent.fence", "no frame from a leader for the self-fence's bound; no running sandbox to stop").Success()
+	we.String("agent.fence", "no frame from a leader for the self-fence's bound: the running sandboxes stop").Success()
 	we.Emit()
 }
 
