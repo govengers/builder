@@ -297,6 +297,8 @@ const (
 	RunsSortCreatedAtDescending  RunsSortTerm = "-createdAt"
 	RunsSortFinishedAt           RunsSortTerm = "finishedAt"
 	RunsSortFinishedAtDescending RunsSortTerm = "-finishedAt"
+	RunsSortEndedAt              RunsSortTerm = "endedAt"
+	RunsSortEndedAtDescending    RunsSortTerm = "-endedAt"
 )
 
 // RunsDistinctField is a field a distinct read counts the values of (D15).
@@ -314,6 +316,7 @@ const (
 	RunsDistinctRequestedBy   RunsDistinctField = "requestedBy"
 	RunsDistinctCreatedAt     RunsDistinctField = "createdAt"
 	RunsDistinctFinishedAt    RunsDistinctField = "finishedAt"
+	RunsDistinctEndedAt       RunsDistinctField = "endedAt"
 	RunsDistinctFilesPrunedAt RunsDistinctField = "filesPrunedAt"
 )
 
@@ -635,6 +638,51 @@ func RunsFinishedAtNotIn(values ...client.Time) client.Node[RunsField] {
 // RunsFinishedAtIsNull is the condition finishedAt isNull.
 func RunsFinishedAtIsNull(value bool) client.Node[RunsField] {
 	return client.Condition(RunsField("finishedAt"), query.OperatorIsNull, value)
+}
+
+// RunsEndedAtEqual is the condition endedAt eq.
+func RunsEndedAtEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorEqual, value)
+}
+
+// RunsEndedAtNotEqual is the condition endedAt ne.
+func RunsEndedAtNotEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorNotEqual, value)
+}
+
+// RunsEndedAtGreater is the condition endedAt gt.
+func RunsEndedAtGreater(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorGreater, value)
+}
+
+// RunsEndedAtGreaterOrEqual is the condition endedAt gte.
+func RunsEndedAtGreaterOrEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// RunsEndedAtLess is the condition endedAt lt.
+func RunsEndedAtLess(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorLess, value)
+}
+
+// RunsEndedAtLessOrEqual is the condition endedAt lte.
+func RunsEndedAtLessOrEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorLessOrEqual, value)
+}
+
+// RunsEndedAtIn is the condition endedAt in.
+func RunsEndedAtIn(values ...client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorIn, values)
+}
+
+// RunsEndedAtNotIn is the condition endedAt notIn.
+func RunsEndedAtNotIn(values ...client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorNotIn, values)
+}
+
+// RunsEndedAtIsNull is the condition endedAt isNull.
+func RunsEndedAtIsNull(value bool) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorIsNull, value)
 }
 
 // RunsFilesPrunedAtEqual is the condition filesPrunedAt eq.

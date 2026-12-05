@@ -64,9 +64,13 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	if err != nil {
 		return nil, err
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("the server's own binary, for limit-exec: %w", err)
+	}
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
-		HoldMetrics: holds,
+		HoldMetrics: holds, LimitExecutable: executable,
 	})
 	if err != nil {
 		return nil, err
@@ -143,6 +147,23 @@ func reportEngine(sandboxes *docker.Sandboxes, emitter wideevent.Emitter, regist
 	return nil
 }
 
+// reportMirror checks once, at the start, whether the server's git can mirror an origin (B111)
+// and says so in a wide event, degraded when it cannot. Readiness does not fail for it: a server
+// that cannot mirror still serves every pushed run; it mirrors nothing and gives no trust.
+func reportMirror(remote *git.Repositories, emitter wideevent.Emitter) error {
+	ctx, cancel := context.WithTimeout(context.Background(), engineReadTimeout)
+	defer cancel()
+	err := remote.CheckMirrorPrerequisite(ctx)
+	we := wideevent.Begin(emitter, "startup.mirror")
+	we.Bool("mirror.available", err == nil)
+	if err != nil {
+		we.Err("mirror.error", err).Bool("degraded", true)
+	}
+	we.Success()
+	we.Emit()
+	return err
+}
+
 // installationFile holds the installation's id in the data directory.
 const installationFile = "installation-id"
 
@@ -178,6 +199,9 @@ type clients struct {
 	remote    *git.Repositories
 	sandboxes *docker.Sandboxes
 	logs      *runlog.Logs
+	// mirror is nil when the server's git can mirror an origin, model.ErrMirrorUnavailable with
+	// the reason otherwise (B111).
+	mirror error
 	// room is the data volume's one ledger: the collection's windows and, from W5b, the origin's
 	// fetches reserve in it (B112, B117).
 	room *service.RoomLedger
@@ -270,11 +294,12 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 
 // newExecution wires, on the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error), streams controller.StreamHolder) (*execution, error) {
 	values := options.Execution
 	if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
 		return nil, err
 	}
+	reached.mirror = reportMirror(reached.remote, options.Emitter)
 	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
 	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
@@ -303,7 +328,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins})
+	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins, Holder: streams})
 	if err != nil {
 		return nil, err
 	}

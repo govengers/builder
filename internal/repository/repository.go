@@ -58,6 +58,16 @@ var errNoChange = errors.New("nothing to change")
 // a transaction of its own that also writes the change's audit row. Work that returns
 // errNoChange succeeds without an audit row of its own.
 func (t transactions) write(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	return t.writeAs(ctx, change, fenced(work))
+}
+
+// writeHoldingCallerItself is write for work that takes key rows' locks itself: it calls
+// holdCaller after them, in its own lock order, so two such writes cannot deadlock.
+func (t transactions) writeHoldingCallerItself(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	return t.writeAs(ctx, change, work)
+}
+
+func (t transactions) writeAs(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
 	err := t.writeAudited(ctx, change, work)
 	if errors.Is(err, errNoChange) {
 		return nil
@@ -80,6 +90,58 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 			Status: statusOK, Duration: time.Since(started),
 		})
 	})
+}
+
+// fenced runs work only while the key the write acts as is still active (holdCaller), and never
+// in a transaction that revokes a key (writeKind).
+func fenced(work func(ctx context.Context, queries *sqlc.Queries) error) func(ctx context.Context, queries *sqlc.Queries) error {
+	return func(ctx context.Context, queries *sqlc.Queries) error {
+		if err := writeKind(ctx, queries, kindWrite); err != nil {
+			return err
+		}
+		if err := holdCaller(ctx, queries); err != nil {
+			return err
+		}
+		return work(ctx, queries)
+	}
+}
+
+// The kinds of writes a transaction makes.
+const (
+	kindWrite  = "write"
+	kindRevoke = "revoke"
+)
+
+// writeKind records the kind of a write in its transaction and refuses a second kind
+// (model.ErrMixedBatch): a revocation locks every active admin key FOR UPDATE, so in one batch
+// with another write, which holds its acting key FOR SHARE, two such batches at once would each
+// wait for the other. Revocations and other writes therefore never share a transaction; checked
+// before any lock is taken.
+func writeKind(ctx context.Context, queries *sqlc.Queries, kind string) error {
+	swapped, err := queries.SwapWriteKind(ctx, kind)
+	if err != nil {
+		return err
+	}
+	if swapped.Previous != "" && swapped.Previous != kind {
+		return model.ErrMixedBatch
+	}
+	return nil
+}
+
+// holdCaller holds the row of the key the write acts as (FOR SHARE) until the transaction ends,
+// or fails with model.ErrKeyRevoked when that key is revoked: a request that authenticated
+// before its key was revoked, and waited (a slow body), cannot commit after the revocation. What
+// builder does on its own acts as no key and holds nothing.
+func holdCaller(ctx context.Context, queries *sqlc.Queries) error {
+	caller := callerKeyID(ctx)
+	if caller == nil {
+		return nil
+	}
+	_, err := queries.ShareActiveAPIKey(ctx, *caller)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.ErrKeyRevoked
+	}
+	return err
 }
 
 // record writes an audit row of what a write changed, field by field (INT-002), in the

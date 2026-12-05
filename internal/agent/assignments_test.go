@@ -47,25 +47,25 @@ func make64(char byte) []byte {
 // memoryStore is a runs.Store in memory, shared across an agent's restarts in a test.
 type memoryStore struct {
 	mutex    sync.Mutex
-	outcomes map[uuid.UUID]protocol.Held
-	released map[uuid.UUID]protocol.Released
+	outcomes map[runs.Pair]protocol.Held
+	released map[runs.Pair]protocol.Released
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{outcomes: map[uuid.UUID]protocol.Held{}, released: map[uuid.UUID]protocol.Released{}}
+	return &memoryStore{outcomes: map[runs.Pair]protocol.Held{}, released: map[runs.Pair]protocol.Released{}}
 }
 
 func (s *memoryStore) WriteOutcome(held protocol.Held) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.outcomes[held.Run] = held
+	s.outcomes[runs.Pair{Run: held.Run, Fence: held.Fence}] = held
 	return nil
 }
 
-func (s *memoryStore) RemoveOutcome(run uuid.UUID) error {
+func (s *memoryStore) RemoveOutcome(key runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	delete(s.outcomes, run)
+	delete(s.outcomes, key)
 	return nil
 }
 
@@ -82,14 +82,14 @@ func (s *memoryStore) Outcomes() ([]protocol.Held, error) {
 func (s *memoryStore) WriteReleased(released protocol.Released) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.released[released.Run] = released
+	s.released[runs.Pair{Run: released.Run, Fence: released.Fence}] = released
 	return nil
 }
 
-func (s *memoryStore) RemoveReleased(run uuid.UUID) error {
+func (s *memoryStore) RemoveReleased(key runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	delete(s.released, run)
+	delete(s.released, key)
 	return nil
 }
 

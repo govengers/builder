@@ -1,0 +1,228 @@
+/* govengers/ui tokens @ 9fe8ba1 */
+/*
+ * govengers/ui tokens. The single source of truth for every visual constant.
+ * Components read the semantic layer only (D6). A preset overrides semantic tokens and nothing
+ * else: if a preset needs something a token cannot express, the token is added here first.
+ *
+ * Colour tokens use light-dark(): the first value is the light theme, the second the dark one.
+ * The theme follows the system unless <html data-theme="light|dark"> says otherwise (D37).
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---- primitives: the neutral scale (zinc-like, slightly cool) ---- */
+  --ui-gray-0: #ffffff;
+  --ui-gray-50: #fafafa;
+  --ui-gray-100: #f4f4f5;
+  --ui-gray-200: #e4e4e7;
+  --ui-gray-300: #d4d4d8;
+  --ui-gray-400: #a1a1aa;
+  --ui-gray-500: #71717a;
+  --ui-gray-600: #52525b;
+  --ui-gray-700: #3f3f46;
+  --ui-gray-800: #27272a;
+  --ui-gray-900: #18181b;
+  --ui-gray-950: #09090b;
+
+  /* ---- primitives: the accent and state scales ---- */
+  --ui-blue-500: #2563eb;
+  --ui-blue-400: #3b82f6;
+  --ui-blue-600: #1d4ed8;
+  --ui-blue-100: #dbeafe;
+  --ui-blue-300: #93c5fd;
+  --ui-blue-900: #1e3a8a;
+  --ui-red-600: #dc2626;
+  --ui-red-500: #ef4444;
+  --ui-red-100: #fee2e2;
+  --ui-red-900: #7f1d1d;
+  --ui-green-600: #16a34a;
+  --ui-green-500: #22c55e;
+  --ui-green-100: #dcfce7;
+  --ui-green-900: #14532d;
+  --ui-amber-600: #d97706;
+  --ui-amber-500: #f59e0b;
+  --ui-amber-100: #fef3c7;
+  --ui-amber-900: #78350f;
+
+  /* ---- semantic: surfaces ---- */
+  --ui-bg: light-dark(var(--ui-gray-50), var(--ui-gray-950));
+  --ui-surface: light-dark(var(--ui-gray-0), var(--ui-gray-900));
+  --ui-surface-2: light-dark(var(--ui-gray-100), var(--ui-gray-800));
+  /* The pressed ground of secondary and ghost Buttons: a step past --ui-surface-2, toward the ink (D104). */
+  --ui-surface-3: color-mix(in srgb, var(--ui-surface-2) 92%, var(--ui-ink));
+  --ui-sunk: light-dark(var(--ui-gray-100), var(--ui-gray-950));
+  --ui-chrome: light-dark(var(--ui-gray-900), var(--ui-gray-900));
+  --ui-on-chrome: light-dark(var(--ui-gray-50), var(--ui-gray-50));
+  --ui-scrim: light-dark(rgb(0 0 0 / 0.45), rgb(0 0 0 / 0.65));
+  --ui-skeleton: light-dark(var(--ui-gray-200), var(--ui-gray-800));
+  --ui-skeleton-shine: light-dark(var(--ui-gray-100), var(--ui-gray-700));
+
+  /* ---- semantic: ink ---- */
+  /* Ink tokens are solid per theme, never alpha tiers: contrast.ts can only measure a solid value (P7). */
+  --ui-ink: light-dark(var(--ui-gray-900), var(--ui-gray-50));
+  --ui-ink-2: light-dark(var(--ui-gray-700), var(--ui-gray-300));
+  --ui-muted: light-dark(var(--ui-gray-600), var(--ui-gray-400));
+  --ui-placeholder: light-dark(var(--ui-gray-500), #8f8f98);
+  --ui-disabled-ink: light-dark(var(--ui-gray-400), var(--ui-gray-600));
+
+  /* ---- semantic: lines (border-strong is the 3:1 boundary of inputs and buttons, measured on bg, surface and surface-2) ---- */
+  --ui-border: light-dark(var(--ui-gray-200), var(--ui-gray-700));
+  --ui-border-strong: light-dark(#8a8a93, #72727b);
+  --ui-divider: light-dark(var(--ui-gray-200), var(--ui-gray-800));
+
+  /* ---- semantic: accent (buttons, links, state, focus; never a region fill, D36) ---- */
+  --ui-accent: light-dark(var(--ui-blue-500), var(--ui-blue-400));
+  --ui-accent-hover: light-dark(var(--ui-blue-600), var(--ui-blue-300));
+  /* Pressed: a step past hover, toward the ink, so a preset needs no edit (D104). */
+  --ui-accent-active: color-mix(in srgb, var(--ui-accent-hover) 85%, var(--ui-ink));
+  --ui-on-accent: light-dark(var(--ui-gray-0), var(--ui-gray-950));
+  --ui-accent-soft: light-dark(var(--ui-blue-100), var(--ui-blue-900));
+  --ui-on-accent-soft: light-dark(var(--ui-blue-900), var(--ui-blue-100));
+  --ui-focus: light-dark(var(--ui-blue-500), var(--ui-blue-400));
+
+  /* ---- semantic: states ---- */
+  --ui-danger: light-dark(var(--ui-red-600), var(--ui-red-500));
+  --ui-danger-hover: light-dark(#b91c1c, #f87171);
+  --ui-danger-active: color-mix(in srgb, var(--ui-danger-hover) 85%, var(--ui-ink));
+  --ui-on-danger: light-dark(var(--ui-gray-0), var(--ui-gray-950));
+  --ui-danger-soft: light-dark(var(--ui-red-100), var(--ui-red-900));
+  --ui-on-danger-soft: light-dark(var(--ui-red-900), var(--ui-red-100));
+  --ui-success: light-dark(var(--ui-green-600), var(--ui-green-500));
+  --ui-success-soft: light-dark(var(--ui-green-100), var(--ui-green-900));
+  --ui-on-success-soft: light-dark(var(--ui-green-900), var(--ui-green-100));
+  --ui-warning: light-dark(var(--ui-amber-600), var(--ui-amber-500));
+  --ui-warning-soft: light-dark(var(--ui-amber-100), var(--ui-amber-900));
+  --ui-on-warning-soft: light-dark(var(--ui-amber-900), var(--ui-amber-100));
+
+  /* ---- states of controls ---- */
+  --ui-disabled-opacity: 0.55;
+
+  /* ---- typography ---- */
+  --ui-font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ui-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  /* The steps are hand-tuned, not a ratio. What each one is for:
+     xs   metadata: timestamps, counts, file sizes, keyboard keys, hints under a control
+     sm   secondary text: small controls, table cells, notes, messages, badges, captions
+     md   body text, the size of the page (compact density sets 15px)
+     lg   titles of cards, dialogs, sheets and drawers; large controls
+     xl   page titles on phones, the sign-in title, markdown h1
+     2xl  page titles, the value of a status tile */
+  --ui-text-xs: 0.75rem;
+  --ui-text-sm: 0.875rem;
+  --ui-text-md: 1rem;
+  --ui-text-lg: 1.125rem;
+  --ui-text-xl: 1.375rem;
+  --ui-text-2xl: 1.75rem;
+  --ui-leading: 1.5;
+  --ui-leading-tight: 1.25;
+  --ui-weight-normal: 400;
+  --ui-weight-medium: 500;
+  --ui-weight-semibold: 600;
+  --ui-tracking-caps: 0.04em;
+  /* About 70 characters of running text in a system font, under the 80 of WCAG 2.2 SC 1.4.8. */
+  --ui-measure: 65ch;
+
+  /* ---- spacing (4px base) ---- */
+  --ui-space-1: 0.25rem;
+  --ui-space-2: 0.5rem;
+  --ui-space-3: 0.75rem;
+  --ui-space-4: 1rem;
+  --ui-space-5: 1.25rem;
+  --ui-space-6: 1.5rem;
+  --ui-space-8: 2rem;
+  --ui-space-10: 2.5rem;
+  --ui-space-12: 3rem;
+  --ui-space-16: 4rem;
+
+  /* ---- shape ---- */
+  /* A radius nested inside another is max(0px, calc(<parent radius> - <inset>)), the inset
+     counting the parent's border width, so the two curves stay concentric. */
+  --ui-radius-sm: 4px;
+  --ui-radius-control: 6px;
+  --ui-radius-card: 10px;
+  --ui-radius-pill: 999px;
+  --ui-border-width: 1px;
+
+  /* ---- controls and density (D38: data-density="compact" tightens these) ---- */
+  --ui-control-h: 2.5rem;
+  --ui-control-h-sm: 2rem;
+  --ui-control-h-lg: 3rem;
+  --ui-control-px: var(--ui-space-3);
+  --ui-touch-min: 44px;
+  /* The least font size of the text in Input, Select and Textarea: 1rem on touch screens (D84). */
+  --ui-field-text-min: 0px;
+  --ui-row-py: var(--ui-space-3);
+  --ui-card-p: var(--ui-space-5);
+  --ui-page-p: var(--ui-space-6);
+  --ui-page-max: 80rem;
+  --ui-content-max: 48rem;
+
+  /* ---- elevation ---- */
+  /* sm: resting surfaces (Card, a Board card, the Switch thumb).
+     md: anchored overlays and hover (Popover, Toast, the mention list, a hovered Card, a lifted
+         Board card, an inline Sheet).
+     lg: modal and docked overlays (Dialog, Sheet, CommandPalette, Spotlight, the AppShell dock,
+         the Board drag ghost).
+     No piece casts another shadow; a ring or hairline drawn with box-shadow is not elevation. */
+  --ui-shadow-sm: 0 1px 2px rgb(0 0 0 / 0.06);
+  --ui-shadow-md: 0 4px 12px rgb(0 0 0 / 0.10);
+  --ui-shadow-lg: 0 12px 32px rgb(0 0 0 / 0.18);
+
+  /* ---- motion ---- */
+  /* duration-fast: feedback and exits. duration: entrances of panels, dialogs and toasts.
+     Nothing above 400ms in product UI (NN/g, "Animation duration"). loading-delay: how long a
+     placeholder or a spinner waits before it shows, so a fast answer shows nothing. */
+  --ui-duration-fast: 120ms;
+  --ui-duration: 200ms;
+  --ui-loading-delay: 400ms;
+  --ui-ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* ---- layers ---- */
+  --ui-z-sticky: 10;
+  --ui-z-drawer: 20;
+  --ui-z-overlay: 30;
+  --ui-z-toast: 40;
+  --ui-z-agent: 50;
+
+  /* ---- layout ---- */
+  --ui-sidebar-w: 16rem;
+  --ui-sidebar-rail-w: 4rem;
+  --ui-topbar-h: 3.5rem;
+  --ui-dock-w: 24rem;
+  /* Where a sticky header stops: 0 outside a shell; AppShell sets the top bar's height. */
+  --ui-sticky-top: 0px;
+  /* The phone bar's height (AppShell under 48rem), in rem so it grows with the text. */
+  --ui-tabbar-h: 3.375rem;
+  /* Where a sticky footer stops: 0 outside a shell; AppShell sets the phone bar's height on phones. */
+  --ui-sticky-bottom: 0px;
+  --ui-tooltip-w: 16rem;
+}
+
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+:root[data-density="compact"] {
+  --ui-control-h: 2rem;
+  --ui-control-h-sm: 1.75rem;
+  --ui-control-h-lg: 2.5rem;
+  --ui-row-py: var(--ui-space-2);
+  --ui-card-p: var(--ui-space-4);
+  --ui-page-p: var(--ui-space-4);
+  --ui-text-md: 0.9375rem;
+}
+
+/* Touch screens: every control size in every density reaches the 44px target (D9, D49, D84). */
+@media (pointer: coarse) {
+  :root {
+    --ui-control-h: max(2.5rem, var(--ui-touch-min));
+    --ui-control-h-sm: max(2rem, var(--ui-touch-min));
+    --ui-control-h-lg: max(3rem, var(--ui-touch-min));
+    --ui-field-text-min: 1rem;
+  }
+  :root[data-density="compact"] {
+    --ui-control-h: max(2rem, var(--ui-touch-min));
+    --ui-control-h-sm: max(1.75rem, var(--ui-touch-min));
+    --ui-control-h-lg: max(2.5rem, var(--ui-touch-min));
+  }
+}

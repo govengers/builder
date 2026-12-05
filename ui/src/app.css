@@ -1,0 +1,3 @@
+/* builder's few global rules on the library's tokens. */
+.num { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--ui-font-mono); }

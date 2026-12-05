@@ -3,6 +3,7 @@ package process_test
 import (
 	"bytes"
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -13,6 +14,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// The test binary stands in for `server limit-exec` when the tests run it so.
+	if status, handled := process.LimitExecMain(os.Args, os.Stderr); handled {
+		os.Exit(status)
+	}
 	goleak.VerifyTestMain(m)
 }
 

@@ -1361,6 +1361,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "requestedByName": {
+            "type": "string"
+          },
           "savedSeconds": {
             "format": "int64",
             "nullable": true,
@@ -1430,6 +1433,7 @@
           "exitCode",
           "summary",
           "requestedBy",
+          "requestedByName",
           "cancelledBy",
           "createdAt",
           "queuedAt",
@@ -2563,6 +2567,111 @@
             "properties": {
               "field": {
                 "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
                   "filesPrunedAt"
                 ],
                 "type": "string"
@@ -3288,7 +3397,7 @@
     },
     "/api/v1/keys/{id}": {
       "delete": {
-        "description": "Revokes an API key; the last active admin key cannot be revoked.",
+        "description": "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
         "operationId": "revokeKey",
         "parameters": [
           {
@@ -3716,7 +3825,7 @@
             }
           },
           {
-            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, kind, state, verdict, createdAt, finishedAt.",
+            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt.",
             "in": "query",
             "name": "sort",
             "required": false,

@@ -21,11 +21,16 @@ import (
 // BasePath is the prefix of every route of the API.
 const BasePath = "/api/v1"
 
-// The bounds of a filterable read.
-const (
-	maximumPageSize = 100
-	countCap        = 10000
-)
+// MutationRevokeKey is the name of the mutation that revokes a key, whose commit the
+// authentication learns of (server.NewObserver).
+const MutationRevokeKey = "revokeKey"
+
+// maximumPageSize bounds a filterable read's page.
+const maximumPageSize = 100
+
+// CountCap bounds a filterable read's count (livewire D14): a total above it reads "more than".
+// Exported for the tests that plan the reads as the engine runs them.
+const CountCap = 10000
 
 // The static role gates (AUTH-005): an admin manages projects and keys, a member (or an admin)
 // requests and cancels runs, and every active key reads.
@@ -130,8 +135,8 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Issues an API key; the answer shows the key once.",
 			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.createKey,
 		}),
-		livewire.NewMutation("revokeKey", http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
-			Description: "Revokes an API key; the last active admin key cannot be revoked.",
+		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
+			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
 			Check:       isAdmin, Handle: declarations.revokeKey,
 		}),
 	)
@@ -145,7 +150,7 @@ func (c *controllers) projectResource() *livewire.Resource {
 		Fields:       c.projects.Fields(),
 		DefaultSort:  []query.SortTerm{{Field: "name"}},
 		MaximumLimit: maximumPageSize,
-		CountCap:     countCap,
+		CountCap:     CountCap,
 		Item:         &livewire.ItemKey{Parameter: "name", Field: "name"},
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.ProjectItem], error) {
 			page, err := c.projects.List(ctx, listQuery)
@@ -172,7 +177,7 @@ func (c *controllers) runResource() *livewire.Resource {
 		Fields:       c.runs.Fields(),
 		DefaultSort:  []query.SortTerm{{Field: "createdAt", Descending: true}, {Field: "id", Descending: true}},
 		MaximumLimit: maximumPageSize,
-		CountCap:     countCap,
+		CountCap:     CountCap,
 		Cursor:       true,
 		Item:         &livewire.ItemKey{Parameter: "id", Field: "id"},
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.RunItem], error) {
@@ -303,6 +308,10 @@ func responseError(err error) error {
 		return livewire.Conflict()
 	case errors.Is(err, model.ErrPermissionDenied):
 		return auth.ErrForbidden
+	case errors.Is(err, model.ErrKeyRevoked):
+		return auth.ErrUnauthenticated
+	case errors.Is(err, model.ErrMixedBatch):
+		return livewire.Invalid(map[string]string{"calls": model.ErrMixedBatch.Error() + "; send the other calls in a request of their own"})
 	default:
 		return err
 	}
