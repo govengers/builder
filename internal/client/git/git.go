@@ -196,7 +196,7 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	}
 	defer release()
 	_, err = r.git(ctx, "", gitCall{
-		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
+		refs: r.Path(project), configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
 	})
 	return err
@@ -329,7 +329,7 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		fmt.Fprintf(&commands, "delete %s%s\n", runRefs, run)
 	}
 	commands.WriteString("prepare\ncommit\n")
-	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }
 
@@ -412,7 +412,7 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 		return err
 	}
 	defer release()
-	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }
 
@@ -489,7 +489,7 @@ func (r *Repositories) SnapshotCommit(ctx context.Context, project uuid.UUID, tr
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
 	var failures []error
 	for _, ref := range []string{runRefs, acceptedRefs, baseRefs} {
-		_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", ref + run.String()}})
+		_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "-d", ref + run.String()}})
 		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
@@ -554,11 +554,22 @@ type gitCall struct {
 	extraFiles []*os.File
 	// limits run git through limit-exec (B111), when the Repositories have its executable.
 	limits *model.FetchLimits
+	// refs is the repository whose refs git writes: it runs under that repository's refs lock,
+	// shared and inherited (refs.go, B75). Empty for a git that writes no project's refs.
+	refs string
 }
 
 // git runs one git process in directory with an empty configuration (package comment), no
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
+	if call.refs != "" {
+		return r.gitWritingRefs(ctx, directory, call)
+	}
+	return r.run(ctx, directory, call)
+}
+
+// run runs one git process as git says.
+func (r *Repositories) run(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false"}
 	for _, entry := range call.configuration {
 		arguments = append(arguments, "-c", entry)

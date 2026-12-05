@@ -42,38 +42,6 @@ func (r *Repositories) Projects() ([]uuid.UUID, error) {
 	return projects, nil
 }
 
-// packedRefsLock is the lock git takes, at the repository's root, for every ref transaction that
-// deletes a ref, whether a packed-refs file exists or not. A git killed while it holds it leaves
-// it behind, and every later deletion in the repository then fails after git's wait for it (B75).
-const packedRefsLock = "packed-refs.lock"
-
-// RemoveStalePackedRefsLock removes the packed-refs.lock at the root of the project's repository
-// when it is at least olderThan old at now (by its modification time), and answers its age and
-// whether it went; no lock is no error. A link of that name is removed itself, never its target,
-// and no other lock is touched. A live transaction holds the lock only from its prepare to its
-// commit, so the caller chooses olderThan beyond every such hold, or calls it while no git of the
-// server runs on the repository.
-func (r *Repositories) RemoveStalePackedRefsLock(project uuid.UUID, olderThan time.Duration, now time.Time) (time.Duration, bool, error) {
-	path := filepath.Join(r.Path(project), packedRefsLock)
-	information, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("git: inspect %s: %w", path, err)
-	}
-	age := now.Sub(information.ModTime())
-	if age < olderThan {
-		return age, false, nil
-	}
-	// The lock exists as inspected: no git can take it while it is there, so nothing replaced it
-	// between the inspection and the removal.
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return age, false, fmt.Errorf("git: remove %s: %w", path, err)
-	}
-	return age, true, nil
-}
-
 // RunRefs answers the runs that have a ref refs/accepted/<run id>, refs/runs/<run id> or
 // refs/pins/<run id> in the project's repository; the base refs are not asked for (B68:
 // housekeeping never removes them).
@@ -95,7 +63,7 @@ func (r *Repositories) RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.U
 // DeleteRunRefs deletes refs/accepted/<run id>, refs/runs/<run id> and refs/pins/<run id> of
 // every run in one transaction; a ref that is gone already is no error. The base refs stay (B68,
 // B75). Every ref is loose (nothing packs refs), but git takes packed-refs.lock for the deletion
-// all the same (RemoveStalePackedRefsLock).
+// all the same (refs.go).
 func (r *Repositories) DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error {
 	if len(runs) == 0 {
 		return nil
@@ -135,13 +103,13 @@ func (r *Repositories) ExpireRetired(ctx context.Context, project uuid.UUID, bef
 }
 
 func (r *Repositories) updateRefs(ctx context.Context, project uuid.UUID, commands string) error {
-	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands)})
+	_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands)})
 	return err
 }
 
 // Unpin drops the pin of a run whose intake pinned it after the run stopped waiting (B117).
 func (r *Repositories) Unpin(ctx context.Context, project, run uuid.UUID) error {
-	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", pinRefs + run.String()}})
+	_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "-d", pinRefs + run.String()}})
 	return err
 }
 
@@ -160,7 +128,7 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 	}
 	defer release()
 	path := r.Path(project)
-	if _, err := r.git(ctx, path, gitCall{arguments: []string{"update-ref", pinRefs + run.String(), commit}}); err != nil {
+	if _, err := r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", pinRefs + run.String(), commit}}); err != nil {
 		exists, checkError := r.objectExists(ctx, path, commit)
 		switch {
 		case checkError != nil:
@@ -176,7 +144,7 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 		return err
 	}
 	if strings.TrimSpace(string(kind)) != "commit" {
-		_, deleteError := r.git(ctx, path, gitCall{arguments: []string{"update-ref", "-d", pinRefs + run.String()}})
+		_, deleteError := r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "-d", pinRefs + run.String()}})
 		return errors.Join(fmt.Errorf("pin %s, a %s: %w", commit, strings.TrimSpace(string(kind)), model.ErrCommitNotFound), deleteError)
 	}
 	return nil

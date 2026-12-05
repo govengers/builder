@@ -105,7 +105,7 @@ func (r *Repositories) ResetMirror(ctx context.Context, project uuid.UUID, urlGe
 		fmt.Fprintf(&commands, "delete %s%s %s\n", mirrorRefs, branch, id)
 	}
 	fmt.Fprintf(&commands, "update %s %s\n", mirrorGenerationRef, marker)
-	_, err = r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	_, err = r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }
 
@@ -137,7 +137,7 @@ func (r *Repositories) PublishMirror(ctx context.Context, project uuid.UUID, url
 			fmt.Fprintf(&commands, "update %s %s %s\n", name, update.New, update.Old)
 		}
 	}
-	_, err = r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	_, err = r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	if err == nil {
 		return nil
 	}

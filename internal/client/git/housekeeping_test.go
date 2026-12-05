@@ -387,8 +387,9 @@ func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
 }
 
 // A packed-refs.lock that a killed git left fails every deletion of a ref in its repository,
-// though nothing writes packed-refs; once it is removed, deletions pass again (B75).
-func TestAStalePackedRefsLockFailsEveryDeletionUntilItIsRemoved(t *testing.T) {
+// though nothing writes packed-refs. A ref write of the server that fails on it removes it under
+// the repository's refs lock and tries once more, and passes (B75).
+func TestAStalePackedRefsLockFailsADeletionThatRemovesItAndTriesOnceMore(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
@@ -401,52 +402,47 @@ func TestAStalePackedRefsLockFailsEveryDeletionUntilItIsRemoved(t *testing.T) {
 	require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
 	lock := filepath.Join(repositories.Path(project), "packed-refs.lock")
 	require.NoError(t, os.WriteFile(lock, nil, 0o600))
-	stale := time.Now().Add(-2 * time.Hour)
-	require.NoError(t, os.Chtimes(lock, stale, stale))
 
-	require.Error(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}), "git waits for the lock and fails")
-	require.Equal(t, commit, gitOutput(t, repositories.Path(project), "rev-parse", "refs/pins/"+run.String()))
+	plain := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "update-ref", "-d", "refs/pins/"+run.String())
+	plain.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	output, err := plain.CombinedOutput()
+	require.Error(t, err, "git waits for the lock and fails: %s", output)
+	require.Contains(t, string(output), "packed-refs.lock")
 
-	age, removed, err := repositories.RemoveStalePackedRefsLock(project, time.Hour, time.Now())
-	require.NoError(t, err)
-	require.True(t, removed)
-	require.InDelta(t, (2 * time.Hour).Seconds(), age.Seconds(), 60)
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}), "the write removed the stale lock and tried once more")
 	require.NoFileExists(t, lock)
-	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}))
 	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
 }
 
-// A packed-refs.lock younger than the bound may be a live transaction's and stays; no lock is no
-// error; a link of that name goes itself, its target stays; no other lock is touched.
-func TestOnlyAStalePackedRefsLockAtTheRootGoes(t *testing.T) {
+// Only the packed-refs.lock at the repository's root goes: a link of that name goes itself, a
+// dangling one too, never its target; no lock is no error; no other lock is touched.
+func TestOnlyThePackedRefsLockAtTheRootGoes(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	path := repositories.Path(project)
+	lock := filepath.Join(path, "packed-refs.lock")
 
-	_, removed, err := repositories.RemoveStalePackedRefsLock(project, time.Hour, time.Now())
+	_, removed, err := repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
 	require.NoError(t, err)
 	require.False(t, removed, "no lock")
 
-	lock := filepath.Join(path, "packed-refs.lock")
-	require.NoError(t, os.WriteFile(lock, nil, 0o600))
-	age, removed, err := repositories.RemoveStalePackedRefsLock(project, time.Hour, time.Now())
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), lock))
+	_, removed, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
 	require.NoError(t, err)
-	require.False(t, removed, "a fresh lock stays")
-	require.Less(t, age, time.Hour)
-	require.FileExists(t, lock)
-	require.NoError(t, os.Remove(lock))
+	require.True(t, removed, "a dangling link of that name goes")
+	_, err = os.Lstat(lock)
+	require.ErrorIs(t, err, fs.ErrNotExist)
 
 	other := filepath.Join(path, "HEAD.lock")
 	nested := filepath.Join(path, "refs", "packed-refs.lock")
 	target := filepath.Join(t.TempDir(), "target")
 	for _, file := range []string{other, nested, target} {
 		require.NoError(t, os.WriteFile(file, nil, 0o600))
-		require.NoError(t, os.Chtimes(file, time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour)))
 	}
 	require.NoError(t, os.Symlink(target, lock))
-	_, removed, err = repositories.RemoveStalePackedRefsLock(project, 0, time.Now())
+	_, removed, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
 	require.NoError(t, err)
 	require.True(t, removed)
 	_, err = os.Lstat(lock)
@@ -454,4 +450,57 @@ func TestOnlyAStalePackedRefsLockAtTheRootGoes(t *testing.T) {
 	require.FileExists(t, target, "its target stays")
 	require.FileExists(t, other, "another lock stays")
 	require.FileExists(t, nested, "a lock of that name below the root stays")
+}
+
+// orphanGit is git, except that update-ref and receive-pack leave a child behind that holds every
+// descriptor they got and outlives them, as a git that outlived its server would; its id goes to
+// pids, and the test kills it.
+func orphanGit(t *testing.T) (string, string) {
+	t.Helper()
+	directory := t.TempDir()
+	program, pids := filepath.Join(directory, "git"), filepath.Join(directory, "pids")
+	script := "#!/bin/sh\nfor argument; do\n    case \"$argument\" in\n    update-ref|receive-pack)\n        sleep 600 </dev/null >/dev/null 2>&1 &\n        echo $! >> " + pids + "\n        break\n        ;;\n    esac\ndone\nexec git \"$@\"\n"
+	writeExecutable(t, program, script)
+	t.Cleanup(func() { killOrphans(pids) })
+	return program, pids
+}
+
+// killOrphans kills every child orphanGit left and waits until none holds a descriptor.
+func killOrphans(pids string) {
+	written, _ := os.ReadFile(pids) //nolint:gosec // G304: the test's own file
+	for _, field := range strings.Fields(string(written)) {
+		if pid, err := strconv.Atoi(field); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+}
+
+// A git of the server that writes refs holds the repository's refs lock shared, inherited, so a
+// child that outlives the call (or its server) still holds it: the removal at the start skips the
+// repository, a pass's bounded wait ends without a removal, and the lock goes once the child ended
+// (B75).
+func TestAGitThatOutlivesItsCallKeepsThePackedRefsLockFromItsRemoval(t *testing.T) {
+	t.Parallel()
+	program, pids := orphanGit(t)
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{uuid.Must(uuid.NewV7())}), "the call returned; its child lives on")
+	lock := filepath.Join(repositories.Path(project), "packed-refs.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+
+	_, removed, err := repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
+	require.ErrorIs(t, err, git.ErrRefsBusy, "the start skips the repository")
+	require.False(t, removed)
+	_, _, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 300*time.Millisecond)
+	require.ErrorIs(t, err, git.ErrRefsBusy, "a pass's bounded wait ends without a removal")
+	require.FileExists(t, lock)
+
+	killOrphans(pids)
+	_, removed, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 10*time.Second)
+	require.NoError(t, err)
+	require.True(t, removed, "once the child ended")
+	require.NoFileExists(t, lock)
 }

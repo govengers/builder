@@ -17,6 +17,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -39,7 +40,7 @@ type HousekeepingRemote interface {
 	Projects() ([]uuid.UUID, error)
 	RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error)
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
-	RemoveStalePackedRefsLock(project uuid.UUID, olderThan time.Duration, now time.Time) (time.Duration, bool, error)
+	RemoveStalePackedRefsLock(ctx context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error)
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Consolidate(ctx context.Context, project uuid.UUID) error
 	Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection
@@ -66,14 +67,9 @@ const (
 	// RetiredBaseLife is how long a retired base ref stays (B68, B75): longer than any push that
 	// may lean on it lives (PushDuration, B66), with a margin.
 	RetiredBaseLife = 2 * time.Hour
-	// StalePackedRefsLockAge is the age from which a pass removes a repository's packed-refs.lock
-	// (B75). A live transaction holds it only from its prepare to its commit, which the server
-	// sends with every command in one write (update-ref --stdin), so for milliseconds of git's own
-	// work. An hour is beyond any such hold by far: a lock that old belongs to a git that was
-	// killed or stopped making progress. The age alone protects a live transaction: receive-pack
-	// and the accepts take the lock outside ProjectLocks (B114), which serialises only the
-	// mirror's publication, so the pass takes no project lock for it.
-	StalePackedRefsLockAge = time.Hour
+	// refsLockWait bounds a pass's wait for a repository's refs lock before it removes a stale
+	// packed-refs.lock (B75): its writers hold it shared only while one git runs.
+	refsLockWait = 10 * time.Second
 )
 
 // The results of a pass, the closed label set of its duration.
@@ -491,9 +487,9 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, report *passReport
 // deleteProjectRefs deletes the run refs of the project's repository that model.RefAction lets
 // go, and the retired base refs no push can lean on any more.
 func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
-	// A packed-refs.lock a killed git left would fail every deletion below (B75); the start
-	// removes one, this is the backstop for a git killed since.
-	age, removed, err := s.remote.RemoveStalePackedRefsLock(project, StalePackedRefsLockAge, s.now())
+	// A packed-refs.lock a killed git left would fail every deletion below (B75): removed while
+	// the pass holds the repository's refs lock exclusive, so no git of the server holds it.
+	age, removed, err := s.remote.RemoveStalePackedRefsLock(ctx, project, refsLockWait)
 	if err != nil {
 		report.failures = append(report.failures, fmt.Errorf("the packed-refs.lock of project %s: %w", project, err))
 	}
@@ -668,17 +664,16 @@ type passReport struct {
 // StaleLockRemote is what the start's removal of packed-refs.lock files needs of the repositories.
 type StaleLockRemote interface {
 	Projects() ([]uuid.UUID, error)
-	RemoveStalePackedRefsLock(project uuid.UUID, olderThan time.Duration, now time.Time) (time.Duration, bool, error)
+	RemoveStalePackedRefsLock(ctx context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error)
 }
 
-// RemoveStaleRefLocks removes the packed-refs.lock at the root of every project's repository,
-// whatever its age, a unit of work of the start with its own wide event (B75). The leader calls
-// it before it admits a push or a fetch: the server holds the data directory's lock and leads, and
-// no git of it runs on a repository yet, so every such lock was left by a git that was killed,
-// and would fail every deletion of a ref there. A repository whose lock cannot be removed is
-// reported and the start goes on; only a data directory whose repositories cannot be listed
-// fails it.
-func RemoveStaleRefLocks(remote StaleLockRemote, emitter wideevent.Emitter, now time.Time) error {
+// RemoveStaleRefLocks removes the packed-refs.lock at the root of every project's repository at
+// the leader's start, before it admits a push or a fetch, a unit of work with its own wide event
+// (B75). Each removal holds the repository's refs lock exclusive, taken only if it is free at
+// once: a git that outlived the previous server holds it shared, and its repository is skipped and
+// named on the event (degraded), as is one whose lock cannot be removed. Only a data directory
+// whose repositories cannot be listed fails the start.
+func RemoveStaleRefLocks(ctx context.Context, remote StaleLockRemote, emitter wideevent.Emitter) error {
 	we := wideevent.Begin(emitter, "startup.ref_locks")
 	defer we.Emit()
 	projects, err := remote.Projects()
@@ -687,19 +682,25 @@ func RemoveStaleRefLocks(remote StaleLockRemote, emitter wideevent.Emitter, now 
 		return err
 	}
 	var removed []staleLock
+	var skipped []string
 	var failures []error
 	for _, project := range projects {
-		age, gone, err := remote.RemoveStalePackedRefsLock(project, 0, now)
-		if err != nil {
+		age, gone, err := remote.RemoveStalePackedRefsLock(ctx, project, 0)
+		switch {
+		case errors.Is(err, git.ErrRefsBusy):
+			skipped = append(skipped, project.String())
+		case err != nil:
 			failures = append(failures, err)
-		}
-		if gone {
+		case gone:
 			removed = append(removed, staleLock{project: project, age: age})
 		}
 	}
-	we.Int("git.repositories", len(projects)).Set("git.stale_ref_locks", staleLockFields(removed))
+	we.Int("git.repositories", len(projects)).Set("git.stale_ref_locks", staleLockFields(removed)).Set("git.ref_locks_busy", skipped)
 	if err := errors.Join(failures...); err != nil {
-		we.Err("git.ref_lock_error", err).Bool("degraded", true)
+		we.Err("git.ref_lock_error", err)
+	}
+	if len(skipped) > 0 || len(failures) > 0 {
+		we.Bool("degraded", true)
 	}
 	we.Success()
 	return nil

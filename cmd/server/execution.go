@@ -81,7 +81,7 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	}
 	// The server leads and nothing admitted a push or a fetch yet: no git of it runs on a
 	// repository, so a packed-refs.lock there was left by a git that was killed.
-	if err := service.RemoveStaleRefLocks(created.remote, emitter, time.Now()); err != nil {
+	if err := service.RemoveStaleRefLocks(context.Background(), created.remote, emitter); err != nil {
 		return nil, err
 	}
 	socket, err := engineSocket(values)

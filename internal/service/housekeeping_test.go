@@ -190,8 +190,8 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
 }
 
-// A packed-refs.lock a killed git left more than StalePackedRefsLockAge ago would fail every
-// deletion of a ref: a pass removes it before it deletes the refs, and says so on its event (B75).
+// A packed-refs.lock a killed git left would fail every deletion of a ref: a pass removes it
+// under the repository's refs lock before it deletes the refs, and says so on its event (B75).
 func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
@@ -200,8 +200,6 @@ func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
 	endedAgo(t, application, old, 31*24*time.Hour)
 	lock := filepath.Join(application.Execution.Remote.Path(projectID), "packed-refs.lock")
 	require.NoError(t, os.WriteFile(lock, nil, 0o600))
-	stale := clock.now().Add(-service.StalePackedRefsLockAge - time.Minute)
-	require.NoError(t, os.Chtimes(lock, stale, stale))
 
 	fields := pass(t, application)
 
@@ -212,24 +210,53 @@ func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
 	locks := housekeeping["stale_ref_locks"].([]map[string]any)
 	require.Len(t, locks, 1)
 	require.Equal(t, projectID.String(), locks[0]["repository"])
-	require.GreaterOrEqual(t, locks[0]["age_seconds"], int64((service.StalePackedRefsLockAge + time.Minute).Seconds()))
+	require.Contains(t, locks[0], "age_seconds")
 }
 
-// A packed-refs.lock younger than StalePackedRefsLockAge may be a live transaction's: a pass
-// leaves it.
-func TestAPassLeavesAFreshPackedRefsLock(t *testing.T) {
+// staleLocks is a StaleLockRemote whose repositories answer as the test says.
+type staleLocks struct {
+	projects []uuid.UUID
+	listing  error
+	answers  map[uuid.UUID]error
+}
+
+func (s staleLocks) Projects() ([]uuid.UUID, error) { return s.projects, s.listing }
+
+func (s staleLocks) RemoveStalePackedRefsLock(_ context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error) {
+	if within != 0 {
+		return 0, false, errors.New("the start never waits for a refs lock")
+	}
+	if err := s.answers[project]; err != nil {
+		return 0, false, err
+	}
+	return time.Minute, true, nil
+}
+
+// The start removes the stale locks it may and goes on past a repository whose refs lock a live
+// git holds (named, degraded) and one whose lock cannot be removed; only a listing that fails
+// fails it (B75).
+func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	t.Parallel()
-	clock := &housekeepingClock{}
-	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
-	lock := filepath.Join(application.Execution.Remote.Path(projectID), "packed-refs.lock")
-	require.NoError(t, os.WriteFile(lock, nil, 0o600))
-	fresh := clock.now().Add(-service.StalePackedRefsLockAge + time.Minute)
-	require.NoError(t, os.Chtimes(lock, fresh, fresh))
+	removed, busy, broken := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	var events []map[string]any
+	emitter := wideevent.EmitterFunc(func(event *wideevent.Event) { events = append(events, event.FieldsMap()) })
+	remote := staleLocks{projects: []uuid.UUID{removed, busy, broken}, answers: map[uuid.UUID]error{
+		busy: fmt.Errorf("%w: %s", git.ErrRefsBusy, busy), broken: errors.New("permission denied"),
+	}}
+	require.NoError(t, service.RemoveStaleRefLocks(t.Context(), remote, emitter))
+	require.Len(t, events, 1)
+	fields := events[0]
+	require.Equal(t, true, fields["degraded"])
+	gitFields := fields["git"].(map[string]any)
+	require.Equal(t, []string{busy.String()}, gitFields["ref_locks_busy"])
+	locks := gitFields["stale_ref_locks"].([]map[string]any)
+	require.Len(t, locks, 1)
+	require.Equal(t, removed.String(), locks[0]["repository"])
+	require.Contains(t, fmt.Sprint(gitFields["ref_lock_error"]), "permission denied")
 
-	fields := pass(t, application)
-
-	require.FileExists(t, lock)
-	require.Empty(t, fields["housekeeping"].(map[string]any)["stale_ref_locks"])
+	events = nil
+	require.Error(t, service.RemoveStaleRefLocks(t.Context(), staleLocks{listing: errors.New("no data directory")}, emitter), "a listing that fails fails the start")
+	require.Equal(t, "failure", events[0]["outcome"])
 }
 
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
