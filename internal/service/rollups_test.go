@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -18,6 +19,7 @@ import (
 // rollupFixture is a fact service keeping rollups in Berlin's days, on a clock the test sets.
 type rollupFixture struct {
 	repositories *testapplication.Repositories
+	pool         *pgxpool.Pool
 	facts        *service.FactService
 	events       *testapplication.Events
 	now          time.Time
@@ -26,8 +28,8 @@ type rollupFixture struct {
 
 func newRollupFixture(t *testing.T, now time.Time, retentionDays int) *rollupFixture {
 	t.Helper()
-	repositories, _ := testapplication.NewRepositories(t, postgres)
-	fixture := &rollupFixture{repositories: repositories, events: &testapplication.Events{}, now: now, project: uuid.New()}
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	fixture := &rollupFixture{repositories: repositories, pool: pool, events: &testapplication.Events{}, now: now, project: uuid.New()}
 	facts, err := service.NewFactService(&service.FactServiceOptions{
 		FactRepository: repositories.Facts, Emitter: fixture.events, RetentionDays: retentionDays,
 		RollupRepository: repositories.Rollups, TimeZone: berlin, Now: func() time.Time { return fixture.now },
@@ -67,7 +69,7 @@ func TestADayOfTheTimeZoneReadsBothItsUTCPartitions(t *testing.T) {
 	fixture.record(t, "check", time.Date(2026, 12, 3, 23, 30, 0, 0, time.UTC), model.VerdictRed)   // Berlin 4 December 00:30
 	fixture.record(t, "check", time.Date(2026, 12, 4, 22, 30, 0, 0, time.UTC), model.VerdictGreen) // Berlin 4 December 23:30
 
-	fixture.facts.RollUp(t.Context(), december4)
+	fixture.facts.RollUp(t.Context())
 	day := fixture.day(t, "", december4)
 	require.Equal(t, []int{2, 1, 1}, []int{day.Runs, day.Green, day.Red})
 	require.Equal(t, 1, day.FixLoops, "the loop began with the red of the day before, which the state carried")
@@ -84,7 +86,7 @@ func TestTheRollupsBackfillOnceAndThenFollowTheBatches(t *testing.T) {
 	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
 	fixture.record(t, "check", today.AddDate(0, 0, -5).Add(10*time.Hour), model.VerdictRed)
 
-	fixture.facts.RollUp(t.Context(), today)
+	fixture.facts.RollUp(t.Context())
 	backfill := fixture.events.Await(t, "name", "facts.roll_up")
 	require.EqualValues(t, 8, backfill["rollups"].(map[string]any)["days"], "the seven days of the retention and today")
 	require.Equal(t, 1, fixture.day(t, "", today.AddDate(0, 0, -5)).Runs)
@@ -94,20 +96,20 @@ func TestTheRollupsBackfillOnceAndThenFollowTheBatches(t *testing.T) {
 
 	// a batch of today computes today only
 	fixture.record(t, "check", today.Add(13*time.Hour), model.VerdictGreen)
-	fixture.facts.RollUp(t.Context(), today.Add(13*time.Hour))
+	fixture.facts.RollUp(t.Context())
 	require.EqualValues(t, 1, lastRollUp(t, fixture.events)["days"])
 	require.Equal(t, 1, fixture.day(t, "", today).Runs)
 
 	// a late fact of three days ago: its day and the days after it
 	fixture.record(t, "check", today.AddDate(0, 0, -3).Add(time.Hour), model.VerdictGreen)
-	fixture.facts.RollUp(t.Context(), today.AddDate(0, 0, -3).Add(time.Hour))
+	fixture.facts.RollUp(t.Context())
 	require.EqualValues(t, 4, lastRollUp(t, fixture.events)["days"])
 	require.Equal(t, 1, fixture.day(t, "", today.AddDate(0, 0, -3)).FixLoops, "the late green ended the loop of the red five days ago")
 	require.Equal(t, 0, fixture.day(t, "", today).FixLoops, "today's green ended no loop any more")
 
 	// after midnight, the next pass makes yesterday final
 	fixture.now = today.AddDate(0, 0, 1).Add(time.Hour)
-	fixture.facts.RollUp(t.Context(), fixture.now)
+	fixture.facts.RollUp(t.Context())
 	require.EqualValues(t, 2, lastRollUp(t, fixture.events)["days"], "yesterday, now final, and today")
 }
 
@@ -117,7 +119,7 @@ func TestAChangedTimeZoneComputesEveryDayAgain(t *testing.T) {
 	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
 	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
 	require.NoError(t, fixture.repositories.Rollups.SetThrough(t.Context(), today.AddDate(0, 0, -1), "UTC"))
-	fixture.facts.RollUp(t.Context(), today)
+	fixture.facts.RollUp(t.Context())
 	require.EqualValues(t, 8, lastRollUp(t, fixture.events)["days"])
 }
 
@@ -128,9 +130,9 @@ func TestARollupComputedAgainIsTheSame(t *testing.T) {
 	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
 	fixture.record(t, "check", today.Add(time.Hour), model.VerdictRed)
 	fixture.record(t, "check", today.Add(2*time.Hour), model.VerdictGreen)
-	fixture.facts.RollUp(t.Context(), today)
+	fixture.facts.RollUp(t.Context())
 	first := fixture.day(t, "", today)
-	fixture.facts.RollUp(t.Context(), today)
+	fixture.facts.RollUp(t.Context())
 	require.Equal(t, first, fixture.day(t, "", today))
 }
 
@@ -152,8 +154,8 @@ func TestABatchPassAtADaysVolumeIsBounded(t *testing.T) {
 	}
 	_, err := fixture.repositories.Facts.Record(t.Context(), runs)
 	require.NoError(t, err)
-	fixture.facts.RollUp(t.Context(), today) // the backfill of the retention
-	fixture.facts.RollUp(t.Context(), today) // a batch's pass: today only
+	fixture.facts.RollUp(t.Context()) // the backfill of the retention
+	fixture.facts.RollUp(t.Context()) // a batch's pass: today only
 	pass := lastRollUp(t, fixture.events)
 	require.EqualValues(t, 1, pass["days"])
 	t.Logf("a batch's pass over a day of 2000 runs took %v ms", pass["duration_ms"])
@@ -171,4 +173,87 @@ func lastRollUp(t *testing.T, events *testapplication.Events) map[string]any {
 	last := passes[len(passes)-1]
 	require.Equal(t, "success", last["outcome"], "%v", last)
 	return last["rollups"].(map[string]any)
+}
+
+// A late fact committed with its mark survives a crash before its pass: the next server computes
+// the day again (B118).
+func TestALateFactsDayIsComputedAfterACrashBeforeItsPass(t *testing.T) {
+	t.Parallel()
+	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
+	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
+	fixture.facts.RollUp(t.Context())
+	late := today.AddDate(0, 0, -3).Add(time.Hour)
+	fixture.record(t, "check", late, model.VerdictGreen) // committed; the server ends before its pass
+	restarted, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 7,
+		RollupRepository: fixture.repositories.Rollups, TimeZone: berlin, Now: func() time.Time { return fixture.now },
+	})
+	require.NoError(t, err)
+	restarted.RollUp(t.Context())
+	require.Equal(t, 1, fixture.day(t, "", today.AddDate(0, 0, -3)).Runs)
+	dirty, err := fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, dirty, "the mark went with the rows it asked for")
+}
+
+// A mark set again while a pass computes stays: the pass clears only the mark it read.
+func TestAMarkSetAgainMeanwhileStays(t *testing.T) {
+	t.Parallel()
+	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
+	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
+	fixture.facts.RollUp(t.Context())
+	fixture.record(t, "check", today.AddDate(0, 0, -3).Add(time.Hour), model.VerdictGreen)
+	read, err := fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, read, 1)
+	fixture.record(t, "check", today.AddDate(0, 0, -3).Add(2*time.Hour), model.VerdictRed) // marks the day anew
+	day := today.AddDate(0, 0, -3)
+	require.NoError(t, fixture.repositories.Rollups.ReplaceDay(t.Context(), day, nil, nil, read))
+	dirty, err := fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, dirty, 1, "the later mark stays for the next pass")
+}
+
+// A day's rows moved into a staged partition are invisible to its pass; the attach marks the day,
+// and the next pass computes it whole (B118).
+func TestAStagedDaysAttachComputesItAgain(t *testing.T) {
+	t.Parallel()
+	fixture := newRollupFixture(t, time.Now(), 30) // the maintenance attaches the days of the real clock
+	utcDay := time.Now().UTC().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+	fixture.record(t, "check", utcDay.Add(12*time.Hour), model.VerdictGreen) // its partition is not there yet: the default one holds it
+	// the maintenance has staged the day and drained its rows out of the default partition, not attached it yet
+	_, err := fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_stage_day($1::date), builder_run_facts_drain_day($1::date, 100)", utcDay)
+	require.NoError(t, err)
+	fixture.facts.RollUp(t.Context())
+	day := time.Date(utcDay.Year(), utcDay.Month(), utcDay.Day(), 0, 0, 0, 0, berlin)
+	require.Zero(t, fixture.day(t, "", day).Runs, "the staged rows are not in run_facts")
+
+	_, err = fixture.facts.Maintain(t.Context()) // seals, validates and attaches the day
+	require.NoError(t, err)
+	fixture.facts.RollUp(t.Context())
+	require.Equal(t, 1, fixture.day(t, "", day).Runs, "the attach marked the day")
+}
+
+// The housekeeping's catch-up writes the facts of days long final; each marked its day, and the
+// next pass computes it (B118).
+func TestTheHousekeepingsCatchUpComputesItsDaysAgain(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	facts, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 30,
+		RollupRepository: fixture.repositories.Rollups, TimeZone: time.UTC,
+	})
+	require.NoError(t, err)
+	facts.RollUp(t.Context()) // every day final, none with a run
+	old := fixture.finished(t)
+	_, err = fixture.pool.Exec(t.Context(), "UPDATE runs SET finished_at = finished_at - interval '20 days', created_at = created_at - interval '20 days' WHERE id = $1", old.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, facts.Housekeep(t.Context()))
+	facts.RollUp(t.Context())
+	day := old.FinishedAt.UTC().AddDate(0, 0, -20).Truncate(24 * time.Hour)
+	rollups, err := fixture.repositories.Rollups.Rollups(t.Context(), "", day, day)
+	require.NoError(t, err)
+	require.Len(t, rollups, 1)
+	require.Equal(t, 1, rollups[0].Runs, "the day twenty days back counts the run the catch-up wrote")
 }

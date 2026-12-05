@@ -15,12 +15,12 @@ LIMIT @maximum;
 
 -- name: ListLoopStatesBefore :many
 -- The fix loops' state of each project and recipe at the end of the latest day before day that
--- changed it (B118).
+-- changed it (B118), a page in order of project and recipe after (after_project_id, after_recipe).
 SELECT DISTINCT ON (project_id, recipe) project_id, project, recipe, open_since
 FROM run_rollup_states
-WHERE day < @day::date
+WHERE day < @day::date AND (project_id, recipe) > (@after_project_id::uuid, @after_recipe::text)
 ORDER BY project_id, recipe, day DESC
-LIMIT 10000;
+LIMIT @maximum;
 
 -- name: DeleteRollupsOfDay :exec
 DELETE FROM run_rollups WHERE day = @day::date;
@@ -70,11 +70,29 @@ LIMIT 400;
 DELETE FROM run_rollups WHERE ctid IN (SELECT ctid FROM run_rollups WHERE day < @day::date LIMIT 10000);
 
 -- name: DeleteLoopStatesBefore :execrows
--- The fix loops' states of the days past the retention, a bounded batch; a state of a loop still
--- open is kept: the latest of each project and recipe stays, so a later day still starts from it.
+-- The fix loops' states of the days past the retention, a bounded batch. Each recipe keeps its
+-- latest state before the cutoff: a retained day computed again starts from it; only the states a
+-- later one before the cutoff replaced go.
 DELETE FROM run_rollup_states WHERE ctid IN (
     SELECT s.ctid FROM run_rollup_states s
     WHERE s.day < @day::date
-      AND EXISTS (SELECT FROM run_rollup_states later WHERE later.project_id = s.project_id AND later.recipe = s.recipe AND later.day > s.day)
+      AND EXISTS (
+          SELECT FROM run_rollup_states later
+          WHERE later.project_id = s.project_id AND later.recipe = s.recipe AND later.day > s.day AND later.day < @day::date
+      )
     LIMIT 10000
 );
+
+-- name: MarkRollupDaysDirty :exec
+-- The UTC days whose facts changed, in the transaction of the change (B118): marked anew when
+-- they were marked already, so a pass that read the earlier mark does not clear them.
+INSERT INTO run_rollup_dirty_days (utc_day) SELECT unnest(@utc_days::date[])
+ON CONFLICT (utc_day) DO UPDATE SET marked_at = clock_timestamp();
+
+-- name: ListRollupDirtyDays :many
+-- The days marked, oldest first; few: each pass clears what it computed.
+SELECT utc_day, marked_at FROM run_rollup_dirty_days ORDER BY utc_day LIMIT 10000;
+
+-- name: ClearRollupDirtyDay :exec
+-- A mark the pass read, cleared in the transaction that replaced the last day it overlaps.
+DELETE FROM run_rollup_dirty_days WHERE utc_day = @utc_day::date AND marked_at = @marked_at::timestamptz;

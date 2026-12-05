@@ -40,8 +40,19 @@ CREATE TABLE run_rollup_states (
     PRIMARY KEY (project_id, recipe, day)
 );
 
+-- The days whose facts changed since their rollups were computed (B118), by the UTC day of the
+-- facts (their partition): marked in the same transaction as the change (a batch of facts, a late
+-- one, the catch-up, the attach of a staged partition), cleared only in the transaction that
+-- replaces the rollups of every day of the time zone the UTC day overlaps, and only the mark that
+-- pass read: one set again meanwhile carries a later marked_at and stays. A crash between the two
+-- loses nothing.
+CREATE TABLE run_rollup_dirty_days (
+    utc_day    date PRIMARY KEY,
+    marked_at  timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
 -- The last day whose rollups are final, and the time zone they were computed in; one row. A day
--- after it is computed again with the next batch, and a changed TIME_ZONE computes them all again.
+-- after it is computed again with the next pass, and a changed TIME_ZONE computes them all again.
 CREATE TABLE run_rollups_through (
     id         boolean PRIMARY KEY DEFAULT true CHECK (id),
     day        date NOT NULL,

@@ -128,17 +128,16 @@ func (s *FactService) Run(ctx context.Context) error {
 			return nil
 		case runs := <-s.queue:
 			if s.write(ctx, runs) {
-				if earliest, ended := earliestEnd(runs); ended {
-					s.rollUp(ctx, earliest)
-				}
+				s.rollUp(ctx) // the batch marked its days with its facts (B118)
 			}
 		case <-retry.C:
 			s.requestCatchUp()
 		case <-s.catchUp:
-			earliest, err := s.catchUpFrom(ctx)
-			// what was written is rolled up, also after a catch-up that failed part of the way; at
-			// the start this is the backfill (rollUp computes from the last final day on)
-			s.rollUp(ctx, earliest)
+			err := s.CatchUp(ctx)
+			// what was written marked its days, also after a catch-up that failed part of the way,
+			// and a housekeeping's catch-up and the attach of a staged day marked theirs; at the
+			// start this is the backfill (the days after the last final one)
+			s.rollUp(ctx)
 			if err != nil && ctx.Err() == nil {
 				retry.Reset(backoff)
 				backoff = min(2*backoff, catchUpRetryCap)
@@ -198,14 +197,6 @@ func (s *FactService) record(ctx context.Context, runs []model.Run) (recorded, a
 // fails is written run by run: a run whose fact fails is skipped, so it cannot strand the pages
 // after it, and stays missing for the next catch-up; the answer is then the failure.
 func (s *FactService) CatchUp(ctx context.Context) error {
-	_, err := s.catchUpFrom(ctx)
-	return err
-}
-
-// catchUpFrom is CatchUp; it also answers when the earliest run it read ended (now when none),
-// from which the rollups are computed again.
-func (s *FactService) catchUpFrom(ctx context.Context) (time.Time, error) {
-	earliest := s.now()
 	we := wideevent.Begin(s.emitter, "facts.catch_up")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
@@ -216,13 +207,10 @@ func (s *FactService) catchUpFrom(ctx context.Context) (time.Time, error) {
 		missing, err := s.missingPage(ctx, since, after)
 		if err != nil {
 			we.Int("facts.recorded", total).Failure(err)
-			return earliest, err
+			return err
 		}
 		if len(missing) == 0 {
 			break
-		}
-		if first, ended := earliestEnd(missing); ended && first.Before(earliest) {
-			earliest = first
 		}
 		recorded, failed, err := s.recordPage(ctx, missing)
 		total, skipped, after = total+recorded, skipped+failed, missing[len(missing)-1]
@@ -231,10 +219,10 @@ func (s *FactService) catchUpFrom(ctx context.Context) (time.Time, error) {
 	we.Int("facts.recorded", total).Int("facts.skipped", skipped)
 	if failure != nil {
 		we.Failure(fmt.Errorf("%d runs without a fact, kept for the next catch-up: %w", skipped, failure))
-		return earliest, failure
+		return failure
 	}
 	we.Success()
-	return earliest, nil
+	return nil
 }
 
 // missingPage reads one page of the runs without a fact, bounded.

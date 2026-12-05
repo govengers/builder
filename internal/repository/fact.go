@@ -61,7 +61,11 @@ func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, err
 				failures = append(failures, err)
 			}
 		})
-		return errors.Join(append(failures, results.Close())...)
+		if err := errors.Join(append(failures, results.Close())...); err != nil {
+			return err
+		}
+		// the Insights rollups of these days are due again, marked with the facts (B118)
+		return sqlc.New(transaction).MarkRollupDaysDirty(ctx, factDays(facts))
 	})
 	if err != nil {
 		return 0, fmt.Errorf("record %d run facts: %w", len(facts), err)
@@ -224,7 +228,27 @@ func attachDay(ctx context.Context, connection *pgx.Conn, day pgtype.Date, batch
 	if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.ValidateRunFactDay(ctx, day) }); err != nil {
 		return err
 	}
-	return step(ctx, connection, func(queries *sqlc.Queries) error { return queries.AttachRunFactDay(ctx, day) })
+	return step(ctx, connection, func(queries *sqlc.Queries) error {
+		if err := queries.AttachRunFactDay(ctx, day); err != nil {
+			return err
+		}
+		// the day's rows were invisible while staged: its Insights rollups are due again (B118)
+		return queries.MarkRollupDaysDirty(ctx, []pgtype.Date{day})
+	})
+}
+
+// factDays are the UTC days (partitions) of facts, each once.
+func factDays(facts []sqlc.InsertRunFactParams) []pgtype.Date {
+	seen := map[pgtype.Date]bool{}
+	days := make([]pgtype.Date, 0, 1)
+	for _, fact := range facts {
+		day := dateOf(fact.FinishedOn.Time)
+		if !seen[day] {
+			seen[day] = true
+			days = append(days, day)
+		}
+	}
+	return days
 }
 
 // unboundedBatches lets inBatches run until a step takes fewer rows than a batch.

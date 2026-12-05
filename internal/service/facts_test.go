@@ -20,10 +20,11 @@ import (
 
 // factFixture is a fact service with a run service on one database.
 type factFixture struct {
-	pool   *pgxpool.Pool
-	runs   *service.RunService
-	facts  *service.FactService
-	events *testapplication.Events
+	repositories *testapplication.Repositories
+	pool         *pgxpool.Pool
+	runs         *service.RunService
+	facts        *service.FactService
+	events       *testapplication.Events
 	// identity is an admin key's, for the requests (a context is never kept in a struct).
 	identity *auth.Identity
 }
@@ -55,7 +56,7 @@ func newFactFixture(t *testing.T) *factFixture {
 		{Name: "check", Command: []string{"true"}, Timeout: time.Minute, Kind: model.RecipeKindCheck},
 	}})
 	require.NoError(t, err)
-	return &factFixture{pool: pool, runs: runs, facts: facts, events: events, identity: auth.IdentityFrom(admin)}
+	return &factFixture{repositories: repositories, pool: pool, runs: runs, facts: facts, events: events, identity: auth.IdentityFrom(admin)}
 }
 
 // finished requests a run with its commit and finishes it green, with stages.

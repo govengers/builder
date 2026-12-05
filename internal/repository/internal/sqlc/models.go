@@ -275,6 +275,11 @@ type RunRollup struct {
 	AbandonedLoops        int64
 }
 
+type RunRollupDirtyDay struct {
+	UtcDay   pgtype.Date
+	MarkedAt time.Time
+}
+
 type RunRollupState struct {
 	Day       pgtype.Date
 	ProjectID uuid.UUID
