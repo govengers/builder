@@ -158,7 +158,15 @@ func (a *Agent) runStarted(ctx context.Context, identity Identity, served *liste
 		cancel()
 		return errors.Join(fmt.Errorf("agent: the internal listener: %w", err), ignoreCanceled(<-ran))
 	case err := <-ran:
-		return errors.Join(fmt.Errorf("agent: %w", err), a.stop(served))
+		switch {
+		case ctx.Err() != nil: // the stop came as Start returned
+			return errors.Join(ignoreCanceled(err), a.stop(served))
+		case err == nil:
+			err = errors.New("agent: its work ended before its stop")
+		default:
+			err = fmt.Errorf("agent: %w", err)
+		}
+		return errors.Join(err, a.stop(served))
 	}
 }
 

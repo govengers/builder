@@ -52,6 +52,9 @@ func NewHost(options *HostOptions) (*Host, error) {
 		options.Emitter == nil || options.Registerer == nil {
 		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter and the Registerer are required")
 	}
+	if _, err := socket.URL(options.ServerURL); err != nil {
+		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
+	}
 	return &Host{options: *options}, nil
 }
 
@@ -83,8 +86,9 @@ func (h *Host) Checks() map[string]health.Check {
 }
 
 // Start runs the socket and the runtime's event stream as identity until ctx ends. The socket
-// starts first: the hello goes out before any cleanup of the runtime (B86's start order), which
-// W8f brings.
+// starts first, and the event stream, whose hooks are where the agent follows and cleans up its
+// containers (W8f), opens only once the first hello went out (socket.Greeted): the hello comes
+// before any cleanup (B86's start order). W8f's cleanup at the start goes behind the same gate.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
 	connection, err := socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key, Hello: h.hello(identity.Session),
@@ -106,7 +110,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	defer func() { _ = runtime.Close() }()
 	h.socket.Store(connection)
 	h.engine.Store(runtime)
-	return runBoth(ctx, connection.Run, runtime.Watch)
+	return runBoth(ctx, connection.Run, connection.Greeted(), runtime.Watch)
 }
 
 // hello is the hello of each connection (B82): the session, the version, the limits and the
@@ -129,13 +133,14 @@ func (h *Host) fence() {
 	we.Emit()
 }
 
-// runBoth runs first and second until ctx ends or either fails, which ends the other.
-func runBoth(ctx context.Context, first, second func(ctx context.Context) error) error {
+// runBoth runs first, and second once gate is closed, until ctx ends or either fails, which ends
+// the other.
+func runBoth(ctx context.Context, first func(ctx context.Context) error, gate <-chan struct{}, second func(ctx context.Context) error) error {
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ended := make(chan error, 2)
 	var group sync.WaitGroup
-	for _, run := range []func(ctx context.Context) error{first, second} {
+	start := func(run func(ctx context.Context) error) {
 		group.Go(func() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
@@ -145,7 +150,14 @@ func runBoth(ctx context.Context, first, second func(ctx context.Context) error)
 			ended <- run(running)
 		})
 	}
-	err := <-ended
+	start(first)
+	var err error
+	select {
+	case <-gate:
+		start(second)
+		err = <-ended
+	case err = <-ended:
+	}
 	cancel()
 	group.Wait()
 	close(ended)

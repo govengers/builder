@@ -285,3 +285,34 @@ func TestABrokenInstanceIDIsReplacedLoudly(t *testing.T) {
 	_, err := uuid.Parse(fmt.Sprint(field(started, "agent", "instance")))
 	require.NoError(t, err, "a new instance")
 }
+
+// A stop is no failure, also when the agent's work returns as the stop comes: Run answers nil;
+// work that ends before any stop ends the agent with an error.
+func TestAStopIsNoFailureAndWorkThatEndsIsOne(t *testing.T) {
+	t.Parallel()
+	for range 50 {
+		listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		recorded := newEvents()
+		running, err := agent.New(&agent.Options{
+			DataDirectory: t.TempDir(), MetricsListener: listener, Registry: telemetry.NewRegistry(), Emitter: recorded.emitter(), Version: "test",
+			Start: func(ctx context.Context, _ agent.Identity) error { <-ctx.Done(); return nil },
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		ended := make(chan error, 1)
+		go func() { ended <- running.Run(ctx) }()
+		recorded.await(t, "startup.agent")
+		cancel()
+		require.NoError(t, <-ended, "a SIGTERM exits 0")
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	running, err := agent.New(&agent.Options{
+		DataDirectory: t.TempDir(), MetricsListener: listener, Registry: telemetry.NewRegistry(), Emitter: newEvents().emitter(), Version: "test",
+		Start: func(context.Context, agent.Identity) error { return nil },
+	})
+	require.NoError(t, err)
+	require.ErrorContains(t, running.Run(t.Context()), "its work ended before its stop")
+}

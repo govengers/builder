@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	"github.com/stretchr/testify/require"
@@ -26,6 +29,14 @@ import (
 // open; its stop makes the runtime silent.
 func runtimeAnswering(t *testing.T) (string, func()) {
 	t.Helper()
+	path, stop, _ := runtimeCounting(t)
+	return path, stop
+}
+
+// runtimeCounting is runtimeAnswering that also counts the event streams opened.
+func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
+	t.Helper()
+	var streams atomic.Int32
 	directory, err := os.MkdirTemp("/tmp", "runtime") // a unix socket's path is short
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(directory) })
@@ -38,6 +49,7 @@ func runtimeAnswering(t *testing.T) (string, func()) {
 		case strings.HasSuffix(request.URL.Path, "/_ping"):
 			_, _ = writer.Write([]byte("OK"))
 		case strings.HasSuffix(request.URL.Path, "/events"):
+			streams.Add(1)
 			writer.Header().Set("Content-Type", "application/json")
 			writer.WriteHeader(http.StatusOK)
 			writer.(http.Flusher).Flush()
@@ -49,7 +61,7 @@ func runtimeAnswering(t *testing.T) (string, func()) {
 	go func() { _ = server.Serve(listener) }()
 	stop := func() { _ = server.Close() }
 	t.Cleanup(stop)
-	return path, stop
+	return path, stop, &streams
 }
 
 // The agent connects to the leading server with its key, says hello as its session with its
@@ -100,4 +112,43 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 		status, body := started.get(t, health.ReadinessRoute)
 		return status == http.StatusServiceUnavailable && strings.Contains(body, `"runtime":"failed"`)
 	}, liveness, 50*time.Millisecond, "not ready once the runtime is silent")
+}
+
+// The runtime's event stream, whose hooks are where W8f cleans up, opens only once the first hello
+// went out: an agent refused by every dial opens none (B86's start order).
+func TestTheEventStreamWaitsForTheFirstHello(t *testing.T) {
+	t.Parallel()
+	refusing := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(refusing.Close)
+	runtimeSocket, _, streams := runtimeCounting(t)
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
+		Rhythm: socket.Rhythm{BackoffFirst: 50 * time.Millisecond, BackoffCap: 100 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	time.AfterFunc(time.Second, cancel) // a stop after a second of refusals
+	require.NoError(t, host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}), "a stop ends it without an error")
+	require.Zero(t, streams.Load(), "no hello went out: no event stream")
+}
+
+// BUILDER_URL must be an absolute http or https URL with a host, refused before the agent takes
+// its directory.
+func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
+	t.Parallel()
+	for _, serverURL := range []string{"http://", "builder.example.com", "ftp://builder.example.com", "https://user:secret@builder.example.com", "/relative"} {
+		_, err := agent.NewHost(&agent.HostOptions{
+			ServerURL: serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
+			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
+			Registerer: telemetry.NewRegistry(),
+		})
+		require.ErrorContains(t, err, "no absolute http or https URL", serverURL)
+	}
+	url, err := socket.URL("https://builder.example.com/base/")
+	require.NoError(t, err)
+	require.Equal(t, "wss://builder.example.com/base/api/v1/agents/socket", url)
 }
