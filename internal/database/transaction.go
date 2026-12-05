@@ -2,10 +2,13 @@ package database
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/govengers/livewire"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -52,10 +55,19 @@ func InTransaction(ctx context.Context, database Beginner, work func(transaction
 }
 
 // NewTransactor makes livewire's transactions commit on CommitContext: livewire runs a read on
-// the request's context and a socket's units on the socket's, which a client ends at will.
+// the request's context and a socket's units on the socket's, which a client ends at will. A read's
+// transaction plans each statement with its values (PlanReadsWithValues).
 func NewTransactor(transactor livewire.Transactor) livewire.Transactor {
 	return committingTransactor{Transactor: transactor}
 }
+
+// PlanReadsWithValues is the statement every livewire read transaction begins with (design B43):
+// livewire binds every filter value and a count's cap, and re-runs a read on every change of its
+// tables for every viewer; after five executions of a prepared statement PostgreSQL may switch to
+// a generic plan, which knows none of those values and so may scan where they select a few rows
+// (the Live page's "ended today" count did). SET LOCAL ends with the transaction: the server's
+// other statements, the hot path's included, keep the plan cache's default (B99).
+const PlanReadsWithValues = "SET LOCAL plan_cache_mode = force_custom_plan"
 
 type committingTransactor struct {
 	livewire.Transactor
@@ -66,11 +78,30 @@ func (t committingTransactor) Begin(ctx context.Context, details livewire.Transa
 	if err != nil {
 		return nil, err
 	}
+	if details.ReadOnly {
+		if err := planWithValues(ctx, transaction); err != nil {
+			return nil, errors.Join(err, transaction.Rollback(ctx))
+		}
+	}
 	committing := committingTransaction{Transaction: transaction}
 	if describer, describes := transaction.(livewire.CallDescriber); describes {
 		return describingTransaction{committingTransaction: committing, describer: describer}, nil
 	}
 	return committing, nil
+}
+
+// planWithValues runs PlanReadsWithValues in the read transaction.
+func planWithValues(ctx context.Context, transaction livewire.Transaction) error {
+	handle, executes := transaction.Handle().(interface {
+		Exec(ctx context.Context, statement string, arguments ...any) (pgconn.CommandTag, error)
+	})
+	if !executes {
+		return fmt.Errorf("database: a read transaction's handle %T runs no statement", transaction.Handle())
+	}
+	if _, err := handle.Exec(ctx, PlanReadsWithValues); err != nil {
+		return fmt.Errorf("database: plan the read with its values: %w", err)
+	}
+	return nil
 }
 
 type committingTransaction struct {

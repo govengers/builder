@@ -7,8 +7,11 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/postgrestest"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -212,4 +215,42 @@ func TestTheReportingViewReadsTheAgentsStages(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(), `SELECT assign_milliseconds, deliver_milliseconds, report_milliseconds
 		FROM run_facts_all WHERE run_id = $1`, run).Scan(&assign, &deliver, &report))
 	require.Equal(t, []int64{5, 6, 7}, []int64{assign, deliver, report})
+}
+
+// A livewire read plans its statements with their values (database.PlanReadsWithValues); a write
+// and every other session of the pool keep the plan cache's default, and the read's setting ends
+// with its transaction.
+func TestOnlyLivewireReadsPlanWithTheirValues(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	livewireTransactor, err := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	require.NoError(t, err)
+	transactor := database.NewTransactor(livewireTransactor)
+	mode := func(handle any) string {
+		t.Helper()
+		var current string
+		require.NoError(t, handle.(interface {
+			QueryRow(ctx context.Context, statement string, arguments ...any) pgx.Row
+		}).QueryRow(t.Context(), "SHOW plan_cache_mode").Scan(&current))
+		return current
+	}
+	require.Equal(t, "auto", mode(pool), "an ordinary session")
+
+	// each transaction ends before its assertion, so a failing one leaves no connection taken
+	read, err := transactor.Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	require.NoError(t, err)
+	inRead := mode(read.Handle())
+	require.NoError(t, read.Commit(t.Context()))
+	require.Equal(t, "force_custom_plan", inRead, "a livewire read")
+
+	write, err := transactor.Begin(t.Context(), livewire.TransactionDetails{Mutation: "createProject"})
+	require.NoError(t, err)
+	inWrite := mode(write.Handle())
+	require.NoError(t, write.Rollback(t.Context()))
+	require.Equal(t, "auto", inWrite, "a livewire write")
+
+	// the pool's connections after the read: SET LOCAL ended with it
+	for range 4 {
+		require.Equal(t, "auto", mode(pool))
+	}
 }
