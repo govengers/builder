@@ -296,7 +296,9 @@ func TestAKilledSupervisorsGroupKeepsTheStore(t *testing.T) {
 	_, err := next.Fetch(ctx, server.project, "next", commit)
 
 	require.ErrorContains(t, err, "own the store", "git's group still holds the store")
+	requireLockHeld(t, server) // and the server's lock: a collection waits for the group too
 	require.NoError(t, syscall.Kill(-group, syscall.SIGKILL))
+	server.requireLockFree(t)
 	_, err = next.Fetch(t.Context(), server.project, "next", commit)
 	require.NoError(t, err)
 }
@@ -313,7 +315,8 @@ func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
 	directory := t.TempDir()
 	started := filepath.Join(directory, "started")
 	slow := filepath.Join(directory, "git")
-	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) echo started > '" + started + "'; sleep 2;; esac\nexec git \"$@\"\n"
+	done := filepath.Join(directory, "done")
+	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) echo started > '" + started + "'; sleep 1; git \"$@\"; status=$?; echo done > '" + done + "'; exit $status;; esac\nexec git \"$@\"\n"
 	require.NoError(t, os.WriteFile(slow, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
 	agent := exec.CommandContext(t.Context(), os.Args[0])         //nolint:gosec // G204: this test binary, playing an agent
 	agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableGit+"="+slow, variableUnpin+"=victim")
@@ -326,8 +329,39 @@ func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
 	_, err = next.Fetch(t.Context(), server.project, "victim", commit)
 
 	require.NoError(t, err)
-	time.Sleep(3 * time.Second) // past the old deletion's end, had it run on
+	require.Eventually(t, func() bool { _, err := os.Stat(done); return err == nil }, 10*time.Second, 10*time.Millisecond,
+		"the old deletion ended (at once: the fetch owned the store only after it)")
 	require.Equal(t, commit, gitIn(t, next.GitDirectory(server.project), "rev-parse", "refs/pins/victim/"+commit), "the new fetch's pin stays")
+}
+
+// An unpin whose context ends kills its deletion's whole group, a descendant that ignores SIGTERM
+// included, and leaves the store free.
+func TestACanceledUnpinLeavesNoProcess(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	_, err := server.store(t).Fetch(t.Context(), server.project, "pin", commit)
+	require.NoError(t, err)
+	directory := t.TempDir()
+	started := filepath.Join(directory, "started")
+	stuck := filepath.Join(directory, "git")
+	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) (trap '' TERM; exec sleep 60) & echo started > '" + started + "'; wait; exit 0;; esac\nexec git \"$@\"\n"
+	require.NoError(t, os.WriteFile(stuck, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	store := server.storeWith(t, func(options *hostshare.Options) { options.Git = stuck })
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+		}
+		cancel()
+	}()
+
+	err = store.Unpin(ctx, server.project, "pin")
+
+	require.ErrorIs(t, err, context.Canceled)
+	server.requireLocksFree(t, store)
 }
 
 // playAgentFetching starts this test binary as an agent that fetches commit with the hanging git

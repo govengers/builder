@@ -240,6 +240,9 @@ func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error 
 	group := &process.Group{}
 	group.Starts(command) // ctx's end kills its whole group
 	if err := process.RunInGroup(command, group); err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("%w: %w", ctx.Err(), err)
+		}
 		return fmt.Errorf("hostshare: delete the pins of %s: %w: %s", pin, err, strings.TrimSpace(output.String()))
 	}
 	return nil
