@@ -61,17 +61,9 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 		sql       string
 		arguments []any
 	}{"page": {pageSQL, pageArguments}, "count": {countSQL, countArguments}} {
-		rows, err := application.Pool.Query(t.Context(), "EXPLAIN "+statement.sql, statement.arguments...)
-		require.NoError(t, err)
-		var plan strings.Builder
-		for rows.Next() {
-			var line string
-			require.NoError(t, rows.Scan(&line))
-			plan.WriteString(line + "\n")
-		}
-		require.NoError(t, rows.Err())
-		require.Contains(t, plan.String(), "runs_ended_at", "%s:\n%s\n%s", name, statement.sql, plan.String())
-		require.NotContains(t, plan.String(), "Seq Scan on runs", "%s:\n%s", name, plan.String())
+		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
+		require.Contains(t, plan, "runs_ended_at", "%s:\n%s\n%s", name, statement.sql, plan)
+		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
 	}
 }
 
@@ -100,4 +92,65 @@ func applyMigration(t *testing.T, pool *pgxpool.Pool, pattern string) {
 		_, err := connection.Exec(t.Context(), statement)
 		require.NoError(t, err, statement)
 	}
+}
+
+// The Fleet page's running runs of the agents (state running and an agent, oldest first, a page of
+// 100 and its capped count; the page groups them by agent) are read again on every change of runs
+// for every viewer (B43). The plans come from runs_agent_running (00020), exactly those runs, with a
+// year of ended runs, real statistics and every plan allowed. PostgreSQL keeps the custom plans of
+// the statement livewire re-runs: its generic plan, which cannot see the literal state, costs more.
+func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "fleet", Image: "sandbox:1", Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}}}, nil)
+	require.NoError(t, err)
+	agent, err := admin.CreateKey(t.Context(), api.CreateKeyRequest{Name: "agent-1", Role: api.RoleAgent}, nil)
+	require.NoError(t, err)
+	template, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "fleet", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	// a year of the one agent's ended runs, and three running now
+	_, err = application.Pool.Exec(t.Context(), `
+		INSERT INTO runs
+		SELECT (jsonb_populate_record(r, jsonb_build_object(
+			'id', gen_random_uuid(), 'state', CASE WHEN g <= 3 THEN 'running' ELSE 'cancelled' END, 'push_token_hash', NULL,
+			'commit_hash', repeat('a', 40), 'agent_id', $2::uuid, 'agent_session', gen_random_uuid(),
+			'created_at', now() - make_interval(days => g % 366, secs => g % 3600),
+			'cancelled_at', CASE WHEN g <= 3 THEN NULL ELSE now() - make_interval(days => g % 366) END))).*
+		FROM runs r, generate_series(1, 6000) g WHERE r.id = $1`, template.ID, agent.ID)
+	require.NoError(t, err)
+	_, err = application.Pool.Exec(t.Context(), "ANALYZE runs")
+	require.NoError(t, err)
+
+	document, err := query.Parse(repository.RunFields(), []byte(fmt.Sprintf(
+		`{"where":{"and":[{"field":"state","op":"eq","value":"running"},{"field":"agentId","op":"isNull","value":%t}]}}`, false)))
+	require.NoError(t, err)
+	listQuery, err := query.Compile(repository.RunFields(), document, []query.SortTerm{{Field: "createdAt"}}, query.Page{Limit: 100}, nil)
+	require.NoError(t, err)
+	listQuery.CountCap = controller.CountCap
+	pageSQL, pageArguments := listQuery.PageSQL(repository.RunSQL)
+	countSQL, countArguments := listQuery.CountSQL(repository.RunSQL)
+	for name, statement := range map[string]struct {
+		sql       string
+		arguments []any
+	}{"page": {pageSQL, pageArguments}, "count": {countSQL, countArguments}} {
+		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
+		require.Contains(t, plan, "runs_agent_running", "%s:\n%s", name, plan)
+		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
+	}
+}
+
+// explain answers the plan of statement, one line per row of EXPLAIN.
+func explain(t *testing.T, pool *pgxpool.Pool, statement string, arguments ...any) string {
+	t.Helper()
+	rows, err := pool.Query(t.Context(), statement, arguments...)
+	require.NoError(t, err)
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		require.NoError(t, rows.Scan(&line))
+		plan.WriteString(line + "\n")
+	}
+	require.NoError(t, rows.Err())
+	return plan.String()
 }

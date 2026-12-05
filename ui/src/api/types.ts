@@ -155,6 +155,7 @@ export interface RunItem {
   savedSeconds: number | null
   filesPrunedAt: string | null
   maintenanceUntil: string | null
+  agentId: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */

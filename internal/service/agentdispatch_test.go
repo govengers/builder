@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	livewireclient "github.com/govengers/livewire/client"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // The dispatch of runs to agents (EXECUTION=agent, B83, B84) is driven by a fake agent over a
@@ -57,6 +59,17 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	require.Equal(t, commit, assign.Commit)
 	assigned := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateRunning })
 	require.Equal(t, keyID, *assigned.AgentID, "assigned to the agent in one guarded move")
+	// the API names the agent, and the runs list finds the agent's running runs (the Fleet page)
+	admin := application.Client(t, testapplication.AdminKey)
+	item, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
+	require.NoError(t, err)
+	require.Equal(t, &keyID, item.AgentID)
+	running, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{Filter: &apiclient.RunsFilter{Where: new(livewireclient.And(
+		apiclient.RunsAgentIDEqual(keyID), apiclient.RunsStateEqual(apiclient.RunsStateRunning),
+	))}})
+	require.NoError(t, err)
+	require.Len(t, running.Items, 1)
+	require.Equal(t, run, running.Items[0].ID)
 
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})

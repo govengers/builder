@@ -318,6 +318,7 @@ const (
 	RunsDistinctFinishedAt    RunsDistinctField = "finishedAt"
 	RunsDistinctEndedAt       RunsDistinctField = "endedAt"
 	RunsDistinctFilesPrunedAt RunsDistinctField = "filesPrunedAt"
+	RunsDistinctAgentID       RunsDistinctField = "agentId"
 )
 
 // RunsIDEqual is the condition id eq.
@@ -728,4 +729,29 @@ func RunsFilesPrunedAtNotIn(values ...client.Time) client.Node[RunsField] {
 // RunsFilesPrunedAtIsNull is the condition filesPrunedAt isNull.
 func RunsFilesPrunedAtIsNull(value bool) client.Node[RunsField] {
 	return client.Condition(RunsField("filesPrunedAt"), query.OperatorIsNull, value)
+}
+
+// RunsAgentIDEqual is the condition agentId eq.
+func RunsAgentIDEqual(value uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorEqual, value)
+}
+
+// RunsAgentIDNotEqual is the condition agentId ne.
+func RunsAgentIDNotEqual(value uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorNotEqual, value)
+}
+
+// RunsAgentIDIn is the condition agentId in.
+func RunsAgentIDIn(values ...uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorIn, values)
+}
+
+// RunsAgentIDNotIn is the condition agentId notIn.
+func RunsAgentIDNotIn(values ...uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorNotIn, values)
+}
+
+// RunsAgentIDIsNull is the condition agentId isNull.
+func RunsAgentIDIsNull(value bool) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorIsNull, value)
 }

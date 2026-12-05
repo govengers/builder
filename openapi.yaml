@@ -1281,6 +1281,11 @@
       },
       "RunItem": {
         "properties": {
+          "agentId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "cancelledAt": {
             "format": "date-time",
             "nullable": true,
@@ -1448,7 +1453,8 @@
           "sourceRun",
           "savedSeconds",
           "filesPrunedAt",
-          "maintenanceUntil"
+          "maintenanceUntil",
+          "agentId"
         ],
         "type": "object"
       },
@@ -2752,6 +2758,93 @@
               "field": {
                 "enum": [
                   "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "agentId"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "agentId"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "agentId"
                 ],
                 "type": "string"
               },

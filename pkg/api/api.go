@@ -154,6 +154,9 @@ type RunItem struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117): its waiting deadline lies past it.
 	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
+	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
+	// agent took (it waits, was answered from the record, or the server executed it itself).
+	AgentID *uuid.UUID `json:"agentId"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.

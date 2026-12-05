@@ -42,6 +42,8 @@ func RunFields() query.Fields {
 		// when the run ended, finished or cancelled: what the Live page's day is cut by (B43)
 		{Name: "endedAt", Type: query.TypeTime, SQL: "coalesce(runs.finished_at, runs.cancelled_at)", Filter: true, Sort: true, Nullable: true},
 		{Name: "filesPrunedAt", Type: query.TypeTime, SQL: "run_files.pruned_at", Filter: true, Nullable: true},
+		// the agent a run was assigned to: the Fleet page's runs of an agent (B82, B83)
+		{Name: "agentId", Type: query.TypeUUID, SQL: "runs.agent_id", Filter: true, Nullable: true},
 	}
 }
 
