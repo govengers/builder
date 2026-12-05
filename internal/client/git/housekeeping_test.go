@@ -514,6 +514,28 @@ func TestOnlyTheRefLocksGo(t *testing.T) {
 	require.FileExists(t, other, "another lock stays")
 }
 
+// A link in place of refs/ is refused: nothing it points at is touched, and it is reported.
+func TestALinkInPlaceOfRefsIsNeverWalked(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+	elsewhere := filepath.Join(path, "not-refs")
+	require.NoError(t, os.MkdirAll(elsewhere, 0o750))
+	unrelated := filepath.Join(elsewhere, "unrelated.lock")
+	require.NoError(t, os.WriteFile(unrelated, nil, 0o600))
+	require.NoError(t, os.RemoveAll(filepath.Join(path, "refs")))
+	require.NoError(t, os.Symlink("not-refs", filepath.Join(path, "refs")))
+	require.NoError(t, os.WriteFile(filepath.Join(path, "packed-refs.lock"), nil, 0o600))
+
+	removed, err := repositories.RemoveStaleRefLocks(t.Context(), project, 0)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "refs is no directory")
+	require.FileExists(t, unrelated, "the link's target is never walked")
+	require.Equal(t, 1, removed.Files, "packed-refs.lock went all the same")
+}
+
 // A lock that cannot be removed is an error; the others go all the same.
 func TestARefLockThatCannotBeRemovedIsAnError(t *testing.T) {
 	t.Parallel()
@@ -542,18 +564,28 @@ func orphanGit(t *testing.T) (string, string) {
 	t.Helper()
 	directory := t.TempDir()
 	program, pids := filepath.Join(directory, "git"), filepath.Join(directory, "pids")
-	script := "#!/bin/sh\nfor argument; do\n    case \"$argument\" in\n    update-ref|receive-pack)\n        sleep 600 </dev/null >/dev/null 2>&1 &\n        echo $! >> " + pids + "\n        break\n        ;;\n    esac\ndone\nexec git \"$@\"\n"
+	script := "#!/bin/sh\nfor argument; do\n    case \"$argument\" in\n    update-ref|receive-pack)\n        sleep 600 </dev/null >/dev/null 2>&1 &\n        echo \"$! $*\" >> " + pids + "\n        break\n        ;;\n    esac\ndone\nexec git \"$@\"\n"
 	writeExecutable(t, program, script)
 	t.Cleanup(func() { killOrphans(pids) })
 	return program, pids
 }
 
-// killOrphans kills every child orphanGit left and waits until none holds a descriptor.
-func killOrphans(pids string) {
+// killOrphans kills every child orphanGit left whose git's arguments do not contain keep (none
+// when keep is empty), and waits until each is gone.
+func killOrphans(pids string, keep ...string) {
 	written, _ := os.ReadFile(pids) //nolint:gosec // G304: the test's own file
-	for _, field := range strings.Fields(string(written)) {
-		if pid, err := strconv.Atoi(field); err == nil {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+	for line := range strings.Lines(string(written)) {
+		pid, arguments, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if len(keep) > 0 && strings.Contains(arguments, keep[0]) {
+			continue
+		}
+		if number, err := strconv.Atoi(pid); err == nil {
+			_ = syscall.Kill(number, syscall.SIGKILL)
+			// The kill is delivered on its own time: wait until the process is gone (reaped by
+			// init, its parent git having ended), so its descriptors are closed.
+			for deadline := time.Now().Add(5 * time.Second); syscall.Kill(number, 0) == nil && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 	}
 }
@@ -588,4 +620,79 @@ func TestAGitThatOutlivesItsCallKeepsThePackedRefsLockFromItsRemoval(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, 1, removed.Files, "once the child ended")
 	require.NoFileExists(t, lock)
+}
+
+// Every entry point of the server that writes a repository's refs runs its git under the refs
+// lock and hands it on: a child of that git that outlives the call keeps the removal of stale ref
+// locks out, until it ended (B75). receive-pack is reached by a push over HTTP.
+func TestEveryRefWriterHandsTheRefsLockToItsGit(t *testing.T) {
+	t.Parallel()
+	program, pids := orphanGit(t)
+	repositories, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20, MaximumBaseRefs: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	server := runsServer(t, repositories, project)
+	caller := newCheckout(t)
+	snapshots := map[uuid.UUID]model.Snapshot{}
+
+	// inherits runs the entry point (its own error does not matter: its git ran) and requires
+	// that its git's child holds the refs lock, then ends that child.
+	// keep names the one git of the call that is checked: the children of its other gits end first.
+	inherits := func(name string, call func() error, keep ...string) {
+		t.Helper()
+		before := orphans(pids)
+		_ = call()
+		require.Greater(t, orphans(pids), before, "%s ran a ref-writing git", name)
+		if len(keep) > 0 {
+			killOrphans(pids, keep...)
+		}
+		_, err := repositories.RemoveStaleRefLocks(t.Context(), project, 0)
+		require.ErrorIs(t, err, git.ErrRefsBusy, "%s handed the refs lock to its git", name)
+		killOrphans(pids)
+		_, err = repositories.RemoveStaleRefLocks(t.Context(), project, 10*time.Second)
+		require.NoError(t, err, "free again once %s's child ended", name)
+	}
+	push := func(content string) uuid.UUID {
+		caller.write("file", content)
+		tree := caller.tree()
+		run := uuid.Must(uuid.NewV7())
+		snapshots[run] = model.Snapshot{Commit: caller.commit(tree), Tree: tree}
+		inherits("Receive", func() error {
+			output, err := caller.push(server.URL+"/git/"+run.String()+".git", snapshots[run].Commit+":refs/runs/"+run.String())
+			require.NoError(t, err, output)
+			return nil
+		})
+		return run
+	}
+	first := push("one")
+	inherits("Accept", func() error { return repositories.Accept(t.Context(), project, first, snapshots[first], true) })
+	second := push("two")
+	inherits("Accept", func() error { return repositories.Accept(t.Context(), project, second, snapshots[second], true) })
+	inherits("RetireBases", func() error { return repositories.RetireBases(t.Context(), project, noOpenRuns) })
+	inherits("ExpireRetired", func() error {
+		_, err := repositories.ExpireRetired(t.Context(), project, time.Now().Add(time.Minute))
+		return err
+	})
+	pinned := uuid.Must(uuid.NewV7())
+	inherits("Pin", func() error { return repositories.Pin(t.Context(), project, pinned, snapshots[first].Commit) })
+	inherits("Unpin", func() error { return repositories.Unpin(t.Context(), project, pinned) })
+	inherits("Pin of a tree, its deletion", func() error {
+		return repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), snapshots[first].Tree)
+	}, "update-ref -d")
+	inherits("Discard", func() error { return repositories.Discard(t.Context(), project, second) })
+	inherits("DeleteRunRefs", func() error { return repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{first}) })
+	inherits("ResetMirror", func() error { return repositories.ResetMirror(t.Context(), project, 1) })
+	inherits("PublishMirror", func() error {
+		return repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", New: snapshots[first].Commit}})
+	})
+}
+
+// orphans counts the children orphanGit left so far.
+func orphans(pids string) int {
+	written, _ := os.ReadFile(pids) //nolint:gosec // G304: the test's own file
+	return strings.Count(string(written), "\n")
 }

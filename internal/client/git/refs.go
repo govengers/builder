@@ -82,6 +82,11 @@ func removeStaleRefLocks(ctx context.Context, repository string, within time.Dur
 		return nil
 	}
 	failures := []error{remove(packedRefsLock)}
+	// WalkDir follows a link at its starting path: refs/ itself must be a directory, not a link,
+	// or nothing below it is touched.
+	if information, err := root.Lstat("refs"); err == nil && !information.IsDir() {
+		return removed, errors.Join(append(failures, fmt.Errorf("git: %s/refs is no directory (%s); no lock below it removed", repository, information.Mode().Type()))...)
+	}
 	err = fs.WalkDir(root.FS(), "refs", func(name string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
