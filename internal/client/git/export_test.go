@@ -105,3 +105,8 @@ func ClassifyStepFailure(ctx context.Context, err error) error {
 
 // MirrorStderrBytes is the bound of a step's git's standard error.
 const MirrorStderrBytes = mirrorStderrBytes
+
+// RecoverRefLocks runs a failed write's recovery of the repository's stale ref locks.
+func RecoverRefLocks(ctx context.Context, repository string) error {
+	return recoverRefLocks(ctx, repository)
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -51,6 +52,10 @@ func TestAPassWhoseRefsLockStaysBusyNamesItAfterItsWait(t *testing.T) {
 	require.Len(t, report.refLocksBusy, 1)
 	require.Empty(t, report.staleLocks)
 	require.True(t, remote.listed, "the deletions went on")
+	we := wideevent.Begin(wideevent.EmitterFunc(func(*wideevent.Event) {}), "test.pass")
+	report.record(we, "completed", time.Second)
+	fields, _ := we.FieldsMap()["housekeeping"].(map[string]any)
+	require.Equal(t, report.refLocksBusy, fields["ref_locks_busy"], "the busy repository is named on the pass's event")
 }
 
 // A failure to remove the stale ref locks other than a busy lock stays a failure of the pass.

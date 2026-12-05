@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -870,4 +871,39 @@ func preparedTransaction(t *testing.T, repository, commands string) (commit func
 		}
 		return command.Wait()
 	}
+}
+
+// Two recoveries in one unit of work add up on its wide event: attempts and files summed, the
+// oldest lock's age the larger (B75).
+func TestTheRecoveriesOfOneUnitOfWorkAddUpOnItsEvent(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+	we := wideevent.Begin(wideevent.EmitterFunc(func(*wideevent.Event) {}), "test.recovery")
+	ctx := wideevent.NewContext(t.Context(), we)
+	plant := func(names ...string) {
+		for _, name := range names {
+			file := filepath.Join(path, filepath.FromSlash(name))
+			require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+			require.NoError(t, os.WriteFile(file, nil, 0o600))
+		}
+	}
+
+	plant("packed-refs.lock", "refs/pins/a.lock")
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(filepath.Join(path, "packed-refs.lock"), old, old))
+	require.NoError(t, git.RecoverRefLocks(ctx, path))
+	plant("refs/runs/b.lock")
+	require.NoError(t, git.RecoverRefLocks(ctx, path))
+
+	fields := map[string]any{}
+	for _, field := range we.Fields() {
+		fields[field.Key] = field.Value
+	}
+	require.Equal(t, 2, fields["git.ref_lock_recovery.attempts"])
+	require.Equal(t, 3, fields["git.ref_lock_recovery.files"])
+	require.GreaterOrEqual(t, fields["git.ref_lock_recovery.oldest_seconds"], 3599, "the older of the two recoveries' oldest")
+	require.Equal(t, filepath.Base(path), fields["git.ref_lock_recovery.repository"])
 }
