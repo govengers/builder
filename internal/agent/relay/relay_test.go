@@ -2,6 +2,7 @@ package relay_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -300,4 +301,47 @@ func TestASettledRemovalLeavesANewerFencesLog(t *testing.T) {
 	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
 	require.NoError(t, err)
 	require.Equal(t, "of the newer fence", string(kept))
+}
+
+// gatedSender holds every binary frame until its gate opens: a slow server.
+type gatedSender struct {
+	*sender
+	gate chan struct{}
+}
+
+func (g *gatedSender) SendBinary(generation int64, data []byte) error {
+	<-g.gate
+	return g.sender.SendBinary(generation, data)
+}
+
+// Flush waits until every copy sent its log and its logEnd on the delivering connection, and
+// ends with its context when the server is too slow; what is not flushed stays to be sent (B86).
+func TestFlushWaitsForTheCopiesWithinItsBound(t *testing.T) {
+	t.Parallel()
+	agentDirectory := filepath.Join(t.TempDir(), "agent")
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory})
+	require.NoError(t, err)
+	slow := &gatedSender{sender: &sender{}, gate: make(chan struct{})}
+	copying, err := relay.New(relay.Options{Logs: logs, Sender: slow})
+	require.NoError(t, err)
+	t.Cleanup(copying.Close)
+	require.NoError(t, copying.Flush(t.Context()), "nothing to flush without a connection")
+	fixture := &fixture{logs: logs, sender: slow.sender, relay: copying}
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	copying.Follow(pair, false)
+	data := pattern(200 << 10)
+	fixture.write(t, pair.Run, data)
+	fixture.connect(1, nil)
+
+	bounded, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, copying.Flush(bounded), context.DeadlineExceeded, "a slow server: the stop's bound ends the flush")
+	held, _ := slow.copied(0)
+	require.Less(t, len(held), len(data), "the rest is still owed")
+
+	close(slow.gate)
+	require.NoError(t, copying.Flush(t.Context()))
+	held, ends := slow.copied(0)
+	require.Equal(t, data, held, "flushed: the whole log")
+	require.Len(t, ends, 1, "and its logEnd")
 }

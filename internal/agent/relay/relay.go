@@ -64,6 +64,7 @@ type Relay struct {
 	offsets    map[uuid.UUID]int64 // by run: where the leader's copy ends, as the last welcome named it
 	copies     map[runs.Pair]*copier
 	changed    chan struct{} // closed and replaced at every change a copy waits for
+	progressed chan struct{} // closed and replaced whenever a copy's backlog changed: Flush waits on it
 }
 
 // New checks the options; the relay copies until Close.
@@ -85,7 +86,7 @@ func New(options Options) (*Relay, error) {
 	}
 	return &Relay{
 		options: options, sent: sent, closing: make(chan struct{}),
-		offsets: map[uuid.UUID]int64{}, copies: map[runs.Pair]*copier{}, changed: make(chan struct{}),
+		offsets: map[uuid.UUID]int64{}, copies: map[runs.Pair]*copier{}, changed: make(chan struct{}), progressed: make(chan struct{}),
 	}, nil
 }
 
@@ -107,7 +108,7 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 		_ = follower.Close()
 		return
 	}
-	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1, done: make(chan struct{})}
+	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1, done: make(chan struct{}), behind: true}
 	r.copies[pair] = copying
 	r.wait.Add(1)
 	go copying.run()
@@ -137,6 +138,8 @@ func (r *Relay) Settled(pair runs.Pair, why runs.Ending) {
 	delete(r.copies, pair)
 	copying.stopped = true
 	r.changeLocked()
+	close(r.progressed) // Flush no longer waits for it
+	r.progressed = make(chan struct{})
 	r.mutex.Unlock()
 	<-copying.done // the copy no longer reads the log
 	_ = execute.RemoveLog(r.options.Logs.Directory(pair.Run))
@@ -208,6 +211,33 @@ func (r *Relay) context() (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+// Flush waits until every copy has sent what its log holds, and its logEnd once complete, on the
+// connection that delivers, or ctx ends: the agent's stop calls it within B86's bound while its
+// socket still delivers, so a run's last bytes go out with its last frames. A log not flushed
+// stays and the next start sends it from where the leader's copy ends (a kept outcome's pair is
+// followed again at restore). Without a delivering connection there is nothing to wait for.
+func (r *Relay) Flush(ctx context.Context) error {
+	for {
+		r.mutex.Lock()
+		pending := false
+		if r.delivering != 0 {
+			for _, copying := range r.copies {
+				pending = pending || copying.behind
+			}
+		}
+		progressed := r.progressed
+		r.mutex.Unlock()
+		if !pending {
+			return nil
+		}
+		select {
+		case <-progressed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // changeLocked wakes every copy that waits for a change.
 func (r *Relay) changeLocked() {
 	close(r.changed)
@@ -223,6 +253,7 @@ type copier struct {
 	done chan struct{} // closed when run returned
 
 	// under the relay's mutex
+	behind    bool // the log holds bytes, or a logEnd, not yet sent: what Flush waits for
 	stopped   bool // a final Settled took the copy: it ends at once and leaves the log to the caller
 	resend    *int64
 	settledAt time.Time
@@ -297,6 +328,7 @@ const (
 // step sends what the log holds beyond the offset, or its logEnd once it is complete.
 func (c *copier) step(generation int64) int {
 	size, complete, err := c.follower.Wait(context.Background(), -1) // answers at once: every log holds more than -1 bytes
+	defer func() { c.report(size > c.offset || (complete && !c.ended)) }()
 	switch {
 	case err != nil:
 		return waitChange
@@ -327,6 +359,18 @@ func (c *copier) step(generation int64) int {
 	}
 	c.ended = true
 	return sendMore // a settled pair goes now
+}
+
+// report records whether the copy is behind its log and tells Flush when that changed.
+func (c *copier) report(behind bool) {
+	c.relay.mutex.Lock()
+	defer c.relay.mutex.Unlock()
+	if c.behind == behind {
+		return
+	}
+	c.behind = behind
+	close(c.relay.progressed)
+	c.relay.progressed = make(chan struct{})
 }
 
 // wait blocks until the relay changes, a settled bound passes, the relay closes or, for
@@ -364,4 +408,6 @@ func (c *copier) remove() {
 	c.relay.mutex.Lock()
 	defer c.relay.mutex.Unlock()
 	delete(c.relay.copies, c.pair)
+	close(c.relay.progressed)
+	c.relay.progressed = make(chan struct{})
 }
