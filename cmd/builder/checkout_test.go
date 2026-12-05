@@ -67,7 +67,7 @@ func TestARunOnAnAgentEndsErroredUntilTheWorkspaceCheckout(t *testing.T) {
 		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet,
 	})
 	require.NoError(t, err)
-	executions := agent.ExecutionsOf(executor, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64})
+	executions := agent.ExecutionsOf(executor, runtimeBeforeTheContainer{}, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, "example.com/agent:1")
 	execution := executions.Execute(t.Context(), protocol.Assign{
 		Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
@@ -76,4 +76,38 @@ func TestARunOnAnAgentEndsErroredUntilTheWorkspaceCheckout(t *testing.T) {
 	release, err := execution.Release(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, release.Sandbox)
+}
+
+// removalsThatWait is a runtime whose network removals wait for their context.
+type removalsThatWait struct{ runtimeBeforeTheContainer }
+
+func (removalsThatWait) RemoveNetwork(ctx context.Context, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A sandbox's release ends with its context, through the adapter and the executor: a stopping
+// agent's removals keep its stop's bound, and what is left stays for a later release (B86).
+func TestAReleaseEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+	data, err := os.MkdirTemp("/tmp", "builder-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	runtime := removalsThatWait{}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"), Runtime: runtime,
+		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet,
+	})
+	require.NoError(t, err)
+	execution := agent.ExecutionsOf(executor, runtime, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, "example.com/agent:1").Execute(
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
+		func(time.Time) {})
+	bounded, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	_, err = execution.Release(bounded)
+	require.Error(t, err, "the network is still there")
+	require.Less(t, time.Since(began), 2*time.Second, "the release kept its context's bound")
 }

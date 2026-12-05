@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -46,13 +47,10 @@ func (s *FileStore) RemoveOutcome(pair runs.Pair) error {
 	defer s.mutex.Unlock()
 	directory := execute.RunDirectory(s.directory, pair.Run)
 	held, err := execute.ReadOutcome(directory)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil
-	case err == nil && held.Fence != pair.Fence:
-		return nil // another fence's
+	if removable, guarded := guard(err, held.Fence, pair); !removable {
+		return guarded
 	}
-	return execute.RemoveOutcome(directory) // a damaged file goes too
+	return execute.RemoveOutcome(directory)
 }
 
 // Outcomes implements runs.Store.
@@ -81,13 +79,27 @@ func (s *FileStore) RemoveReleased(pair runs.Pair) error {
 	defer s.mutex.Unlock()
 	directory := execute.RunDirectory(s.directory, pair.Run)
 	released, err := execute.ReadReleased(directory)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil
-	case err == nil && released.Fence != pair.Fence:
-		return nil
+	if removable, guarded := guard(err, released.Fence, pair); !removable {
+		return guarded
 	}
 	return execute.RemoveReleased(directory)
+}
+
+// guard decides a removal of the pair's file whose read answered err and fence: removable when the
+// file is the pair's fence, gone (its directory's durability is finished all the same) or not
+// JSON at all (no fence's: never restored, B86); another fence's stays; a file that cannot be read
+// stays and its error is answered, as its fence cannot be verified.
+func guard(err error, fence int64, pair runs.Pair) (removable bool, answer error) {
+	var syntax *json.SyntaxError
+	var mistyped *json.UnmarshalTypeError
+	switch {
+	case err == nil:
+		return fence == pair.Fence, nil // another fence's stays
+	case errors.Is(err, os.ErrNotExist), errors.As(err, &syntax), errors.As(err, &mistyped):
+		return true, nil
+	default:
+		return false, fmt.Errorf("read the file of %v to verify its fence: %w", pair, err)
+	}
 }
 
 // Releases implements runs.Store.

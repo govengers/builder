@@ -35,6 +35,7 @@ import (
 type fakeExecutions struct {
 	runs.Executor
 	removeLeftovers func(ctx context.Context) error
+	proof           error
 }
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
@@ -45,6 +46,8 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 	}
 	return f.removeLeftovers(ctx)
 }
+
+func (f fakeExecutions) ProveCgroups(context.Context) error { return f.proof }
 
 func (fakeExecutions) ContainerDied(string) {}
 
@@ -681,4 +684,26 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	require.Equal(t, runs.Pair{Run: run, Fence: 1}, relay.settled[0])
 	require.Equal(t, 1, relay.welcomes)
 	require.Equal(t, 1, relay.delivers)
+}
+
+// A runtime whose cgroups the start check cannot prove refuses the agent's start before it offers
+// a slot (B88).
+func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	runtimeSocket, _ := runtimeAnswering(t)
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
+		Executions: func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+			return fakeExecutions{Executor: greenRuns{}, proof: errors.New("the runtime runs the cgroupfs cgroup driver")}, nil
+		},
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	err = host.Start(context.WithoutCancel(t.Context()), agent.Identity{Instance: uuid.New(), Session: uuid.New()})
+	require.ErrorContains(t, err, "cgroupfs")
+	require.Error(t, host.Checks()["leftovers"](t.Context()), "never ready")
 }

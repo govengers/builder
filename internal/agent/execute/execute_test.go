@@ -491,16 +491,14 @@ func greenScript(_ *testing.T, runner *fakeRunner) {
 	runner.echo()
 }
 
-// A release removes the container, the network and the sandbox's directory, also on the stopping
-// agent's cancelled context (B86, B90).
+// A release removes the container, the network and the sandbox's directory (B86, B90); a stopping
+// agent's ended context is covered by TestACancelledExecutionEndsAtOnce.
 func TestAReleaseRemovesTheWholeSandbox(t *testing.T) {
 	t.Parallel()
 	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
 	directory := filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String())
 	require.DirExists(t, directory)
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.NoError(t, run.result.Release(cancelled))
+	require.NoError(t, run.result.Release(t.Context()))
 	require.NoDirExists(t, directory)
 	require.Len(t, run.runtime.removed, 1)
 	require.Equal(t, run.runtime.networks, run.runtime.removedNets)
@@ -601,8 +599,9 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(data, "agent", "sandboxes", "s1"))
 }
 
-// A cancelled context ends the execution at once, "the agent stopped"; the release that follows
-// kills and removes the sandbox (B86).
+// A cancelled context ends the execution at once, "the agent stopped", its container killed before
+// the log's durable close (B85's fence, B86's stop); a release on an ended context returns at once
+// and leaves the sandbox recorded, a later one removes it (B86).
 func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
@@ -613,9 +612,16 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		close(started)
 		runner.read(protocol.TypeStop) // the command runs on until the release closes the connection
 	}
+	killedBeforeSync := false
+	sync := func(file *os.File) error {
+		runtime.mutex.Lock()
+		killedBeforeSync = runtime.killed
+		runtime.mutex.Unlock()
+		return file.Sync()
+	}
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
-		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+		DataDirectory: data, Logs: boundedLogs(t, data, 0, 0, sync), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime,
+		Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
@@ -631,7 +637,12 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	})
 	require.Less(t, time.Since(began), 5*time.Second)
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
-	require.NoError(t, result.Release(ctx), "the release removes on its own context")
+	require.True(t, killedBeforeSync, "the container was killed before the log's sync")
+	began = time.Now()
+	require.Error(t, result.Release(ctx), "a release on an ended context removes nothing")
+	require.Less(t, time.Since(began), time.Second)
+	require.Empty(t, runtime.removed)
+	require.NoError(t, result.Release(t.Context()))
 	require.Len(t, runtime.removed, 1)
 }
 

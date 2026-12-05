@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -147,7 +148,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 			if err != nil {
 				return nil, err
 			}
-			seen.Executions = agent.ExecutionsOf(executor, limits)
+			seen.Executions = agent.ExecutionsOf(executor, runtime, limits, image) // the probe of B88 on this daemon
 			return seen, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: 2 * time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -160,7 +161,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 		cancel()
 		require.NoError(t, <-ended)
 		filter := "label=builder.agent=" + instance.String()
-		left := dockerCommand(t, "ps", "--all", "--quiet", "--filter", filter) + dockerCommand(t, "network", "ls", "--quiet", "--filter", filter)
+		left := dockerAfterTheTest(t, "ps", "--all", "--quiet", "--filter", filter) + dockerAfterTheTest(t, "network", "ls", "--quiet", "--filter", filter)
 		require.Empty(t, strings.TrimSpace(left), "the release removes the sandbox's container and network")
 	})
 	select {
@@ -180,23 +181,40 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 	}
 }
 
-// A sandbox killed from the host ends its run by the runtime's die event, which the Host routes
-// from its event stream to the executor: the verdict comes well before the slow path's 30 s
-// bound (B88).
+// dockerAfterTheTest runs a command line in a test's cleanup, whose context ended already.
+func dockerAfterTheTest(t *testing.T, arguments ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "docker", arguments...).CombinedOutput()
+	require.NoError(t, err, "docker %v: %s", arguments, output)
+	return strings.TrimSpace(string(output))
+}
+
+// awaitDied waits for the die event of a container to reach the executor through the Host: a
+// killed sandbox ends through its runner's connection first, its die comes up to 21 s later (B88).
+func awaitDied(t *testing.T, seen *eventsSeen) string {
+	t.Helper()
+	var died []string
+	require.Eventually(t, func() bool {
+		died, _ = seen.seen()
+		return len(died) > 0
+	}, 30*time.Second, 50*time.Millisecond, "the Host routed the die event to the executor")
+	return died[0]
+}
+
+// A sandbox killed from the host ends its run errored, and the runtime's die event reaches the
+// executor through the Host's event stream (B88).
 func TestAContainerKilledFromTheHostEndsItsRunThroughTheHostsEvents(t *testing.T) {
 	t.Parallel()
 	var container string
-	var killed time.Time
 	finished, seen := hostedRun(t, protocol.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128}, "sleep 300", func(instance string) {
 		container = dockerCommand(t, "ps", "--quiet", "--no-trunc", "--filter", "label=builder.agent="+instance)
 		require.NotEmpty(t, container)
-		killed = time.Now()
 		dockerCommand(t, "kill", "--signal", "KILL", container)
 	})
 	require.Equal(t, "errored", finished.Outcome.Verdict, finished.Outcome.Summary)
-	require.Less(t, time.Since(killed), 25*time.Second, "the die event ended the wait, not its 30 s bound")
-	died, _ := seen.seen()
-	require.Contains(t, died, container, "the Host routed the die event to the executor")
+	require.Equal(t, container, awaitDied(t, seen))
 }
 
 // A job past its memory limit is errored "killed for memory" through the Host, and every die and
@@ -209,14 +227,16 @@ func TestAJobPastItsMemoryEndsThroughTheHostsEvents(t *testing.T) {
 	finished, seen := hostedRun(t, protocol.Limits{CPUs: 1, Memory: 32 << 20, Processes: 128}, "tail /dev/zero; exit 0", nil)
 	require.Equal(t, "errored", finished.Outcome.Verdict, finished.Outcome.Summary)
 	require.Equal(t, agentexecute.SummaryKilledForMemory, finished.Outcome.Summary)
-	died, oom := seen.seen()
-	require.Len(t, died, 1, "the Host routed the die event to the executor")
+	container := awaitDied(t, seen)
 	sent := dockerCommand(t, "events", "--since", began.Format(time.RFC3339Nano), "--until", time.Now().Format(time.RFC3339Nano),
-		"--filter", "container="+died[0], "--filter", "event=oom", "--format", "{{.Actor.ID}}")
+		"--filter", "container="+container, "--filter", "event=oom", "--format", "{{.Actor.ID}}")
 	if sent == "" {
 		t.Log("daemon sent no oom (B88)")
 		return
 	}
-	require.Contains(t, oom, died[0], "the daemon's oom event reached the executor through the Host")
+	require.Eventually(t, func() bool {
+		_, oom := seen.seen()
+		return slices.Contains(oom, container)
+	}, 10*time.Second, 50*time.Millisecond, "the daemon's oom event reached the executor through the Host")
 	t.Log("daemon sent oom: routed")
 }

@@ -1115,3 +1115,32 @@ func TestSettledLearnsTheLeadersSettles(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// Settled learns once every pair whose log the leader wants no more of: one a welcome took
+// abandoned, one a higher fence retired, and an abandoned one the leader settles later (B85, B89).
+func TestSettledLearnsAbandonedAndRetiredPairsOnce(t *testing.T) {
+	t.Parallel()
+	learned := make(chan runs.Pair, 8)
+	agent := newMachineWith(t, 2, nil, func(options *runs.Options) { options.Settled = func(pair runs.Pair) { learned <- pair } })
+	abandoned, acknowledged, retired := uuid.New(), uuid.New(), uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, abandoned, 1, 1)))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, acknowledged, 1, 2)))
+	agent.wire.await(t, startedOf(abandoned, 1))
+	agent.wire.await(t, startedOf(acknowledged, 1))
+	agent.Fence()
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, abandoned, 1)))
+	require.Equal(t, runs.Pair{Run: abandoned, Fence: 1}, <-learned, "an abandoned pair the leader settles")
+	agent.Hello(uuid.New(), "test", limits())
+	agent.welcome(2)
+	require.Equal(t, runs.Pair{Run: acknowledged, Fence: 1}, <-learned, "an abandonment a welcome took")
+
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, retired, 1, 1)))
+	agent.wire.await(t, startedOf(retired, 1))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, retired, 2, 2)))
+	require.Equal(t, runs.Pair{Run: retired, Fence: 1}, <-learned, "a retired pair")
+	select {
+	case pair := <-learned:
+		t.Fatalf("told again: %v", pair)
+	case <-time.After(50 * time.Millisecond):
+	}
+}

@@ -132,10 +132,11 @@ func (h *Host) Checks() map[string]health.Check {
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
 // then the socket closes. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
-	runtime, executions, err := h.executions(identity)
+	side, err := h.executions(identity)
 	if err != nil {
 		return err
 	}
+	runtime, executions, opened := side.runtime, side.executions, side.opened
 	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
 	relay := h.options.Relay
@@ -176,15 +177,25 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
 	// go out on it; the stop's task ends them all once it is done.
 	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
-		func(running context.Context) error { return h.removeLeftovers(running, executions, machine) },
+		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
 		runtime.Watch,
 	})
 }
 
 // executions builds the runtime's client, whose events of the agent's containers go to the
 // executions, and the executions on it.
-func (h *Host) executions(identity Identity) (*engine.Engine, Executions, error) {
+// runtimeSide is the agent's runtime client, the executions on it, and the first opening of its
+// event stream.
+type runtimeSide struct {
+	runtime    *engine.Engine
+	executions Executions
+	opened     <-chan struct{}
+}
+
+func (h *Host) executions(identity Identity) (runtimeSide, error) {
 	var executions Executions // set before the event stream opens, behind socket.Greeted
+	opened := make(chan struct{})
+	var once sync.Once
 	runtime, err := engine.New(&engine.Options{
 		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
 		ContainerEvent: func(event events.Message) { routeEvent(executions, event) },
@@ -194,17 +205,18 @@ func (h *Host) executions(identity Identity) (*engine.Engine, Executions, error)
 				defer cancel()
 				executions.Resync(resyncing)
 			}
+			once.Do(func() { close(opened) })
 		},
 	})
 	if err != nil {
-		return nil, nil, err
+		return runtimeSide{}, err
 	}
 	executions, err = h.options.Executions(identity, runtime)
 	if err != nil {
 		_ = runtime.Close()
-		return nil, nil, err
+		return runtimeSide{}, err
 	}
-	return runtime, executions, nil
+	return runtimeSide{runtime: runtime, executions: executions, opened: opened}, nil
 }
 
 // stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
@@ -286,10 +298,30 @@ const stopBound = 25 * time.Second
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
 
+// prepare readies the agent for its first assignment once its hello went out, while it reports no
+// free slot and is not ready: what an earlier process left removed (B86), the runtime's cgroups
+// proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
+// created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
+func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
+	if err := h.removeLeftovers(ctx, executions); err != nil {
+		return err
+	}
+	if err := executions.ProveCgroups(ctx); err != nil {
+		return fmt.Errorf("agent: the start check of the runtime's cgroups: %w", err)
+	}
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	h.cleaned.Store(true)
+	machine.Cleaned()
+	return nil
+}
+
 // removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
-// with backoff while something is left; until it is done the agent is not ready and reports no
-// free slot, so no assignment prepares beside the removal. It ends with ctx.
-func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machine *runs.Machine) error {
+// with backoff while something is left. It ends with ctx.
+func (h *Host) removeLeftovers(ctx context.Context, executions Executions) error {
 	began := time.Now()
 	attempts := 0
 	wait := 500 * time.Millisecond
@@ -301,8 +333,6 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 		if err == nil {
 			we.Success()
 			we.Emit()
-			h.cleaned.Store(true)
-			machine.Cleaned()
 			return nil
 		}
 		we.Bool("degraded", true).Failure(err)

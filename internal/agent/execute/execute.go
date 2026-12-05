@@ -42,6 +42,8 @@ const (
 	// a release still failing then is the caller's to retry, its slot occupied (B86, B90).
 	releaseAttempts = 3
 	releaseBackoff  = time.Second
+	// killBound bounds a stopped execution's kill: the runtime's worst measured call (B85).
+	killBound = 21 * time.Second
 	// endTimeout bounds the slow path's wait for a killed container's die event; the runtime's
 	// worst measured lag is 21 s (B85), beyond it the container's state decides.
 	endTimeout = 30 * time.Second
@@ -301,10 +303,11 @@ type Result struct {
 
 // Release lets the runner go and removes the sandbox (B88): after the verdict was saved and
 // `finished` sent, never before; the verdict does not wait for the removal. It removes the
-// container, its network and its directory on a context of its own, the caller's end does not
-// cut it short, each removal bounded and tried releaseAttempts times. An error leaves what was
-// not removed recorded: the caller keeps the slot occupied and calls Release again, and writes
-// B84's release file only after a Release that answered nil (B86, B90).
+// container, its network and its directory within ctx, each removal bounded and tried
+// releaseAttempts times: an agent that stops ends its removals with its stop's bound (B86). An
+// error leaves what was not removed recorded: the caller keeps the slot occupied and calls
+// Release again, or the next start's RemoveLeftovers takes it, and writes B84's release file only
+// after a Release that answered nil (B86, B90).
 func (r Result) Release(ctx context.Context) error {
 	if r.release == nil {
 		return nil
@@ -334,6 +337,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		result.Outcome = prepareFailed(err)
 	} else {
 		evidence, follow := e.supervise(ctx, box, assignment, writer)
+		if evidence.Stopped {
+			e.killNow(ctx, box) // the self-fence and the stop: the sandbox ends before any log I/O (B85, B86)
+		}
 		collected := time.Now()
 		result.Outcome = Verdict(evidence)
 		if follow != nil {
@@ -546,7 +552,6 @@ func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
 func (e *Executor) release(ctx context.Context, box *sandbox) error {
 	box.releasing.Lock()
 	defer box.releasing.Unlock()
-	removing := context.WithoutCancel(ctx)
 	if box.session != nil {
 		_ = box.session.Send(protocol.Release{}, time.Now().Add(sendTimeout)) // the runner may be gone already
 		_ = box.session.Close()
@@ -562,7 +567,7 @@ func (e *Executor) release(ctx context.Context, box *sandbox) error {
 				return err // the caller retries later, or the next agent's RemoveLeftovers
 			}
 		}
-		if err = e.remove(removing, box); err == nil {
+		if err = e.remove(ctx, box); err == nil {
 			return nil
 		}
 	}
@@ -944,6 +949,17 @@ func (e *Executor) echoes(session *Session) bool {
 			return false
 		}
 	}
+}
+
+// killNow kills a stopped execution's container at once, on a context of its own bounded by
+// killBound: the caller's ended already. The release removes it later.
+func (e *Executor) killNow(ctx context.Context, box *sandbox) {
+	if box.container == "" {
+		return
+	}
+	killing, cancel := context.WithTimeout(context.WithoutCancel(ctx), killBound)
+	defer cancel()
+	_ = e.options.Runtime.KillContainer(killing, box.container) // the release removes what a failed kill left
 }
 
 // slowPath kills the container, waits for its end and adds the runtime's word on memory (B88):
