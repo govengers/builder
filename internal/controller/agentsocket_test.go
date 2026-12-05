@@ -1,6 +1,7 @@
 package controller_test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -38,10 +39,13 @@ func revocationApplication(t *testing.T) *testapplication.Application {
 	})
 }
 
-// agents is the live resource agents as an admin reads it.
+// agents is the live resource agents as an admin reads it, within 10 s: Eventually waits look with
+// it, and a hung look must not outlive them.
 func agents(t *testing.T, application *testapplication.Application) []api.AgentItem {
 	t.Helper()
-	list, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	list, err := application.Client(t, testapplication.AdminKey).GetAgents(ctx)
 	require.NoError(t, err)
 	return list.Items
 }
