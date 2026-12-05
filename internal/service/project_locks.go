@@ -16,7 +16,9 @@ import (
 // holder that waited for a hold under the lock would deadlock with a publication that holds them
 // and waits for the lock. The one exception is a change that moves the origin's generations (its
 // URL, default branch or protected patterns), an admin's and rare: it holds the lock across the
-// mirror's reset, which takes no hold, and its row's transaction, bounded to 5 s.
+// mirror's reset, which takes no hold and is bounded to two minutes (and ends at the server's
+// shutdown), and its row's transaction, bounded to 5 s, and the settling read after a commit that
+// did not answer, another 5 s at most.
 //
 // Beside the locks, the origin generation each project's last such change left, as far as this
 // server knows it: a publication that waited for the lock compares its fetch's generation with it
