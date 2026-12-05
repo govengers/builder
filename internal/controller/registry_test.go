@@ -247,3 +247,15 @@ func TestKeys(t *testing.T) {
 	_, err = admin.CreateKey(ctx, api.CreateKeyRequest{Name: "", Role: "owner"}, nil)
 	requireRefusal(t, err, http.StatusBadRequest)
 }
+
+// The API's stages are the model's, in the same order (B8): a stage the model adds and the API
+// misses would reach clients as a value outside the Stage enum they were generated from (the
+// agent's assign, deliver and report did, from W8d until W15a).
+func TestTheAPINamesEveryStageOfTheModel(t *testing.T) {
+	t.Parallel()
+	fromModel := make([]api.Stage, 0, len(model.AllStages()))
+	for _, stage := range model.AllStages() {
+		fromModel = append(fromModel, api.Stage(stage))
+	}
+	require.Equal(t, fromModel, api.Stages())
+}
