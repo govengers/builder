@@ -20,10 +20,11 @@ import (
 
 // factFixture is a fact service with a run service on one database.
 type factFixture struct {
-	pool   *pgxpool.Pool
-	runs   *service.RunService
-	facts  *service.FactService
-	events *testapplication.Events
+	repositories *testapplication.Repositories
+	pool         *pgxpool.Pool
+	runs         *service.RunService
+	facts        *service.FactService
+	events       *testapplication.Events
 	// identity is an admin key's, for the requests (a context is never kept in a struct).
 	identity *auth.Identity
 }
@@ -55,7 +56,7 @@ func newFactFixture(t *testing.T) *factFixture {
 		{Name: "check", Command: []string{"true"}, Timeout: time.Minute, Kind: model.RecipeKindCheck},
 	}})
 	require.NoError(t, err)
-	return &factFixture{pool: pool, runs: runs, facts: facts, events: events, identity: auth.IdentityFrom(admin)}
+	return &factFixture{repositories: repositories, pool: pool, runs: runs, facts: facts, events: events, identity: auth.IdentityFrom(admin)}
 }
 
 // finished requests a run with its commit and finishes it green, with stages.
@@ -651,4 +652,59 @@ func TestTheStagedRowsReadASchemaWhoseNameNeedsQuoting(t *testing.T) {
 		require.NoError(t, err, statement)
 	}
 	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM builder_run_facts_staged_rows()"))
+}
+
+// The retention keeps every UTC partition that overlaps its oldest day of the time zone, and drops
+// the one before it (B118): east of UTC the oldest local day begins in the UTC day before its date,
+// west of it the UTC day of its date holds the end of the local day before.
+func TestTheFactRetentionKeepsTheOldestLocalDayWhole(t *testing.T) {
+	t.Parallel()
+	for _, zone := range []string{"Asia/Tokyo", "America/New_York"} {
+		t.Run(zone, func(t *testing.T) {
+			t.Parallel()
+			location, err := time.LoadLocation(zone)
+			require.NoError(t, err)
+			fixture := newFactFixture(t)
+			facts, err := service.NewFactService(&service.FactServiceOptions{
+				FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 7, TimeZone: location,
+			})
+			require.NoError(t, err)
+			retained := model.RetainedAt(time.Now(), location, 7)
+			kept := retained.FirstStart.Add(30 * time.Minute)    // the first half hour of the oldest local day
+			dropped := retained.FirstPartition.Add(-time.Minute) // in the partition before
+			require.True(t, dropped.Before(retained.FirstStart), "a minute of a day past the retention")
+			_, err = fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+				SELECT uuidv7(), (at AT TIME ZONE 'UTC')::date, at, uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1
+				FROM unnest($1::timestamptz[]) AS at`, []time.Time{kept, dropped})
+			require.NoError(t, err)
+
+			_, err = facts.Maintain(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts WHERE finished_at = $1", kept), "kept, in its day's partition")
+			require.True(t, fixture.isPartition(t, retained.FirstPartition.Format(time.DateOnly)))
+			require.Zero(t, fixture.count(t, "SELECT count(*) FROM run_facts WHERE finished_at = $1", dropped))
+		})
+	}
+}
+
+// East of UTC the oldest retained day begins in the UTC day before its date: the catch-up writes
+// the facts of its first hours too, from the day's start, not from its date (B118).
+func TestTheCatchUpWritesTheFirstHoursOfTheOldestDayEastOfUTC(t *testing.T) {
+	t.Parallel()
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	require.NoError(t, err)
+	fixture := newFactFixture(t)
+	facts, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 7, TimeZone: tokyo,
+	})
+	require.NoError(t, err)
+	retained := model.RetainedAt(time.Now(), tokyo, 7)
+	early := fixture.finished(t)
+	finished := retained.FirstStart.Add(30 * time.Minute) // 00:30 in Tokyo, 15:30 UTC on the day before the date
+	require.True(t, finished.Before(retained.FirstDay), "before the date's UTC midnight")
+	_, err = fixture.pool.Exec(t.Context(), "UPDATE runs SET finished_at = $2, created_at = $2::timestamptz - interval '1 minute' WHERE id = $1", early.ID, finished)
+	require.NoError(t, err)
+
+	require.NoError(t, facts.CatchUp(t.Context()))
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", early.ID))
 }

@@ -1664,6 +1664,119 @@
         ],
         "type": "object"
       },
+      "InsightsItem": {
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/InsightsTotal"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "weeks": {
+            "items": {
+              "$ref": "#/components/schemas/InsightsTotal"
+            },
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "timeZone",
+          "days",
+          "weeks"
+        ],
+        "type": "object"
+      },
+      "InsightsTotal": {
+        "properties": {
+          "abandonedLoops": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "day": {
+            "type": "string"
+          },
+          "errored": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fixLoopMedianSeconds": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "fixLoopSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fixLoops": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "green": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "red": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "replayed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "runs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "savedSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/StageTotal"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "timeToVerdictMedianMs": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "timeToVerdictPercentile90Ms": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "day",
+          "runs",
+          "green",
+          "red",
+          "errored",
+          "replayed",
+          "savedSeconds",
+          "timeToVerdictMedianMs",
+          "timeToVerdictPercentile90Ms",
+          "stages",
+          "fixLoops",
+          "fixLoopSeconds",
+          "fixLoopMedianSeconds",
+          "abandonedLoops"
+        ],
+        "type": "object"
+      },
       "IssuedKeyItem": {
         "properties": {
           "createdAt": {
@@ -4317,6 +4430,27 @@
         ],
         "type": "object"
       },
+      "StageTotal": {
+        "properties": {
+          "milliseconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "runs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/Stage"
+          }
+        },
+        "required": [
+          "stage",
+          "milliseconds",
+          "runs"
+        ],
+        "type": "object"
+      },
       "UpdateProjectRequest": {
         "properties": {
           "clearOriginUrl": {
@@ -4844,6 +4978,68 @@
             "call"
           ],
           "target": "runHousekeeping"
+        }
+      }
+    },
+    "/api/v1/insights": {
+      "get": {
+        "description": "The Insights page's rollups (design B118), of one project or of every project: every day and week of the last weeks, the runs by verdict, the time to verdict, the time in each stage, the fix loops. Live: pushed when the fact records' rollups change, after their batches, not on every change of the runs.",
+        "operationId": "getInsights",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "weeks",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InsightsItem"
+                }
+              }
+            },
+            "description": "The object."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "insights"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "insights"
         }
       }
     },

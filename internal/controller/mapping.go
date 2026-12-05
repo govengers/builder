@@ -110,3 +110,24 @@ func optionalText(text string) *string {
 	}
 	return &text
 }
+
+func toInsightsItem(scope string, insights model.Insights) api.InsightsItem {
+	return api.InsightsItem{
+		ID: scope, TimeZone: insights.TimeZone, Days: mapItems(insights.Days, toInsightsTotal), Weeks: mapItems(insights.Weeks, toInsightsTotal),
+	}
+}
+
+func toInsightsTotal(rollup model.RunRollup) api.InsightsTotal {
+	stages := make([]api.StageTotal, 0, len(rollup.Stages))
+	for _, stage := range model.AllStages() { // in the order a run passes them
+		if total, ended := rollup.Stages[stage]; ended {
+			stages = append(stages, api.StageTotal{Stage: api.Stage(stage), Milliseconds: total.Milliseconds, Runs: total.Runs})
+		}
+	}
+	return api.InsightsTotal{
+		Day: rollup.Day.Format(time.DateOnly), Runs: rollup.Runs, Green: rollup.Green, Red: rollup.Red, Errored: rollup.Errored,
+		Replayed: rollup.Replayed, SavedSeconds: rollup.SavedSeconds, TimeToVerdictMedianMs: rollup.TimeToVerdictMedianMs,
+		TimeToVerdictPercentile90Ms: rollup.TimeToVerdictP90Ms, Stages: stages, FixLoops: rollup.FixLoops,
+		FixLoopSeconds: rollup.FixLoopSeconds, FixLoopMedianSeconds: rollup.FixLoopMedianSeconds, AbandonedLoops: rollup.AbandonedLoops,
+	}
+}

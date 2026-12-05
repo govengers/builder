@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -48,6 +49,8 @@ type RegistryOptions struct {
 	RunService     *service.RunService
 	KeyService     *service.KeyService
 	FiguresService *service.FiguresService
+	// InsightsService answers the Insights read (B118).
+	InsightsService *service.InsightsService
 	// HousekeepingService takes the requests of a housekeeping pass (B75).
 	HousekeepingService *service.HousekeepingService
 	// AgentHub answers the agents (B82).
@@ -59,12 +62,12 @@ type RegistryOptions struct {
 // NewRegistry declares the API of M1 (docs/design.md): projects, runs and API keys.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil || options.HousekeepingService == nil ||
-		options.FiguresService == nil || options.AgentHub == nil {
-		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService, the FiguresService and the AgentHub")
+		options.FiguresService == nil || options.InsightsService == nil || options.AgentHub == nil {
+		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService, the FiguresService, the InsightsService and the AgentHub")
 	}
 	return newRegistry(&controllers{
 		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
-		figures: options.FiguresService, agents: options.AgentHub,
+		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub,
 	}, options.Observer, options.StartUnit)
 }
 
@@ -73,7 +76,7 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 func Contract() (*livewire.Registry, error) {
 	return newRegistry(&controllers{
 		projects: &service.ProjectService{}, runs: &service.RunService{}, keys: &service.KeyService{}, housekeeping: &service.HousekeepingService{},
-		figures: &service.FiguresService{}, agents: &service.AgentHub{},
+		figures: &service.FiguresService{}, insightsService: &service.InsightsService{}, agents: &service.AgentHub{},
 	}, nil, nil)
 }
 
@@ -84,7 +87,9 @@ type controllers struct {
 	keys         *service.KeyService
 	housekeeping *service.HousekeepingService
 	figures      *service.FiguresService
-	agents       *service.AgentHub
+	// insightsService is named apart from the read it answers (insights).
+	insightsService *service.InsightsService
+	agents          *service.AgentHub
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -115,6 +120,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		livewire.NewObject("runFigures", "/run-figures", &livewire.ObjectOptions[api.RunFiguresItem, api.RunFiguresParameters]{
 			Description: "The figures of the Live page (design B43), of one project or of every project: open runs, today's finished runs by verdict, their time to verdict, the last hour's queue wait, the slots. Live: pushed after every change of the runs.",
 			Tables:      []string{service.FiguresTable}, Read: isKey, Load: declarations.runFigures,
+		}),
+		livewire.NewObject("insights", "/insights", &livewire.ObjectOptions[api.InsightsItem, api.InsightsParameters]{
+			Description: "The Insights page's rollups (design B118), of one project or of every project: every day and week of the last weeks, the runs by verdict, the time to verdict, the time in each stage, the fix loops. Live: pushed when the fact records' rollups change, after their batches, not on every change of the runs.",
+			Tables:      []string{"run_rollups"}, Read: isKey, Load: declarations.insights,
 		}),
 		livewire.NewMutation("runHousekeeping", http.MethodPost, "/housekeeping", &livewire.MutationOptions[livewire.NoParameters, livewire.NoBody, api.HousekeepingItem]{
 			Description: "Requests a housekeeping pass (design B75): the files and accepted refs of runs past the retention go, git packs and prunes. A worker starts it within a minute; a pass already waiting takes the request.",
@@ -266,6 +275,21 @@ func (c *controllers) cancelRun(ctx context.Context, parameters *api.RunParamete
 		return nil, responseError(err)
 	}
 	return new(toRunItem(*run)), nil
+}
+
+func (c *controllers) insights(ctx context.Context, parameters *api.InsightsParameters) (*api.InsightsItem, error) {
+	project, weeks := "", service.DefaultInsightsWeeks
+	if parameters.Project != nil {
+		project = *parameters.Project
+	}
+	if parameters.Weeks != nil {
+		weeks = *parameters.Weeks
+	}
+	insights, err := c.insightsService.Insights(ctx, project, weeks)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toInsightsItem(cmp.Or(project, figuresOfAll), *insights)), nil
 }
 
 func (c *controllers) runFigures(_ context.Context, parameters *api.RunFiguresParameters) (*api.RunFiguresItem, error) {

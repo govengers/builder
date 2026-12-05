@@ -396,3 +396,64 @@ func (l *liveIDs) apply(t *testing.T, push client.Push[livewire.ListResponse[api
 		l.ids[run.ID] = true
 	}
 }
+
+// The Insights read (B118): every active key reads it but an agent's; a run that ended reaches it
+// through its fact and the rollup; its subscription re-runs when the rollups change, not on a
+// change of the runs alone, and a weeks outside 1 to 26 is refused.
+func TestInsights(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err := admin.CreateProject(t.Context(), projectRequest("builder"), nil)
+	require.NoError(t, err)
+	_, memberKey := application.IssueKey(t, "member", model.RoleMember)
+	_, err = application.Client(t, memberKey).GetInsights(t.Context(), apiclient.InsightsParameters{})
+	require.NoError(t, err, "a member reads it")
+	_, agentKey := application.IssueAgentKey(t, "agent-1")
+	_, err = application.Client(t, agentKey).GetInsights(t.Context(), apiclient.InsightsParameters{})
+	requireRefusal(t, err, http.StatusUnauthorized)
+	_, err = admin.GetInsights(t.Context(), apiclient.InsightsParameters{Weeks: new(int64(27))})
+	requireRefusal(t, err, http.StatusBadRequest)
+
+	insights, err := admin.GetInsights(t.Context(), apiclient.InsightsParameters{Weeks: new(int64(2))})
+	require.NoError(t, err)
+	require.Equal(t, "all", insights.ID)
+	require.Equal(t, "UTC", insights.TimeZone)
+	require.Len(t, insights.Weeks, 2)
+	require.Equal(t, time.Now().UTC().Format(time.DateOnly), insights.Days[len(insights.Days)-1].Day, "today last")
+	require.Equal(t, time.Monday, mustDate(t, insights.Days[0].Day).Weekday(), "the first week's Monday first")
+
+	// the subscription takes its snapshot; a run that waits for its push changes the runs alone
+	pushes, err := admin.SubscribeInsights(t.Context(), apiclient.InsightsParameters{})
+	require.NoError(t, err)
+	snapshot := <-pushes
+	require.NoError(t, snapshot.Err)
+	_, err = admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	select {
+	case push := <-pushes:
+		t.Fatalf("a change of the runs alone re-ran insights: %+v", push)
+	case <-time.After(time.Second):
+	}
+	// a run that ends: its fact's batch rolls it up, and the subscription is pushed
+	_, err = admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: new(commitHash)}, nil)
+	require.NoError(t, err)
+	select {
+	case push := <-pushes:
+		require.NoError(t, push.Err)
+		require.Equal(t, 1, push.Data.Days[len(push.Data.Days)-1].Errored)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the rollup of the ended run was not pushed")
+	}
+	byProject, err := admin.GetInsights(t.Context(), apiclient.InsightsParameters{Project: new("builder")})
+	require.NoError(t, err)
+	require.Equal(t, "builder", byProject.ID)
+	require.Equal(t, 1, byProject.Days[len(byProject.Days)-1].Runs)
+}
+
+func mustDate(t *testing.T, day string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.DateOnly, day)
+	require.NoError(t, err)
+	return parsed
+}
