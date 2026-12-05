@@ -70,8 +70,8 @@ func writeDurably(directory, name string, value any) error {
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)
 	}
-	if err := mkdirDurably(directory); err != nil {
-		return err
+	if err := os.MkdirAll(directory, 0o750); err != nil {
+		return fmt.Errorf("create %s: %w", directory, err)
 	}
 	temporary, err := os.CreateTemp(directory, name+".*")
 	if err != nil {
@@ -86,31 +86,30 @@ func writeDurably(directory, name string, value any) error {
 		_ = os.Remove(temporary.Name())
 		return fmt.Errorf("write %s: %w", name, err)
 	}
-	return syncDirectory(directory)
+	return syncUp(directory)
 }
 
-// mkdirDurably creates the directory and its missing ancestors and syncs the parent of each one it
-// created: a crash after the write keeps the whole path, not only the file in it (B86).
-func mkdirDurably(directory string) error {
-	var created []string
-	for missing := filepath.Clean(directory); ; missing = filepath.Dir(missing) {
-		if _, err := os.Stat(missing); err == nil {
-			break
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("create %s: %w", directory, err)
-		}
-		created = append(created, missing)
-		if filepath.Dir(missing) == missing {
-			break
-		}
+// durableAncestors is how many ancestors of a run's directory a write syncs: `runs/`, the agent's
+// directory and the data directory, whose own entry the operator made durable before the agent
+// started (B80): the known durable root.
+const durableAncestors = 3
+
+// syncUp syncs the run's directory, then each ancestor up to the data directory, at every write:
+// whoever created a directory on the path, this write or another, and whether an earlier write's
+// sync failed, the file's whole path is durable once it answers nil (B86).
+func syncUp(directory string) error {
+	if err := syncDirectory(directory); err != nil {
+		return err
 	}
-	if err := os.MkdirAll(directory, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", directory, err)
-	}
-	for _, made := range created { // deepest first; each parent holds the entry of the one below
-		if err := syncDirectory(filepath.Dir(made)); err != nil {
+	for range durableAncestors {
+		parent := filepath.Dir(directory)
+		if parent == directory {
+			return nil
+		}
+		if err := syncDirectory(parent); err != nil {
 			return err
 		}
+		directory = parent
 	}
 	return nil
 }

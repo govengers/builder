@@ -42,30 +42,35 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 	require.Len(t, entries, 2, "no temporary file left")
 }
 
-// A run's file syncs the parent of every directory its write created, deepest first, then the
-// run's directory after the rename; a failed sync is the write's error (B86). Not parallel: it
-// replaces the package's sync.
-func TestTheRunsDirectoriesAreSyncedUpToTheFirstThatExisted(t *testing.T) { //nolint:paralleltest // replaces a package variable
-	root := t.TempDir()
+// A run's file syncs its directory, then every ancestor up to the data directory, at every write;
+// a failed sync is the write's error, and the next write syncs the whole path again, also where
+// the directories existed already (B86). Not parallel: it replaces the package's sync.
+func TestARunsWholePathIsSyncedAtEveryWrite(t *testing.T) { //nolint:paralleltest // replaces a package variable
+	data := t.TempDir()
 	var synced []string
+	failOnce := ""
 	original := *execute.SyncDirectory
 	t.Cleanup(func() { *execute.SyncDirectory = original })
 	*execute.SyncDirectory = func(directory string) error {
 		synced = append(synced, directory)
+		if directory == failOnce {
+			failOnce = ""
+			return errors.New("the disk failed")
+		}
 		return original(directory)
 	}
-	agentDirectory := filepath.Join(root, "agent")
+	agentDirectory := filepath.Join(data, "agent")
 	run := uuid.New()
 	directory := execute.RunDirectory(agentDirectory, run)
-	require.NoError(t, execute.WriteOutcome(directory, execute.Outcome{Run: run, Fence: 1}))
-	require.Equal(t, []string{filepath.Join(agentDirectory, "runs"), agentDirectory, root, directory}, synced)
+	path := []string{directory, filepath.Join(agentDirectory, "runs"), agentDirectory, data}
 
-	failing := errors.New("the disk failed")
-	*execute.SyncDirectory = func(directory string) error {
-		if directory == filepath.Join(agentDirectory, "runs") {
-			return failing
-		}
-		return nil
-	}
-	require.ErrorIs(t, execute.WriteOutcome(execute.RunDirectory(agentDirectory, uuid.New()), execute.Outcome{Fence: 1}), failing)
+	failOnce = agentDirectory
+	require.ErrorContains(t, execute.WriteOutcome(directory, execute.Outcome{Run: run, Fence: 1}), "the disk failed")
+	synced = nil
+	require.NoError(t, execute.WriteOutcome(directory, execute.Outcome{Run: run, Fence: 1}), "the retry")
+	require.Equal(t, path, synced, "the retry syncs every ancestor again, not only the run's directory")
+
+	synced = nil
+	require.NoError(t, execute.WriteReleased(directory, execute.Released{Run: run, Fence: 1}))
+	require.Equal(t, path, synced, "and so does every later write")
 }
