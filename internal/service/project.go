@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/govengers/livewire"
-	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
 	wideevent "github.com/govengers/wide-event-logger"
 
@@ -21,13 +20,12 @@ import (
 // ProjectService runs the projects and their recipes. Who may change them is the registry's
 // static check (admin); every key reads them.
 type ProjectService struct {
-	projects          *repository.ProjectRepository
-	mirror            originChanges
-	locks             *ProjectLocks
-	shutdown          context.Context //nolint:containedctx // the server's life, which ends a mirror's reset
-	originChangeBound time.Duration
-	mirrorResetBound  time.Duration
-	fetches           fetchRequests
+	projects         *repository.ProjectRepository
+	mirror           originChanges
+	locks            *ProjectLocks
+	shutdown         context.Context //nolint:containedctx // the server's life, which ends a mirror's reset
+	mirrorResetBound time.Duration
+	fetches          fetchRequests
 }
 
 // fetchRequests ask for a fetch of a project's origin (OriginService).
@@ -53,9 +51,6 @@ type ProjectServiceOptions struct {
 	// Shutdown is the server's life, required with Mirror: a mirror's reset does not end with the
 	// request that asked for it, but ends at the server's shutdown.
 	Shutdown context.Context //nolint:containedctx // the server's life
-	// OriginChangeBound bounds the commit of a change that moves the origin's generations; 0 is
-	// B110's 5 s.
-	OriginChangeBound time.Duration
 	// MirrorResetBound bounds a mirror's reset; 0 is two minutes.
 	MirrorResetBound time.Duration
 	// Fetches take the admin's fetchOrigin (B112 (3)). A project created with a mirrored origin and
@@ -71,9 +66,8 @@ func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) 
 	}
 	return &ProjectService{
 		projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks, shutdown: options.Shutdown,
-		originChangeBound: cmp.Or(options.OriginChangeBound, defaultOriginChangeBound),
-		mirrorResetBound:  cmp.Or(options.MirrorResetBound, defaultMirrorResetBound),
-		fetches:           options.Fetches,
+		mirrorResetBound: cmp.Or(options.MirrorResetBound, defaultMirrorResetBound),
+		fetches:          options.Fetches,
 	}, nil
 }
 
@@ -120,10 +114,6 @@ func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (
 	return s.projects.Create(ctx, project)
 }
 
-// defaultOriginChangeBound bounds the transaction of a change that moves the origin's
-// generations, which holds the project's lock (B110: the commit within 5 s).
-const defaultOriginChangeBound = 5 * time.Second
-
 // defaultMirrorResetBound bounds a mirror's reset, which holds the project's lock. A reset is one
 // ref transaction over every mirror branch: at the mirror's bound of 20 000 branches (both steps'
 // ORIGIN_MAXIMUM_BRANCHES) it took 7.6 s through the service and up to 17 s on a loaded machine;
@@ -142,9 +132,8 @@ var errOriginChangedMeanwhile = errors.New("the project's origin changed meanwhi
 // generations (B110: its URL, default branch or protected patterns) runs under the project's lock:
 // a change of the URL empties the mirror and marks it with the new URL generation before the
 // change commits, so no fetch of the former origin publishes afterwards and a lost commit leaves an
-// empty mirror, never the former origin's heads under the new settings; the commit is bounded to
-// 5 s; and the generation it left is noted for the publications that wait for the lock. Every
-// other change takes no lock.
+// empty mirror, never the former origin's heads under the new settings. Every other change takes
+// no lock.
 func (s *ProjectService) Update(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", name)
 	if s.mirror == nil {
@@ -164,9 +153,11 @@ func (s *ProjectService) Update(ctx context.Context, name string, change model.P
 }
 
 // updateOrigin applies a change that moves the origin's generations under the project's lock: the
-// mirror's reset first (resetMirror), then the row's transaction within the bound, then the
-// generation the commit left is noted; without an answer, the row is read again with a lock to
-// settle it (settleGeneration).
+// mirror's reset first (resetMirror), then the row's statements. Its commit is the engine's
+// (livewire runs every mutation in a transaction of its own, which commits after this answers and
+// may still roll back, as a batch's later call can make it), so nothing here knows the outcome:
+// the project's generation note says unknown, and the next publication's locking read of the row,
+// which waits for that commit, settles it (ProjectLocks.CheckGeneration).
 func (s *ProjectService) updateOrigin(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	current, err := s.projects.ByName(ctx, name)
 	if err != nil {
@@ -187,9 +178,8 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 			return nil, fmt.Errorf("remove the former origin's mirror: %w", err)
 		}
 	}
-	bounded, cancel := context.WithTimeout(ctx, s.originChangeBound)
-	defer cancel()
-	updated, err := s.projects.Update(bounded, name, func(locked model.Project) (model.Project, error) {
+	defer s.locks.Unknown(current.ID)
+	return s.projects.Update(ctx, name, func(locked model.Project) (model.Project, error) {
 		changed, err := change.Apply(locked)
 		if err != nil {
 			return changed, err
@@ -199,51 +189,18 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 		}
 		return changed, nil
 	})
-	if postgresadapter.TransactionFrom(ctx) != nil {
-		// The engine's transaction (a livewire mutation or batch) commits after this returns, and
-		// may still roll back: nothing here knows the outcome, and a read inside that transaction
-		// would only see its own writes. The note says unknown; the next publication's locking read
-		// waits for the engine's commit and settles it. The bound above then bounds the
-		// statements, not the commit.
-		s.locks.Unknown(current.ID)
-		if err != nil {
-			return nil, err
-		}
-		return updated, nil
-	}
-	if err != nil {
-		s.settleGeneration(ctx, current.ID)
-		return nil, err
-	}
-	s.locks.Committed(updated.ID, updated.OriginGeneration)
-	return updated, nil
 }
 
 // resetMirror runs the mirror's reset on a context of its own: not the request's, whose end would
-// cut a ref transaction mid-way (B110 bounds the commit, not the reset), but bounded by
-// mirrorResetBound and ended at the server's shutdown. Either end interrupts git, never kills it;
-// a reset cut so leaves the change uncommitted, and the next mark compares the marker with the row.
+// cut a ref transaction mid-way, but bounded by mirrorResetBound and ended at the server's
+// shutdown. Either end interrupts git, never kills it; a reset cut so leaves the change
+// uncommitted, and the next mark compares the marker with the row.
 func (s *ProjectService) resetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
 	resetting, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.mirrorResetBound)
 	defer cancel()
 	stop := context.AfterFunc(s.shutdown, cancel)
 	defer stop()
 	return s.mirror.ResetMirror(resetting, project, urlGeneration)
-}
-
-// settleGeneration reads the row again with a lock after a change whose answer did not come,
-// within the bound: the read waits for the change's transaction to end, so it answers what the
-// commit left, and that generation is noted. When the read fails too, the note says the outcome is
-// unknown, and the next publication settles it with a locking read of its own.
-func (s *ProjectService) settleGeneration(ctx context.Context, project uuid.UUID) {
-	reading, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.originChangeBound)
-	defer cancel()
-	generation, err := s.projects.SettledOriginGeneration(reading, project)
-	if err != nil {
-		s.locks.Unknown(project)
-		return
-	}
-	s.locks.Committed(project, generation)
 }
 
 // generationsMove says whether a change raises either of the origin's generations (B110).
