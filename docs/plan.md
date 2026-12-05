@@ -95,10 +95,12 @@ Done when, measured on the deployed host:
 
 ## M4: units
 
+Contracts B119 to B129 of `docs/design.md`. M4 starts after W8f, W9a, W9b and W10a: a unit runs in a claimed sandbox with its run's tree applied and builds through the cache program. W11 comes first; W12 and W13 build on its units; W14 reads W12's notices.
+
 | Package | Scope | Status |
 |---------|-------|--------|
-| W11 | Go units: build once, content keys, result store, chunks and the per-run queue (B23, B24). Owns the Tests page (from W15b): every Go test with its duration trend and outcomes, the slowest and regressed tests, tests over budget, from the executed tests' facts (B41). | open |
-| W12 | Retries, no fail-fast, attach and supersede (B6, B25, B26). | open |
+| W11 | Go units (B119 to B124, B128, B129): units declared by the recipe, the run's one build and its plan, the two-level content key evaluated from the tree, the result store and replay, chunks and the per-run queue in fresh sandboxes, no fail-fast and its order, the first failure at once, per-unit logs, `unit_attempt_facts` and `test_facts`, `runUnits`. Depends on W8f (execution on the agent), W9a and W9b (a claimed sandbox with the run's tree per chunk) and W10a (the build through the cache program). Owns the Tests page (from W15b): every Go test with its duration trend and outcomes, the slowest and regressed tests, tests over budget, from the executed tests' facts (B41). | open |
+| W12 | Retries, attach and supersede (B125 to B127; B6's order and first failure come with W11's B124): the project's `retries`, a red unit run again alone in a fresh sandbox ahead of every chunk, flaky and stored-red notices, `retryFailed`; attach to an executing unit of the same full key, the rank of a red run's chunks; `line` from the CLI (worktree id and branch, hashed) and `--no-supersede`, the older run's units cancelled or attached, its end `superseded`. Three slices after W11: retries, attach, supersede. | open |
 | W13 | Bun and Playwright units. Adds the Bun and Playwright tests to the Tests page W11 owns. | open |
 | W14 | Flakiness: flips, context, classes, burn-in, the Flakiness page (B42). | open |
 
