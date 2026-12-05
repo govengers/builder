@@ -128,6 +128,8 @@ func TestKillingAndRemovingWhatIsGoneIsDone(t *testing.T) {
 	require.NoError(t, engine.KillContainer(t.Context(), "y"))
 	require.NoError(t, engine.RemoveContainer(t.Context(), "x"))
 	require.NoError(t, engine.RemoveNetwork(t.Context(), "x"))
+	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerKill, outcomeError)), 0, "an answer, not a failure")
+	require.InDelta(t, 2, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerKill, outcomeOK)), 0)
 	runtime.status["/containers/z/start"] = http.StatusInternalServerError
 	err := engine.StartContainer(t.Context(), "z")
 	require.ErrorContains(t, err, "container start")

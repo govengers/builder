@@ -36,7 +36,7 @@ var sandboxCalls = []string{
 // its reference (B74, B91), with no capability, no new privileges and no health check.
 type ContainerSpec struct {
 	Name       string
-	Image      string // the image's id (sha256:...)
+	Image      string // the image's id Digest returned (sha256:...), never a reference (B74)
 	Labels     map[string]string
 	User       string
 	Entrypoint []string
@@ -84,10 +84,7 @@ func (e *Engine) CreateNetwork(ctx context.Context, name string, labels map[stri
 func (e *Engine) RemoveNetwork(ctx context.Context, name string) error {
 	return e.call(ctx, callNetworkRemove, func(calling context.Context) error {
 		_, err := e.client.NetworkRemove(calling, name, client.NetworkRemoveOptions{})
-		if cerrdefs.IsNotFound(err) {
-			return nil
-		}
-		return err
+		return gone(err, cerrdefs.IsNotFound)
 	})
 }
 
@@ -134,10 +131,7 @@ func (e *Engine) StartContainer(ctx context.Context, id string) error {
 func (e *Engine) KillContainer(ctx context.Context, id string) error {
 	return e.call(ctx, callContainerKill, func(calling context.Context) error {
 		_, err := e.client.ContainerKill(calling, id, client.ContainerKillOptions{Signal: "KILL"})
-		if err != nil && (cerrdefs.IsNotFound(err) || cerrdefs.IsConflict(err)) {
-			return nil // gone, or not running: nothing left to kill
-		}
-		return err
+		return gone(err, cerrdefs.IsNotFound, cerrdefs.IsConflict) // gone, or not running: nothing left to kill
 	})
 }
 
@@ -146,10 +140,7 @@ func (e *Engine) KillContainer(ctx context.Context, id string) error {
 func (e *Engine) RemoveContainer(ctx context.Context, id string) error {
 	return e.call(ctx, callContainerRemove, func(calling context.Context) error {
 		_, err := e.client.ContainerRemove(calling, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
-		if cerrdefs.IsNotFound(err) {
-			return nil
-		}
-		return err
+		return gone(err, cerrdefs.IsNotFound)
 	})
 }
 
@@ -207,6 +198,17 @@ func (e *Engine) CgroupDriver(ctx context.Context) (driver, version string, err 
 		return nil
 	})
 	return driver, version, err
+}
+
+// gone answers nil for an error that says the object is in the state asked for already: an answer,
+// observed as ok like Digest's missing image, not a failed call.
+func gone(err error, answers ...func(error) bool) error {
+	for _, answer := range answers {
+		if err != nil && answer(err) {
+			return nil
+		}
+	}
+	return err
 }
 
 // call runs one call of the runtime within callTimeout and observes it.
