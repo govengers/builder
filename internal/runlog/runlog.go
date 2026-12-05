@@ -100,7 +100,9 @@ func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{logs: l, run: run, file: file, written: size, head: l.head, tail: newWindow(l.tail)}, nil
+	writer := &Writer{logs: l, run: run, file: file, head: l.head, tail: newWindow(l.tail)}
+	writer.written.Store(size)
+	return writer, nil
 }
 
 // open opens the run's log for its one writer and answers its size.
