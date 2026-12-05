@@ -159,8 +159,10 @@ func (e *Executor) Resync(ctx context.Context) {
 
 // RemoveLeftovers removes every container and network of the agent's instance and every sandbox
 // directory that no execution of this executor holds: what an agent that crashed or was killed
-// left behind (B86). The agent calls it before its first execution, once its hello was written
-// (the socket's Greeted); a sandbox is held from the start of its prepare. Each leftover sandbox
+// left behind (B86). The agent calls it once its hello was written (the socket's Greeted) and
+// before any execution starts: it advertises capacity 0 until a call answered nil. As a second
+// safeguard only, a sandbox is held from the start of its prepare, before it creates anything,
+// and the held set is read after the listings. Each leftover sandbox
 // goes in the release's order, its container, then its network, then its directory, and a step
 // that fails keeps the ones after it for the next call.
 func (e *Executor) RemoveLeftovers(ctx context.Context) error {
