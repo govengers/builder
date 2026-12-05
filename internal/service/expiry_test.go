@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -213,4 +214,41 @@ func TestATakeoverTheStopEndsIsNoFailure(t *testing.T) {
 	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateWaiting, run.State)
+}
+
+// A run with ref whose intake at its deadline finds no free count ends as not taken, cancelled
+// "its commit could not be taken", also when a collection's window once moved its deadline: not
+// errored as a run that only the window kept from its push (B66, B92, B117).
+func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
+	defer close(trees.release)
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		Idle: true, RecoveryTimeout: time.Second, CountTimeout: heldCountTimeout,
+	}))
+	projectID, commit := project(t, application)
+	for index := range service.CountsAtOnce { // every count held by other trees
+		tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, newCommit(t, application, projectID, strconv.Itoa(index)))
+		require.NoError(t, err)
+		go func() { _, _ = application.Runs.CountTree(t.Context(), projectID, tree) }()
+	}
+	require.Eventually(t, func() bool { return trees.walks.Load() == service.CountsAtOnce }, 10*time.Second, time.Millisecond, "every count held")
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+	require.NoError(t, err)
+	// Its deadline lies in the past, a window's end recorded before it: the restart's own intake
+	// gives up at once and leaves the run to the deadline's.
+	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET created_at = now() - interval '1 hour' WHERE id = $1", requested.ID)
+	require.NoError(t, err)
+	require.NoError(t, application.Runs.RecordMaintenance(t.Context(), requested.ID, time.Now().Add(-55*time.Minute)))
+	rig := &expiryRig{application: application, run: requested.ID}
+	timer := newClock()
+	rig.restart(t, nil, timer.AfterFunc)
+	awaitArmed(t, timer)
+
+	timer.fireLast()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNotTaken})
+	run, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateCancelled, run.State)
+	require.Equal(t, model.SummaryNotTaken, run.Summary)
 }

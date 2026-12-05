@@ -1478,9 +1478,9 @@ func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
 	case landed:
 		// its push landed: never "no push received" (B92)
 		d.cancelExpired(ctx, run, model.SummaryNotAccepted)
-	case exhausted:
-		// a run with ref whose intake kept failing: not taken, whatever window once moved its
-		// deadline (B66)
+	case exhausted || errors.Is(err, ErrNoCount):
+		// a run with ref whose intake kept failing, or found no free count: not taken, whatever
+		// window once moved its deadline (B66, B92)
 		d.cancelExpired(ctx, run, model.SummaryNotTaken)
 	case run.MaintenanceUntil != nil:
 		d.endWaiting(ctx, run, model.SummaryMaintenance(*run.MaintenanceUntil), func(attempt context.Context) error {
