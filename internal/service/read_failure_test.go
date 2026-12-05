@@ -58,6 +58,7 @@ type dispatching struct {
 	executions *service.ExecutionService
 	feed       livewire.ChangeFeed
 	afterFunc  func(time.Duration, func()) func() bool
+	agents     service.Agents
 }
 
 // newDispatcher builds a one-slot dispatcher of the idle application.
@@ -72,7 +73,7 @@ func newDispatcher(t *testing.T, application *testapplication.Application, with 
 		RunService: with.runs, IntakeService: application.Execution.Intake, ExecutionService: executions,
 		AnswerService: application.Execution.Answers, Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs,
 		ChangeFeed: with.feed, Emitter: application.Events, Slots: 1, WaitingDeadline: time.Hour, Registerer: registry,
-		AfterFunc: with.afterFunc,
+		AfterFunc: with.afterFunc, Agents: with.agents,
 	})
 	require.NoError(t, err)
 	return dispatcher, registry

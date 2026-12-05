@@ -58,6 +58,13 @@ export function getRunFigures(client: runtime.Client, parameters: RunFiguresPara
   return client.read(reads.runFigures, parameters, options)
 }
 
+export type AgentsParameters = runtime.NoParameters
+
+/** GET /api/v1/agents (socket target 'agents'). */
+export function getAgents(client: runtime.Client, options?: runtime.RequestOptions): Promise<runtime.ListResponse<types.AgentItem>> {
+  return client.read(reads.agents, {}, options)
+}
+
 export type KeysParameters = runtime.NoParameters
 
 /** GET /api/v1/keys (socket target 'keys'). */
@@ -72,6 +79,7 @@ export const reads = {
   runs: runtime.liveRead<RunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'runs', path: '/runs', pathParameters: [], list: true }),
   "runs.item": runtime.liveRead<RunsItemParameters, types.RunItem>({ target: 'runs.item', path: '/runs/{id}', pathParameters: ['id'], list: false }),
   runFigures: runtime.liveRead<RunFiguresParameters, types.RunFiguresItem>({ target: 'runFigures', path: '/run-figures', pathParameters: [], list: false }),
+  agents: runtime.liveRead<AgentsParameters, runtime.ListResponse<types.AgentItem>>({ target: 'agents', path: '/agents', pathParameters: [], list: true }),
   keys: runtime.liveRead<KeysParameters, runtime.ListResponse<types.KeyItem>>({ target: 'keys', path: '/keys', pathParameters: [], list: true }),
 } as const
 
@@ -82,6 +90,7 @@ export const live = {
   runs: reads.runs,
   "runs.item": reads['runs.item'],
   runFigures: reads.runFigures,
+  agents: reads.agents,
   keys: reads.keys,
 } as const
 

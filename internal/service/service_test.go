@@ -214,10 +214,10 @@ func (unusedTrees) Difference(context.Context, uuid.UUID, string, string, model.
 	return model.TreeTotals{}, nil
 }
 
-func (unusedTrees) Hold(ctx context.Context, _ uuid.UUID) (context.Context, func(), error) {
+func (unusedTrees) Hold(ctx context.Context, _ uuid.UUID, _ model.HoldKind) (context.Context, func(), error) {
 	return ctx, func() {}, nil
 }
 
-func (unusedTrees) TryHold(ctx context.Context, _ uuid.UUID) (context.Context, func(), error) {
+func (unusedTrees) TryHold(ctx context.Context, _ uuid.UUID, _ model.HoldKind) (context.Context, func(), error) {
 	return ctx, func() {}, nil
 }

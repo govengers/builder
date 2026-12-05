@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/govengers/livewire/livewiretest"
 	"github.com/stretchr/testify/require"
 
@@ -87,6 +89,12 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			{Table: "api_keys", Commit: func(ctx context.Context) error {
 				_, err := admin.CreateKey(ctx, api.CreateKeyRequest{Name: "ci", Role: api.Role(model.RoleMember)}, nil)
 				return err
+			}},
+			// An agent's hello writes its row (B82).
+			{Table: "agents", Commit: func(context.Context) error {
+				_, key := application.IssueAgentKey(t, "agent-"+uuid.NewString())
+				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
+				return nil
 			}},
 			// The figures change when a run does: a request adds a waiting run (B43).
 			{Table: service.FiguresTable, Commit: func(ctx context.Context) error {
