@@ -96,6 +96,7 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
 | `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
+| `/keys` | API keys (an admin's, in the navigation for admins only): create with a role, the secret shown once, revoke behind a confirmation | the live list of keys, `createKey`, `revokeKey` |
 
 No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
 that clock at the local midnight (a timer set for midnight would fire late after the machine slept
@@ -130,6 +131,22 @@ Flakiness, Cache, Fleet and Insights appear in the navigation with their package
 
 For those pages: `StatTile`, `Sparkline`, `StatusBadge`, `VerdictBar` (any share by category), the
 tooltip and the palette are generic; `runs/status.ts` is the one place a run's status is named.
+
+## Keys (W15a)
+
+An admin creates a key with a name and a role: `member` (requests and cancels runs), `admin` (also
+projects, keys and agents) or `agent` (only the agents' socket, B82; it signs no browser in). The
+answer carries the secret once (D91): the dialog shows it with a copy button and stays open until
+the admin confirms the copy; nothing stores it, and the page drops it when the dialog opens again
+or the page is left. A create without an answer is
+sent again with the same request (its Idempotency-Key, D16), which makes one key. A create whose
+answer is gone (409 `not_replayable`) made a key nobody can read: the dialog offers to revoke
+exactly that key (the one new active key of that name and role, found by the ids the list held
+before) and create another. Revoking is one key at a time behind a confirmation: a batch with
+`revokeKey` may only revoke, and a key rotation is two requests, create, then revoke. The last
+active admin key cannot be revoked (409, said as such). Revoking the key this browser signed in
+with ends this session too, which the confirmation says; the key's other sessions, sockets and log
+streams end at once (B1).
 
 ## A paused server (W8b, design B81)
 
