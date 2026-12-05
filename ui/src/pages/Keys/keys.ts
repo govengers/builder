@@ -15,7 +15,7 @@ export const roles: { value: Role; label: string; hint: string }[] = [
 export type CreateFailure =
   /** The call ran, its answer with the secret is gone (D91): revoke that key and create another. */
   | { kind: 'secretLost'; message: string }
-  /** No answer: the same request again is safe, it runs once (D16). */
+  /** No answer: the key may exist; the same request again is safe, it runs once (D16). */
   | { kind: 'unanswered'; message: string }
   /** Refused: fix what the fields say, or nothing to do. */
   | { kind: 'refused'; message: string; fields: Readonly<Record<string, string>> }
@@ -25,7 +25,8 @@ export function createFailure(error: unknown): CreateFailure {
     return { kind: 'secretLost', message: 'The key was created, but its secret was shown once and is gone: revoke that key and create another.' }
   }
   if (error instanceof NetworkError) return { kind: 'unanswered', message: 'The server did not answer. Try again: the key is created once, whatever happened.' }
-  if (isPaused(error)) return { kind: 'unanswered', message: `The key was not created: ${pausedSentence}.` }
+  // a paused server answers before the call runs (B81): nothing was made
+  if (isPaused(error)) return { kind: 'refused', message: `The key was not created: ${pausedSentence}.`, fields: {} }
   if (error instanceof ApiError && error.code === 'forbidden') return { kind: 'refused', message: 'Only an admin key may create keys.', fields: {} }
   if (error instanceof ApiError && Object.keys(error.fields).length > 0) return { kind: 'refused', message: 'The key was not created. Check the fields.', fields: error.fields }
   return { kind: 'refused', message: 'The key was not created.', fields: {} }

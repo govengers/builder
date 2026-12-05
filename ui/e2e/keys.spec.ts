@@ -120,6 +120,9 @@ test('a create whose answer is lost goes again as the same request; its repeat n
   await startCreate(page, name)
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByText('The server did not answer.')).toBeVisible()
+  // the fields stay as sent until an answer comes: Try again is the same request
+  await expect(dialog.getByLabel('Name')).toBeDisabled()
+  await expect(dialog.getByLabel('Role')).toBeDisabled()
   await dialog.getByRole('button', { name: 'Try again' }).click()
   // the same request: its id and Idempotency-Key; the server made the key once and keeps no secret
   await expect(dialog.getByText('its secret was shown once and is gone')).toBeVisible()
@@ -198,4 +201,30 @@ test('a browser that refuses the clipboard is told to copy the key by hand', asy
   await dialog.getByRole('button', { name: 'Copy' }).click()
   await expect(page.getByText('The browser refused the clipboard: select the key and copy it.')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Copy' })).toBeVisible() // not "Copied"
+})
+
+test('a create without an answer, closed, names the key that may exist', async ({ page }) => {
+  let dropped = false
+  let id: string | undefined
+  await hookSocket(page, {
+    sent: (frame) => {
+      if (frame.op === 'call' && frame.target === 'createKey') id = frame.body?.id
+      return false
+    },
+    answered: (request, _answer, socket) => {
+      if (request.target !== 'createKey' || dropped) return false
+      dropped = true
+      socket.close({ code: 1011, reason: 'the journey loses the answer' })
+      return true
+    },
+  })
+  await signIn(page)
+  await page.goto('/keys')
+  const name = unique('closed')
+  await startCreate(page, name)
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('The server did not answer.')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.getByText(`The member key ${name} may have been created without its answer: if the list shows it (id ${id}), revoke it.`)).toBeVisible()
+  await expect(page.locator(`[data-key="${name}"]`)).toBeVisible() // it was made
 })

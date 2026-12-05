@@ -137,7 +137,9 @@ tooltip and the palette are generic; `runs/status.ts` is the one place a run's s
 An admin creates a key with a name and a role: `member` (requests and cancels runs), `admin` (also
 projects, keys and agents) or `agent` (only the agents' socket, B82; it signs no browser in). The
 page chooses the key's id (a UUIDv7, livewire D18) and the Idempotency-Key once per create (D16),
-so a create without an answer is sent again as the same request and makes one key. The answer
+so a create without an answer is sent again as the same request and makes one key; its fields
+stay as sent until an answer comes, and a dialog closed meanwhile names the key and id that may
+exist, to revoke from the list. The answer
 carries the secret once (D91): the dialog shows it with a copy button and stays open until the
 admin confirms the copy; nothing stores it, and the page drops it as the dialog closes. While a
 create is on its way the dialog cannot be closed; an answer that comes after the page was left is

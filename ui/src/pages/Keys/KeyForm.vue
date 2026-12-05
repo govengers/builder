@@ -41,6 +41,11 @@ let opening = 0
 watch(open, (now) => {
   if (!now) {
     if (issued.value !== undefined) issued.value = { ...issued.value, key: '' }
+    // closed after a create without an answer: the key of the prepared id may exist, unseen
+    const unanswered = failure.value?.kind === 'unanswered' ? prepared.value?.body : undefined
+    if (unanswered?.id !== undefined) {
+      toast({ message: `The ${unanswered.role} key ${unanswered.name} may have been created without its answer: if the list shows it (id ${unanswered.id}), revoke it.`, variant: 'danger' })
+    }
     return
   }
   opening++
@@ -64,6 +69,9 @@ function reset(): void {
 const fieldError = (key: string): string | undefined => (failure.value?.kind === 'refused' ? failure.value.fields[key] : undefined)
 const roleHint = computed(() => roles.find((each) => each.value === role.value)?.hint)
 const lost = computed(() => (failure.value?.kind === 'secretLost' ? prepared.value?.body : undefined))
+// a create without an answer may have made its key: the fields stay as they were sent, so Try again
+// sends the same request (its id and Idempotency-Key), until an answer comes
+const locked = computed(() => saving.value || failure.value?.kind === 'unanswered')
 
 async function create(): Promise<void> {
   const body: CreateKeyRequest = { name: name.value.trim(), role: role.value }
@@ -144,10 +152,10 @@ async function copy(): Promise<void> {
         </div>
       </div>
       <Field label="Name" hint="Who or what uses it: a person, a CI, an agent's host." :error="fieldError('name')" required>
-        <Input v-model="name" name="name" autocomplete="off" :disabled="saving" />
+        <Input v-model="name" name="name" autocomplete="off" :disabled="locked" />
       </Field>
       <Field label="Role" :hint="roleHint" :error="fieldError('role')" required>
-        <Select v-model="role" :options="roles" name="role" :disabled="saving" />
+        <Select v-model="role" :options="roles" name="role" :disabled="locked" />
       </Field>
     </form>
     <template #actions>

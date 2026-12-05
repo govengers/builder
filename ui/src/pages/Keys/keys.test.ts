@@ -8,10 +8,10 @@ describe('a create that failed', () => {
     const lost = new ApiError(409, { code: 'conflict', message: 'conflict', fields: { idempotencyKey: notReplayable } })
     expect(createFailure(lost).kind).toBe('secretLost')
   })
-  test('without an answer, or on a paused server, may be sent again', () => {
+  test('without an answer may have made its key; a paused server made none', () => {
     expect(createFailure(new NetworkError('offline')).kind).toBe('unanswered')
     const paused = createFailure(new ApiError(503, { code: 'internal', message: 'internal error' }))
-    expect(paused).toEqual({ kind: 'unanswered', message: `The key was not created: ${pausedSentence}.` })
+    expect(paused).toEqual({ kind: 'refused', message: `The key was not created: ${pausedSentence}.`, fields: {} })
   })
   test('refused shows its fields', () => {
     expect(createFailure(new ApiError(400, { code: 'invalid_request', message: 'invalid', fields: { name: 'required' } }))).toEqual({
