@@ -112,6 +112,7 @@ const triedAgain = "its intake failed for a moment; tried again"
 func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
 	t.Helper()
 	seen := 0
+	wait := expiryEventWait(t)
 	for range 10 {
 		var latest map[string]any
 		require.Eventually(t, func() bool {
@@ -126,7 +127,7 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 			}
 			seen, latest = len(expiries), expiries[len(expiries)-1]
 			return true
-		}, 30*time.Second, 10*time.Millisecond, "no further expiry of the run")
+		}, wait, 10*time.Millisecond, "no further expiry of the run")
 		switch latest["run"].(map[string]any)["expire"] {
 		case summary:
 			return latest
@@ -137,6 +138,20 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 	}
 	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
 	return nil
+}
+
+// expiryEventWait is how long awaitExpiry waits for each event of an expiry: two minutes, or
+// what is left of the test's deadline when that is less. An expiry emits its event only once the
+// run's end is written, and that write is unbounded by design (B66): record attempts of up to
+// recordAttemptTimeout each, tried again with backoff while the server lives, then the drop of the
+// run's refs; on a loaded database one event can take longer than the 30 s of the other awaits.
+func expiryEventWait(t *testing.T) time.Duration {
+	t.Helper()
+	wait := 2 * time.Minute
+	if deadline, bounded := t.Deadline(); bounded {
+		wait = min(wait, time.Until(deadline))
+	}
+	return wait
 }
 
 // awaitArmed waits for the next deadline the clock arms.
