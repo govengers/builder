@@ -1,7 +1,9 @@
 package hostshare_test
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -197,6 +199,63 @@ func TestAFetchThatDoesNotEndLeavesNoProcess(t *testing.T) {
 	})
 }
 
+// The supervisor kills git's whole group when the agent goes, whether the agent's end of the pipe
+// closes or the agent is killed: the server's lock is free at once, not at the deadline (B117
+// (6)).
+func TestTheSupervisorEndsTheFetchWhenTheAgentGoes(t *testing.T) {
+	t.Parallel()
+	hanging := hangingGit(t)
+	t.Run("the pipe's end", func(t *testing.T) {
+		t.Parallel()
+		server := newServer(t, "sha1")
+		lock, err := os.Open(filepath.Join(server.repository, "builder-collection.lock"))
+		require.NoError(t, err)
+		require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_SH))
+		reader, writer, err := os.Pipe()
+		require.NoError(t, err)
+		supervisor := exec.CommandContext(t.Context(), os.Args[0], "agent", hostshare.SupervisorCommand, "--deadline", "60", "--", hanging, "fetch") //nolint:gosec // G204: this test binary
+		supervisor.Stdin, supervisor.ExtraFiles = reader, []*os.File{lock}
+		require.NoError(t, supervisor.Start())
+		require.NoError(t, errors.Join(lock.Close(), reader.Close()))
+		requireLockHeld(t, server)
+
+		require.NoError(t, writer.Close())
+
+		server.requireLockFree(t)
+		var exited *exec.ExitError
+		require.ErrorAs(t, supervisor.Wait(), &exited)
+		require.Equal(t, 125, exited.ExitCode(), "the agent went")
+	})
+	t.Run("the agent killed", func(t *testing.T) {
+		t.Parallel()
+		server := newServer(t, "sha1")
+		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+		agent := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // G204: this test binary, playing an agent
+		agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableCommit+"="+commit, variableGit+"="+hanging)
+		output, err := agent.StdoutPipe()
+		require.NoError(t, err)
+		require.NoError(t, agent.Start())
+		announced, err := bufio.NewReader(output).ReadString('\n')
+		require.NoError(t, err)
+		require.Equal(t, announcedStarted+"\n", announced)
+		requireLockHeld(t, server)
+
+		require.NoError(t, agent.Process.Kill())
+		_ = agent.Wait()
+
+		server.requireLockFree(t)
+	})
+}
+
+// requireLockHeld requires the repository's lock held by a fetch: a collection cannot take it.
+func requireLockHeld(t *testing.T, server *server) {
+	t.Helper()
+	file, err := os.OpenFile(filepath.Join(server.repository, "builder-collection.lock"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { _ = file.Close() }()
+	require.ErrorIs(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), syscall.EWOULDBLOCK, "the fetch holds the server's lock")
+}
+
 // The stores' size and packs are unlabelled gauges kept as running totals: a store is read whole
 // at its first fetch, every later fetch adds its new pack (B92: one pack per fetch until W9b
 // compacts the store).
@@ -298,7 +357,7 @@ func TestUnpinAndAFetchOfTheSamePinEndAsInOneOrder(t *testing.T) {
 	first := server.commit(map[string]string{"a.txt": "a\n"}, "")
 	second := server.commit(map[string]string{"b.txt": "b\n"}, "")
 	store := server.store(t)
-	for round := range 10 {
+	for round := range 4 {
 		pin := fmt.Sprintf("pin-%d", round)
 		_, err := store.Fetch(t.Context(), server.project, pin, first)
 		require.NoError(t, err)

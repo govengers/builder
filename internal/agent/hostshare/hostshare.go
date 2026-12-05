@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sync"
@@ -44,17 +45,18 @@ var ErrTimedOut = errors.New("hostshare: the fetch ran into its timeout")
 
 // Options configure the Store. DataDirectory (the shared root of B80) and Home (the empty home of
 // every git process) are required and absolute, Registerer and Namespace take the store's gauge.
-// Git is git's executable (default "git"), TimeoutProgram the program that kills a fetch after
-// Timeout (default `timeout`, 10 minutes): a process of its own, so a stopped agent holds the
-// server's lock no longer than that (B117 (6)).
+// Git is git's executable (default "git"). Supervisor is the command that supervises a fetch
+// (default this executable's `agent fetch-supervisor`, Supervise), which kills it after Timeout
+// (default 10 minutes) or when the agent goes: a process of its own, so neither a stopped nor a
+// dead agent keeps the server's lock longer than that (B117 (6)).
 type Options struct {
-	DataDirectory  string
-	Home           string
-	Registerer     prometheus.Registerer
-	Namespace      string
-	Git            string
-	TimeoutProgram string
-	Timeout        time.Duration
+	DataDirectory string
+	Home          string
+	Registerer    prometheus.Registerer
+	Namespace     string
+	Git           string
+	Supervisor    []string
+	Timeout       time.Duration
 }
 
 const defaultTimeout = 10 * time.Minute
@@ -96,8 +98,12 @@ func New(options *Options) (*Store, error) {
 	if resolved.Git == "" {
 		resolved.Git = "git"
 	}
-	if resolved.TimeoutProgram == "" {
-		resolved.TimeoutProgram = "timeout"
+	if len(resolved.Supervisor) == 0 {
+		executable, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("hostshare: name the supervisor: %w", err)
+		}
+		resolved.Supervisor = []string{executable, "agent", SupervisorCommand}
 	}
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout

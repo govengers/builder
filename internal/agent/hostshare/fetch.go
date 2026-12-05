@@ -7,15 +7,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
-
-	"github.com/govengers/builder/internal/process"
 )
 
 // waitDelay bounds how long a fetch's end waits for its output once its process group was killed.
@@ -80,53 +78,70 @@ func (s *Store) admit(ctx context.Context, project uuid.UUID) (func(), error) {
 	}
 }
 
-// runFetch runs the fetch in a process group of its own, under the timeout program, with the
-// lock's descriptor as its descriptor 3, and closes the agent's own descriptor once it started. The
-// group is killed as a whole when ctx ends and once more when its leader has exited (a timeout
-// program's watcher, git's upload-pack), never after the leader was reaped (process.Group).
+// runFetch runs the fetch under its supervisor (Supervise, B117 (6)): a process of its own that
+// gets the lock's descriptor as its descriptor 3 and the read end of a pipe as its standard
+// input, starts git in a process group of its own and kills that group at the deadline or when the
+// pipe's end tells it the agent went. The agent closes its own lock right after the start; it ends
+// a fetch early (ctx) by closing its end of the pipe, never by killing the supervisor, which would
+// leave git's group without its keeper.
 func (s *Store) runFetch(ctx context.Context, lock *os.File, arguments []string) error {
+	pipes, err := openPipe()
+	if err != nil {
+		_ = lock.Close()
+		return err
+	}
 	seconds := strconv.Itoa(max(1, int(s.options.Timeout.Seconds())))
-	command := exec.CommandContext(ctx, s.options.TimeoutProgram, append([]string{"-s", "KILL", seconds, s.options.Git}, arguments...)...) //nolint:gosec // G204: the programs are the store's own
+	supervision := append(append(slices.Clone(s.options.Supervisor[1:]), "--deadline", seconds, "--", s.options.Git), arguments...)
+	command := exec.CommandContext(ctx, s.options.Supervisor[0], supervision...) //nolint:gosec // G204: the agent's own executable and arguments
 	command.Env = s.environment()
+	command.Stdin = pipes.reader
 	command.ExtraFiles = []*os.File{lock}
+	command.Cancel = pipes.writer.Close // the supervisor kills git's group and ends
 	command.WaitDelay = waitDelay
 	var stderr bytes.Buffer
 	command.Stderr = &limitedBuffer{buffer: &stderr, limit: stderrLimit}
-	group := &process.Group{}
-	group.Starts(command) // ctx's end kills the whole group
-	// before the start: the timeout program's own clock starts later
-	began := time.Now()
 	started := command.Start()
-	closeError := lock.Close() // the fetch's process group holds the lock now, the agent no longer
+	// The supervisor holds the lock and the pipe's read end now, the agent no longer.
+	closeError := errors.Join(lock.Close(), pipes.reader.Close())
 	if started != nil {
-		return fmt.Errorf("start the fetch: %w", started)
+		_ = pipes.writer.Close()
+		return fmt.Errorf("start the fetch's supervisor: %w", started)
 	}
-	group.Started(command)
 	waited := false
 	defer func() {
-		if !waited { // a panic below: the group is killed and waited for before it goes on
-			group.Kill()
-			_ = group.AwaitExit()
+		if !waited { // a panic below: the supervisor kills git's group and is waited for first
+			_ = pipes.writer.Close()
 			_ = command.Wait()
 		}
 	}()
 	s.afterStart()
-	watchError := group.AwaitExit()
-	err := command.Wait()
+	err = command.Wait()
 	waited = true
-	if watchError != nil {
-		err = errors.Join(err, fmt.Errorf("watch the fetch's exit: %w", watchError))
-	}
+	_ = pipes.writer.Close() // the supervisor has ended; its stdin's end says nothing more
 	if closeError != nil {
-		return errors.Join(err, fmt.Errorf("close the agent's lock: %w", closeError))
+		return errors.Join(err, fmt.Errorf("hand the lock to the supervisor: %w", closeError))
 	}
-	return classify(ctx, command, err, stderr.String(), time.Since(began) >= s.options.Timeout)
+	return classify(ctx, command, err, stderr.String())
 }
 
-// classify names a fetch's failure: the caller's end, the timeout's kill (a kill once the timeout
-// passed: a kill before it, the kernel's for memory, is no timeout), a commit the server lacks, or
-// git's own words.
-func classify(ctx context.Context, command *exec.Cmd, err error, stderr string, timeUp bool) error {
+// pipe is an operating system pipe: the supervisor's standard input, whose end tells it the agent
+// went.
+type pipe struct {
+	reader, writer *os.File
+}
+
+func openPipe() (pipe, error) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return pipe{}, fmt.Errorf("hostshare: open the supervisor's pipe: %w", err)
+	}
+	return pipe{reader: reader, writer: writer}, nil
+}
+
+// classify names a fetch's failure: the caller's end, the supervisor's deadline, a commit the
+// server lacks, or git's own words. A kill of git before the deadline (the kernel's, for memory)
+// is git's own end, never a timeout.
+func classify(ctx context.Context, command *exec.Cmd, err error, stderr string) error {
 	if err == nil {
 		return nil
 	}
@@ -136,25 +151,11 @@ func classify(ctx context.Context, command *exec.Cmd, err error, stderr string, 
 		return fmt.Errorf("%w: %w", ctx.Err(), err)
 	case strings.Contains(stderr, "not our ref"), strings.Contains(stderr, "unadvertised object"), strings.Contains(stderr, "couldn't find remote ref"):
 		return fmt.Errorf("%w: %s", ErrCommitMissing, stderr)
-	case timeUp && killedByTimeout(command):
+	case command.ProcessState != nil && command.ProcessState.ExitCode() == supervisorTimedOut:
 		return fmt.Errorf("%w: %w", ErrTimedOut, err)
 	default:
 		return fmt.Errorf("%w: %s", err, stderr)
 	}
-}
-
-// killedByTimeout says whether the timeout program ended the fetch: it then exits 124 (GNU, BSD
-// with another signal) or by the signal it sent, which with SIGKILL reports 137 or a kill.
-func killedByTimeout(command *exec.Cmd) bool {
-	state := command.ProcessState
-	if state == nil {
-		return false
-	}
-	if status, isUnix := state.Sys().(syscall.WaitStatus); isUnix && status.Signaled() && status.Signal() == syscall.SIGKILL {
-		return true
-	}
-	code := state.ExitCode()
-	return code == 124 || code == 137
 }
 
 // measure counts the fetch's new pack into the stores' gauges and names the store's own size on
