@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -59,4 +60,10 @@ func TestTheCapturedOutputIsBoundedOnBothStreams(t *testing.T) {
 	require.Len(t, result.Stdout, process.MaximumCaptured, "os/exec copies through Write, never a promoted ReadFrom")
 	require.Len(t, result.Stderr, process.MaximumCaptured)
 	require.Len(t, exitError.Stderr, process.MaximumCaptured)
+}
+
+func TestTheCapturingWriterHasNoReadFromThatWouldBypassItsBound(t *testing.T) {
+	t.Parallel()
+	_, readsFrom := process.CapturingWriter().(io.ReaderFrom)
+	require.False(t, readsFrom, "io.Copy would call ReadFrom and never the bounded Write")
 }
