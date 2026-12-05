@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,28 +35,60 @@ type entry struct {
 
 func (e entry) isDirectory() bool { return e.mode == modeDirectory }
 
-// listTree lists every entry of tree, its subtrees first, and refuses a tree no workspace can
-// hold.
-func (w *Workspaces) listTree(ctx context.Context, source, tree string) ([]entry, error) {
-	output, err := w.run(ctx, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", tree}})
-	if err != nil {
-		return nil, fmt.Errorf("workspace: list the tree %s: %w", tree, err)
+// listingBuffer bounds one record of `ls-tree -z`: a mode, a type, an id and a path within the
+// path bound. A longer record is a path no workspace holds, refused before more of it is read.
+const listingBuffer = 8 << 10
+
+// eachEntry hands every entry of tree to visit as `ls-tree -r -t -z` streams it, a directory
+// before its entries, and stops git at the first entry a workspace cannot hold or the first error
+// of visit. It keeps no entry: its memory is one record's.
+func (w *Workspaces) eachEntry(ctx context.Context, source, tree string, visit func(entry) error) error {
+	listing, stop := context.WithCancel(ctx)
+	defer stop()
+	output, input := io.Pipe()
+	listed := goRun(func() error {
+		_, err := w.run(listing, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", tree}, stdout: input})
+		_ = input.CloseWithError(endOf(err))
+		return err
+	}, func(err error) { _ = input.CloseWithError(err) })
+	visited := readEntries(bufio.NewReaderSize(output, listingBuffer), visit)
+	if visited != nil {
+		stop() // git's answer no longer matters
+		_ = output.Close()
 	}
-	var entries []entry
-	for record := range bytes.SplitSeq(output, []byte{0}) {
-		if len(record) == 0 {
-			continue
+	listError := <-listed
+	if visited != nil {
+		return visited
+	}
+	if listError != nil {
+		return fmt.Errorf("workspace: list the tree %s: %w", tree, listError)
+	}
+	return nil
+}
+
+func readEntries(reader *bufio.Reader, visit func(entry) error) error {
+	for {
+		record, err := reader.ReadSlice(0)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return fmt.Errorf("%w: a path of more than %d bytes", ErrTree, maximumPathBytes)
 		}
-		listed, err := parseEntry(string(record))
+		if errors.Is(err, io.EOF) && len(record) == 0 {
+			return nil
+		}
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("workspace: read the tree's listing: %w", err)
+		}
+		listed, err := parseEntry(string(record[:len(record)-1]))
+		if err != nil {
+			return err
 		}
 		if err := checkEntry(listed); err != nil {
-			return nil, err
+			return err
 		}
-		entries = append(entries, listed)
+		if err := visit(listed); err != nil {
+			return err
+		}
 	}
-	return entries, nil
 }
 
 // parseEntry reads one record of `ls-tree -z`: "<mode> <type> <id>\t<path>".
@@ -137,38 +168,25 @@ func (b *blobReader) finish() error {
 	return nil
 }
 
-// objectsOf lists every object a workspace's `.git` holds after a cold preparation: the commit,
-// the tree, and every subtree and blob, each once.
-func objectsOf(tree, commit string, entries []entry) []string {
-	seen := map[string]bool{tree: true, commit: true}
-	objects := []string{commit, tree}
-	for _, listed := range entries {
-		if !seen[listed.id] {
-			seen[listed.id] = true
-			objects = append(objects, listed.id)
-		}
-	}
-	return objects
+// objectList gathers the objects a workspace's `.git` holds after a cold preparation: the commit,
+// the tree, and every subtree and blob, each once. Its ids are bounded by the tree's entries,
+// which intake bounds (B71, B92).
+type objectList struct {
+	seen    map[string]bool
+	objects []string
 }
 
-// filePaths lists the paths the index holds: every entry but the directories.
-func filePaths(entries []entry) []string {
-	var paths []string
-	for _, listed := range entries {
-		if !listed.isDirectory() {
-			paths = append(paths, listed.path)
-		}
+func newObjectList(ids ...string) *objectList {
+	list := &objectList{seen: map[string]bool{}}
+	for _, id := range ids {
+		list.add(id)
 	}
-	return paths
+	return list
 }
 
-// directoriesOf lists the directories among the entries.
-func directoriesOf(entries []entry) []entry {
-	var directories []entry
-	for _, listed := range entries {
-		if listed.isDirectory() {
-			directories = append(directories, listed)
-		}
+func (l *objectList) add(id string) {
+	if !l.seen[id] {
+		l.seen[id] = true
+		l.objects = append(l.objects, id)
 	}
-	return directories
 }

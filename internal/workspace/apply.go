@@ -1,12 +1,13 @@
 package workspace
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -38,11 +39,10 @@ type Applied struct {
 
 // Steps are the times of an apply's steps.
 type Steps struct {
-	Check   time.Duration // the base checked in the index
-	Diff    time.Duration // the trees' difference
+	Check   time.Duration // the base checked in the index, the difference read and checked
 	Objects time.Duration // T's new objects into `.git`, or `.git` filled again
-	Write   time.Duration // removals and writes
-	Prove   time.Duration // the index updated and write-tree compared
+	Write   time.Duration // removals and writes, each written file hashed
+	Prove   time.Duration // HEAD pointed at the commit, write-tree compared
 }
 
 // change is one entry of `diff-tree -r -t`: the old and the new side of a path.
@@ -56,8 +56,15 @@ type change struct {
 
 const absentMode = "000000"
 
+// removesBlob says whether the old side is a blob that goes or is written again.
 func (c change) removesBlob() bool {
-	return c.oldMode != absentMode && c.oldMode != modeDirectory && (c.newMode == absentMode || c.newMode == modeDirectory || c.status == 'M' || c.status == 'T')
+	return c.oldMode != absentMode && c.oldMode != modeDirectory
+}
+
+// dropsFromIndex says whether the path leaves the index: a blob that is not written again at the
+// same path as a blob.
+func (c change) dropsFromIndex() bool {
+	return c.removesBlob() && (c.newMode == absentMode || c.newMode == modeDirectory)
 }
 
 func (c change) removesDirectory() bool {
@@ -68,48 +75,67 @@ func (c change) writes() bool { return c.newMode != absentMode }
 
 func (c change) entry() entry { return entry{mode: c.newMode, id: c.newID, path: c.path} }
 
-// Apply turns the workspace from Base into Tree (B92): the difference of the two trees, the new
-// objects copied into `.git` as an exact list, the deleted paths removed and dropped from the
-// index, emptied directories removed deepest first, the added and changed paths written as a
-// preparation writes them (a path whose kind changes removed first), the touched directories'
-// times, HEAD at the commit, and the proof that the index names Tree. An error wrapping ErrTree
-// is the tree's fault, ErrMismatch a workspace that does not match; every other failure is the
-// pool's, and its sandbox goes cold (B91).
+// Apply turns the workspace from Base into Tree (B92): the difference of the two trees read three
+// times as git streams it, never held. First every new side is checked (a tree no workspace can
+// hold is refused before anything changes) and the new objects are gathered and copied into `.git`
+// as an exact list; then every old blob that goes or changes is removed and dropped from the
+// index, and every directory that goes is removed once the listing left it; then the added and
+// changed paths are written as a preparation writes them, each hashed at once, and every added or
+// changed directory gets its time once the listing left it. HEAD then names the commit and the
+// index must name Tree. An error wrapping ErrTree is the tree's fault, ErrMismatch a workspace that
+// does not match; every other failure is the pool's, and its sandbox goes cold (B91).
 func (w *Workspaces) Apply(ctx context.Context, application Application) (Applied, error) {
 	var applied Applied
 	if err := checkApplication(application); err != nil {
 		return applied, err
 	}
 	started := time.Now()
-	if err := w.requireTree(ctx, application.Directory, application.Base); err != nil {
+	if err := w.requireIndexTree(ctx, application.Directory, application.Base); err != nil {
+		// The pool's failure, never ErrMismatch: the workspace is not the one the apply was given.
+		return applied, fmt.Errorf("workspace: the workspace is not at the base %s: %v", application.Base, err) //nolint:errorlint // a wrong base is no mismatch of the run's tree
+	}
+	objects := newObjectList(application.Commit, application.Tree)
+	err := w.eachChange(ctx, application, func(listed change) error {
+		if listed.writes() {
+			if err := checkEntry(listed.entry()); err != nil {
+				return err
+			}
+			objects.add(listed.newID)
+		}
+		if listed.removesBlob() || listed.writes() && !listed.isDirectory() {
+			applied.Files++
+		}
+		return nil
+	})
+	if err != nil {
 		return applied, err
 	}
 	applied.Steps.Check, started = time.Since(started), time.Now()
-	changes, err := w.difference(ctx, application.Source, application.Base, application.Tree)
-	if err != nil {
-		return applied, err
-	}
-	applied.Steps.Diff, started = time.Since(started), time.Now()
-	if err := w.fillObjects(ctx, application, changes); err != nil {
+	if err := w.fillObjects(ctx, application, objects); err != nil {
 		return applied, err
 	}
 	applied.Steps.Objects, started = time.Since(started), time.Now()
-	removed, written, err := w.applyChanges(ctx, application, changes)
-	if err != nil {
+	if err := w.removeOldSides(ctx, application); err != nil {
 		return applied, err
 	}
-	applied.Files = len(removed) + len(written)
+	if err := w.writeNewSides(ctx, application); err != nil {
+		return applied, err
+	}
 	applied.Steps.Write, started = time.Since(started), time.Now()
-	repository := filepath.Join(application.Directory, ".git")
-	if err := w.pointHead(ctx, repository, application.Commit); err != nil {
+	if err := w.pointHead(ctx, filepath.Join(application.Directory, ".git"), application.Commit); err != nil {
 		return applied, err
 	}
-	if err := w.updateIndex(ctx, application.Directory, application.Tree, removed, written); err != nil {
+	if err := w.requireIndexTree(ctx, application.Directory, application.Tree); err != nil {
+		return applied, err
+	}
+	if err := setRootTime(application.Directory, application.Tree); err != nil {
 		return applied, err
 	}
 	applied.Steps.Prove = time.Since(started)
 	return applied, nil
 }
+
+func (c change) isDirectory() bool { return c.newMode == modeDirectory }
 
 func checkApplication(application Application) error {
 	if !filepath.IsAbs(application.Source) || !filepath.IsAbs(application.Directory) {
@@ -123,64 +149,90 @@ func checkApplication(application Application) error {
 	return nil
 }
 
-// requireTree checks that the workspace's index names tree: a workspace prepared at another base,
-// or one whose preparation never finished, is the pool's failure, never applied to. The index's
-// cached trees make this cheap.
-func (w *Workspaces) requireTree(ctx context.Context, directory, tree string) error {
-	written, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"write-tree"}})
-	if err != nil {
-		return fmt.Errorf("workspace: read the workspace's index: %w", err)
+// eachChange hands every changed path of the two trees, subtrees included, to visit as `diff-tree
+// -r -t -z --no-renames` streams it, in git's order (a directory before its entries), reading each
+// record within the path bound, and stops git at the first error of visit.
+func (w *Workspaces) eachChange(ctx context.Context, application Application, visit func(change) error) error {
+	listing, stop := context.WithCancel(ctx)
+	defer stop()
+	output, input := io.Pipe()
+	listed := goRun(func() error {
+		_, err := w.run(listing, gitCall{
+			gitDirectory: application.Source, arguments: []string{"diff-tree", "-r", "-t", "-z", "--no-renames", application.Base, application.Tree}, stdout: input,
+		})
+		_ = input.CloseWithError(endOf(err))
+		return err
+	}, func(err error) { _ = input.CloseWithError(err) })
+	visited := readChanges(bufio.NewReaderSize(output, listingBuffer), visit)
+	if visited != nil {
+		stop() // git's answer no longer matters
+		_ = output.Close()
 	}
-	if got := strings.TrimSpace(string(written)); got != tree {
-		return fmt.Errorf("workspace: the workspace holds %s, not the base %s", got, tree)
+	listError := <-listed
+	if visited != nil {
+		return visited
+	}
+	if listError != nil {
+		return fmt.Errorf("workspace: compare %s with %s: %w", application.Base, application.Tree, listError)
 	}
 	return nil
 }
 
-// difference lists every changed path of the two trees, subtrees included (`diff-tree -r -t -z
-// --no-renames`), and refuses a new side no workspace can hold.
-func (w *Workspaces) difference(ctx context.Context, source, base, tree string) ([]change, error) {
-	output, err := w.run(ctx, gitCall{gitDirectory: source, arguments: []string{"diff-tree", "-r", "-t", "-z", "--no-renames", base, tree}})
-	if err != nil {
-		return nil, fmt.Errorf("workspace: compare %s with %s: %w", base, tree, err)
-	}
-	records := strings.Split(strings.TrimSuffix(string(output), "\x00"), "\x00")
-	var changes []change
-	for index := 0; index+1 < len(records); index += 2 {
-		fields := strings.Fields(strings.TrimPrefix(records[index], ":"))
+// readChanges reads the records of `diff-tree -z`: ":<old mode> <new mode> <old id> <new id>
+// <status>" and the path, each ended by a NUL.
+func readChanges(reader *bufio.Reader, visit func(change) error) error {
+	for {
+		header, err := readRecord(reader)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		path, err := readRecord(reader)
+		if err != nil {
+			return fmt.Errorf("workspace: a diff-tree record without its path: %w", err)
+		}
+		fields := strings.Fields(strings.TrimPrefix(header, ":"))
 		if len(fields) != 5 || len(fields[4]) != 1 {
-			return nil, fmt.Errorf("workspace: a diff-tree record git did not write: %q", records[index])
+			return fmt.Errorf("workspace: a diff-tree record git did not write: %q", header)
 		}
-		listed := change{status: fields[4][0], oldMode: fields[0], newMode: fields[1], newID: fields[3], path: records[index+1]}
-		if listed.writes() {
-			if err := checkEntry(listed.entry()); err != nil {
-				return nil, err
-			}
+		if err := visit(change{status: fields[4][0], oldMode: fields[0], newMode: fields[1], newID: fields[3], path: path}); err != nil {
+			return err
 		}
-		changes = append(changes, listed)
 	}
-	return changes, nil
+}
+
+// readRecord reads one NUL-ended record within the listing's buffer; a longer one is a path no
+// workspace holds.
+func readRecord(reader *bufio.Reader) (string, error) {
+	record, err := reader.ReadSlice(0)
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return "", fmt.Errorf("%w: a path of more than %d bytes", ErrTree, maximumPathBytes)
+	}
+	if errors.Is(err, io.EOF) && len(record) == 0 {
+		return "", io.EOF
+	}
+	if err != nil {
+		return "", fmt.Errorf("workspace: read the trees' difference: %w", err)
+	}
+	return string(record[:len(record)-1]), nil
 }
 
 // fillObjects gives `.git` the objects the apply leaves it naming. A default branch's base: the new
 // objects only, T and the commit, as an exact list without a revision walk. A snapshot base: `.git`
 // made again with exactly the commit's objects, as on the cold path; the index stays, since every
 // entry it keeps is a blob T holds as well.
-func (w *Workspaces) fillObjects(ctx context.Context, application Application, changes []change) error {
+func (w *Workspaces) fillObjects(ctx context.Context, application Application, objects *objectList) error {
 	repository := filepath.Join(application.Directory, ".git")
 	if !application.SnapshotBase {
-		seen := map[string]bool{application.Commit: true, application.Tree: true}
-		objects := []string{application.Commit, application.Tree}
-		for _, listed := range changes {
-			if listed.writes() && !seen[listed.newID] {
-				seen[listed.newID] = true
-				objects = append(objects, listed.newID)
-			}
-		}
-		return w.copyObjects(ctx, application.Source, repository, objects)
+		return w.copyObjects(ctx, application.Source, repository, objects.objects)
 	}
-	entries, err := w.listTree(ctx, application.Source, application.Tree)
-	if err != nil {
+	every := newObjectList(application.Commit, application.Tree)
+	if err := w.eachEntry(ctx, application.Source, application.Tree, func(listed entry) error {
+		every.add(listed.id)
+		return nil
+	}); err != nil {
 		return err
 	}
 	index, err := os.ReadFile(filepath.Join(repository, "index")) //nolint:gosec // G304: the workspace's own index
@@ -196,95 +248,124 @@ func (w *Workspaces) fillObjects(ctx context.Context, application Application, c
 	if err := os.WriteFile(filepath.Join(repository, "index"), index, 0o600); err != nil { //nolint:gosec // G703: the workspace's own .git, below the caller's absolute Directory
 		return fmt.Errorf("workspace: put the index back: %w", err)
 	}
-	return w.copyObjects(ctx, application.Source, repository, objectsOf(application.Tree, application.Commit, entries))
+	return w.copyObjects(ctx, application.Source, repository, every.objects)
 }
 
-// plan is what an apply does to the workspace's paths, from the trees' difference.
-type plan struct {
-	removed []string // blob paths dropped from the index
-	written []string // blob paths written and hashed
-	deleted []string // blob paths removed from the workspace, those rewritten included
-	emptied []entry  // directories removed, deepest first
-	created []entry  // directories and blobs written, in the difference's order
-	timed   []entry  // directories added or changed, whose time is set
-}
-
-// planOf sorts the changes into the apply's steps.
-func planOf(changes []change) plan {
-	var planned plan
-	for _, listed := range changes {
-		if listed.removesBlob() {
-			planned.deleted = append(planned.deleted, listed.path)
-			if !listed.writes() || listed.newMode == modeDirectory {
-				planned.removed = append(planned.removed, listed.path)
-			}
-		}
-		if listed.removesDirectory() {
-			planned.emptied = append(planned.emptied, entry{path: listed.path})
-		}
-		switch {
-		case !listed.writes():
-		case listed.newMode == modeDirectory:
-			if listed.status != 'M' {
-				planned.created = append(planned.created, listed.entry())
-			}
-			planned.timed = append(planned.timed, listed.entry())
-		default:
-			planned.created = append(planned.created, listed.entry())
-			planned.written = append(planned.written, listed.path)
-		}
-	}
-	// Deepest first: a directory is empty once its blobs and the directories below it are gone.
-	slices.SortStableFunc(planned.emptied, func(left, right entry) int {
-		return strings.Count(right.path, "/") - strings.Count(left.path, "/")
-	})
-	return planned
-}
-
-// applyChanges removes and writes the workspace's paths: every old blob that goes or is
-// rewritten, then the emptied directories, then the new directories and blobs and the touched
-// directories' times. It answers the blob paths to drop from the index and those to hash.
-func (w *Workspaces) applyChanges(ctx context.Context, application Application, changes []change) ([]string, []string, error) {
-	planned := planOf(changes)
+// removeOldSides removes every old blob that goes or is written again, drops from the index each
+// one that leaves it (one `update-index --force-remove --stdin` fed as they go), and removes every
+// directory that goes once the listing has left it: its entries come after it and are gone then.
+func (w *Workspaces) removeOldSides(ctx context.Context, application Application) error {
 	root, err := os.OpenRoot(application.Directory)
 	if err != nil {
-		return nil, nil, fmt.Errorf("workspace: open %s: %w", application.Directory, err)
+		return fmt.Errorf("workspace: open %s: %w", application.Directory, err)
 	}
 	defer func() { _ = root.Close() }() // nothing is written through it afterwards
-	for _, deleted := range planned.deleted {
-		if err := root.Remove(deleted); err != nil {
-			return nil, nil, fmt.Errorf("workspace: remove %s: %w", deleted, err)
-		}
+	running, stop := context.WithCancel(ctx)
+	defer stop()
+	paths, indexInput := io.Pipe()
+	dropped := goRun(func() error {
+		_, err := w.run(running, gitCall{directory: application.Directory, arguments: []string{"update-index", "--force-remove", "-z", "--stdin"}, stdin: paths})
+		_ = paths.CloseWithError(endOf(err))
+		return err
+	}, func(err error) { _ = paths.CloseWithError(err) })
+	removing := &remover{root: root, index: indexInput}
+	removed := w.eachChange(ctx, application, removing.remove)
+	if removed == nil {
+		removed = removing.leave("")
 	}
-	for _, directory := range planned.emptied {
-		if err := root.Remove(directory.path); err != nil {
-			return nil, nil, fmt.Errorf("workspace: remove the directory %s: %w", directory.path, err)
-		}
+	if removed != nil {
+		stop()
 	}
-	if err := w.writeTree(ctx, root, application.Source, planned.created, planned.timed); err != nil {
-		return nil, nil, err
+	_ = indexInput.Close()
+	droppedError := <-dropped
+	if removed != nil {
+		return removed
 	}
-	return planned.removed, planned.written, nil
+	if droppedError != nil {
+		return fmt.Errorf("workspace: drop the removed paths: %w", droppedError)
+	}
+	return nil
 }
 
-// updateIndex drops the removed paths from the index, hashes the written ones and requires the
-// index to name the tree.
-func (w *Workspaces) updateIndex(ctx context.Context, directory, tree string, removed, written []string) error {
-	if len(removed) > 0 {
-		if _, err := w.run(ctx, gitCall{
-			directory: directory, arguments: []string{"update-index", "--force-remove", "-z", "--stdin"}, stdin: strings.NewReader(nulTerminated(removed)),
-		}); err != nil {
-			return fmt.Errorf("workspace: drop the removed paths: %w", err)
-		}
-	}
-	return w.proveEqual(ctx, directory, tree, written)
+// remover removes the old sides of an apply as the difference streams.
+type remover struct {
+	root  *os.Root
+	index io.Writer // update-index --force-remove's standard input
+	// leaving are the directories that go, outermost first, removed once the listing left them.
+	leaving []string
 }
 
-func nulTerminated(paths []string) string {
-	var joined strings.Builder
-	for _, listed := range paths {
-		joined.WriteString(listed)
-		joined.WriteByte(0)
+func (r *remover) remove(listed change) error {
+	if err := r.leave(listed.path); err != nil {
+		return err
 	}
-	return joined.String()
+	if listed.removesDirectory() {
+		r.leaving = append(r.leaving, listed.path)
+	}
+	if !listed.removesBlob() {
+		return nil
+	}
+	if err := r.root.Remove(listed.path); err != nil {
+		return fmt.Errorf("workspace: remove %s: %w", listed.path, err)
+	}
+	if !listed.dropsFromIndex() {
+		return nil
+	}
+	if _, err := io.WriteString(r.index, listed.path+"\x00"); err != nil {
+		return fmt.Errorf("workspace: drop %s from the index: %w", listed.path, err)
+	}
+	return nil
+}
+
+// leave removes every directory that goes and that path is not below.
+func (r *remover) leave(path string) error {
+	for len(r.leaving) > 0 && !strings.HasPrefix(path, r.leaving[len(r.leaving)-1]+"/") {
+		if err := r.root.Remove(r.leaving[len(r.leaving)-1]); err != nil {
+			return fmt.Errorf("workspace: remove the directory %s: %w", r.leaving[len(r.leaving)-1], err)
+		}
+		r.leaving = r.leaving[:len(r.leaving)-1]
+	}
+	return nil
+}
+
+// writeNewSides writes every added and changed path as a preparation does, each file hashed into
+// the index as it is written, and gives every added or changed directory its time once the
+// listing has left it.
+func (w *Workspaces) writeNewSides(ctx context.Context, application Application) error {
+	root, err := os.OpenRoot(application.Directory)
+	if err != nil {
+		return fmt.Errorf("workspace: open %s: %w", application.Directory, err)
+	}
+	defer func() { _ = root.Close() }() // nothing is written through it afterwards
+	writing := w.openSession(ctx, root, target{source: application.Source, directory: application.Directory, tree: application.Tree})
+	var touched []entry // added or changed directories, outermost first
+	leave := func(path string) error {
+		for len(touched) > 0 && !strings.HasPrefix(path, touched[len(touched)-1].path+"/") {
+			innermost := touched[len(touched)-1]
+			if err := setTime(root, innermost.path, innermost.id); err != nil {
+				return err
+			}
+			touched = touched[:len(touched)-1]
+		}
+		return nil
+	}
+	written := w.eachChange(ctx, application, func(listed change) error {
+		if err := leave(listed.path); err != nil {
+			return err
+		}
+		if !listed.writes() {
+			return nil
+		}
+		if listed.isDirectory() {
+			touched = append(touched, listed.entry())
+			if listed.oldMode == modeDirectory {
+				return nil // it stays; only its time changes
+			}
+		}
+		return writing.write(listed.entry())
+	})
+	if written == nil {
+		written = leave("")
+	}
+	return writing.close(written)
 }

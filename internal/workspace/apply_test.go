@@ -137,7 +137,7 @@ func TestAWorkspaceAtAnotherTreeIsNotAppliedTo(t *testing.T) {
 
 	_, err := newWorkspaces(t).Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(other), Tree: source.treeOf(other), Commit: other})
 
-	require.ErrorContains(t, err, "not the base")
+	require.ErrorContains(t, err, "not at the base")
 	require.NotErrorIs(t, err, workspace.ErrTree)
 }
 

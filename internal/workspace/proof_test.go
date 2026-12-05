@@ -34,7 +34,7 @@ func TestProofFiveApply(t *testing.T) {
 	if parent == "" {
 		parent = t.TempDir()
 	}
-	fmt.Printf("%8s %8s %8s %10s %10s %10s %10s %10s %10s %10s\n", "files", "changed", "samples", "median", "worst", "check", "diff", "objects", "write", "prove")
+	fmt.Printf("%8s %8s %8s %10s %10s %10s %10s %10s %10s\n", "files", "changed", "samples", "median", "worst", "check", "objects", "write", "prove")
 	for _, count := range files {
 		for _, changed := range changes {
 			if changed > count {
@@ -99,7 +99,7 @@ func syntheticTree(count, changed, generation int) string {
 
 func report(count, changed int, samples []workspace.Applied) {
 	total := func(applied workspace.Applied) time.Duration {
-		return applied.Steps.Check + applied.Steps.Diff + applied.Steps.Objects + applied.Steps.Write + applied.Steps.Prove
+		return applied.Steps.Check + applied.Steps.Objects + applied.Steps.Write + applied.Steps.Prove
 	}
 	median := func(of func(workspace.Applied) time.Duration) time.Duration {
 		values := make([]time.Duration, 0, len(samples))
@@ -116,10 +116,9 @@ func report(count, changed int, samples []workspace.Applied) {
 	milliseconds := func(duration time.Duration) string {
 		return fmt.Sprintf("%.1fms", float64(duration.Microseconds())/1000)
 	}
-	fmt.Printf("%8d %8d %8d %10s %10s %10s %10s %10s %10s %10s\n", count, changed, len(samples),
+	fmt.Printf("%8d %8d %8d %10s %10s %10s %10s %10s %10s\n", count, changed, len(samples),
 		milliseconds(median(total)), milliseconds(worst),
 		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Check })),
-		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Diff })),
 		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Objects })),
 		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Write })),
 		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Prove })))

@@ -9,3 +9,6 @@ var TimeOf = timeOf
 func ProveEqual(ctx context.Context, workspaces *Workspaces, directory, tree string, paths []string) error {
 	return workspaces.proveEqual(ctx, directory, tree, paths)
 }
+
+// GoRun is goRun for the tests.
+var GoRun = goRun
