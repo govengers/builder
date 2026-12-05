@@ -40,7 +40,8 @@ type Dispatcher struct {
 	emitter    wideevent.Emitter
 	deadline   time.Duration
 	// lookupDeadline bounds one lookup of an answer from the record (B74); lookupTimer arms it,
-	// the host's timer but in the lookup's tests, which fire it themselves.
+	// the host's timer when nil, as in production; a lookup test that orders the deadline against
+	// the claim fires it itself.
 	lookupDeadline time.Duration
 	lookupTimer    func(delay time.Duration, work func()) (stop func() bool)
 	now            func() time.Time
@@ -110,7 +111,7 @@ type Dispatcher struct {
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
 // ChangeFeed and Emitter are required; Slots and WaitingDeadline are positive; Now and AfterFunc
-// replace the clock in tests.
+// replace the clock in tests. The lookup's deadline always runs on the host's timer (lookupTimer).
 type DispatcherOptions struct {
 	RunService       *RunService
 	IntakeService    *IntakeService
@@ -157,7 +158,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
 		sandboxes: options.Sandboxes,
 		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
-		now: options.Now, afterFunc: options.AfterFunc, lookupTimer: hostAfterFunc, observers: slices.Clone(options.Observers),
+		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
 		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread, unreadable: map[uuid.UUID]error{},
@@ -1080,7 +1081,11 @@ func (d *Dispatcher) startLookups(ctx context.Context) {
 // answer was claimed first.
 func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
 	answered := false
-	stopDeadline := d.lookupTimer(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
+	arm := d.lookupTimer
+	if arm == nil {
+		arm = hostAfterFunc
+	}
+	stopDeadline := arm(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
 	defer func() {
 		stopDeadline()
 		d.mutex.Lock()
