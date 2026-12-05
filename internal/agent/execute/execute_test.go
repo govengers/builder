@@ -176,6 +176,7 @@ func executes(t *testing.T, timeout time.Duration, play script) (execute.Result,
 		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: "sha256:abc", Command: []string{"just", "check"},
 		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
 	})
+	result.Release(ctx) // after the verdict was saved and sent, as the agent does
 	outputMutex.Lock()
 	defer outputMutex.Unlock()
 	return result, runtime, output
@@ -193,7 +194,9 @@ func TestAnExecutionThatExitsZeroIsGreen(t *testing.T) {
 		runner.echo()
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict)
-	require.NotNil(t, result.Started)
+	require.False(t, result.Stages.Started.IsZero())
+	require.False(t, result.Stages.Exited.IsZero())
+	require.False(t, result.Stages.Claimed.After(result.Stages.Collected))
 	require.Equal(t, "hello world", string(output))
 	spec := runtime.specs[0]
 	require.Equal(t, "sha256:abc", spec.Image, "the image's id, never its reference")

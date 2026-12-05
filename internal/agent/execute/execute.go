@@ -112,23 +112,53 @@ func (e *Executor) ContainerDied(containerID string, died Died) {
 // command's start, if it did.
 type Result struct {
 	Outcome model.Outcome
-	Started *time.Time
+	Stages  Stages
+	release func(ctx context.Context)
+}
+
+// Stages are the boundaries of an execution the agent saw (B99): its container started (claim,
+// cold), the runner's acknowledgement of exec (handoff), the command's end as the runner reaped it
+// (command) and the verdict decided (collect). A zero time is a boundary not reached.
+type Stages struct {
+	Claimed   time.Time
+	Started   time.Time
+	Exited    time.Time
+	Collected time.Time
+}
+
+// Release lets the runner go and removes the sandbox at once (B88): after the verdict was saved
+// and `finished` sent, never before; the verdict does not wait for the removal.
+func (r Result) Release(ctx context.Context) {
+	if r.release != nil {
+		r.release(ctx)
+	}
 }
 
 // Execute runs the assignment in a cold sandbox and decides its outcome (B88): prepared, the job
-// sent, the evidence of its end read, the runner released and the sandbox removed. A sandbox that
-// could not be prepared is `errored`.
+// sent, the evidence of its end read. A sandbox that could not be prepared is `errored`. The
+// caller saves the outcome, sends `finished`, then calls Result.Release.
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	box, err := e.prepare(ctx, assignment)
+	result := Result{}
 	if box != nil {
-		defer e.remove(context.WithoutCancel(ctx), box)
+		result.release = func(ctx context.Context) {
+			if box.session != nil {
+				_ = box.session.Send(protocol.Release{}) // the runner may be gone already
+			}
+			e.remove(ctx, box)
+		}
 	}
 	if err != nil {
-		return Result{Outcome: errored("the sandbox could not be prepared: " + model.SummaryLine(err.Error()))}
+		result.Outcome = errored("the sandbox could not be prepared: " + model.SummaryLine(err.Error()))
+		return result
 	}
-	evidence, started := e.supervise(ctx, box, assignment)
-	_ = box.session.Send(protocol.Release{}) // the runner may be gone already
-	return Result{Outcome: Verdict(evidence), Started: started}
+	result.Stages.Claimed = box.claimed
+	evidence, follow := e.supervise(ctx, box, assignment)
+	result.Outcome, result.Stages.Collected = Verdict(evidence), time.Now()
+	if follow != nil {
+		result.Stages.Started, result.Stages.Exited = follow.startedAt, follow.exitedAt
+	}
+	return result
 }
 
 // sandbox is one prepared sandbox.
@@ -138,6 +168,7 @@ type sandbox struct {
 	container string
 	session   *Session
 	died      chan Died
+	claimed   time.Time
 }
 
 // Names of a sandbox's resources carry its id, never reused (B90).
@@ -173,7 +204,11 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox
 	e.mutex.Lock()
 	e.died[id] = box.died
 	e.mutex.Unlock()
-	return box, e.options.Runtime.StartContainer(ctx, id)
+	if err := e.options.Runtime.StartContainer(ctx, id); err != nil {
+		return box, err
+	}
+	box.claimed = time.Now()
+	return box, nil
 }
 
 func (e *Executor) labels(assignment Assignment) map[string]string {
@@ -223,15 +258,15 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) {
 
 // supervise gives the runner its job and follows it to the command's end, then reads the evidence
 // (B87, B88).
-func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assignment) (Evidence, *time.Time) {
+func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assignment) (Evidence, *following) {
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
 	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment}); err != nil {
 		return e.ended(ctx, box), nil
 	}
-	follow := following{executor: e, box: box, assignment: assignment}
-	return follow.run(ctx)
+	follow := &following{executor: e, box: box, assignment: assignment}
+	return follow.run(ctx), follow
 }
 
 // ended is the evidence of a runner that ended before `exited`: the runtime's word on memory, if
@@ -256,13 +291,14 @@ type following struct {
 	executor   *Executor
 	box        *sandbox
 	assignment Assignment
-	started    *time.Time
+	startedAt  time.Time
+	exitedAt   time.Time
 	timedOut   bool
 }
 
 // run waits for the command's end: `failed`, `exited`, the runner's end, the timeout's stop and
 // the bound after it (B88).
-func (f *following) run(ctx context.Context) (Evidence, *time.Time) {
+func (f *following) run(ctx context.Context) Evidence {
 	var timeout <-chan time.Time
 	var reportBy <-chan time.Time
 	session := f.box.session
@@ -271,18 +307,19 @@ func (f *following) run(ctx context.Context) (Evidence, *time.Time) {
 		case message := <-session.Messages():
 			switch typed := message.(type) {
 			case protocol.Started:
-				f.started = &typed.At
+				f.startedAt = typed.At
 				timer := time.NewTimer(f.assignment.Timeout)
 				defer timer.Stop()
 				timeout = timer.C
 			case protocol.Failed:
-				return Evidence{Failed: &typed.Reason}, f.started
+				return Evidence{Failed: &typed.Reason}
 			case protocol.Output:
 				f.executor.options.Output(f.assignment.Run, typed)
 			case protocol.Exited:
+				f.exitedAt = typed.At
 				evidence := f.executor.collect(ctx, f.box, typed)
 				evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
-				return evidence, f.started
+				return evidence
 			}
 		case <-timeout:
 			timeout, f.timedOut = nil, true
@@ -293,11 +330,11 @@ func (f *following) run(ctx context.Context) (Evidence, *time.Time) {
 		case <-reportBy:
 			evidence := f.executor.ended(ctx, f.box)
 			evidence.NoReport = true
-			return evidence, f.started
+			return evidence
 		case <-session.Ended():
-			return f.executor.drained(ctx, f), f.started
+			return f.executor.drained(ctx, f)
 		case <-ctx.Done():
-			return Evidence{Stopped: true}, f.started
+			return Evidence{Stopped: true}
 		}
 	}
 }
@@ -309,6 +346,7 @@ func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 		select {
 		case message := <-follow.box.session.Messages():
 			if exited, isExited := message.(protocol.Exited); isExited {
+				follow.exitedAt = exited.At
 				evidence := e.collect(ctx, follow.box, exited)
 				evidence.TimedOut, evidence.Timeout = follow.timedOut, follow.assignment.Timeout
 				return evidence
