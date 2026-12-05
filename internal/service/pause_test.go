@@ -127,12 +127,16 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
 	_, commit := project(t, application)
-	run := requestRef(t, application, commit)
-	require.Equal(t, run, <-command.started)
+	// The waiting run first: it is the only run, so the first deadline captured is its own.
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-deadlines           // the run with ref's, armed while it waited for its intake; it was queued since
 	expire := <-deadlines // the waiting run's deadline
+	run := requestRef(t, application, commit)
+	require.Equal(t, run, <-command.started)
+	select { // the run with ref's, if the dispatcher saw it waiting before its intake queued it
+	case <-deadlines:
+	default:
+	}
 	reader, err := application.Execution.LogService.Follow(t.Context(), run)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reader.Close()) }()
@@ -177,7 +181,22 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["executing"], "the reconciliation left the executing run alone")
 
-	(<-deadlines)() // the resume armed the deadline again; it is due
+	// The resume armed the waiting run's deadline again; it is due. A capture before it can only be
+	// the run with ref's, whose dispatcher armed it late: fired, it ends nothing (the run moved on).
+	for fired := 0; ; fired++ {
+		require.Less(t, fired, 3, "the waiting run's deadline was never armed again")
+		expiries := len(application.Events.Matching("name", "run.expire"))
+		select {
+		case work := <-deadlines:
+			work()
+		case <-time.After(30 * time.Second):
+			t.Fatal("the resume armed no deadline")
+		}
+		require.Eventually(t, func() bool { return len(application.Events.Matching("name", "run.expire")) > expiries }, 30*time.Second, 10*time.Millisecond)
+		if len(application.Events.Matching("run.expire", model.SummaryNoPush)) > 0 {
+			break
+		}
+	}
 	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 }
 
