@@ -17,6 +17,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/probe"
 )
@@ -39,6 +40,9 @@ func runAgent(arguments []string, stderr io.Writer) int {
 		return 0
 	case len(arguments) == 1 && arguments[0] == "probe":
 		return probeAgent(stderr, agentProbeTimeout)
+	case len(arguments) > 0 && arguments[0] == hostshare.SupervisorCommand:
+		// internal: the agent's own supervisor of one fetch (B117 (6)), never named in the usage
+		return hostshare.Supervise(arguments[1:], os.Stdin, stderr)
 	default:
 		_, _ = fmt.Fprintln(stderr, agentUsage)
 		return 2
