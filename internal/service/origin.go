@@ -41,7 +41,6 @@ var _ RelaySession = (*origin.Session)(nil)
 
 // originRepositories are the git work of a fetch around its steps (git.Repositories).
 type originRepositories interface {
-	MarkMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error)
 	MirrorHeads(ctx context.Context, project uuid.UUID) (map[string]string, error)
 	RemoveScratch(directory string) error
 	CleanStaging() error
@@ -410,7 +409,7 @@ func (s *OriginService) fetchSteps(ctx context.Context, id uuid.UUID) OriginFetc
 	if err != nil {
 		return fetch.failedBefore(fmt.Errorf("the origin's URL: %w", err))
 	}
-	if _, err := s.repositories.MarkMirror(ctx, id, project.OriginURLGeneration); err != nil {
+	if _, err := s.publisher.Mark(ctx, id, project.OriginURLGeneration); err != nil {
 		return fetch.failedBefore(err)
 	}
 	session, err := s.relay(ctx, origin.Target{URL: address, MaximumAnswerBytes: s.limits.AnswerBytes})
@@ -440,17 +439,16 @@ type stepRun struct {
 // one step, and removes its scratch repository.
 func (s *OriginService) runStep(ctx context.Context, run stepRun, step MirrorStep) StepOutcome {
 	project, selection, session := run.project, run.selection, run.session
-	seeds, err := s.repositories.MirrorHeads(ctx, project.ID)
-	if err != nil {
-		return stepOutcome(err, nil)
-	}
 	publication := MirrorPublication{
 		Project: project.ID, Step: step, Selection: selection, OriginGeneration: project.OriginGeneration,
 		URLGeneration: project.OriginURLGeneration, Limits: s.limits,
 	}
 	result, err := s.fetcher.Step(ctx, MirrorStepRequest{
 		Project: project.ID, FetchID: run.fetchID, Step: step, Selection: selection, Lister: session, URL: session.URL(),
-		Seeds: seeds, Limits: s.limits,
+		Seeds: func(ctx context.Context) (map[string]string, error) {
+			return s.repositories.MirrorHeads(ctx, project.ID)
+		},
+		Limits: s.limits,
 		Listed: func(ctx context.Context, listed map[string]string) error {
 			deletions := publication
 			deletions.Listed = listed

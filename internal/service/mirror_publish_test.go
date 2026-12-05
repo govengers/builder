@@ -100,6 +100,11 @@ func (s *mirrorStore) ImportMirror(uuid.UUID, *git.MirrorFetched) error {
 
 func (s *mirrorStore) RepositoryBytes(uuid.UUID) (int64, error) { return s.bytes, nil }
 
+func (s *mirrorStore) MarkMirror(context.Context, uuid.UUID, int64) (bool, error) {
+	s.record("mark")
+	return false, nil
+}
+
 func (s *mirrorStore) ResetMirror(context.Context, uuid.UUID, int64) error {
 	s.record("reset")
 	return nil
@@ -187,6 +192,7 @@ type publishingStore interface {
 	PackCount(project uuid.UUID) (int, error)
 	FirstParentForward(ctx context.Context, directory, old, new string, limits model.FetchLimits) (bool, error)
 	ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error
+	MarkMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error)
 }
 
 func publication(step service.MirrorStep, listed map[string]string, fetched map[string]string) service.MirrorPublication {
