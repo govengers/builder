@@ -18,7 +18,7 @@ func proves(t *testing.T, shape func(*fakeRuntime)) (*fakeRuntime, string, error
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
 	shape(runtime)
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
 		Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
