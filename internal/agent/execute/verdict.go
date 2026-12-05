@@ -17,6 +17,7 @@ const (
 	SummaryMemoryMissing   = "the memory evidence is missing"
 	SummaryEventsLost      = "the runtime's events were lost"
 	SummaryNoExitedReport  = "the runner did not report the command's end"
+	SummaryNoStartReport   = "the runner did not report the command's start"
 	SummaryAgentStopped    = "the agent stopped"
 )
 
@@ -29,6 +30,8 @@ type Evidence struct {
 	// a stop (NoReport).
 	Exited   *Exited
 	NoReport bool
+	// NoStart is a runner that answered the job with neither `started` nor `failed` in time.
+	NoStart bool
 	// TimedOut is the recipe's timeout counted from `started`, which the agent's stop followed.
 	TimedOut bool
 	Timeout  time.Duration
@@ -71,6 +74,9 @@ func Verdict(evidence Evidence) model.Outcome {
 		}
 		if evidence.NoReport {
 			return errored(SummaryNoExitedReport)
+		}
+		if evidence.NoStart {
+			return errored(SummaryNoStartReport)
 		}
 		return errored(SummaryRunnerEnded)
 	}

@@ -1,6 +1,7 @@
 package execute
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,14 @@ const (
 	reportAfter = 10 * time.Second
 	// echoTimeout bounds the runner's echo of the probe after the reads (B88).
 	echoTimeout = time.Second
+	// sendTimeout bounds a frame's write to the runner: one that stopped reading is lost (B87).
+	sendTimeout = 5 * time.Second
+	// startTimeout bounds the wait between the job and the runner's `started` or `failed`.
+	startTimeout = 30 * time.Second
+	// releaseAttempts and releaseBackoff bound a release's removals, each bounded by the engine;
+	// a release still failing then is the caller's to retry, its slot occupied (B86, B90).
+	releaseAttempts = 3
+	releaseBackoff  = time.Second
 	// endTimeout bounds the slow path's wait for a killed container's die event; the runtime's
 	// worst measured lag is 21 s (B85), beyond it the container's state decides.
 	endTimeout = 30 * time.Second
@@ -71,6 +80,11 @@ type Options struct {
 	Checkout      func(ctx context.Context, assignment Assignment, workspace string) error
 	Output        func(run uuid.UUID, data []byte)
 	Labels        map[string]string
+
+	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
+	// shorten them (export_test.go).
+	startTimeout   time.Duration
+	releaseBackoff time.Duration
 }
 
 // Executor executes assignments in cold sandboxes (B86 to B90).
@@ -90,6 +104,8 @@ func New(options Options) (*Executor, error) {
 	if options.Output == nil {
 		options.Output = func(uuid.UUID, []byte) {}
 	}
+	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
+	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
 	return &Executor{options: options, boxes: map[string]*sandbox{}}, nil
 }
 
@@ -126,8 +142,12 @@ func (e *Executor) Resync(ctx context.Context) {
 	}
 	e.mutex.Unlock()
 	for _, box := range boxes {
-		// one created and not started yet has not ended: it has no end time
-		if state, err := e.options.Runtime.InspectContainer(ctx, box.container); err == nil && !state.Running && !state.FinishedAt.IsZero() {
+		state, err := e.options.Runtime.InspectContainer(ctx, box.container)
+		switch {
+		case errors.Is(err, engine.ErrNotFound): // removed behind the agent's back: ended
+			box.end()
+		case err != nil:
+		case !state.Running && !state.FinishedAt.IsZero(): // one created and not started yet has no end time
 			if state.OOMKilled {
 				box.oom.Store(true)
 			}
@@ -136,12 +156,55 @@ func (e *Executor) Resync(ctx context.Context) {
 	}
 }
 
+// RemoveLeftovers removes every container and network of the agent's instance and every sandbox
+// directory that no execution of this executor holds: what an agent that crashed or was killed
+// left behind (B86). The agent calls it after its first welcome; an error leaves the rest for the
+// next call.
+func (e *Executor) RemoveLeftovers(ctx context.Context) error {
+	e.mutex.Lock()
+	held := map[string]bool{}
+	for _, box := range e.boxes {
+		held[box.container], held[filepath.Base(box.directory)] = true, true
+	}
+	e.mutex.Unlock()
+	containers, err := e.options.Runtime.ListOwnContainers(ctx)
+	if err != nil {
+		return fmt.Errorf("list the leftover containers: %w", err)
+	}
+	var errs []error
+	for _, container := range containers {
+		if !held[container.ID] && !held[container.Labels["builder.sandbox"]] {
+			errs = append(errs, e.options.Runtime.RemoveContainer(ctx, container.ID))
+		}
+	}
+	networks, err := e.options.Runtime.ListOwnNetworks(ctx)
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("list the leftover networks: %w", err))...)
+	}
+	for _, network := range networks {
+		if !held[network.Labels["builder.sandbox"]] {
+			errs = append(errs, e.options.Runtime.RemoveNetwork(ctx, network.Name))
+		}
+	}
+	directory := filepath.Join(e.options.DataDirectory, "agent", "sandboxes")
+	entries, err := os.ReadDir(directory)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	for _, entry := range entries {
+		if !held[entry.Name()] {
+			errs = append(errs, os.RemoveAll(filepath.Join(directory, entry.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Result is an execution's end: its outcome by B88, and when the runner acknowledged the
 // command's start, if it did.
 type Result struct {
 	Outcome model.Outcome
 	Stages  Stages
-	release func(ctx context.Context)
+	release func(ctx context.Context) error
 }
 
 // Stages are the boundaries of an execution the agent saw (B99): its container started (claim,
@@ -154,12 +217,17 @@ type Stages struct {
 	Collected time.Time
 }
 
-// Release lets the runner go and removes the sandbox at once (B88): after the verdict was saved
-// and `finished` sent, never before; the verdict does not wait for the removal.
-func (r Result) Release(ctx context.Context) {
-	if r.release != nil {
-		r.release(ctx)
+// Release lets the runner go and removes the sandbox (B88): after the verdict was saved and
+// `finished` sent, never before; the verdict does not wait for the removal. It removes the
+// container, its network and its directory on a context of its own, the caller's end does not
+// cut it short, each removal bounded and tried releaseAttempts times. An error leaves what was
+// not removed recorded: the caller keeps the slot occupied and calls Release again, and writes
+// B84's release file only after a Release that answered nil (B86, B90).
+func (r Result) Release(ctx context.Context) error {
+	if r.release == nil {
+		return nil
 	}
+	return r.release(ctx)
 }
 
 // Execute runs the assignment in a cold sandbox and decides its outcome (B88): prepared, the job
@@ -169,12 +237,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	box, err := e.prepare(ctx, assignment)
 	result := Result{}
 	if box != nil {
-		result.release = func(ctx context.Context) {
-			if box.session != nil {
-				_ = box.session.Send(protocol.Release{}) // the runner may be gone already
-			}
-			e.remove(ctx, box)
-		}
+		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
 	}
 	if err != nil {
 		result.Outcome = errored("the sandbox could not be prepared: " + model.SummaryLine(err.Error()))
@@ -192,10 +255,14 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 // sandbox is one prepared sandbox.
 type sandbox struct {
 	directory string
-	network   string
-	container string
-	session   *Session
-	claimed   time.Time
+	// network and containerName are recorded before their create: a create whose answer was lost
+	// may still have made them, so the release removes them by name (B90); container is the id.
+	network       string
+	containerName string
+	container     string
+	removed       bool // the directory too: nothing left
+	session       *Session
+	claimed       time.Time
 
 	died    chan struct{} // closed at the container's end as the runtime told it
 	dieOnce sync.Once
@@ -217,12 +284,12 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox
 	box := newSandbox(filepath.Join(e.options.DataDirectory, "agent", "sandboxes", assignment.Sandbox.String()))
 	for _, directory := range []string{"socket", "workspace"} {
 		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
-			return nil, err
+			return box, err
 		}
 	}
 	session, err := Listen(filepath.Join(box.directory, "socket", "agent.sock"))
 	if err != nil {
-		return nil, err
+		return box, err
 	}
 	box.session = session
 	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, "workspace")); err != nil {
@@ -234,10 +301,11 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox
 		}
 	}
 	labels := e.labels(assignment)
-	if err := e.options.Runtime.CreateNetwork(ctx, sandboxName(assignment.Sandbox), labels); err != nil {
+	box.network = sandboxName(assignment.Sandbox)
+	if err := e.options.Runtime.CreateNetwork(ctx, box.network, labels); err != nil {
 		return box, err
 	}
-	box.network = sandboxName(assignment.Sandbox)
+	box.containerName = sandboxName(assignment.Sandbox)
 	id, err := e.options.Runtime.CreateContainer(ctx, e.spec(assignment, box, labels))
 	if err != nil {
 		return box, err
@@ -278,7 +346,7 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
 	return engine.ContainerSpec{
-		Name: sandboxName(assignment.Sandbox), Image: assignment.Image, Labels: labels, User: "1000:1000",
+		Name: box.containerName, Image: assignment.Image, Labels: labels, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
 	}
@@ -289,21 +357,51 @@ func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
 	return filepath.Join(e.options.DataDirectory, "cache", project.String(), cache.Name)
 }
 
-// remove ends the runner's session and removes the container and the network at once (B88: the
-// verdict does not wait for the removal).
-func (e *Executor) remove(ctx context.Context, box *sandbox) {
+// release lets the runner go, ends its session and removes the sandbox, retried (Result.Release).
+func (e *Executor) release(ctx context.Context, box *sandbox) error {
+	ctx = context.WithoutCancel(ctx) // the stopping agent's cancelled context still removes (B86)
 	if box.session != nil {
+		_ = box.session.Send(protocol.Release{}, time.Now().Add(sendTimeout)) // the runner may be gone already
 		_ = box.session.Close()
 	}
-	if box.container != "" {
+	var err error
+	for attempt := range releaseAttempts {
+		if attempt > 0 {
+			time.Sleep(e.options.releaseBackoff << (attempt - 1))
+		}
+		if err = e.remove(ctx, box); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// remove removes what is left of the sandbox: its container (by its id, or by its name when its
+// create's answer was lost), then its network, then its directory; each is forgotten only once
+// it is gone.
+func (e *Executor) remove(ctx context.Context, box *sandbox) error {
+	if target := cmp.Or(box.container, box.containerName); target != "" {
+		if err := e.options.Runtime.RemoveContainer(ctx, target); err != nil {
+			return fmt.Errorf("remove the sandbox's container: %w", err)
+		}
 		e.mutex.Lock()
 		delete(e.boxes, box.container)
 		e.mutex.Unlock()
-		_ = e.options.Runtime.RemoveContainer(ctx, box.container)
+		box.container, box.containerName = "", ""
 	}
 	if box.network != "" {
-		_ = e.options.Runtime.RemoveNetwork(ctx, box.network)
+		if err := e.options.Runtime.RemoveNetwork(ctx, box.network); err != nil {
+			return fmt.Errorf("remove the sandbox's network: %w", err)
+		}
+		box.network = ""
 	}
+	if !box.removed {
+		if err := os.RemoveAll(box.directory); err != nil {
+			return fmt.Errorf("remove the sandbox's directory: %w", err)
+		}
+		box.removed = true
+	}
+	return nil
 }
 
 // supervise gives the runner its job and follows it to the command's end, then reads the evidence
@@ -312,7 +410,7 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
-	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment}); err != nil {
+	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment}, time.Now().Add(sendTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
 	follow := &following{executor: e, box: box, assignment: assignment}
@@ -346,12 +444,16 @@ type following struct {
 func (f *following) run(ctx context.Context) Evidence {
 	var timeout <-chan time.Time
 	var reportBy <-chan time.Time
+	startBy := time.NewTimer(f.executor.options.startTimeout)
+	defer startBy.Stop()
+	starting := startBy.C
 	session := f.box.session
 	for {
 		select {
 		case message := <-session.Messages():
 			switch typed := message.(type) {
 			case protocol.Started:
+				starting = nil
 				f.startedAt = typed.At
 				timer := time.NewTimer(f.assignment.Timeout)
 				defer timer.Stop()
@@ -368,7 +470,7 @@ func (f *following) run(ctx context.Context) Evidence {
 			}
 		case <-timeout:
 			timeout, f.timedOut = nil, true
-			_ = session.Send(protocol.Stop{GraceSeconds: int(stopGrace / time.Second)})
+			_ = session.Send(protocol.Stop{GraceSeconds: int(stopGrace / time.Second)}, time.Now().Add(sendTimeout))
 			timer := time.NewTimer(stopGrace + drainBound + reportAfter)
 			defer timer.Stop()
 			reportBy = timer.C
@@ -376,6 +478,20 @@ func (f *following) run(ctx context.Context) Evidence {
 			evidence := f.executor.ended(ctx, f.box)
 			evidence.NoReport = true
 			return evidence
+		case <-starting:
+			evidence := f.executor.ended(ctx, f.box)
+			evidence.NoStart = true
+			return evidence
+		case <-f.box.died:
+			// The container ended before `exited` (B88): what the runner sent up to its end still
+			// counts, so its connection's end is awaited, bounded, and the frames drained.
+			drain := time.NewTimer(drainBound)
+			select {
+			case <-session.Ended():
+			case <-drain.C:
+			}
+			drain.Stop()
+			return f.executor.drained(ctx, f)
 		case <-session.Ended():
 			return f.executor.drained(ctx, f)
 		case <-ctx.Done():
@@ -418,6 +534,7 @@ func (e *Executor) collect(ctx context.Context, box *sandbox, exited protocol.Ex
 	case errors.Is(killsErr, ErrCgroupGone):
 		evidence.Memory = MemoryRead{Gone: true}
 	}
+	evidence.RuntimeOOM = box.oom.Load() // the runtime's oom event decides on either path (B88)
 	if processesErr == nil && processes == 1 && e.echoes(box.session) {
 		return evidence // the one entry was PID 1, alive after the reads
 	}
@@ -426,12 +543,12 @@ func (e *Executor) collect(ctx context.Context, box *sandbox, exited protocol.Ex
 
 // echoes sends the runner a probe and says whether it echoed the nonce within echoTimeout.
 func (e *Executor) echoes(session *Session) bool {
-	nonce := rand.Uint64() //nolint:gosec // G404: a nonce that tells echoes apart, no secret
-	if session.Send(protocol.Probe{Nonce: nonce}) != nil {
+	nonce := rand.Uint64()              //nolint:gosec // G404: a nonce that tells echoes apart, no secret
+	timer := time.NewTimer(echoTimeout) // counted from before the write: a stalled write uses it up
+	defer timer.Stop()
+	if session.Send(protocol.Probe{Nonce: nonce}, time.Now().Add(echoTimeout)) != nil {
 		return false
 	}
-	timer := time.NewTimer(echoTimeout)
-	defer timer.Stop()
 	for {
 		select {
 		case message := <-session.Messages():

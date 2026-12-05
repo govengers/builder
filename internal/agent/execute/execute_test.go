@@ -2,6 +2,7 @@ package execute_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -38,10 +39,41 @@ type fakeRuntime struct {
 	driver  string // the cgroup driver, systemd if empty
 	noScope bool   // a started container gets no cgroup where the agent looks
 	state   engine.ContainerState
+
+	failRemovals int  // the next container removals that fail
+	loseCreate   bool // the container's create answers an error after it made the container
+	gone         bool // an inspection finds no container
+	networks     []string
+	leftovers    []engine.ContainerSummary
+	leftNetworks []engine.NetworkSummary
+	removedNets  []string
 }
 
-func (r *fakeRuntime) CreateNetwork(context.Context, string, map[string]string) error { return nil }
-func (r *fakeRuntime) RemoveNetwork(context.Context, string) error                    { return nil }
+func (r *fakeRuntime) CreateNetwork(_ context.Context, name string, _ map[string]string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.networks = append(r.networks, name)
+	return nil
+}
+
+func (r *fakeRuntime) RemoveNetwork(_ context.Context, name string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.removedNets = append(r.removedNets, name)
+	return nil
+}
+
+func (r *fakeRuntime) ListOwnContainers(context.Context) ([]engine.ContainerSummary, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.leftovers, nil
+}
+
+func (r *fakeRuntime) ListOwnNetworks(context.Context) ([]engine.NetworkSummary, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.leftNetworks, nil
+}
 
 func (r *fakeRuntime) CgroupDriver(context.Context) (driver, version string, err error) {
 	r.mutex.Lock()
@@ -56,6 +88,9 @@ func (r *fakeRuntime) CreateContainer(_ context.Context, spec engine.ContainerSp
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.specs = append(r.specs, spec)
+	if r.loseCreate {
+		return "", context.DeadlineExceeded // made, but its answer was lost
+	}
 	return "id-" + spec.Name, nil
 }
 
@@ -103,9 +138,16 @@ func (r *fakeRuntime) KillContainer(_ context.Context, id string) error {
 	return nil
 }
 
-func (r *fakeRuntime) RemoveContainer(_ context.Context, id string) error {
+func (r *fakeRuntime) RemoveContainer(ctx context.Context, id string) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if r.failRemovals > 0 {
+		r.failRemovals--
+		return errors.New("the daemon is busy")
+	}
 	r.removed = append(r.removed, id)
 	return nil
 }
@@ -113,6 +155,9 @@ func (r *fakeRuntime) RemoveContainer(_ context.Context, id string) error {
 func (r *fakeRuntime) InspectContainer(context.Context, string) (engine.ContainerState, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	if r.gone {
+		return engine.ContainerState{}, engine.ErrNotFound
+	}
 	return r.state, nil
 }
 
@@ -178,12 +223,37 @@ func executes(t *testing.T, timeout time.Duration, play script) (execute.Result,
 // executesOn is executes with the fake runtime shaped first.
 func executesOn(t *testing.T, timeout time.Duration, play script, shape func(*fakeRuntime)) (execute.Result, *fakeRuntime, []byte) {
 	t.Helper()
+	run := unreleased(t, timeout, play, shape)
+	require.NoError(t, run.result.Release(t.Context())) // after the verdict was saved and sent, as the agent does
+	return run.result, run.runtime, run.output()
+}
+
+// execution is an executed assignment not released yet.
+type execution struct {
+	result   execute.Result
+	runtime  *fakeRuntime
+	executor *execute.Executor
+	data     string
+	sandbox  uuid.UUID
+	mutex    *sync.Mutex
+	written  *[]byte
+}
+
+func (e execution) output() []byte {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	return *e.written
+}
+
+// unreleased runs one assignment through a fake runtime shaped first and playing the script.
+func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fakeRuntime)) execution {
+	t.Helper()
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: play}
 	shape(runtime)
 	var output []byte
 	var outputMutex sync.Mutex
-	executor, err := execute.New(execute.Options{
+	executor, err := execute.New(execute.Shortened(execute.Options{
 		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
 		Cgroups:  runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
@@ -192,19 +262,17 @@ func executesOn(t *testing.T, timeout time.Duration, play script, shape func(*fa
 			defer outputMutex.Unlock()
 			output = append(output, data...)
 		},
-	})
+	}, time.Second, time.Millisecond))
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
+	sandbox := uuid.New()
 	result := executor.Execute(ctx, execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: "sha256:abc", Command: []string{"just", "check"},
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: sandbox, Image: "sha256:abc", Command: []string{"just", "check"},
 		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
 	})
-	result.Release(ctx) // after the verdict was saved and sent, as the agent does
-	outputMutex.Lock()
-	defer outputMutex.Unlock()
-	return result, runtime, output
+	return execution{result: result, runtime: runtime, executor: executor, data: data, sandbox: sandbox, mutex: &outputMutex, written: &output}
 }
 
 // A command that exits 0 with one process left and an echo after the reads is green, its output
@@ -349,4 +417,121 @@ func TestAResyncSkipsAContainerNotStarted(t *testing.T) {
 		runner.echo()
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict)
+}
+
+// greenScript is a command that exits 0 on the fast path.
+func greenScript(_ *testing.T, runner *fakeRunner) {
+	runner.started()
+	runner.exited(0)
+	runner.echo()
+}
+
+// A release removes the container, the network and the sandbox's directory, also on the stopping
+// agent's cancelled context (B86, B90).
+func TestAReleaseRemovesTheWholeSandbox(t *testing.T) {
+	t.Parallel()
+	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
+	directory := filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String())
+	require.DirExists(t, directory)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, run.result.Release(cancelled))
+	require.NoDirExists(t, directory)
+	require.Len(t, run.runtime.removed, 1)
+	require.Equal(t, run.runtime.networks, run.runtime.removedNets)
+	require.NoError(t, run.result.Release(t.Context()), "a second release finds nothing left")
+	require.Len(t, run.runtime.removed, 1)
+}
+
+// A removal that keeps failing makes the release answer its error with the sandbox still
+// recorded; the next release removes it (B86: the slot stays occupied until then).
+func TestAFailedReleaseKeepsTheSandboxForTheNext(t *testing.T) {
+	t.Parallel()
+	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
+	run.runtime.mutex.Lock()
+	run.runtime.failRemovals = 3
+	run.runtime.mutex.Unlock()
+	require.ErrorContains(t, run.result.Release(t.Context()), "the daemon is busy")
+	directory := filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String())
+	require.DirExists(t, directory, "nothing goes before its container")
+	require.Empty(t, run.runtime.removedNets)
+	require.NoError(t, run.result.Release(t.Context()))
+	require.NoDirExists(t, directory)
+	require.Len(t, run.runtime.removed, 1)
+}
+
+// A container whose create answered an error after the daemon made it is removed by its name
+// (B90).
+func TestALostCreateIsRemovedByName(t *testing.T) {
+	t.Parallel()
+	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) { runtime.loseCreate = true })
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Equal(t, []string{runtime.specs[0].Name}, runtime.removed)
+}
+
+// The runtime's oom event decides on the fast path too: a zero counter and an echo do not make
+// the run green (B88).
+func TestAnOOMEventDecidesOnTheFastPath(t *testing.T) {
+	t.Parallel()
+	result, runtime, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.runtime.executor().ContainerOOM(runner.id)
+		runner.exited(0)
+		runner.echo()
+	})
+	require.False(t, runtime.killed, "the fast path")
+	require.Equal(t, execute.SummaryKilledForMemory, result.Outcome.Summary)
+}
+
+// A container's end before `exited` ends the supervision, from a die event or from a resync that
+// finds the container gone (B88).
+func TestAContainersEndEndsTheSupervision(t *testing.T) {
+	t.Parallel()
+	died, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.runtime.executor().ContainerDied(runner.id)
+		runner.read(protocol.TypeStop) // the connection stays open until the release
+	})
+	require.Equal(t, execute.SummaryRunnerEnded, died.Outcome.Summary)
+
+	gone, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.runtime.mutex.Lock()
+		runner.runtime.gone = true
+		runner.runtime.mutex.Unlock()
+		runner.runtime.executor().Resync(runner.runtime.t.Context())
+		runner.read(protocol.TypeStop)
+	})
+	require.Equal(t, execute.SummaryRunnerEnded, gone.Outcome.Summary)
+}
+
+// A runner that answers the job with neither `started` nor `failed` in time is errored.
+func TestARunnerThatNeverStartsIsErrored(t *testing.T) {
+	t.Parallel()
+	result, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.read(protocol.TypeStop) // holds the connection open until the release closes it
+	})
+	require.Equal(t, execute.SummaryNoStartReport, result.Outcome.Summary)
+}
+
+// The leftovers of an earlier agent are removed, what an execution holds is kept (B86).
+func TestLeftoversAreRemoved(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{
+		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")},
+		leftovers:    []engine.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftNetworks: []engine.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
+	}
+	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
+	require.NoError(t, os.MkdirAll(left, 0o750))
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	require.NoError(t, executor.RemoveLeftovers(t.Context()))
+	require.Equal(t, []string{"old"}, runtime.removed)
+	require.Equal(t, []string{"builder-sandbox-s1"}, runtime.removedNets)
+	require.NoDirExists(t, filepath.Join(data, "agent", "sandboxes", "s1"))
 }

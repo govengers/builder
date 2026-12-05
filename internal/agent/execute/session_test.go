@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +60,7 @@ func TestASessionTakesTheFirstRunnerAndItsFrames(t *testing.T) {
 	_, err = (&net.Dialer{}).DialContext(t.Context(), "unix", path)
 	require.Error(t, err, "no second runner")
 
-	require.NoError(t, session.Send(protocol.Job{Command: []string{"true"}}))
+	require.NoError(t, session.Send(protocol.Job{Command: []string{"true"}}, time.Now().Add(time.Second)))
 	frame, err := protocol.ReadFrame(connection)
 	require.NoError(t, err)
 	require.Equal(t, protocol.TypeJob, frame.Type)
@@ -86,4 +87,44 @@ func TestASessionRefusesNoRunnerAndAWrongFirstFrame(t *testing.T) {
 	send(t, runner(t, path), protocol.Exited{Status: 0, At: time.Now()})
 	_, err = wrong.Accept(context.Background(), time.Now().Add(5*time.Second))
 	require.ErrorIs(t, err, protocol.ErrBroken)
+}
+
+// A runner that connects and sends no hello is refused by the deadline, and at once when the
+// context ends; a runner that stops reading fails a write by its deadline (B87).
+func TestASessionBoundsTheHelloAndEveryWrite(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(shortDirectory(t), "agent.sock")
+	session, err := execute.Listen(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+	runner(t, path) // silent
+	began := time.Now()
+	_, err = session.Accept(t.Context(), time.Now().Add(100*time.Millisecond))
+	require.Error(t, err)
+	require.Less(t, time.Since(began), 5*time.Second)
+
+	path = filepath.Join(shortDirectory(t), "agent.sock")
+	session, err = execute.Listen(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+	runner(t, path)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	_, err = session.Accept(ctx, time.Now().Add(time.Minute))
+	require.Error(t, err, "the context's end interrupts the wait for the hello")
+
+	path = filepath.Join(shortDirectory(t), "agent.sock")
+	session, err = execute.Listen(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+	connection := runner(t, path)
+	send(t, connection, protocol.Hello{Version: protocol.Version, PID: 1})
+	_, err = session.Accept(t.Context(), time.Now().Add(5*time.Second))
+	require.NoError(t, err)
+	large := protocol.Job{Command: []string{strings.Repeat("x", 60<<10)}} // the runner never reads
+	began = time.Now()
+	for err == nil && time.Since(began) < 10*time.Second {
+		err = session.Send(large, time.Now().Add(100*time.Millisecond))
+	}
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded, "a full socket buffer fails the write by its deadline")
 }

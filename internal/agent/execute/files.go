@@ -70,8 +70,8 @@ func writeDurably(directory, name string, value any) error {
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)
 	}
-	if err := os.MkdirAll(directory, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", directory, err)
+	if err := mkdirDurably(directory); err != nil {
+		return err
 	}
 	temporary, err := os.CreateTemp(directory, name+".*")
 	if err != nil {
@@ -87,6 +87,32 @@ func writeDurably(directory, name string, value any) error {
 		return fmt.Errorf("write %s: %w", name, err)
 	}
 	return syncDirectory(directory)
+}
+
+// mkdirDurably creates the directory and its missing ancestors and syncs the parent of each one it
+// created: a crash after the write keeps the whole path, not only the file in it (B86).
+func mkdirDurably(directory string) error {
+	var created []string
+	for missing := filepath.Clean(directory); ; missing = filepath.Dir(missing) {
+		if _, err := os.Stat(missing); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("create %s: %w", directory, err)
+		}
+		created = append(created, missing)
+		if filepath.Dir(missing) == missing {
+			break
+		}
+	}
+	if err := os.MkdirAll(directory, 0o750); err != nil {
+		return fmt.Errorf("create %s: %w", directory, err)
+	}
+	for _, made := range created { // deepest first; each parent holds the entry of the one below
+		if err := syncDirectory(filepath.Dir(made)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func syncDirectory(directory string) error {

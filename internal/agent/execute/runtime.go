@@ -18,6 +18,10 @@ type Runtime interface {
 	// RemoveContainer removes the container with its anonymous volumes, running or not.
 	RemoveContainer(ctx context.Context, id string) error
 	InspectContainer(ctx context.Context, id string) (engine.ContainerState, error)
+	// ListOwnContainers and ListOwnNetworks list what carries the agent's instance label, running
+	// or not: the leftovers a restarted agent removes (B86).
+	ListOwnContainers(ctx context.Context) ([]engine.ContainerSummary, error)
+	ListOwnNetworks(ctx context.Context) ([]engine.NetworkSummary, error)
 	// CgroupDriver answers the runtime's cgroup driver and cgroup version (B88's start check).
 	CgroupDriver(ctx context.Context) (driver, version string, err error)
 }

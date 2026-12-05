@@ -33,6 +33,7 @@ func TestTheVerdictFollowsB88sRule(t *testing.T) {
 		"the runner ended":                    {execute.Evidence{}, model.VerdictErrored, execute.SummaryRunnerEnded, nil},
 		"the runner ended for memory":         {execute.Evidence{RuntimeOOM: true}, model.VerdictErrored, execute.SummaryKilledForMemory, nil},
 		"no exited after the stop":            {execute.Evidence{NoReport: true}, model.VerdictErrored, execute.SummaryNoExitedReport, nil},
+		"no started or failed after the job":  {execute.Evidence{NoStart: true}, model.VerdictErrored, execute.SummaryNoStartReport, nil},
 		"events lost":                         {execute.Evidence{Exited: exited(0), Memory: read(0), EventsLost: true}, model.VerdictErrored, execute.SummaryEventsLost, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
