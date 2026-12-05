@@ -137,8 +137,7 @@ tooltip and the palette are generic; `runs/status.ts` is the one place a run's s
 An admin creates a key with a name and a role: `member` (requests and cancels runs), `admin` (also
 projects, keys and agents) or `agent` (only the agents' socket, B82; it signs no browser in). The
 answer carries the secret once (D91): the dialog shows it with a copy button and stays open until
-the admin confirms the copy; nothing stores it, and the page drops it when the dialog opens again
-or the page is left. A create without an answer is
+the admin confirms the copy; nothing stores it, and the page drops it as the dialog closes. A create without an answer is
 sent again with the same request (its Idempotency-Key, D16), which makes one key. A create whose
 answer is gone (409 `not_replayable`) made a key nobody can read: the dialog offers to revoke
 exactly that key (the one new active key of that name and role, found by the ids the list held

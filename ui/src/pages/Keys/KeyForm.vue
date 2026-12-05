@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Create an API key in a dialog (an admin's): a name and a role. The server answers the secret
-// once (D91): the dialog shows it with a copy button until the admin closes it; the page drops it
-// when the dialog opens again or the page is left. A create without an answer is sent again with
+// once (D91): the dialog shows it with a copy button until the admin closes it, and the page drops
+// it as the dialog closes. A create without an answer is sent again with
 // the same request, which runs once (D16); one whose answer is gone offers to revoke the key it
 // made and create another (keys.ts).
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
@@ -34,10 +34,13 @@ let prepared: { body: CreateKeyRequest; idempotencyKey: string } | undefined
 // the keys the list held when the create was sent, to tell the key it made (keys.ts createdKey)
 let known = new Set<string>()
 
-// The secret stays while the closing dialog fades (cleared on close, the fading dialog would show
-// the form); it is dropped when the dialog opens again and when the page is left.
+// On close the secret is blanked at once while the issued view stays for the dialog's fade (were
+// it cleared, the fading dialog would show the form); the rest goes when the dialog opens again.
 watch(open, (now) => {
-  if (!now) return
+  if (!now) {
+    if (issued.value !== undefined) issued.value = { ...issued.value, key: '' }
+    return
+  }
   name.value = ''
   role.value = 'member'
   reset()

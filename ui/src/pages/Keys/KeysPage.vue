@@ -4,7 +4,7 @@
 // behind a confirmation. One revocation at a time: a batch with revokeKey may only revoke, and a
 // key rotation is two requests, create, then revoke (docs/ui.md). Revoking the key this browser
 // signed in with ends this session too (4401), and the page goes to sign-in.
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
 import type { KeyItem } from '@/api/types'
@@ -29,6 +29,9 @@ const pair = useLivePair()
 const keys = useLiveList(live.keys, {})
 const creating = ref(false)
 const revoking = ref<KeyItem>()
+// the key the confirmation names, kept while the closing dialog fades
+const confirming = ref<KeyItem>()
+watch(revoking, (key) => { if (key !== undefined) confirming.value = key })
 const busy = ref(false)
 const forbidden = computed(() => keys.error.value instanceof ApiError && keys.error.value.code === 'forbidden')
 const own = (key: KeyItem): boolean => key.id === identity.value?.userId
@@ -82,8 +85,8 @@ async function revoke(): Promise<void> {
       </table>
     </div>
     <KeyForm v-model="creating" :keys="keys.items.value" />
-    <Dialog :model-value="revoking !== undefined" :title="`Revoke the ${revoking?.role} key ${revoking?.name}?`" variant="danger"
-      :description="revoking && own(revoking)
+    <Dialog :model-value="revoking !== undefined" :title="`Revoke the ${confirming?.role} key ${confirming?.name}?`" variant="danger"
+      :description="confirming && own(confirming)
         ? 'This browser is signed in with it: this session ends too, with every socket and log stream of the key.'
         : 'Its sessions, sockets and log streams end at once; it never works again.'"
       @update:model-value="(open) => { if (!open) revoking = undefined }">
