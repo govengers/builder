@@ -81,6 +81,14 @@ describe('time', () => {
     ])
   })
 
+  test('an agent\'s run also names when its agent received it and when its verdict reached the leader', () => {
+    const base = run({})
+    const agentRun = run({ state: 'finished', verdict: 'green', queuedAt: at(1), startedAt: at(2), finishedAt: at(9), stages: { ...base.stages, deliveredAt: at(3), reportedAt: at(8) } })
+    expect(timeline(agentRun).map((mark) => [mark.label, mark.since])).toEqual([
+      ['Requested', undefined], ['Queued', 1000], ['Started', 1000], ['Delivered', 1000], ['Reported', 5000], ['Finished', 1000],
+    ])
+  })
+
   test('the next day starts at the next local midnight, also on a day of 25 hours', () => {
     const next = startOfNextDay(t0)
     expect(new Date(next).getHours()).toBe(0)

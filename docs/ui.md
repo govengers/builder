@@ -94,7 +94,7 @@ change ends the live pair before the request that changes the cookie and builds 
 |-------|------|-------|
 | `/login` | sign in with a key | `POST /auth/login` |
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
-| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
+| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times (an agent's run also when its agent received it and when its verdict reached the leader), the agent (its name for an admin, its id otherwise), the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72); for an admin the live list of agents |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
 | `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list of the running runs that have an agent (`agentId`), `forgetAgent` |
 
@@ -142,10 +142,20 @@ generation. Under each agent are its running runs: the page reads all of them in
 number of agents never adds subscriptions; their plan uses `runs_agent_running`. A gone agent can be
 forgotten behind a confirmation (B85: its runs are not waited for any longer, and a later hello of
 its session is told to stop every run it holds); the server refuses a connected one, and the page
-offers it only for a gone one. The journeys connect agents with `test/fakeagent`, which dials, says
+offers it only for a gone one. An admin also requests a housekeeping pass there (`runHousekeeping`,
+B75); a worker starts it within a minute. The journeys connect agents with `test/fakeagent`, which dials, says
 hello and holds the connection until it is stopped; it takes no run (the journeys' server executes
 runs itself), so the runs under an agent are covered by the API test of the dispatch to agents and the
 grouping's unit test.
+
+## Stages
+
+The Run page names every stage the server names (`ui/src/runs/stages.ts`, `stageLabels`) and knows
+every field of a run's stages as a boundary (shown through `stageDurations`) or a size (a fact):
+both maps are typed over the generated client, and `stages.test.ts` compares them with
+`openapi.yaml`, so a stage or a stage field the server adds fails the UI's checks until it is named.
+On the server, `TestTheAPINamesEveryStageOfTheModel` keeps the API's Stage enum equal to the
+model's stages: the agent's `assign`, `deliver` and `report` had reached clients outside the enum.
 
 ## A paused server (W8b, design B81)
 
