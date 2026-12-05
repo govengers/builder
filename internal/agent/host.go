@@ -47,14 +47,15 @@ type HostOptions struct {
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
-// reads the log lengths a welcome names, sends once a connection delivers, and learns which pairs
-// the leader settled, so it removes a log only once it is complete there. Nothing is sent while
-// the agent is fenced: no connection delivers then.
+// reads the log lengths a welcome names, sends once a connection delivers, and learns from the
+// state machine which pairs' logs to follow and when the leader wants no more of one (runs.Options
+// Follow and Settled). Nothing is sent while the agent is fenced: no connection delivers then.
 type Relay interface {
 	Resend(data []byte) error
 	Welcomed(welcome protocol.Welcome)
 	Deliver()
-	Settled(pair runs.Pair)
+	Follow(pair runs.Pair)
+	Settled(pair runs.Pair, why runs.Ending)
 }
 
 // Host is the agent's work as who it is: the socket to the leading server, the runtime's client
@@ -141,7 +142,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	relay := h.options.Relay
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
-		LogBytes: executions.LogBytes, Settled: settledOf(relay),
+		LogBytes: executions.LogBytes, Follow: followOf(relay), Settled: settledOf(relay),
 		Send: func(generation int64, frame any) error {
 			if h.sending != nil {
 				h.sending()
@@ -271,8 +272,16 @@ func deliveringOf(machine *runs.Machine, relay Relay) func() {
 	}
 }
 
+// followOf is the machine's Follow for the relay, nil without one.
+func followOf(relay Relay) func(pair runs.Pair) {
+	if relay == nil {
+		return nil
+	}
+	return relay.Follow
+}
+
 // settledOf is the machine's Settled for the relay, nil without one.
-func settledOf(relay Relay) func(pair runs.Pair) {
+func settledOf(relay Relay) func(pair runs.Pair, why runs.Ending) {
 	if relay == nil {
 		return nil
 	}

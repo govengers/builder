@@ -617,7 +617,9 @@ type relayFake struct {
 	resends  []protocol.Resend
 	welcomes int
 	delivers int
+	followed []runs.Pair
 	settled  []runs.Pair
+	endings  []runs.Ending
 }
 
 func (r *relayFake) Resend(data []byte) error {
@@ -643,10 +645,17 @@ func (r *relayFake) Deliver() {
 	r.delivers++
 }
 
-func (r *relayFake) Settled(pair runs.Pair) {
+func (r *relayFake) Follow(pair runs.Pair) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.followed = append(r.followed, pair)
+}
+
+func (r *relayFake) Settled(pair runs.Pair, why runs.Ending) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.settled = append(r.settled, pair)
+	r.endings = append(r.endings, why)
 }
 
 // The host hands the log relay the leader's resend, each welcome, each delivering connection and
@@ -679,6 +688,8 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	defer relay.mutex.Unlock()
 	require.Equal(t, int64(3), relay.resends[0].Offset)
 	require.Equal(t, runs.Pair{Run: run, Fence: 1}, relay.settled[0])
+	require.Equal(t, []runs.Ending{runs.EndSettled}, relay.endings)
+	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, relay.followed)
 	require.Equal(t, 1, relay.welcomes)
 	require.Equal(t, 1, relay.delivers)
 }

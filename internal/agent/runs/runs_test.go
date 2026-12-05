@@ -1083,35 +1083,95 @@ func TestAHigherFenceWaitsForItsRunsOlderExecution(t *testing.T) {
 	require.Less(t, indexOf(frames, releasedOf(run)), indexOf(frames, startedOf(run, 2)))
 }
 
-// Settled learns every pair the leader settled that had not ended yet, outside the machine's lock;
-// its panic is said, not fatal (B89's relay).
-func TestSettledLearnsTheLeadersSettles(t *testing.T) {
-	t.Parallel()
-	learned := make(chan runs.Pair, 4)
-	var agent *machine
-	agent = newMachineWith(t, 2, nil, func(options *runs.Options) {
-		options.Settled = func(pair runs.Pair) {
-			agent.Holding() // takes the machine's lock: Settled runs outside it
-			learned <- pair
-			if pair.Fence == 2 {
+// hookCall is one call of Follow or Settled.
+type hookCall struct {
+	hook string
+	pair runs.Pair
+	why  runs.Ending
+}
+
+// hooksOf records the relay's hooks of a machine, each called outside its lock; a Settled of
+// panicFence panics.
+func hooksOf(agent **machine, calls chan hookCall, panicFence int64) func(options *runs.Options) {
+	return func(options *runs.Options) {
+		options.Follow = func(pair runs.Pair) {
+			(*agent).Holding() // takes the machine's lock: the hooks run outside it
+			calls <- hookCall{hook: "follow", pair: pair}
+		}
+		options.Settled = func(pair runs.Pair, why runs.Ending) {
+			(*agent).Holding()
+			calls <- hookCall{hook: "settled", pair: pair, why: why}
+			if pair.Fence == panicFence {
 				panic("the relay broke")
 			}
 		}
-	})
-	decided, executing := uuid.New(), uuid.New()
-	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, decided, 1, 1)))
-	agent.executions.end(runs.Pair{Run: decided, Fence: 1})
-	agent.wire.await(t, finishedOf(decided))
-	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, executing, 2, 2)))
-	agent.wire.await(t, startedOf(executing, 2))
-	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, executing, 2)))
-	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 1)))
-	require.Equal(t, runs.Pair{Run: executing, Fence: 2}, <-learned)
-	require.Equal(t, runs.Pair{Run: decided, Fence: 1}, <-learned, "a panic of Settled stops nothing after it")
-	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 1)))
+	}
+}
+
+func next(t *testing.T, calls chan hookCall) hookCall {
+	t.Helper()
 	select {
-	case pair := <-learned:
-		t.Fatalf("a pair already settled was told again: %v", pair)
+	case call := <-calls:
+		return call
+	case <-time.After(5 * time.Second):
+		t.Fatal("no call of the relay's hooks")
+		return hookCall{}
+	}
+}
+
+// The relay learns a pair's log at its start and the leader's settled of it; a higher fence
+// retires the older pair before the newer one is followed; a panic stops nothing after it; a
+// settled pair is told once (B89).
+func TestTheRelayFollowsAPairsLogUntilTheLeaderWantsNoMore(t *testing.T) {
+	t.Parallel()
+	calls := make(chan hookCall, 16)
+	var agent *machine
+	agent = newMachineWith(t, 2, nil, hooksOf(&agent, calls, 9))
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: run, Fence: 1}}, next(t, calls))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
+	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Run: run, Fence: 1}, why: runs.EndRetired}, next(t, calls))
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: run, Fence: 2}}, next(t, calls), "after the older pair's release")
+	agent.executions.end(runs.Pair{Run: run, Fence: 2})
+	agent.wire.await(t, finishedOf(run))
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 2)))
+	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Run: run, Fence: 2}, why: runs.EndSettled}, next(t, calls))
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 2)))
+
+	panicking := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, panicking, 9, 3)))
+	require.Equal(t, "follow", next(t, calls).hook)
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, panicking, 9)))
+	require.Equal(t, runs.EndSettled, next(t, calls).why)
+	after := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, after, 1, 4)))
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: after, Fence: 1}}, next(t, calls), "a panic of Settled stops nothing after it")
+	select {
+	case call := <-calls:
+		t.Fatalf("told again: %+v", call)
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+// An abandonment the leader took ends its pair's log; a restart follows each kept outcome's log
+// (B85, B86, B89).
+func TestTheRelayLearnsAbandonmentsAndKeptOutcomes(t *testing.T) {
+	t.Parallel()
+	calls := make(chan hookCall, 16)
+	kept := newStore()
+	decided := uuid.New()
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: decided, Fence: 3, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	var agent *machine
+	agent = newMachineWith(t, 1, kept, hooksOf(&agent, calls, -1))
+	require.NoError(t, agent.Restore())
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: decided, Fence: 3}}, next(t, calls), "its log is complete on disk")
+
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	require.Equal(t, "follow", next(t, calls).hook)
+	agent.Fence()
+	agent.Hello(uuid.New(), "test", limits())
+	agent.welcome(2)
+	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Run: run, Fence: 1}, why: runs.EndAbandoned}, next(t, calls))
 }
