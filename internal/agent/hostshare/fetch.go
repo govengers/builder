@@ -161,11 +161,17 @@ func (s *Store) measure(ctx context.Context, project uuid.UUID) {
 	we.Int64("store.bytes", size)
 }
 
-// Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin.
+// Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin. It takes the
+// store's turn as a fetch does, so it never races a fetch writing refs of the same pin.
 func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error {
 	if err := checkPin(pin, nil); err != nil {
 		return err
 	}
+	release, err := s.admit(ctx, project)
+	if err != nil {
+		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
+	}
+	defer release()
 	store := s.GitDirectory(project)
 	if _, err := os.Stat(store); errors.Is(err, os.ErrNotExist) {
 		return nil // nothing was fetched, nothing is pinned

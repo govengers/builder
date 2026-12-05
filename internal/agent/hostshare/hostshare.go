@@ -27,7 +27,8 @@ type Objects interface {
 	// store (a fetch of the commits themselves at depth 1, no filter): a pack of a pinned tree
 	// needs no walk. It answers the store's git directory.
 	Fetch(ctx context.Context, project uuid.UUID, pin string, commits ...string) (string, error)
-	// Unpin deletes every ref of the pin; the objects stay until a prune (W9b).
+	// Unpin deletes every ref of the pin; the objects stay until a prune (W9b). A pin is a
+	// directory of refs, refs/pins/<pin>/: nothing writes a ref refs/pins/<pin> itself.
 	Unpin(ctx context.Context, project uuid.UUID, pin string) error
 }
 
