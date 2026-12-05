@@ -4,7 +4,7 @@
 // value between gaps, which has no line; a recessive scale; one tooltip per column with every
 // series' value; a legend and a table of the same numbers.
 import { computed } from 'vue'
-import { labelled, plot, segmentsOf, ticks, type Series } from './chart'
+import { durationTicks, labelled, plot, segmentsOf, ticks, type Series } from './chart'
 import { tipHandlers, tipLabel, type TipContent } from './tip'
 
 const props = defineProps<{
@@ -14,6 +14,8 @@ const props = defineProps<{
   format: (value: number) => string
   /** A tick of the scale, given the scale's step; format's when none. */
   tickFormat?: ((value: number, step: number) => string) | undefined
+  /** The values are durations in milliseconds: whole minutes and hours from a minute's step. */
+  durations?: boolean | undefined
   /** The values are counts: whole ticks only. */
   whole?: boolean | undefined
   /** The drawing's width; a chart across the page draws wider, so its text keeps its size. */
@@ -22,7 +24,7 @@ const props = defineProps<{
 const width = computed(() => props.width ?? 640)
 
 const values = computed(() => props.series.flatMap((each) => each.values.filter((value): value is number => value !== null)))
-const scale = computed(() => ticks(Math.max(0, ...values.value), props.whole))
+const scale = computed(() => (props.durations ? durationTicks : (max: number) => ticks(max, props.whole))(Math.max(0, ...values.value)))
 const top = computed(() => scale.value[scale.value.length - 1] ?? 1)
 const tickLabel = (tick: number): string => props.tickFormat?.(tick, (scale.value[1] ?? 1) - (scale.value[0] ?? 0)) ?? props.format(tick)
 // room on the right for the direct labels

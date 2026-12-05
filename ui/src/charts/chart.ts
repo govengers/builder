@@ -24,6 +24,21 @@ export function ticks(max: number, whole = false): number[] {
   return Array.from({ length: count + 1 }, (_, index) => index * step)
 }
 
+const minute = 60_000
+const hour = 60 * minute
+
+/**
+ * Ticks of a duration in milliseconds: ticks' decimal steps under a minute's step, whole minutes
+ * (1, 2, 5, 10, 15, 30) from it, whole hours (1, 2, 3, 6, 12, 24) from an hour's; never "3 min 20 s".
+ */
+export function durationTicks(max: number): number[] {
+  const rough = max / 4
+  if (rough < minute) return ticks(max)
+  const steps = [...[1, 2, 5, 10, 15, 30].map((count) => count * minute), ...[1, 2, 3, 6, 12, 24].map((count) => count * hour)]
+  const step = steps.find((candidate) => candidate >= rough) ?? Math.ceil(rough / (24 * hour)) * 24 * hour
+  return Array.from({ length: Math.ceil(max / step) + 1 }, (_, index) => index * step)
+}
+
 /** The indexes of the categories whose label shows: at most about eight, the last always. */
 export function labelled(count: number): Set<number> {
   const every = Math.max(1, Math.ceil(count / 8))
@@ -66,10 +81,14 @@ function decimalsOf(value: number): number {
 /**
  * A tick of a duration scale, its precision from the scale's step: milliseconds under a second's
  * step ("25 ms", "2.5 ms"), seconds with the step's decimals under a minute's ("0.25 s", "15 s"),
- * then the clock of every duration (clock). Ticks of a fine scale never all read "0.0 s".
+ * whole minutes or hours from durationTicks' steps ("10 min", "2 h", "1 h 30 min"), else the clock of
+ * every duration (clock). Ticks of a fine scale never all read "0.0 s".
  */
 export function durationTick(milliseconds: number, step: number, clock: (milliseconds: number) => string): string {
   if (step < 1000) return `${milliseconds.toFixed(decimalsOf(step))} ms`
-  if (step < 60_000) return `${(milliseconds / 1000).toFixed(decimalsOf(step / 1000))} s`
-  return clock(milliseconds)
+  if (step < minute) return `${(milliseconds / 1000).toFixed(decimalsOf(step / 1000))} s`
+  if (step % minute !== 0 || milliseconds % minute !== 0) return clock(milliseconds)
+  const minutes = milliseconds / minute
+  if (minutes < 60) return `${minutes} min`
+  return minutes % 60 === 0 ? `${minutes / 60} h` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
