@@ -91,12 +91,14 @@ type Run struct {
 	ExitCode    *int
 	Summary     string
 	RequestedBy uuid.UUID
-	CancelledBy *uuid.UUID
-	CreatedAt   time.Time
-	QueuedAt    *time.Time
-	StartedAt   *time.Time
-	FinishedAt  *time.Time
-	CancelledAt *time.Time
+	// RequestedByName is the name of the key that requested the run; a key's name never changes.
+	RequestedByName string
+	CancelledBy     *uuid.UUID
+	CreatedAt       time.Time
+	QueuedAt        *time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	CancelledAt     *time.Time
 	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
 	// version of the server that executed it or recorded its end.
 	Stages        Stages

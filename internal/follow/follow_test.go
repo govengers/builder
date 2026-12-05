@@ -39,7 +39,7 @@ func TestFollowWritesTheLogAndAnswersTheEndFrame(t *testing.T) {
 	})
 	var output bytes.Buffer
 
-	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output)
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, "building\nok\n", output.String())
@@ -55,7 +55,7 @@ func TestFollowStartsAtTheGivenOffset(t *testing.T) {
 	})
 	var output bytes.Buffer
 
-	end, err := newFollower(t, server).Follow(t.Context(), runID, 100, &output)
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 100, &output, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, "tail\n", output.String())
@@ -76,13 +76,27 @@ func TestFollowResumesAfterADroppedConnection(t *testing.T) {
 		}
 	})
 	var output bytes.Buffer
+	var connections []connection
 
-	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output)
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output, recordConnections(&connections))
 
 	require.NoError(t, err)
 	require.Equal(t, "hello world\n", output.String())
 	require.Equal(t, "green", end.Verdict)
 	require.Equal(t, []int64{0, 6}, server.offsets())
+	require.Equal(t, []connection{{offset: 0, attempt: 1}, {offset: 6, attempt: 2}}, connections, "each connection is told, the resumed one at the offset reached")
+}
+
+// connection is one call of follow.Connected.
+type connection struct {
+	offset  int64
+	attempt int
+}
+
+func recordConnections(connections *[]connection) follow.Connected {
+	return func(offset int64, attempt int) {
+		*connections = append(*connections, connection{offset: offset, attempt: attempt})
+	}
 }
 
 func TestFollowNeverReadsAVerdictFromAClosedConnection(t *testing.T) {
@@ -96,7 +110,7 @@ func TestFollowNeverReadsAVerdictFromAClosedConnection(t *testing.T) {
 	})
 	var output bytes.Buffer
 
-	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output)
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, follow.End{State: "cancelled", Offset: 8}, end)
@@ -115,7 +129,7 @@ func TestFollowResumesWhenTheEndFrameIsAheadOfTheBytes(t *testing.T) {
 	})
 	var output bytes.Buffer
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output)
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, "abcdef", output.String())
@@ -133,7 +147,7 @@ func TestFollowGivesUpASilentConnectionAtTheIdleDeadline(t *testing.T) {
 	})
 	var output bytes.Buffer
 
-	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output)
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &output, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, "late\n", output.String())
@@ -159,7 +173,7 @@ func TestFollowKeepsAConnectionThatPings(t *testing.T) {
 	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, MaximumAttempts: 3, InitialBackoff: time.Millisecond, IdleTimeout: idleTimeout})
 	require.NoError(t, err)
 
-	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{})
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, []int64{0}, server.offsets(), "one connection: pings kept it alive")
@@ -170,7 +184,7 @@ func TestFollowGivesUpAfterTheMaximumAttempts(t *testing.T) {
 		waitForClient(connection)
 	})
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{})
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, nil)
 
 	require.ErrorContains(t, err, "gave up after 3 attempts at offset 0")
 	require.Len(t, server.offsets(), 3)
@@ -195,7 +209,7 @@ func TestFollowStopsAtARefusedHandshake(t *testing.T) {
 			follower, err := follow.New(&follow.Options{ServerURL: testServer.URL, APIKey: apiKey, InitialBackoff: time.Millisecond})
 			require.NoError(t, err)
 
-			_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{})
+			_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, nil)
 
 			require.ErrorIs(t, err, follow.ErrRefused)
 			require.ErrorContains(t, err, strconv.Itoa(testCase.status))
@@ -222,11 +236,14 @@ func TestFollowRetriesAnUnavailableServer(t *testing.T) {
 	follower, err := follow.New(&follow.Options{ServerURL: testServer.URL, APIKey: apiKey, InitialBackoff: time.Millisecond})
 	require.NoError(t, err)
 
-	end, err := follower.Follow(t.Context(), runID, 0, &bytes.Buffer{})
+	var connections []connection
+
+	end, err := follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, recordConnections(&connections))
 
 	require.NoError(t, err)
 	require.Equal(t, "errored", end.Verdict)
 	require.Equal(t, int32(2), attempts.Load())
+	require.Equal(t, []connection{{offset: 0, attempt: 2}}, connections, "a refused handshake opened no connection, but counts as an attempt")
 }
 
 func TestFollowStopsWhenTheContextEnds(t *testing.T) {
@@ -242,7 +259,7 @@ func TestFollowStopsWhenTheContextEnds(t *testing.T) {
 		cancel()
 	}()
 
-	_, err := newFollower(t, server).Follow(ctx, runID, 0, &bytes.Buffer{})
+	_, err := newFollower(t, server).Follow(ctx, runID, 0, &bytes.Buffer{}, nil)
 
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -263,7 +280,7 @@ func TestFollowCopiesALogReplayedAsOneLargeFrame(t *testing.T) {
 	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, MaximumAttempts: 1, IdleTimeout: 30 * time.Second})
 	require.NoError(t, err)
 
-	end, err := follower.Follow(t.Context(), runID, 0, counter)
+	end, err := follower.Follow(t.Context(), runID, 0, counter, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, int64(logBytes), counter.written)
@@ -277,7 +294,7 @@ func TestFollowStopsAtATextFrameThatIsNoJSON(t *testing.T) {
 		waitForClient(connection)
 	})
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{})
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, nil)
 
 	require.ErrorIs(t, err, follow.ErrProtocol)
 	require.Len(t, server.offsets(), 1, "a protocol error is not retried")
@@ -289,7 +306,7 @@ func TestFollowStopsWhenTheLogCannotBeWritten(t *testing.T) {
 		waitForClient(connection)
 	})
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, failingWriter{})
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, failingWriter{}, nil)
 
 	require.ErrorContains(t, err, "write the log: disk full")
 	require.Len(t, server.offsets(), 1)
@@ -313,7 +330,7 @@ func TestFollowStopsAtAPolicyViolationClose(t *testing.T) {
 		waitForClient(connection)
 	})
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 1<<20, &bytes.Buffer{})
+	_, err := newFollower(t, server).Follow(t.Context(), runID, 1<<20, &bytes.Buffer{}, nil)
 
 	require.ErrorIs(t, err, follow.ErrRefused)
 	require.ErrorContains(t, err, "offset beyond the log")

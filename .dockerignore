@@ -5,3 +5,6 @@ sandbox
 test
 **/node_modules
 ui/dist
+internal/web/html/dist
+ui/test-results
+ui/playwright-report
