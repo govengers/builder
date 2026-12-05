@@ -258,14 +258,19 @@ func TestOnlyLivewireReadsPlanWithTheirValues(t *testing.T) {
 }
 
 // failingSet is a livewire transactor whose read transactions refuse the plan setting: their
-// handle fails every SET LOCAL, as a statement the database refused would.
-type failingSet struct{ livewire.Transactor }
+// handle fails every SET LOCAL, as a statement the database refused would. It keeps each
+// transaction it began, so a test can end one that Begin failed to end.
+type failingSet struct {
+	livewire.Transactor
+	begun *[]livewire.Transaction
+}
 
 func (f failingSet) Begin(ctx context.Context, details livewire.TransactionDetails) (livewire.Transaction, error) {
 	transaction, err := f.Transactor.Begin(ctx, details)
 	if err != nil {
 		return nil, err
 	}
+	*f.begun = append(*f.begun, transaction)
 	return refusingTransaction{Transaction: transaction}, nil
 }
 
@@ -282,13 +287,23 @@ func (refusingHandle) Exec(context.Context, string, ...any) (pgconn.CommandTag, 
 }
 
 // A read transaction that ends in any way gives its one connection back with the plan cache's
-// default: a refused setting (Begin rolls back), a rollback, a context cancelled during a read.
-// One connection, so the next session is the same one; none stays taken.
+// default: a commit (which a session-wide SET would outlive), a refused setting (Begin rolls
+// back), a rollback, a context cancelled during a statement. One connection, so the next session is
+// the same one; none stays taken, and a test that leaks one fails instead of hanging at the pool's
+// close.
 func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
 	t.Parallel()
-	pool, err := database.NewPool(t.Context(), postgres.Database(t), 1)
+	url := postgres.Database(t)
+	pool, err := database.NewPool(t.Context(), url, 1)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
+	// registered after pool.Close, so it runs before it: a transaction left open ends first
+	var begun []livewire.Transaction
+	t.Cleanup(func() {
+		for _, transaction := range begun {
+			_ = transaction.Rollback(context.Background())
+		}
+	})
 	livewireTransactor, err := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
 	require.NoError(t, err)
 	transactor := database.NewTransactor(livewireTransactor)
@@ -303,24 +318,40 @@ func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
 		require.Equal(t, "auto", mode, "%s: the reused connection plans as by default", after)
 	}
 
-	_, err = database.NewTransactor(failingSet{Transactor: livewireTransactor}).Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	read, err := transactor.Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	require.NoError(t, err)
+	require.NoError(t, read.Commit(t.Context()))
+	asFound("a commit")
+
+	_, err = database.NewTransactor(failingSet{Transactor: livewireTransactor, begun: &begun}).Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
 	require.ErrorContains(t, err, "plan the read with its values")
 	asFound("a refused setting")
 
-	read, err := transactor.Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	read, err = transactor.Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
 	require.NoError(t, err)
 	require.NoError(t, read.Rollback(t.Context()))
 	asFound("a rollback")
 
+	// the cancel comes once the statement runs, as another session sees it (TST-005: no fixed wait)
+	observer, err := pgx.Connect(t.Context(), url)
+	require.NoError(t, err)
+	defer func() { _ = observer.Close(context.Background()) }()
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	read, err = transactor.Begin(ctx, livewire.TransactionDetails{ReadOnly: true})
 	require.NoError(t, err)
+	sleeping := make(chan error, 1)
 	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cancel()
+		_, err := read.Handle().(postgresadapter.DBTX).Exec(ctx, "SELECT pg_sleep(30)")
+		sleeping <- err
 	}()
-	_, err = read.Handle().(postgresadapter.DBTX).Exec(ctx, "SELECT pg_sleep(10)")
-	require.ErrorIs(t, err, context.Canceled)
+	require.Eventually(t, func() bool {
+		var running int
+		err := observer.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND state = 'active'").Scan(&running)
+		return err == nil && running == 1
+	}, 10*time.Second, 10*time.Millisecond, "the statement runs")
+	cancel()
+	require.ErrorIs(t, <-sleeping, context.Canceled)
 	_ = read.Rollback(t.Context()) // the cancelled statement may already have ended the connection
-	asFound("a context cancelled during a read")
+	asFound("a context cancelled during a statement")
 }
