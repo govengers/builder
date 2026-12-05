@@ -236,12 +236,16 @@ func (s sandbox) processes(t *testing.T) int {
 }
 
 // hasStopped says whether a process of that command name is in a group stop (T), not a trace stop (t).
+// A look that runs out of its 10 s answers false, a look again: docker top took 16 to 20 s on a
+// loaded host, and the Eventually that looks with it decides; a hung look never outlives it.
 func (s sandbox) hasStopped(t *testing.T, name string) bool {
 	t.Helper()
-	// Bounded on its own: an Eventually looks with it, and a hung look must not outlive the wait.
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(ctx, "docker", "top", s.name, "-o", "pid,stat,comm").CombinedOutput()
+	if ctx.Err() != nil {
+		return false
+	}
 	require.NoError(t, err, string(output))
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)

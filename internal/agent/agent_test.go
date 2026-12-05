@@ -114,12 +114,16 @@ func start(t *testing.T, data string, ready func() error) *started {
 // get answers the status and body of GET route on the agent's internal listener.
 func (s *started) get(t *testing.T, route string) (int, string) {
 	t.Helper()
-	// Bounded on its own: an Eventually looks with it, and a hung look must not outlive the wait.
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	// Bounded below the shortest Eventually that looks with it (5 s): a look cut by its bound
+	// answers (0, ""), a look again, and never outlives the wait.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+s.address+route, http.NoBody)
 	require.NoError(t, err)
 	response, err := http.DefaultClient.Do(request)
+	if ctx.Err() != nil {
+		return 0, ""
+	}
 	require.NoError(t, err)
 	defer func() { require.NoError(t, response.Body.Close()) }()
 	body, err := io.ReadAll(response.Body)

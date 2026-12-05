@@ -255,16 +255,25 @@ func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
 	hello := testapplication.NewHello()
 	agent, assign := assigned(t, application, key, hello)
 	require.NoError(t, agent.Connection.Close())
-	require.Eventually(t, func() bool { // the record shows the disconnect after the hub ended the connection
-		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
-		defer cancel()
+	// The record shows the disconnect after the hub ended the connection: a look every 10 ms, each
+	// bounded at 5 s, at most 5 s in all.
+	for deadline, last := time.Now().Add(5*time.Second), "no look answered within 5 s"; ; {
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		listed, err := application.Agents.List(look)
-		if look.Err() != nil {
-			return false
+		answered := look.Err() == nil
+		cancel()
+		if answered {
+			require.NoError(t, err)
+			if listed[0].DisconnectedAt != nil {
+				break
+			}
+			last = "the record still held agent " + keyID.String() + " connected"
 		}
-		require.NoError(t, err)
-		return listed[0].DisconnectedAt != nil
-	}, 5*time.Second, 10*time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("the record showed no disconnect within 5 s; %s", last)
+		}
+		time.Sleep(10 * time.Millisecond) //nolint:forbidigo // the record has no event for a test's look
+	}
 	_, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: keyID}, nil)
 	require.NoError(t, err)
 
