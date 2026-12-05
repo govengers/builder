@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import type { ProjectItem } from '@/api/types'
-import { createRequest, draftOf, recipesOf, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, recipesOf, updateRequest } from './draft'
 
 const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
 const project: ProjectItem = {
@@ -66,4 +66,16 @@ test('an emptied list sends the empty list, an emptied origin clears it with its
   expect(updateRequest(mirrored, draft)).toEqual({ protectedBranches: [] })
   draft.origin = ''
   expect(updateRequest(mirrored, draft)).toEqual({ clearOriginUrl: true })
+})
+
+test('an entry is found on the line it was typed on, empty lines counted', () => {
+  expect(lineOfEntry('main\n\n  \nrelease/*\nrelease/*', 2)).toBe(5)
+  expect(lineOfEntry('main', 0)).toBe(1)
+})
+
+test('an emptied default branch is sent empty, which clears it', () => {
+  const mirrored: ProjectItem = { ...project, originUrl: 'ssh://example.com/a.git', defaultBranch: 'main' }
+  const draft = draftOf(mirrored)
+  draft.defaultBranch = ''
+  expect(updateRequest(mirrored, draft)).toEqual({ defaultBranch: '' })
 })

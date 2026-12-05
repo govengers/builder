@@ -19,7 +19,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
-import { createRequest, draftOf, type ProjectDraft, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, type ProjectDraft, updateRequest } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
@@ -42,12 +42,13 @@ watch(open, (now) => {
 
 const fieldError = (key: string): string | undefined => fields.value[key]
 
-/** The error of a one-per-line list: its own, or the first of its entries with the entry's line. */
-function listError(key: string): string | undefined {
+/** The error of a one-per-line list: its own, or the first of its entries with the line it is on
+ * as typed (empty lines count, though they send nothing). */
+function listError(key: 'protectedBranches' | 'warmRecipes'): string | undefined {
   if (fields.value[key] !== undefined) return fields.value[key]
   const entry = Object.keys(fields.value).map((field) => new RegExp(`^${key}\\[(\\d+)\\]$`).exec(field)).find((match) => match !== null)
   if (!entry) return undefined
-  return `Line ${Number(entry[1]) + 1}: ${fields.value[entry[0]]}`
+  return `Line ${lineOfEntry(draft.value[key], Number(entry[1]))}: ${fields.value[entry[0]]}`
 }
 
 const hasOrigin = computed(() => draft.value.origin.trim() !== '')
@@ -91,7 +92,7 @@ async function save(): Promise<void> {
         <Input v-model="draft.origin" name="originUrl" type="url" autocomplete="off" />
       </Field>
       <template v-if="hasOrigin">
-        <Field label="Default branch" hint="The origin's branch the pool's base and the warm recipes follow, e.g. main. Required with an https origin." :error="fieldError('defaultBranch')">
+        <Field label="Default branch" hint="The origin's branch the pool's base and the warm recipes follow, e.g. main. Required with an https origin; emptied, it is cleared." :error="fieldError('defaultBranch')">
           <Input v-model="draft.defaultBranch" name="defaultBranch" autocomplete="off" />
         </Field>
         <Field label="Protected branches" hint="Optional, one pattern per line, without refs/heads/; a * matches within one path component (release/*). Empty: the default branch alone." :error="listError('protectedBranches')">

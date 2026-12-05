@@ -47,6 +47,16 @@ export function linesOf(text: string): string[] {
   return text.split('\n').map((line) => line.trim()).filter((line) => line !== '')
 }
 
+/** The line, counted as typed from 1, empty lines included, of the entry at index of linesOf(text). */
+export function lineOfEntry(text: string, index: number): number {
+  let entries = -1
+  const lines = text.split('\n')
+  for (const [line, content] of lines.entries()) {
+    if (content.trim() !== '' && ++entries === index) return line + 1
+  }
+  return index + 1
+}
+
 /** The request that creates the draft's project. */
 export function createRequest(draft: ProjectDraft): CreateProjectRequest {
   const origin = draft.origin.trim()
@@ -76,7 +86,9 @@ export function updateRequest(project: ProjectItem, draft: ProjectDraft): Update
   if (origin !== '') {
     const defaultBranch = draft.defaultBranch.trim()
     // A changed origin sends its default branch whether it changed or not: the server asks for it.
+    // An emptied one is sent empty, which clears it, and which the server refuses for an https origin.
     if (defaultBranch !== '' && (defaultBranch !== (project.defaultBranch ?? '') || request.originUrl !== undefined)) request.defaultBranch = defaultBranch
+    else if (defaultBranch === '' && (project.defaultBranch ?? '') !== '') request.defaultBranch = ''
     const protectedBranches = linesOf(draft.protectedBranches)
     if (JSON.stringify(protectedBranches) !== JSON.stringify(project.protectedBranches ?? [])) request.protectedBranches = protectedBranches
     const warmRecipes = linesOf(draft.warmRecipes)
