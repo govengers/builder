@@ -182,15 +182,21 @@ const (
 	StageLaunch    Stage = "launch"
 	StageCommand   Stage = "command"
 	StageRemove    Stage = "remove"
-	StageRecord    Stage = "record"
-	StageVerdict   Stage = "verdict"
+	// an agent's run (B99): to the assignment's commit, to the agent's receipt of its assign, to
+	// the leader's receipt of its verdict
+	StageAssign  Stage = "assign"
+	StageDeliver Stage = "deliver"
+	StageReport  Stage = "report"
+	StageRecord  Stage = "record"
+	StageVerdict Stage = "verdict"
 )
 
 // Stages are every stage, in the order a run passes them.
 func Stages() []Stage {
 	return []Stage{
 		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
-		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageRecord, StageVerdict,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageReport,
+		StageRecord, StageVerdict,
 	}
 }
 
