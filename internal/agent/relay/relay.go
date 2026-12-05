@@ -108,7 +108,7 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 		_ = follower.Close()
 		return
 	}
-	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1, done: make(chan struct{}), behind: true}
+	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1, done: make(chan struct{})}
 	r.copies[pair] = copying
 	r.wait.Add(1)
 	go copying.run()
@@ -219,14 +219,17 @@ func (r *Relay) context() (context.Context, context.CancelFunc) {
 func (r *Relay) Flush(ctx context.Context) error {
 	for {
 		r.mutex.Lock()
-		pending := false
-		if r.delivering != 0 {
-			for _, copying := range r.copies {
-				pending = pending || copying.behind
-			}
+		delivering := r.delivering != 0
+		copies := make([]*copier, 0, len(r.copies))
+		for _, copying := range r.copies {
+			copies = append(copies, copying)
 		}
 		progressed := r.progressed
 		r.mutex.Unlock()
+		pending := false
+		for _, copying := range copies {
+			pending = pending || (delivering && copying.behind())
+		}
 		if !pending {
 			return nil
 		}
@@ -253,8 +256,9 @@ type copier struct {
 	done chan struct{} // closed when run returned
 
 	// under the relay's mutex
-	behind    bool // the log holds bytes, or a logEnd, not yet sent: what Flush waits for
-	stopped   bool // a final Settled took the copy: it ends at once and leaves the log to the caller
+	sent      int64 // how far the copy has sent on its generation, for Flush
+	sentEnd   bool  // whether its logEnd went out on its generation, for Flush
+	stopped   bool  // a final Settled took the copy: it ends at once and leaves the log to the caller
 	resend    *int64
 	settledAt time.Time
 
@@ -281,6 +285,7 @@ func (c *copier) state() state {
 	c.resend = nil
 	if current.generation != 0 && current.generation != c.sentGeneration {
 		c.sentGeneration, c.offset, c.ended = current.generation, c.relay.offsets[c.pair.Run], false
+		c.sent, c.sentEnd = c.offset, false
 	}
 	return current
 }
@@ -295,7 +300,7 @@ func (c *copier) run() {
 	}()
 	for {
 		current := c.state()
-		if current.stopped {
+		if current.stopped || c.relay.closed() { // Close ends the copy between frames: the stop's bound is Flush's
 			return
 		}
 		if current.resend != nil && current.generation == c.sentGeneration {
@@ -328,7 +333,7 @@ const (
 // step sends what the log holds beyond the offset, or its logEnd once it is complete.
 func (c *copier) step(generation int64) int {
 	size, complete, err := c.follower.Wait(context.Background(), -1) // answers at once: every log holds more than -1 bytes
-	defer func() { c.report(size > c.offset || (complete && !c.ended)) }()
+	defer func() { c.report() }()
 	switch {
 	case err != nil:
 		return waitChange
@@ -361,16 +366,28 @@ func (c *copier) step(generation int64) int {
 	return sendMore // a settled pair goes now
 }
 
-// report records whether the copy is behind its log and tells Flush when that changed.
-func (c *copier) report(behind bool) {
+// report publishes how far the copy sent and tells Flush when that changed.
+func (c *copier) report() {
 	c.relay.mutex.Lock()
 	defer c.relay.mutex.Unlock()
-	if c.behind == behind {
+	if c.sent == c.offset && c.sentEnd == c.ended {
 		return
 	}
-	c.behind = behind
+	c.sent, c.sentEnd = c.offset, c.ended
 	close(c.relay.progressed)
 	c.relay.progressed = make(chan struct{})
+}
+
+// behind says whether the log holds bytes, or a logEnd, the copy has not sent: read from the log
+// itself, so a log written just now counts before the copy woke for it.
+func (c *copier) behind() bool {
+	size, complete, err := c.follower.Wait(context.Background(), -1) // answers at once
+	if err != nil {
+		return false // housekeeping took it: nothing to wait for
+	}
+	c.relay.mutex.Lock()
+	defer c.relay.mutex.Unlock()
+	return size > c.sent || (complete && !c.sentEnd)
 }
 
 // wait blocks until the relay changes, a settled bound passes, the relay closes or, for

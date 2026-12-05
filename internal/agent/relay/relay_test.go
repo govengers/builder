@@ -345,3 +345,31 @@ func TestFlushWaitsForTheCopiesWithinItsBound(t *testing.T) {
 	require.Equal(t, data, held, "flushed: the whole log")
 	require.Len(t, ends, 1, "and its logEnd")
 }
+
+// Close ends the copies between frames, even with frames left to send: the stop's bound is
+// Flush's, never Close's.
+func TestCloseEndsCopiesBetweenFrames(t *testing.T) {
+	t.Parallel()
+	agentDirectory := filepath.Join(t.TempDir(), "agent")
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory})
+	require.NoError(t, err)
+	slow := &gatedSender{sender: &sender{}, gate: make(chan struct{})}
+	copying, err := relay.New(relay.Options{Logs: logs, Sender: slow})
+	require.NoError(t, err)
+	fixture := &fixture{logs: logs, sender: slow.sender, relay: copying}
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	copying.Follow(pair, false)
+	fixture.write(t, pair.Run, pattern(300<<10))
+	fixture.connect(1, nil)
+	closed := make(chan struct{})
+	go func() {
+		copying.Close()
+		close(closed)
+	}()
+	time.Sleep(20 * time.Millisecond) // Close is waiting for the frame held at the gate
+	close(slow.gate)
+	<-closed
+	held, ends := slow.copied(0)
+	require.LessOrEqual(t, len(held), 64<<10, "at most the frame in flight went after Close")
+	require.Empty(t, ends)
+}
