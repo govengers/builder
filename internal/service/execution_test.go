@@ -302,8 +302,14 @@ func TestTheClocksArmsNeverWaitForAReader(t *testing.T) {
 	require.True(t, stop(), "the last timer stops before it fired")
 	timer.fireUnfired()
 	require.EqualValues(t, arms-1, ran.Load(), "every timer but the stopped one fired")
+	drained := time.After(30 * time.Second)
 	for index := range arms {
-		require.Equal(t, time.Duration(index), <-timer.armed, "arm %d is reported in order", index)
+		select {
+		case delay := <-timer.armed:
+			require.Equal(t, time.Duration(index), delay, "arm %d is reported in order", index)
+		case <-drained:
+			t.Fatalf("arm %d of %d was never reported", index, arms)
+		}
 	}
 }
 
