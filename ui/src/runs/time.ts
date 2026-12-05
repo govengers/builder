@@ -105,6 +105,8 @@ export function stageSpans(run: RunItem, now: number): StageSpan[] {
 export function timeline(run: RunItem): { label: string; at: string; since: number | undefined }[] {
   const marks: [string, string | null][] = [
     ['Requested', run.createdAt], ['Queued', run.queuedAt], ['Started', run.startedAt],
+    // an agent's run (B99): its agent received the assign, the leader received its verdict
+    ['Delivered', run.stages.deliveredAt], ['Reported', run.stages.reportedAt],
     ['Finished', run.finishedAt], ['Cancelled', run.cancelledAt],
   ]
   const reached = marks.filter((mark): mark is [string, string] => mark[1] !== null)

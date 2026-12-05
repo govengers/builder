@@ -8,11 +8,12 @@ import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
-import { useLive, useLivePair } from '@/api/vue'
+import { useLive, useLiveList, useLivePair } from '@/api/vue'
 import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import { agentLabel } from '@/runs/agent'
 import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
@@ -72,11 +73,15 @@ const facts = computed(() => {
     ...(current.maintenanceUntil === null || current.state !== 'waiting'
       ? []
       : [['Push refused', `the repository's maintenance window refused its push; it ends by ${formatDateTime(current.maintenanceUntil)}, and the run waits past it`] as const]),
+    ...(current.agentId === null ? [] : [['Agent', agentName(current.agentId)] as const]),
     ...measuredSizes(current),
     ...(current.serverVersion === null ? [] : [['Server version', current.serverVersion] as const]),
   ] as const
 })
 const stages = computed(() => (run.value === undefined ? undefined : measuredStages(run.value)))
+// an admin reads the agents (the Fleet page's list) and sees the agent's name; anyone else its id
+const agents = isAdmin() ? useLiveList(live.agents, {}) : undefined
+const agentName = (id: string): string => agentLabel(id, agents?.items.value)
 const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
 </script>
 
