@@ -118,7 +118,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	var connection *socket.Socket
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: h.options.Executor, Store: h.options.Store, Emitter: h.options.Emitter,
-		Send: func(frame any) error { return connection.Send(frame) },
+		Send: func(generation int64, frame any) error { return connection.Send(generation, frame) },
 	})
 	if err != nil {
 		return err
