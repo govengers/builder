@@ -905,17 +905,22 @@ func TestAnExecutorNeedsTheShutdownContext(t *testing.T) {
 	require.ErrorContains(t, err, "Shutdown")
 }
 
-// A stopped execution's container is killed again while a kill fails, until the runtime confirms
-// its end, each failure said on a wide event, before the log's sync, which may stall (B85).
+// A stopped execution's runner loses its connection at once, so a live runner ends the job even
+// while the runtime fails (B87); its container is killed again while a kill fails, until the
+// runtime confirms its end, each failure said on a wide event, before the log's sync, which may
+// stall (B85).
 func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true}
-	started := make(chan struct{})
+	started, closed := make(chan struct{}), make(chan bool, 1)
 	runtime.script = func(_ *testing.T, runner *fakeRunner) {
 		runner.started()
 		close(started)
-		runner.read(protocol.TypeStop)
+		runner.read(protocol.TypeRelease) // only the connection's end: the agent sends no release before the log's close
+		runtime.mutex.Lock()
+		closed <- runtime.killed // B87: a runner whose connection ends kills its sandbox's job
+		runtime.mutex.Unlock()
 	}
 	syncing, stalled := make(chan struct{}), make(chan struct{})
 	var killsAtSync int
@@ -960,6 +965,12 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	require.Equal(t, 2, killsAtSync, "the failed kill was tried again")
 	require.False(t, runningAtSync, "the container stopped before the log's sync")
 	require.Equal(t, int32(1), failures.Load(), "the failed kill was said")
+	select {
+	case killed := <-closed:
+		require.False(t, killed, "the runner's connection closed before the kill was confirmed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner's connection stayed open while the kill was retried")
+	}
 	close(stalled)
 	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
 }

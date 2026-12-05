@@ -727,3 +727,51 @@ func TestNoAssignmentBeforeTheEventStreamOpened(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, current.State, "no free slot before the event stream opened")
 }
+
+// proofWaitingOnShutdown are fakeExecutions whose start check removes its probe on the agent's
+// shutdown context, as the executor's release does, and says when it began.
+type proofWaitingOnShutdown struct {
+	fakeExecutions
+	shutdown context.Context //nolint:containedctx // the agent's shutdown, as the executor holds it
+	proving  chan struct{}
+}
+
+func (p proofWaitingOnShutdown) ProveCgroups(context.Context) error {
+	close(p.proving)
+	select { // the probe's removal: only the shutdown ends it, or the engine's own 2 min bound
+	case <-p.shutdown.Done():
+	case <-time.After(2 * time.Minute):
+	}
+	return p.shutdown.Err()
+}
+
+// A stop during the start check's probe removal ends within its bound: the stop's end ends the
+// shutdown context before the agent's tasks are joined (B86).
+func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	runtimeSocket, _ := runtimeAnswering(t)
+	proving := make(chan struct{})
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(), StopBound: time.Second,
+		Executions: func(shutdown context.Context, _ agent.Identity, _ *engine.Engine) (agent.Executions, error) {
+			return proofWaitingOnShutdown{fakeExecutions: fakeExecutions{Executor: greenRuns{}}, shutdown: shutdown, proving: proving}, nil
+		},
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	<-proving
+	cancel()
+	select {
+	case err := <-ended:
+		require.NoError(t, err, "a stop is no failure, even during the start check")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop waited for the probe's removal past its bound")
+	}
+}

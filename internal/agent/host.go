@@ -180,7 +180,9 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	h.engine.Store(runtime)
 	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
 	// go out on it; the stop's task ends them all once it is done.
-	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
+	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
+	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
+	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
 		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
 		runtime.Watch,
 	})
@@ -363,11 +365,12 @@ func (h *Host) fence() {
 type task func(ctx context.Context) error
 
 // runTasks runs first, and behind once gate is closed, until one of them fails or panics, which
-// ends the others; it returns once every one ended, with their errors (a cancellation and the
-// stop's end are none).
-func runTasks(ctx context.Context, gate <-chan struct{}, first, behind []task) error {
+// ends the others and calls ended at once, before they are joined; it returns once every one
+// ended, with their errors (a cancellation and the stop's end are none).
+func runTasks(ctx context.Context, ended func(), gate <-chan struct{}, first, behind []task) error {
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer context.AfterFunc(running, ended)() // a bare cancel: it cannot fail
 	var (
 		group sync.WaitGroup
 		mutex sync.Mutex
