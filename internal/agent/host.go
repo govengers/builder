@@ -22,11 +22,11 @@ import (
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
 // container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
-// Rhythm and RemoveLeftovers. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
-// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executor
-// executes the assignments and Store keeps their outcomes and releases (W8f's executor and
-// files). RemoveLeftovers removes, after the first hello, what an earlier process of the agent
-// left in the runtime (B86).
+// Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
+// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
+// builds what executes the assignments once the agent knows who it is and has its runtime's
+// client (W8f's executor, ExecutionsOf), Store keeps their outcomes and releases (FileStore).
+// Relay, nil until W8f-2b, copies the runs' logs to the leader (B89).
 type HostOptions struct {
 	ServerURL    string
 	Key          string
@@ -40,10 +40,21 @@ type HostOptions struct {
 	// Rhythm is the socket's timing, zero for B82's and B85's.
 	Rhythm socket.Rhythm
 	// StopBound bounds the agent's stop, zero for B86's 25 s.
-	StopBound       time.Duration
-	Executor        runs.Executor
-	Store           runs.Store
-	RemoveLeftovers func(ctx context.Context) error
+	StopBound  time.Duration
+	Executions func(identity Identity, runtime *engine.Engine) (Executions, error)
+	Store      runs.Store
+	Relay      Relay
+}
+
+// Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
+// reads the log lengths a welcome names, sends once a connection delivers, and learns which pairs
+// the leader settled, so it removes a log only once it is complete there. Nothing is sent while
+// the agent is fenced: no connection delivers then.
+type Relay interface {
+	Resend(data []byte) error
+	Welcomed(welcome protocol.Welcome)
+	Deliver()
+	Settled(pair runs.Pair)
 }
 
 // Host is the agent's work as who it is: the socket to the leading server, the runtime's client
@@ -63,9 +74,9 @@ type Host struct {
 func NewHost(options *HostOptions) (*Host, error) {
 	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
 		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
-		options.Emitter == nil || options.Registerer == nil || options.Executor == nil || options.Store == nil {
+		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil {
 		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
-			"the Executor and the Store are required")
+			"Executions and the Store are required")
 	}
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
@@ -121,9 +132,16 @@ func (h *Host) Checks() map[string]health.Check {
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
 // then the socket closes. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
+	runtime, executions, err := h.executions(identity)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
+	relay := h.options.Relay
 	machine, err := runs.New(runs.Options{
-		Runs: h.options.Runs, Executor: h.options.Executor, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
+		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
+		LogBytes: executions.LogBytes, Settled: settledOf(relay),
 		Send: func(generation int64, frame any) error {
 			if h.sending != nil {
 				h.sending()
@@ -145,28 +163,53 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
-		Welcomed: machine.Welcomed, Frame: machine.Frame, Delivering: machine.Deliver, Holding: machine.Holding,
-		Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter, Registerer: h.options.Registerer,
-		Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
+		Welcomed: welcomedOf(machine, relay), Frame: frameOf(machine, relay), Delivering: deliveringOf(machine, relay),
+		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
+		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
 	if err != nil {
 		return err
 	}
-	runtime, err := engine.New(&engine.Options{
-		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
-		ContainerEvent: func(events.Message) {}, // W8f follows its containers
-		Opened:         func(bool) {},           // W8f lists its containers again at a reopening (B88)
-	})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = runtime.Close() }()
 	h.machine.Store(machine)
 	h.socket.Store(connection)
 	h.engine.Store(runtime)
 	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
 	// go out on it; the stop's task ends them all once it is done.
-	stop := func(running context.Context) error {
+	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
+		func(running context.Context) error { return h.removeLeftovers(running, executions, machine) },
+		runtime.Watch,
+	})
+}
+
+// executions builds the runtime's client, whose events of the agent's containers go to the
+// executions, and the executions on it.
+func (h *Host) executions(identity Identity) (*engine.Engine, Executions, error) {
+	var executions Executions // set before the event stream opens, behind socket.Greeted
+	runtime, err := engine.New(&engine.Options{
+		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
+		ContainerEvent: func(event events.Message) { routeEvent(executions, event) },
+		Opened: func(reopened bool) {
+			if reopened { // events of the gap may be lost: the runtime is asked again (B88)
+				resyncing, cancel := context.WithTimeout(context.Background(), resyncBound)
+				defer cancel()
+				executions.Resync(resyncing)
+			}
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	executions, err = h.options.Executions(identity, runtime)
+	if err != nil {
+		_ = runtime.Close()
+		return nil, nil, err
+	}
+	return runtime, executions, nil
+}
+
+// stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
+func (h *Host) stop(ctx context.Context, machine *runs.Machine) task {
+	return func(running context.Context) error {
 		select {
 		case <-ctx.Done():
 		case <-running.Done():
@@ -182,10 +225,58 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		machine.Flush(bounded)
 		return errStopDone
 	}
-	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, stop}, []task{
-		func(running context.Context) error { return h.removeLeftovers(running, machine) },
-		runtime.Watch,
-	})
+}
+
+// resyncBound bounds the runtime's questions after its event stream opened again (B88).
+const resyncBound = 30 * time.Second
+
+// routeEvent hands a die or an oom event of the agent's containers to its executions (B88).
+func routeEvent(executions Executions, event events.Message) {
+	switch event.Action { //nolint:exhaustive // the stream's other actions are no evidence
+	case events.ActionDie:
+		executions.ContainerDied(event.Actor.ID)
+	case events.ActionOOM:
+		executions.ContainerOOM(event.Actor.ID)
+	}
+}
+
+// frameOf hands the leader's `resend` to the relay and every other frame to the machine.
+func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []byte) error {
+	return func(frameType string, data []byte) error {
+		if frameType == protocol.TypeResend && relay != nil {
+			return relay.Resend(data)
+		}
+		return machine.Frame(frameType, data)
+	}
+}
+
+// welcomedOf tells the machine of a welcome, then the relay, which only reads it: the connection
+// delivers nothing yet.
+func welcomedOf(machine *runs.Machine, relay Relay) func(welcome protocol.Welcome) {
+	return func(welcome protocol.Welcome) {
+		machine.Welcomed(welcome)
+		if relay != nil {
+			relay.Welcomed(welcome)
+		}
+	}
+}
+
+// deliveringOf tells the machine that a connection delivers, then the relay.
+func deliveringOf(machine *runs.Machine, relay Relay) func() {
+	return func() {
+		machine.Deliver()
+		if relay != nil {
+			relay.Deliver()
+		}
+	}
+}
+
+// settledOf is the machine's Settled for the relay, nil without one.
+func settledOf(relay Relay) func(pair runs.Pair) {
+	if relay == nil {
+		return nil
+	}
+	return relay.Settled
 }
 
 // stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
@@ -198,16 +289,13 @@ var errStopDone = errors.New("the agent stopped")
 // removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
 // with backoff while something is left; until it is done the agent is not ready and reports no
 // free slot, so no assignment prepares beside the removal. It ends with ctx.
-func (h *Host) removeLeftovers(ctx context.Context, machine *runs.Machine) error {
+func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machine *runs.Machine) error {
 	began := time.Now()
 	attempts := 0
 	wait := 500 * time.Millisecond
 	for {
 		attempts++
-		var err error
-		if h.options.RemoveLeftovers != nil {
-			err = h.options.RemoveLeftovers(ctx)
-		}
+		err := executions.RemoveLeftovers(ctx)
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
 		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
 		if err == nil {

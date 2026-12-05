@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/google/uuid"
 
@@ -115,6 +116,35 @@ func readJSON(path string, value any) error {
 	}
 	if err := json.Unmarshal(data, value); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
+// RemoveOutcome removes the run's kept outcome once the leader settled it (B86); none is no error.
+func RemoveOutcome(directory string) error {
+	return removeDurably(directory, outcomeFile)
+}
+
+// RemoveReleased removes the run's kept release once a delivered capacity reflected it (B84); none
+// is no error.
+func RemoveReleased(directory string) error {
+	return removeDurably(directory, releasedFile)
+}
+
+// removeDurably removes name from directory and syncs the directory, so a restart does not find it
+// again; then it removes the directory if it is empty, the last of the run's files gone.
+func removeDurably(directory, name string) error {
+	if err := os.Remove(filepath.Join(directory, name)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("remove %s: %w", name, err)
+	}
+	if err := syncDirectory(directory); err != nil {
+		return err
+	}
+	if err := os.Remove(directory); err != nil && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("remove the run's directory: %w", err)
 	}
 	return nil
 }

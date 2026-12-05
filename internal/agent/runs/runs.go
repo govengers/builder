@@ -94,7 +94,9 @@ type Store interface {
 // how much of an executing pair's log the agent has (B86's hello); it is called under the
 // machine's lock and must not call back into it. Backoff is the first wait before a durable write
 // or a removal is tried again, 0.5 s when zero; it doubles to 30 s. Cleaning says the agent first
-// removes what an earlier process left (B86): no free slot and no start until Cleaned.
+// removes what an earlier process left (B86): no free slot and no start until Cleaned. Settled,
+// optional, learns each pair the leader settled, in order with the store's removals and outside
+// the machine's lock (the log relay's, B89).
 type Options struct {
 	Runs     int
 	Executor Executor
@@ -105,6 +107,7 @@ type Options struct {
 	LogBytes func(pair Pair) int64
 	Backoff  time.Duration
 	Cleaning bool
+	Settled  func(pair Pair)
 }
 
 // SummaryAgentStopped is the verdict of a run the agent's stop ended (B86).
@@ -412,25 +415,47 @@ func (m *Machine) settle(settled protocol.Settled) {
 			kept.state = Settled
 			m.removeOutcome(key)
 		case Settled, Stopping, Abandoned:
-			// already ended
+			continue // already ended
 		}
+		m.tellSettled(key)
 	}
 	m.signalChanged()
 }
 
+// tellSettled queues Settled's call for a pair the leader settled; the lock is held. A panic of
+// Settled is said on a wide event and not tried again.
+func (m *Machine) tellSettled(key Pair) {
+	settled := m.options.Settled
+	if settled == nil {
+		return
+	}
+	m.enqueueRemoval(removal{name: "runs.settled", key: key, remove: func(key Pair) (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				m.report("runs.settled", key, fmt.Errorf("panicked: %v", recovered))
+			}
+		}()
+		settled(key)
+		return nil
+	}})
+}
+
 // startWaiting starts received pairs, lowest sequence first, while fewer than Runs execute and the
-// agent is neither fenced nor stopped; the lock is held.
+// agent is neither fenced nor stopped; the lock is held. A pair waits while an older fence of its
+// run still executes or releases: one run has one log and one directory (B89).
 func (m *Machine) startWaiting() {
 	if m.fenced || m.stopped || m.cleaning {
 		return
 	}
 	var waiting []*pair
+	busy := map[uuid.UUID]bool{}
 	executing := 0
 	for _, kept := range m.pairs {
-		switch {
-		case kept.state == Received:
+		if kept.state == Received {
 			waiting = append(waiting, kept)
-		case kept.executing:
+		}
+		if kept.executing {
+			busy[kept.assign.Run] = true
 			executing++
 		}
 	}
@@ -439,7 +464,11 @@ func (m *Machine) startWaiting() {
 		if executing >= m.options.Runs {
 			return
 		}
+		if busy[kept.assign.Run] {
+			continue
+		}
 		m.start(kept)
+		busy[kept.assign.Run] = true
 		executing++
 	}
 }

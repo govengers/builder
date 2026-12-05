@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
@@ -28,6 +29,35 @@ import (
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
+
+// fakeExecutions are Executions of executor whose leftovers removeLeftovers removes (none when
+// nil); the runtime's events change nothing.
+type fakeExecutions struct {
+	runs.Executor
+	removeLeftovers func(ctx context.Context) error
+}
+
+func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
+
+func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
+	if f.removeLeftovers == nil {
+		return nil
+	}
+	return f.removeLeftovers(ctx)
+}
+
+func (fakeExecutions) ContainerDied(string) {}
+
+func (fakeExecutions) ContainerOOM(string) {}
+
+func (fakeExecutions) Resync(context.Context) {}
+
+// fakeExecutionsOf is HostOptions.Executions answering fakeExecutions.
+func fakeExecutionsOf(executor runs.Executor, removeLeftovers func(ctx context.Context) error) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+	return func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+		return fakeExecutions{Executor: executor, removeLeftovers: removeLeftovers}, nil
+	}
+}
 
 // greenRuns is an Executor whose executions end green at once.
 type greenRuns struct{}
@@ -193,9 +223,8 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: greenRuns{}, Store: hosts.store,
-		RemoveLeftovers: hosts.removeLeftovers,
-		Rhythm:          socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, hosts.removeLeftovers), Store: hosts.store,
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -306,7 +335,7 @@ func TestTheAgentsStopFinishesItsRunsErrored(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -422,7 +451,7 @@ type leaderFake struct {
 	closed chan struct{}
 }
 
-func newLeaderFake(t *testing.T, run uuid.UUID, settles bool) *leaderFake {
+func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *leaderFake {
 	t.Helper()
 	fake := &leaderFake{closed: make(chan struct{})}
 	var once sync.Once
@@ -444,6 +473,9 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool) *leaderFake {
 		}
 		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
 		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
+		for _, frame := range after {
+			_ = conn.WriteJSON(frame)
+		}
 		for {
 			_, data, err := conn.ReadMessage()
 			if err != nil {
@@ -506,7 +538,7 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(), StopBound: 2 * time.Second,
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -545,7 +577,7 @@ func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(), StopBound: time.Second,
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -577,4 +609,76 @@ func (b blockedRemovals) Execute(ctx context.Context, assign protocol.Assign, st
 			return runs.Release{}, ctx.Err()
 		},
 	}
+}
+
+// relayFake records what the host hands the log relay.
+type relayFake struct {
+	mutex    sync.Mutex
+	resends  []protocol.Resend
+	welcomes int
+	delivers int
+	settled  []runs.Pair
+}
+
+func (r *relayFake) Resend(data []byte) error {
+	var resend protocol.Resend
+	if err := protocol.Decode(data, &resend); err != nil {
+		return err
+	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.resends = append(r.resends, resend)
+	return nil
+}
+
+func (r *relayFake) Welcomed(protocol.Welcome) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.welcomes++
+}
+
+func (r *relayFake) Deliver() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.delivers++
+}
+
+func (r *relayFake) Settled(pair runs.Pair) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.settled = append(r.settled, pair)
+}
+
+// The host hands the log relay the leader's resend, each welcome, each delivering connection and
+// each pair the leader settled; the state machine sees no resend (B89).
+func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	leader := newLeaderFake(t, run, true, protocol.Resend{Type: protocol.TypeResend, Run: run, Offset: 3})
+	runtimeSocket, _ := runtimeAnswering(t)
+	relay := &relayFake{}
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
+		Relay:  relay,
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	require.Eventually(t, func() bool {
+		relay.mutex.Lock()
+		defer relay.mutex.Unlock()
+		return len(relay.resends) == 1 && len(relay.settled) == 1
+	}, liveness, 10*time.Millisecond)
+	cancel()
+	require.NoError(t, <-ended)
+	relay.mutex.Lock()
+	defer relay.mutex.Unlock()
+	require.Equal(t, int64(3), relay.resends[0].Offset)
+	require.Equal(t, runs.Pair{Run: run, Fence: 1}, relay.settled[0])
+	require.Equal(t, 1, relay.welcomes)
+	require.Equal(t, 1, relay.delivers)
 }

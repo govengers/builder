@@ -1065,3 +1065,53 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
 	})
 }
+
+// A higher fence of a run waits while the older one still executes or releases, even with a slot
+// free: one run has one log and one directory (B89).
+func TestAHigherFenceWaitsForItsRunsOlderExecution(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 2, nil)
+	agent.executions.failRemovals.Store(3)
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
+	require.Eventually(t, func() bool { return agent.Leftovers() == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, agent.executions.callsOf(), "a slot is free, but the run's older execution releases")
+	agent.wire.await(t, startedOf(run, 2))
+	frames := agent.wire.sent()
+	require.Less(t, indexOf(frames, releasedOf(run)), indexOf(frames, startedOf(run, 2)))
+}
+
+// Settled learns every pair the leader settled that had not ended yet, outside the machine's lock;
+// its panic is said, not fatal (B89's relay).
+func TestSettledLearnsTheLeadersSettles(t *testing.T) {
+	t.Parallel()
+	learned := make(chan runs.Pair, 4)
+	var agent *machine
+	agent = newMachineWith(t, 2, nil, func(options *runs.Options) {
+		options.Settled = func(pair runs.Pair) {
+			agent.Holding() // takes the machine's lock: Settled runs outside it
+			learned <- pair
+			if pair.Fence == 2 {
+				panic("the relay broke")
+			}
+		}
+	})
+	decided, executing := uuid.New(), uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, decided, 1, 1)))
+	agent.executions.end(runs.Pair{Run: decided, Fence: 1})
+	agent.wire.await(t, finishedOf(decided))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, executing, 2, 2)))
+	agent.wire.await(t, startedOf(executing, 2))
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, executing, 2)))
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 1)))
+	require.Equal(t, runs.Pair{Run: executing, Fence: 2}, <-learned)
+	require.Equal(t, runs.Pair{Run: decided, Fence: 1}, <-learned, "a panic of Settled stops nothing after it")
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 1)))
+	select {
+	case pair := <-learned:
+		t.Fatalf("a pair already settled was told again: %v", pair)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
