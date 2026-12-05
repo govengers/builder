@@ -1084,7 +1084,7 @@ func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 		t.Fatal("the failed takeover armed no next try")
 	}
 
-	timer.fireLast()
+	timer.fireUnfired()
 	taken := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
 	require.EqualValues(t, 2, taken["run"].(map[string]any)["expire_attempt"])
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
@@ -1133,7 +1133,7 @@ func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) 
 			}
 			offset.Store(int64(10*time.Minute + time.Hour + time.Second)) // past the deadline's hour
 
-			timer.fireLast()
+			timer.fireUnfired()
 			ended := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": summary})
 			require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
 			require.EqualValues(t, 2, ended["run"].(map[string]any)["expire_attempt"])

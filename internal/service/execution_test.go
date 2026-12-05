@@ -233,20 +233,6 @@ func (c *clock) fireUnfired() {
 	}
 }
 
-// fireLast runs the work of the deadline armed last, unless it was stopped.
-func (c *clock) fireLast() {
-	c.mutex.Lock()
-	last := len(c.work) - 1
-	if last < 0 || c.stopped[last] {
-		c.mutex.Unlock()
-		return
-	}
-	c.fired[last] = true
-	work := c.work[last]
-	c.mutex.Unlock()
-	work()
-}
-
 func TestAWaitingRunWithoutPushIsCancelledAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock()

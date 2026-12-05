@@ -192,7 +192,7 @@ func TestAnExhaustedRunWithRefUnderARecordedWindowIsNotTaken(t *testing.T) {
 	awaitArmed(t, timer)
 
 	offset.Store(int64(10*time.Minute + time.Hour + time.Minute)) // past the deadline's hour
-	timer.fireLast()
+	timer.fireUnfired()
 	ended := rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": model.SummaryNotTaken})
 	require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
 	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
@@ -247,7 +247,7 @@ func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
 	rig.restart(t, func() time.Time { return time.Now().Add(later) }, timer.AfterFunc)
 	require.Zero(t, awaitArmed(t, timer), "a deadline in the past fires at once")
 
-	timer.fireLast()
+	timer.fireUnfired()
 	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": triedAgain})
 	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
 	require.NoError(t, err)
@@ -265,7 +265,7 @@ func TestATakeoverTheStopEndsIsNoFailure(t *testing.T) {
 	rig.fail.Store(false)
 	rig.stuck.Store(true)
 
-	timer.fireLast()
+	timer.fireUnfired()
 	select {
 	case <-rig.entered:
 	case <-time.After(30 * time.Second):
@@ -308,7 +308,7 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	rig.restart(t, nil, timer.AfterFunc)
 	awaitArmed(t, timer)
 
-	timer.fireLast()
+	timer.fireUnfired()
 	awaitExpiry(t, timer, application, requested.ID, model.SummaryNotTaken)
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
