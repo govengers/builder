@@ -99,6 +99,37 @@ func TestTheGraceGivesTheRunsOfAnAgentThatDidNotComeBackAway(t *testing.T) {
 	endedWith(t, application, assign.Run, model.SummaryLostAgent)
 }
 
+// A verdict the agent kept through its fence, of a run the grace gave away meanwhile, lands
+// nowhere: held in the hello or sent as finished, it is answered settled and the run keeps its
+// end (B85, B86).
+func TestAVerdictOfARunGivenAwayIsSettledAndChangesNothing(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	require.NoError(t, agent.Connection.Close())
+	awaitTimer(t, armed, isGrace).work()
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+
+	green := `{"run":"` + assign.Run.String() + `","fence":` + strconv.FormatInt(assign.Fence, 10) +
+		`,"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`
+	back := hello
+	back.Holding = []json.RawMessage{json.RawMessage(green)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(back)
+	var settled protocol.Settled
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: assign.Run, Fence: assign.Fence, State: "finished"}, settled)
+
+	exit := 0
+	again.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, assign.Run, settled.Run)
+	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+}
+
 // A run still running at its backstop is errored "the agent did not report", and its agent gets
 // settled (B85).
 func TestTheBackstopEndsARunItsAgentNeverReported(t *testing.T) {
