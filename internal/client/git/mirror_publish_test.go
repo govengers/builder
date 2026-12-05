@@ -276,3 +276,19 @@ func TestAFailedTransactionsTextIsBounded(t *testing.T) {
 	require.NotContains(t, err.Error(), long, "the origin chose the name: its text is bounded (B111)")
 	require.Less(t, len(err.Error()), 700)
 }
+
+func TestAMarkerAWindowDeletedIsWrittenAgainByTheNextMark(t *testing.T) {
+	t.Parallel()
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	path := repositories.Path(project)
+	marker := runGit(t, path, "rev-parse", "refs/origin/generation")
+	require.NoError(t, os.Remove(filepath.Join(path, "objects", marker[:2], marker[2:])), "the marker is a loose object")
+
+	emptied, err := repositories.MarkMirror(t.Context(), project, 1)
+
+	require.NoError(t, err)
+	require.False(t, emptied, "the same generation: nothing to empty")
+	require.Equal(t, "blob", runGit(t, path, "cat-file", "-t", marker), "the marker is back under its ref")
+}

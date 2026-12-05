@@ -151,7 +151,8 @@ func (r *Repositories) PublishMirror(ctx context.Context, project uuid.UUID, url
 	return fmt.Errorf("git: publish the mirror: %w", err)
 }
 
-// generationMarker is the blob that names a URL generation, written into the project's objects.
+// generationMarker is the blob that names a URL generation, written into the project's objects
+// every time: a marker a window deleted under its ref is written again by the next mark.
 func (r *Repositories) generationMarker(ctx context.Context, project uuid.UUID, urlGeneration int64) (string, error) {
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
