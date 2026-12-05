@@ -517,7 +517,7 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	back := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up waits for the lock
+	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up's first attempt waits for the lock, which goes within its bound
 	green := 0
 	back.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	back.Capacity(2, 2, 0)

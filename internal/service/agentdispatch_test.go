@@ -483,18 +483,25 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 }
 
 // Another agent's report of a run never stops its owner's pending verdict: the owner's write,
-// held back by a row lock, is still written once the lock goes (B83, B86). The backoff, asked after
-// each failed attempt, tells when the owner's first attempt and then the other's failed on the
-// lock, so no wall clock decides the order; the attempt bound of a second also bounds the welcome's
+// held back by a row lock, is still written once the lock goes (B83, B86). The owner's first
+// attempt fails on the lock and its backoff holds the verdict pending until the other agent's
+// report ended and the lock went, so no wall clock decides the order: a report that stopped the
+// owner's verdict leaves it unwritten. The attempt bound of a second also bounds the welcome's
 // reads of the record, which a loaded runner must finish within it.
 func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	t.Parallel()
-	ownerFailed := make(chan struct{})
+	ownerFailed, released := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		OnAgents: true, RecordAttemptTimeout: time.Second,
 		AgentVerdictBackoff: func(int) time.Duration {
-			once.Do(func() { close(ownerFailed) }) // the owner's first attempt failed on the lock
+			once.Do(func() {
+				close(ownerFailed) // the owner's first attempt failed on the lock
+				select {           // pending until the other's report ended and the lock went
+				case <-released:
+				case <-time.After(30 * time.Second):
+				}
+			})
 			return 100 * time.Millisecond
 		},
 	})
@@ -525,6 +532,7 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
 	application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String(), "agent.key": otherID.String()}) // refused
 	require.NoError(t, locking.Rollback(t.Context()))
+	close(released)
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's verdict")
