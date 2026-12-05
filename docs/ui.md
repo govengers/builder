@@ -177,7 +177,10 @@ The Run page names every stage the server names (`ui/src/runs/stages.ts`, `stage
 every field of a run's stages as a boundary (shown through `stageDurations`) or a size (a fact):
 both maps are typed over the generated client, and `stages.test.ts` compares them with
 `openapi.yaml`, so a stage or a stage field the server adds fails the UI's checks until it is named.
-On the server, `TestTheAPINamesEveryStageOfTheModel` keeps the API's Stage enum equal to the
+An agent's run adds two marks to the Run page's times: Delivered is the time the agent's own
+`accepted` frame reports, by the agent's clock, and Reported is when the server received its
+verdict, by the server's; on another host the agent's clock may be off, so the span between them
+is only as exact as the two clocks agree. On the server, `TestTheAPINamesEveryStageOfTheModel` keeps the API's Stage enum equal to the
 model's stages: the agent's `assign`, `deliver` and `report` had reached clients outside the enum.
 
 ## A paused server (W8b, design B81)

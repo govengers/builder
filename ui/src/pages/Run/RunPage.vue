@@ -13,6 +13,7 @@ import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import { agentLabel } from '@/runs/agent'
 import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
@@ -80,10 +81,7 @@ const facts = computed(() => {
 const stages = computed(() => (run.value === undefined ? undefined : measuredStages(run.value)))
 // an admin reads the agents (the Fleet page's list) and sees the agent's name; anyone else its id
 const agents = isAdmin() ? useLiveList(live.agents, {}) : undefined
-function agentName(id: string): string {
-  const agent = agents?.items.value.find((each) => each.id === id)
-  return agent === undefined ? `agent ${shortID(id)}` : agent.name
-}
+const agentName = (id: string): string => agentLabel(id, agents?.items.value)
 const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
 </script>
 

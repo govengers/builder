@@ -89,6 +89,14 @@ describe('time', () => {
     ])
   })
 
+  test('a run the server executed itself has no agent marks; one cancelled before delivery stops at its cancel', () => {
+    const executed = run({ state: 'finished', verdict: 'green', queuedAt: at(1), startedAt: at(2), finishedAt: at(9) })
+    expect(timeline(executed).map((mark) => mark.label)).toEqual(['Requested', 'Queued', 'Started', 'Finished'])
+    // assigned (started) but cancelled before its agent received it: no Delivered, no Reported
+    const cancelled = run({ state: 'cancelled', queuedAt: at(1), startedAt: at(2), cancelledAt: at(4) })
+    expect(timeline(cancelled).map((mark) => [mark.label, mark.since])).toEqual([['Requested', undefined], ['Queued', 1000], ['Started', 1000], ['Cancelled', 2000]])
+  })
+
   test('the next day starts at the next local midnight, also on a day of 25 hours', () => {
     const next = startOfNextDay(t0)
     expect(new Date(next).getHours()).toBe(0)
