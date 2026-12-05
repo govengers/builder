@@ -107,7 +107,8 @@ type CreateProjectRequest struct {
 // UpdateProjectRequest changes the fields it carries; clearOriginUrl removes the origin with its
 // default branch, protected branches and warm recipes; an empty defaultBranch clears it (refused
 // while the origin is https); recipes replaces the recipes; protectedBranches and warmRecipes,
-// when present, replace their lists, and an empty list clears one.
+// when present, replace their lists, and an empty list clears one: in Go &[]string{}, while a
+// pointer to a nil slice is sent as null, which leaves the list.
 type UpdateProjectRequest struct {
 	Image             *string   `json:"image,omitempty"`
 	OriginURL         *string   `json:"originUrl,omitempty"`

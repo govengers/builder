@@ -257,13 +257,11 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 	return new(toProjectItem(*project)), nil
 }
 
-// replacement is a list a change replaces: nil when the request leaves it, empty when it clears it.
+// replacement is a list a change replaces: nil when the request leaves it (absent, or JSON null),
+// the list otherwise, an empty one clearing it.
 func replacement(list *[]string) []string {
-	switch {
-	case list == nil:
+	if list == nil {
 		return nil
-	case *list == nil:
-		return []string{}
 	}
 	return *list
 }
