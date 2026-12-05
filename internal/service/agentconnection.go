@@ -155,6 +155,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
 		d.running[run.ID] = assignment{agent: agent.key, fence: run.AssignmentFence}
+		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {
 			agent.delivered[run.ID] = true
@@ -270,6 +271,12 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.report(key, generation, finished)
+	case protocol.TypeAccepted, protocol.TypeStarted:
+		var event protocol.RunEvent
+		if err := protocol.Decode(frame, &event); err != nil {
+			return err
+		}
+		d.event(key, event)
 	case protocol.TypeLogEnd:
 		var end protocol.LogEnd
 		if err := protocol.Decode(frame, &end); err != nil {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -78,6 +79,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		tracks:    map[uuid.UUID]*runTrack{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
@@ -203,6 +205,9 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.hub, dispatch.attemptTimeout = &AgentHub{}, time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
+	metrics, err := newDispatchMetrics(prometheus.NewRegistry(), "builder")
+	require.NoError(t, err)
+	dispatch.metrics = metrics
 	dispatch.revoking = map[uuid.UUID]bool{}
 	dispatch.graces = map[uuid.UUID]*deadline{agent.key: {stop: func() bool { return true }}}
 	run := model.Run{ID: uuid.New(), AssignmentFence: 2}
