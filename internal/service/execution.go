@@ -790,7 +790,7 @@ func (s *ExecutionService) finish(ctx, server context.Context, run *model.Run, l
 	}
 	removeOutcome(s.logs.Directory(run.ID))
 	s.logs.End(run.ID)
-	s.observeStages(we, finished)
+	s.ObserveStages(we, finished)
 	return string(outcome.Verdict)
 }
 
@@ -799,9 +799,10 @@ func finishedAs(run model.Run, outcome model.Outcome) bool {
 	return run.State == model.RunStateFinished && run.Verdict == outcome.Verdict && run.Summary == outcome.Summary
 }
 
-// observeStages puts the stage durations of a finished run on its execution's wide event and into
-// the stage histogram and the log size into its own (B8, LOG-005, MET).
-func (s *ExecutionService) observeStages(we *wideevent.Event, run *model.Run) {
+// ObserveStages puts the stage durations of a finished run on its execution's wide event and into
+// the stage histogram and the log size into its own (B8, LOG-005, MET): the runs of M1 and of the
+// agents alike.
+func (s *ExecutionService) ObserveStages(we *wideevent.Event, run *model.Run) {
 	for _, stage := range run.StageDurations() {
 		we.Duration("run.stage."+string(stage.Stage), stage.Duration)
 		s.metrics.stages.WithLabelValues(string(stage.Stage)).Observe(stage.Duration.Seconds())

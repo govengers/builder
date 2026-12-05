@@ -452,7 +452,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
-		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution.Logs),
+		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution, metrics),
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
 			application.Figures.SlotsChanged()
 			if options.SlotsChanged != nil {

@@ -216,6 +216,8 @@ type RunStages struct {
 	CommandEndedAt     *time.Time `json:"commandEndedAt"`
 	SandboxRemovedAt   *time.Time `json:"sandboxRemovedAt"`
 	LogBytes           *int64     `json:"logBytes"`
+	DeliveredAt        *time.Time `json:"deliveredAt"` // an agent's run: its agent received the assign (B99)
+	ReportedAt         *time.Time `json:"reportedAt"`  // an agent's run: the leader received its verdict (B99)
 }
 
 // StageDuration is how long a run spent in one stage, in milliseconds.

@@ -119,6 +119,8 @@ type Run struct {
 	AgentSession       *uuid.UUID
 	AssignmentFence    int64
 	MaintenanceUntil   *time.Time
+	DeliveredAt        *time.Time
+	ReportedAt         *time.Time
 }
 
 type RunFact struct {
@@ -158,6 +160,9 @@ type RunFact struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsAll struct {
@@ -197,6 +202,9 @@ type RunFactsAll struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsDefault struct {

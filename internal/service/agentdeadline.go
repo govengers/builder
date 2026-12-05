@@ -281,6 +281,7 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 	we.Int("run.give_up_attempts", attempts)
 	switch {
 	case err == nil:
+		d.metrics.lost.WithLabelValues(lostReasons[summary]).Inc()
 		we.Success()
 		return true
 	case errors.Is(err, model.ErrConflict):

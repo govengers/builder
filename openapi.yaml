@@ -1518,6 +1518,11 @@
             "nullable": true,
             "type": "string"
           },
+          "deliveredAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "imageReadyAt": {
             "format": "date-time",
             "nullable": true,
@@ -1549,6 +1554,11 @@
             "type": "string"
           },
           "pushReceivedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "reportedAt": {
             "format": "date-time",
             "nullable": true,
             "type": "string"
@@ -1592,7 +1602,9 @@
           "commandStartedAt",
           "commandEndedAt",
           "sandboxRemovedAt",
-          "logBytes"
+          "logBytes",
+          "deliveredAt",
+          "reportedAt"
         ],
         "type": "object"
       },
