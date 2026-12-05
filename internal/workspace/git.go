@@ -77,28 +77,34 @@ func (w *Workspaces) initRepository(ctx context.Context, directory string, objec
 }
 
 // copyObjects packs exactly the listed objects of the source, without a revision walk, into the
-// repository: `pack-objects --stdout --window=0` (stored deltas reused, none searched) piped into
-// `index-pack --stdin` (B92).
+// repository: `pack-objects --stdout --window=0` (stored deltas reused, none searched) into
+// `index-pack --stdin` through an operating system pipe (B92). Either's failure kills both.
 func (w *Workspaces) copyObjects(ctx context.Context, source, repository string, objects []string) error {
+	pipes, err := openPipes(1)
+	if err != nil {
+		return err
+	}
+	pack := pipes[0]
 	packing, cancel := context.WithCancel(ctx)
 	defer cancel()
-	pack, packInput := io.Pipe()
-	packed := make(chan error, 1)
-	go func() {
-		_, err := w.run(packing, gitCall{
-			gitDirectory: source, arguments: []string{"pack-objects", "--stdout", "--window=0", "--quiet"},
-			stdin: strings.NewReader(strings.Join(objects, "\n") + "\n"), stdout: packInput,
-		})
-		_ = packInput.CloseWithError(err) // index-pack sees the pack's end, or its failure
-		packed <- err
-	}()
-	_, indexError := w.run(packing, gitCall{gitDirectory: repository, arguments: []string{"index-pack", "--stdin"}, stdin: pack})
-	if indexError != nil {
-		cancel()
-		_ = pack.Close()
+	packed := w.start(packing, gitCall{
+		gitDirectory: source, arguments: []string{"pack-objects", "--stdout", "--window=0", "--quiet"},
+		stdin: strings.NewReader(strings.Join(objects, "\n") + "\n"), stdout: pack.writer,
+	}, pack.writer)
+	indexed := w.start(packing, gitCall{gitDirectory: repository, arguments: []string{"index-pack", "--stdin"}, stdin: pack.reader}, pack.reader)
+	var failures []error
+	for range 2 {
+		select {
+		case err := <-packed:
+			failures, packed = append(failures, err), nil
+		case err := <-indexed:
+			failures, indexed = append(failures, err), nil
+		}
+		if err := errors.Join(failures...); err != nil {
+			cancel() // the other has nothing left to do
+		}
 	}
-	packError := <-packed
-	if err := errors.Join(packError, indexError); err != nil {
+	if err := errors.Join(failures...); err != nil {
 		return fmt.Errorf("workspace: copy the objects into the workspace: %w", err)
 	}
 	return nil

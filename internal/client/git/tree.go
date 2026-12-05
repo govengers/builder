@@ -325,13 +325,7 @@ func (c *counter) structural(err error, isNew bool) error {
 // that passes the bounds, the path bound included.
 func (c *counter) count(id objectID, isNew bool, prefix int) (model.TreeTotals, error) {
 	if totals, counted := c.subtrees[id]; counted {
-		if err := c.checkPath(prefix+c.heights[id], isNew); err != nil {
-			return model.TreeTotals{}, err
-		}
-		if isNew {
-			return totals, c.add(totals)
-		}
-		return totals, nil
+		return totals, c.countAgain(id, totals, isNew, prefix)
 	}
 	read, err := c.leaves(id, isNew, prefix)
 	if err != nil {
@@ -344,10 +338,34 @@ func (c *counter) count(id objectID, isNew bool, prefix int) (model.TreeTotals, 
 			return model.TreeTotals{}, err
 		}
 		totals = totals.Plus(counted)
-		height = max(height, entry.nameLength+1+c.heights[entry.id])
+		height = max(height, entry.nameLength+pathBelow(c.heights[entry.id]))
 	}
 	c.subtrees[id], c.heights[id] = totals, height
 	return totals, nil
+}
+
+// countAgain counts a subtree counted before where it is named again: its longest path against
+// the bound at this depth (an empty subtree has none below it: its own name was checked where it
+// is named), and a new side's totals against the bounds.
+func (c *counter) countAgain(id objectID, totals model.TreeTotals, isNew bool, prefix int) error {
+	if height := c.heights[id]; height > 0 {
+		if err := c.checkPath(prefix+height, isNew); err != nil {
+			return err
+		}
+	}
+	if isNew {
+		return c.add(totals)
+	}
+	return nil
+}
+
+// pathBelow is what a subtree whose longest path below it is height adds to its name: the slash and
+// that path, nothing for an empty subtree, below which no path goes on.
+func pathBelow(height int) int {
+	if height == 0 {
+		return 0
+	}
+	return 1 + height
 }
 
 // readTree is one tree read: its leaves' totals, its longest name, and its subtrees.

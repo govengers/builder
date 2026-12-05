@@ -117,7 +117,10 @@ func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*o
 	}
 	defer func() { _ = root.Close() }() // nothing is written through it afterwards
 	objects := newObjectList(preparation.Commit, preparation.Tree)
-	writing := w.openSession(ctx, root, target{source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true})
+	writing, err := w.openSession(ctx, root, target{source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true})
+	if err != nil {
+		return nil, err
+	}
 	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, func(listed entry) error {
 		objects.add(listed.id)
 		return writing.write(listed)

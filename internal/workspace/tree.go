@@ -43,20 +43,20 @@ const listingBuffer = 8 << 10
 // before its entries, and stops git at the first entry a workspace cannot hold or the first error
 // of visit. It keeps no entry: its memory is one record's.
 func (w *Workspaces) eachEntry(ctx context.Context, source, tree string, visit func(entry) error) error {
+	pipes, err := openPipes(1)
+	if err != nil {
+		return err
+	}
+	output := pipes[0]
 	listing, stop := context.WithCancel(ctx)
 	defer stop()
-	output, input := io.Pipe()
-	listed := goRun(func() error {
-		_, err := w.run(listing, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", tree}, stdout: input})
-		_ = input.CloseWithError(endOf(err))
-		return err
-	}, func(err error) { _ = input.CloseWithError(err) })
-	visited := readEntries(bufio.NewReaderSize(output, listingBuffer), visit)
+	listed := w.start(listing, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", tree}, stdout: output.writer}, output.writer)
+	visited := readEntries(bufio.NewReaderSize(output.reader, listingBuffer), visit)
 	if visited != nil {
 		stop() // git's answer no longer matters
-		_ = output.Close()
 	}
 	listError := <-listed
+	_ = output.reader.Close() // git has ended; nothing more is read
 	if visited != nil {
 		return visited
 	}
