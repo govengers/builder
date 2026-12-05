@@ -446,7 +446,7 @@ func TestALongPathIsRefused(t *testing.T) {
 	// A directory on both sides whose id changes: the difference descends into it with its name's
 	// bytes, so 16 levels (4 095 bytes, within the bound at the root) pass it below "shared/".
 	sixteen := nest(within, "40000", name)
-	totals, err = repositories.Walk(t.Context(), project, sixteen, bounds)
+	_, err = repositories.Walk(t.Context(), project, sixteen, bounds)
 	require.NoError(t, err, "16 levels fit at the root")
 	before := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
 		add("40000", "shared", nest(strings.TrimSpace(blob), "100644", "x"))
