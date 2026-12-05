@@ -398,6 +398,52 @@ func TestALongNameIsRefused(t *testing.T) {
 	require.EqualError(t, err, model.CutName().Error())
 }
 
+// A path no workspace can hold is refused at intake (B92): a chain of nested 255-byte names is a
+// few kilobytes of objects whose listing grows with the square of its depth (the workspace's own
+// test takes 1 500 levels). The walk and the difference stop at the first path over the bound; a subtree counted once is refused again where
+// it is named deeper.
+func TestALongPathIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	repository := repositories.Path(project)
+	blob, err := caller.runInput("x", "-C", repository, "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	nest := func(id, mode, name string) string {
+		return rawTree(t, caller, repository, func(add func(mode, name, id string)) { add(mode, name, id) })
+	}
+	name := strings.Repeat("d", model.MaximumNameBytes)
+	chain, mode := strings.TrimSpace(blob), "100644"
+	for range 20 {
+		chain = nest(chain, mode, name)
+		mode = "40000"
+	}
+	// 15 levels of 255 bytes and their slashes: 3 839 bytes, within the bound wherever it is the root.
+	within, mode := strings.TrimSpace(blob), "100644"
+	for range 15 {
+		within = nest(within, mode, name)
+		mode = "40000"
+	}
+	reused := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "a", within)
+		add("40000", "b", nest(nest(within, "40000", name), "40000", "c"))
+	})
+	empty := rawTree(t, caller, repository, func(func(mode, name, id string)) {})
+	bounds := model.TreeBounds{MaximumFiles: 10_000, MaximumBytes: 1 << 20}
+
+	for name, tree := range map[string]string{"a chain of 20 names": chain, "a subtree named again deeper": reused} {
+		_, err = repositories.Walk(t.Context(), project, tree, bounds)
+		require.EqualError(t, err, model.CutPath().Error(), "%s: the walk", name)
+		_, err = repositories.Difference(t.Context(), project, empty, tree, bounds)
+		require.EqualError(t, err, model.CutPath().Error(), "%s: the difference", name)
+	}
+	totals, err := repositories.Walk(t.Context(), project, within, bounds)
+	require.NoError(t, err)
+	require.Equal(t, model.TreeTotals{Files: 1, Bytes: 1}, totals, "a path within the bound is counted")
+}
+
 // A count whose context ends while git answers ends at once, with every git process and every
 // goroutine of it gone (review of W8c: the batch reader deadlocked on cancellation).
 func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests not running
