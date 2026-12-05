@@ -1,13 +1,15 @@
 <script setup lang="ts">
-// Create an API key in a dialog (an admin's): a name and a role. The server answers the secret
-// once (D91): the dialog shows it with a copy button until the admin closes it, and the page drops
-// it as the dialog closes. A create without an answer is sent again with
-// the same request, which runs once (D16); one whose answer is gone offers to revoke the key it
-// made and create another (keys.ts).
+// Create an API key in a dialog (an admin's): a name and a role. The request carries the key's id,
+// chosen here (a UUIDv7, D18), and its Idempotency-Key, both prepared once: sent again it makes
+// one key (D16). The server answers the secret once (D91): the dialog shows it with a copy button
+// until the admin closes it, and the page drops it as the dialog closes. While a create is on its
+// way the dialog cannot be closed; an answer that still comes after the page was left (or the
+// dialog was opened anew) is not shown, a toast names the key to revoke. A create whose answer is
+// gone (409 not_replayable) offers to revoke exactly the key of that id, behind a confirmation.
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { calls } from '@/api/api'
-import { prepareCall } from '@/api/runtime'
-import type { CreateKeyRequest, IssuedKeyItem, KeyItem, Role } from '@/api/types'
+import { prepareCall, type PreparedCall } from '@/api/runtime'
+import type { CreateKeyRequest, IssuedKeyItem } from '@/api/types'
 import { useLivePair } from '@/api/vue'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
@@ -17,22 +19,22 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import { toast } from '@/ui/Toast/toast'
-import { createdKey, createFailure, revokeFailure, roles, type CreateFailure } from './keys'
+import { createFailure, revokeFailure, roles, type CreateFailure } from './keys'
 
-const props = defineProps<{ keys: readonly KeyItem[] }>()
 const open = defineModel<boolean>({ default: false })
 const pair = useLivePair()
 
 const name = ref('')
-const role = ref<Role>('member')
+const role = ref<CreateKeyRequest['role']>('member')
 const saving = ref(false)
 const failure = ref<CreateFailure>()
 const issued = ref<IssuedKeyItem>()
 const copied = ref(false)
-// the request of this create, prepared once: sent again it runs once (D16)
-let prepared: { body: CreateKeyRequest; idempotencyKey: string } | undefined
-// the keys the list held when the create was sent, to tell the key it made (keys.ts createdKey)
-let known = new Set<string>()
+const confirmingRevoke = ref(false)
+// the request of this create, prepared once: its id names the key, its key makes it once
+const prepared = ref<PreparedCall<CreateKeyRequest>>()
+// counts the dialog's openings and the page's end: an answer for an earlier one is not shown
+let opening = 0
 
 // On close the secret is blanked at once while the issued view stays for the dialog's fade (were
 // it cleared, the fading dialog would show the form); the rest goes when the dialog opens again.
@@ -41,50 +43,65 @@ watch(open, (now) => {
     if (issued.value !== undefined) issued.value = { ...issued.value, key: '' }
     return
   }
+  opening++
   name.value = ''
   role.value = 'member'
   reset()
 }, { immediate: true })
-onBeforeUnmount(() => (issued.value = undefined))
+onBeforeUnmount(() => {
+  opening++
+  issued.value = undefined
+})
 
 function reset(): void {
   failure.value = undefined
   issued.value = undefined
   copied.value = false
-  prepared = undefined
+  confirmingRevoke.value = false
+  prepared.value = undefined
 }
 
-const lost = computed(() => (failure.value?.kind === 'secretLost' && prepared !== undefined ? createdKey(props.keys, prepared.body.name, prepared.body.role, known) : undefined))
 const fieldError = (key: string): string | undefined => (failure.value?.kind === 'refused' ? failure.value.fields[key] : undefined)
 const roleHint = computed(() => roles.find((each) => each.value === role.value)?.hint)
+const lost = computed(() => (failure.value?.kind === 'secretLost' ? prepared.value?.body : undefined))
 
 async function create(): Promise<void> {
   const body: CreateKeyRequest = { name: name.value.trim(), role: role.value }
-  if (prepared === undefined || prepared.body.name !== body.name || prepared.body.role !== body.role) {
-    prepared = prepareCall(calls.createKey, body)
-    known = new Set(props.keys.map((key) => key.id))
+  if (prepared.value === undefined || prepared.value.body.name !== body.name || prepared.value.body.role !== body.role) {
+    prepared.value = prepareCall(calls.createKey, body)
   }
+  const request = prepared.value
+  const mine = opening
   saving.value = true
   failure.value = undefined
   try {
-    issued.value = await pair.value.connection.call(calls.createKey, {}, prepared.body, { idempotencyKey: prepared.idempotencyKey })
-    prepared = undefined
+    const answer = await pair.value.connection.call(calls.createKey, {}, request.body, { idempotencyKey: request.idempotencyKey })
+    if (mine !== opening) {
+      // the page was left or the dialog opened anew: the secret is shown nowhere, the key is made
+      toast({ message: `The ${answer.role} key ${answer.name} was created after its dialog was left; its secret is gone: revoke it on the Keys page.`, variant: 'danger' })
+      return
+    }
+    issued.value = answer
+    prepared.value = undefined
   } catch (error) {
+    if (mine !== opening) return
     failure.value = createFailure(error)
-    if (failure.value.kind === 'refused') prepared = undefined // a changed field is a new request
+    if (failure.value.kind === 'refused') prepared.value = undefined // a changed field is a new request
   } finally {
-    saving.value = false
+    if (mine === opening) saving.value = false
   }
 }
 
-async function revokeLostAndCreateAnother(): Promise<void> {
+async function revokeLost(): Promise<void> {
   const target = lost.value
-  if (target === undefined) return
+  if (target?.id === undefined) return
   saving.value = true
   try {
     await pair.value.connection.call(calls.revokeKey, { id: target.id }, undefined)
-    reset() // the name and role stay: Create makes the new key
+    toast({ message: `The ${target.role} key ${target.name} whose secret was lost is revoked.`, variant: 'success' })
+    reset() // the name and role stay: Create makes a new key with a new id
   } catch (error) {
+    confirmingRevoke.value = false
     failure.value = { kind: 'refused', message: revokeFailure(error), fields: {} }
   } finally {
     saving.value = false
@@ -104,7 +121,7 @@ async function copy(): Promise<void> {
 </script>
 
 <template>
-  <Dialog v-model="open" :title="issued ? `Key ${issued.name}` : 'New API key'" :persistent="issued !== undefined" size="md">
+  <Dialog v-model="open" :title="issued ? `Key ${issued.name}` : 'New API key'" :persistent="issued !== undefined || saving" size="md">
     <div v-if="issued" class="issued" data-state="issued">
       <Banner variant="warning">Copy the key now: it is shown this once and not kept anywhere, not even here.</Banner>
       <Field :label="`The ${issued.role} key ${issued.name}`">
@@ -113,25 +130,31 @@ async function copy(): Promise<void> {
       <Button size="sm" data-action="copyKey" @click="copy"><template #icon><Icon name="copy" /></template>{{ copied ? 'Copied' : 'Copy' }}</Button>
     </div>
     <form v-else id="key-form" class="form" novalidate @submit.prevent="create">
-      <Banner v-if="failure" :variant="failure.kind === 'unanswered' ? 'warning' : 'danger'">
+      <Banner v-if="failure" :variant="failure.kind === 'unanswered' ? 'warning' : 'danger'" data-failure>
         {{ failure.message }}
-        <template v-if="failure.kind === 'secretLost'" #action>
-          <Button v-if="lost" size="sm" data-action="revokeLost" :loading="saving" @click="revokeLostAndCreateAnother">Revoke it and create another</Button>
-          <span v-else class="hint">Find the new {{ prepared?.body.role }} key {{ prepared?.body.name }} in the list and revoke it.</span>
+        <template v-if="lost" #action>
+          <Button v-if="!confirmingRevoke" size="sm" data-action="revokeLost" @click="confirmingRevoke = true">Revoke it</Button>
         </template>
       </Banner>
+      <div v-if="lost && confirmingRevoke" class="confirm" role="group" aria-label="Revoke the key whose secret was lost">
+        <p>Revoke the {{ lost.role }} key <b>{{ lost.name }}</b> with the id <code>{{ lost.id }}</code>, the one this create made? It never works again.</p>
+        <div class="confirm__actions">
+          <Button size="sm" @click="confirmingRevoke = false">Keep it</Button>
+          <Button size="sm" variant="danger" :loading="saving" data-action="confirmRevokeLost" @click="revokeLost">Revoke</Button>
+        </div>
+      </div>
       <Field label="Name" hint="Who or what uses it: a person, a CI, an agent's host." :error="fieldError('name')" required>
-        <Input v-model="name" name="name" autocomplete="off" />
+        <Input v-model="name" name="name" autocomplete="off" :disabled="saving" />
       </Field>
       <Field label="Role" :hint="roleHint" :error="fieldError('role')" required>
-        <Select v-model="role" :options="roles" name="role" />
+        <Select v-model="role" :options="roles" name="role" :disabled="saving" />
       </Field>
     </form>
     <template #actions>
       <Button v-if="issued" variant="primary" data-action="closeIssued" @click="open = false">I copied it</Button>
       <template v-else>
-        <Button @click="open = false">Cancel</Button>
-        <Button type="submit" form="key-form" variant="primary" :loading="saving" :disabled="failure?.kind === 'secretLost'" data-action="createKey">
+        <Button :disabled="saving" @click="open = false">Cancel</Button>
+        <Button type="submit" form="key-form" variant="primary" :loading="saving" :disabled="lost !== undefined" data-action="createKey">
           {{ failure?.kind === 'unanswered' ? 'Try again' : 'Create key' }}
         </Button>
       </template>
@@ -143,5 +166,7 @@ async function copy(): Promise<void> {
 .form, .issued { display: grid; gap: var(--ui-space-4); }
 .issued :deep(input) { font-family: var(--ui-font-mono); }
 .issued > button { justify-self: start; }
-.hint { color: var(--ui-muted); font-size: var(--ui-text-sm); }
+.confirm { display: grid; gap: var(--ui-space-3); padding: var(--ui-space-3); border: var(--ui-border-width) solid var(--ui-danger); border-radius: var(--ui-radius-control); font-size: var(--ui-text-sm); }
+.confirm code { font-size: var(--ui-text-xs); overflow-wrap: anywhere; }
+.confirm__actions { display: flex; gap: var(--ui-space-2); justify-content: flex-end; }
 </style>

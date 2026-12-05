@@ -1,6 +1,48 @@
 // covers: ui/src/pages/Keys
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test'
 import { api, signIn, unique } from './helpers'
+
+interface Frame { id: string; op?: string; target?: string; body?: { id?: string }; idempotencyKey?: string }
+
+/**
+ * Routes the live socket through the test: `sent` sees every frame the page sends and may answer it
+ * itself (returning true keeps it from the server); `answered` sees every answer of the server
+ * to a frame the page sent and may hold it back (returning true), with the page's socket.
+ */
+async function hookSocket(page: Page, hooks: {
+  sent?: (frame: Frame, page: WebSocketRoute) => boolean
+  answered?: (request: Frame, answer: { id: string }, page: WebSocketRoute) => boolean | Promise<boolean>
+}): Promise<void> {
+  await page.routeWebSocket(/\/api\/v1\/socket/, (socket) => {
+    const server = socket.connectToServer()
+    const requests = new Map<string, Frame>()
+    socket.onMessage((message) => {
+      const frame = typeof message === 'string' ? (JSON.parse(message) as Frame) : undefined
+      if (frame !== undefined) {
+        requests.set(frame.id, frame)
+        if (hooks.sent?.(frame, socket) === true) return
+      }
+      server.send(message)
+    })
+    server.onMessage(async (message) => {
+      if (typeof message === 'string') {
+        const answer = JSON.parse(message) as { id?: string }
+        const request = answer.id === undefined ? undefined : requests.get(answer.id)
+        if (request !== undefined && hooks.answered !== undefined && (await hooks.answered(request, answer as { id: string }, socket))) return
+      }
+      socket.send(message)
+    })
+  })
+}
+
+/** Creates a key of the name and role through the page's dialog, up to its answer. */
+async function startCreate(page: Page, name: string, role = 'member'): Promise<void> {
+  await page.getByRole('button', { name: 'New key' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Name').fill(name)
+  await dialog.getByLabel('Role').selectOption(role)
+  await dialog.getByRole('button', { name: 'Create key' }).click()
+}
 
 test('an admin creates an agent key and sees its secret once; the key signs no browser in', async ({ page }) => {
   await signIn(page)
@@ -55,4 +97,105 @@ test('an admin revokes a member key behind a confirmation; the member\'s browser
   // the revocation is pushed (B1): the member's socket closes with 4401 and its page goes to sign-in
   await expect(memberPage).toHaveURL(/\/login/)
   await other.close()
+})
+
+test('a create whose answer is lost goes again as the same request; its repeat names the key, revoked after a confirmation', async ({ page }) => {
+  const creates: Frame[] = []
+  let dropped = false
+  await hookSocket(page, {
+    sent: (frame) => {
+      if (frame.op === 'call' && frame.target === 'createKey') creates.push(frame)
+      return false
+    },
+    answered: (request, _answer, socket) => {
+      if (request.target !== 'createKey' || dropped) return false
+      dropped = true
+      socket.close({ code: 1011, reason: 'the journey loses the answer' }) // the key is made, its answer lost
+      return true
+    },
+  })
+  await signIn(page)
+  await page.goto('/keys')
+  const name = unique('lost')
+  await startCreate(page, name)
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('The server did not answer.')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Try again' }).click()
+  // the same request: its id and Idempotency-Key; the server made the key once and keeps no secret
+  await expect(dialog.getByText('its secret was shown once and is gone')).toBeVisible()
+  expect(creates).toHaveLength(2)
+  expect(creates[1]!.idempotencyKey).toBe(creates[0]!.idempotencyKey)
+  expect(creates[1]!.body?.id).toBe(creates[0]!.body?.id)
+  const id = creates[0]!.body!.id!
+  await dialog.getByRole('button', { name: 'Revoke it' }).click()
+  await expect(dialog.getByRole('group', { name: 'Revoke the key whose secret was lost' })).toContainText(id)
+  await dialog.getByRole('button', { name: 'Revoke', exact: true }).click()
+  await expect(page.getByText(`The member key ${name} whose secret was lost is revoked.`)).toBeVisible()
+  await expect(page.locator(`[data-key="${name}"]`)).toHaveAttribute('data-revoked', 'true')
+})
+
+test('while a create is on its way the dialog stays; its late answer is shown once', async ({ page }) => {
+  await hookSocket(page, {
+    answered: async (request, answer, socket) => {
+      if (request.target !== 'createKey') return false
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      socket.send(JSON.stringify(answer))
+      return true
+    },
+  })
+  await signIn(page)
+  await page.goto('/keys')
+  await startCreate(page, unique('slow'))
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByText('it is shown this once')).toBeVisible()
+  expect((await dialog.locator('input[name="issuedKey"]').inputValue()).length).toBeGreaterThan(20)
+})
+
+test('an admin who revokes the key of this browser is told so and signed out', async ({ page }) => {
+  const name = unique('own')
+  const issued = await (await api()).post('keys', { data: { name, role: 'admin' } })
+  const own = ((await issued.json()) as { key: string }).key
+  await signIn(page, own)
+  await page.goto('/keys')
+  await page.locator(`[data-key="${name}"]`).getByRole('button', { name: `Revoke ${name}` }).click()
+  await expect(page.getByRole('dialog')).toContainText('This browser is signed in with it: this session ends too')
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click()
+  await expect(page).toHaveURL(/\/login/)
+})
+
+test('a refused revocation of the last admin key says so', async ({ page }) => {
+  // the shared server has several admin keys: the journey plays the server's 409 for the last one
+  await hookSocket(page, {
+    sent: (frame, socket) => {
+      if (frame.op !== 'call' || frame.target !== 'revokeKey') return false
+      socket.send(JSON.stringify({ id: frame.id, ok: false, status: 409, error: { code: 'conflict', message: 'conflict' } }))
+      return true
+    },
+  })
+  const name = unique('last')
+  await (await api()).post('keys', { data: { name, role: 'admin' } })
+  await signIn(page)
+  await page.goto('/keys')
+  const row = page.locator(`[data-key="${name}"]`)
+  await row.getByRole('button', { name: `Revoke ${name}` }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click()
+  await expect(page.getByText('The last active admin key cannot be revoked')).toBeVisible()
+  await expect(row).not.toHaveAttribute('data-revoked')
+})
+
+test('a browser that refuses the clipboard is told to copy the key by hand', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } })
+  })
+  await signIn(page)
+  await page.goto('/keys')
+  await startCreate(page, unique('clip'))
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('it is shown this once')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Copy' }).click()
+  await expect(page.getByText('The browser refused the clipboard: select the key and copy it.')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Copy' })).toBeVisible() // not "Copied"
 })

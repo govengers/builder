@@ -1,7 +1,7 @@
-// What the Keys page says and decides, apart from the page: the sentences of a refused create or
-// revoke, and which key a create whose secret the server could not show again made (D91).
+// What the Keys page says, apart from the page: the sentences of a refused create or revoke. A
+// create carries the id it chose (D18), so a lost answer names its key without guessing.
 import { ApiError, isNotReplayable, NetworkError } from '@/api/runtime'
-import type { KeyItem, Role } from '@/api/types'
+import type { Role } from '@/api/types'
 import { isPaused, pausedSentence } from '@/errors'
 
 /** The roles a key can have, in the order the form offers them, each with what it may do. */
@@ -22,7 +22,7 @@ export type CreateFailure =
 
 export function createFailure(error: unknown): CreateFailure {
   if (isNotReplayable(error)) {
-    return { kind: 'secretLost', message: 'The key was created, but its secret was shown once and is gone. Revoke that key and create another.' }
+    return { kind: 'secretLost', message: 'The key was created, but its secret was shown once and is gone: revoke that key and create another.' }
   }
   if (error instanceof NetworkError) return { kind: 'unanswered', message: 'The server did not answer. Try again: the key is created once, whatever happened.' }
   if (isPaused(error)) return { kind: 'unanswered', message: `The key was not created: ${pausedSentence}.` }
@@ -36,14 +36,4 @@ export function revokeFailure(error: unknown): string {
   if (error instanceof ApiError && error.code === 'not_found') return 'That key no longer exists.'
   if (isPaused(error)) return `The key was not revoked: ${pausedSentence}.`
   return 'The key was not revoked.'
-}
-
-/**
- * The key a create whose secret is gone made: the one active key of that name and role that was
- * not in the list when the create was sent (`known`, ids; no clock is compared). Undefined while
- * the list has not shown it, or when it is not the only one (then the admin picks it in the list).
- */
-export function createdKey(keys: readonly KeyItem[], name: string, role: Role, known: ReadonlySet<string>): KeyItem | undefined {
-  const candidates = keys.filter((key) => key.revokedAt === null && key.name === name && key.role === role && !known.has(key.id))
-  return candidates.length === 1 ? candidates[0] : undefined
 }

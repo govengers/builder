@@ -56,7 +56,7 @@ async function revoke(): Promise<void> {
   <Page data-page="keys">
     <PageHeader title="API keys" subtitle="Who may call builder: scripts and the CLI by key, browsers by a session signed in with one, agents by theirs.">
       <template v-if="isAdmin()" #actions>
-        <Button variant="primary" data-action="createKey" @click="creating = true"><template #icon><Icon name="plus" /></template>New key</Button>
+        <Button variant="primary" data-action="createKey" :disabled="keys.loading.value || keys.error.value !== undefined" @click="creating = true"><template #icon><Icon name="plus" /></template>New key</Button>
       </template>
     </PageHeader>
     <Banner v-if="forbidden" variant="info">Only an admin key may see the keys.</Banner>
@@ -84,7 +84,7 @@ async function revoke(): Promise<void> {
         </tbody>
       </table>
     </div>
-    <KeyForm v-model="creating" :keys="keys.items.value" />
+    <KeyForm v-model="creating" />
     <Dialog :model-value="revoking !== undefined" :title="`Revoke the ${confirming?.role} key ${confirming?.name}?`" variant="danger"
       :description="confirming && own(confirming)
         ? 'This browser is signed in with it: this session ends too, with every socket and log stream of the key.'
