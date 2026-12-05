@@ -95,6 +95,7 @@ type store struct {
 	released     map[runs.Pair]protocol.Released
 	failOutcomes atomic.Int32
 	hold         chan struct{}
+	holdRemovals chan struct{}
 }
 
 func newStore() *store {
@@ -115,6 +116,9 @@ func (s *store) WriteOutcome(held protocol.Held) error {
 }
 
 func (s *store) RemoveOutcome(key runs.Pair) error {
+	if s.holdRemovals != nil {
+		<-s.holdRemovals
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.outcomes, key)
@@ -135,6 +139,9 @@ func (s *store) WriteReleased(released protocol.Released) error {
 }
 
 func (s *store) RemoveReleased(key runs.Pair) error {
+	if s.holdRemovals != nil {
+		<-s.holdRemovals
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.released, key)
@@ -160,10 +167,22 @@ func (s *store) hasOutcome(run uuid.UUID) bool {
 }
 
 // wire is the frames the machine sent; connected says whether a connection delivers.
+// generation is the welcome's of the connection that delivers: a frame of another is refused, as
+// the socket refuses it. A frame that hold matches waits in send until release is closed.
 type wire struct {
-	mutex     sync.Mutex
-	frames    []any
-	connected bool
+	mutex      sync.Mutex
+	frames     []any
+	connected  bool
+	generation int64
+	hold       func(frame any) bool
+	holding    chan struct{}
+	release    chan struct{}
+}
+
+func (w *wire) welcomed(generation int64) {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	w.generation = generation
 }
 
 func (w *wire) connect(connected bool) {
@@ -172,11 +191,24 @@ func (w *wire) connect(connected bool) {
 	w.connected = connected
 }
 
-func (w *wire) send(frame any) error {
+func (w *wire) send(generation int64, frame any) error {
+	w.mutex.Lock()
+	hold := w.hold != nil && w.hold(frame)
+	if hold {
+		w.hold = nil
+	}
+	w.mutex.Unlock()
+	if hold {
+		close(w.holding)
+		<-w.release
+	}
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	if !w.connected {
 		return errors.New("no connection")
+	}
+	if generation != w.generation {
+		return errors.New("another generation")
 	}
 	w.frames = append(w.frames, frame)
 	return nil
@@ -260,6 +292,12 @@ func newMachine(t *testing.T, slots int, kept *store) *machine {
 	return built
 }
 
+// welcome welcomes the machine on a connection of generation.
+func (m *machine) welcome(generation int64) {
+	m.wire.welcomed(generation)
+	m.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: generation})
+}
+
 func assignFrame(t *testing.T, run uuid.UUID, fence, seq int64) []byte {
 	t.Helper()
 	data, err := json.Marshal(protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: fence, Seq: seq, Project: uuid.New(), Command: []string{"true"}})
@@ -299,7 +337,8 @@ func TestAnAssignmentRunsToItsRelease(t *testing.T) {
 	require.Less(t, indexOf(frames, finishedOf(run)), indexOf(frames, releasedOf(run)), "finished before released")
 
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
-	require.False(t, agent.store.hasOutcome(run), "a settled pair keeps no outcome")
+	require.Eventually(t, func() bool { return !agent.store.hasOutcome(run) }, 5*time.Second, 5*time.Millisecond,
+		"a settled pair keeps no outcome")
 }
 
 func indexOf(frames []any, match func(any) bool) int {
@@ -396,7 +435,7 @@ func TestTheFenceAbandonsWhatExecutes(t *testing.T) {
 	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
 	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
 	require.Equal(t, []protocol.RunFence{{Run: run, Fence: 3}}, hello.Abandoned)
-	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 2})
+	agent.welcome(2)
 	require.Empty(t, agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1}).Abandoned, "taken by the welcome")
 }
 
@@ -416,7 +455,7 @@ func TestKeptOutcomesAndReleasesOutlastARestart(t *testing.T) {
 	require.Equal(t, int64(7), hello.HeldRuns()[0].LogBytes)
 	require.Equal(t, 0, hello.Capacity.Free)
 
-	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1})
+	agent.welcome(1)
 	agent.Deliver()
 	agent.wire.await(t, finishedOf(decided))
 	agent.wire.await(t, releasedOf(released))
@@ -424,7 +463,7 @@ func TestKeptOutcomesAndReleasesOutlastARestart(t *testing.T) {
 	require.Eventually(t, func() bool { return !kept.hasReleased(released) }, 5*time.Second, 5*time.Millisecond,
 		"a delivered capacity reflects the release")
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 4)))
-	require.False(t, kept.hasOutcome(decided))
+	require.Eventually(t, func() bool { return !kept.hasOutcome(decided) }, 5*time.Second, 5*time.Millisecond)
 }
 
 // A run that executes is held in the hello with its fence (B86).
@@ -542,7 +581,7 @@ func TestASettledDecidingPairReportsNothing(t *testing.T) {
 	close(kept.hold)
 	agent.wire.await(t, releasedOf(run))
 	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
-	require.False(t, kept.hasOutcome(run), "no resurrection")
+	require.Eventually(t, func() bool { return !kept.hasOutcome(run) }, 5*time.Second, 5*time.Millisecond, "no resurrection")
 }
 
 // A release is kept and sent on every delivering connection until a capacity that reflects it was
@@ -560,7 +599,7 @@ func TestAReleaseWaitsForADeliveredCapacity(t *testing.T) {
 	require.True(t, agent.store.hasReleased(run), "no connection took it")
 
 	agent.wire.connect(true)
-	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 2})
+	agent.welcome(2)
 	agent.Deliver()
 	agent.wire.await(t, releasedOf(run))
 	require.Eventually(t, func() bool { return !agent.store.hasReleased(run) }, 5*time.Second, 5*time.Millisecond)
@@ -600,7 +639,7 @@ func TestTheFenceHoldsEveryStart(t *testing.T) {
 	hello := agent.Hello(uuid.New(), "test", limits())
 	require.ElementsMatch(t, []protocol.RunFence{{Run: executing, Fence: 1}, {Run: waiting, Fence: 1}}, hello.Abandoned)
 
-	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 2})
+	agent.welcome(2)
 	agent.Deliver()
 	agent.wire.await(t, startedOf(later, 1))
 }
@@ -615,7 +654,7 @@ func TestAWelcomeTakesOnlyItsHellosAbandonments(t *testing.T) {
 	agent.wire.await(t, startedOf(run, 1))
 	require.Empty(t, agent.Hello(uuid.New(), "test", limits()).Abandoned)
 	agent.Fence()
-	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 2})
+	agent.welcome(2)
 	require.Equal(t, []protocol.RunFence{{Run: run, Fence: 1}}, agent.Hello(uuid.New(), "test", limits()).Abandoned)
 }
 
@@ -633,9 +672,7 @@ func TestRestoreKeepsTheHighestFence(t *testing.T) {
 	held := hello.HeldRuns()
 	require.Len(t, held, 1)
 	require.Equal(t, int64(2), held[0].Fence)
-	outcomes, err := kept.Outcomes()
-	require.NoError(t, err)
-	require.Len(t, outcomes, 1)
+	require.Eventually(t, func() bool { outcomes, _ := kept.Outcomes(); return len(outcomes) == 1 }, 5*time.Second, 5*time.Millisecond)
 	require.True(t, kept.hasReleased(run), "the release goes with a delivered capacity")
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
 	require.Empty(t, agent.executions.callsOf(), "a lower fence is dropped")
@@ -668,4 +705,73 @@ func TestTheStopEndsItsRunsErrored(t *testing.T) {
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, uuid.New(), 1, 2)))
 	time.Sleep(20 * time.Millisecond)
 	require.Len(t, agent.executions.callsOf(), 1, "nothing starts after the stop")
+}
+
+// A frame the sender took before a new welcome never reaches the new connection: Send carries its
+// generation and the socket refuses another one (B84's seenSeq counts per generation).
+func TestAFrameNeverCrossesGenerations(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	agent.wire.holding, agent.wire.release = make(chan struct{}), make(chan struct{})
+	agent.wire.hold = func(frame any) bool { c, ok := frame.(protocol.CapacityReport); return ok && c.SeenSeq == 5 }
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, uuid.New(), 1, 5)))
+	<-agent.wire.holding
+	agent.welcome(2)
+	agent.Deliver()
+	close(agent.wire.release)
+	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).Runs == 1 }, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	for _, frame := range agent.wire.sent() {
+		capacity, ok := frame.(protocol.CapacityReport)
+		require.False(t, ok && capacity.SeenSeq == 5, "the old generation's capacity went out on the new connection")
+	}
+}
+
+// A stalled removal of the store holds neither the fence nor a settled: removals run outside the
+// machine's lock (B85).
+func TestAStalledRemovalHoldsNotTheFence(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	kept.holdRemovals = make(chan struct{})
+	agent := newMachine(t, 2, kept)
+	defer close(kept.holdRemovals)
+	first, second := uuid.New(), uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, first, 1, 1)))
+	agent.executions.end(runs.Pair{Run: first, Fence: 1})
+	agent.wire.await(t, releasedOf(first))
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, first, 1)))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, second, 1, 2)))
+	agent.wire.await(t, startedOf(second, 1))
+	fenced := make(chan struct{})
+	go func() {
+		defer close(fenced)
+		agent.Fence()
+	}()
+	select {
+	case <-fenced:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the fence waited for a removal of the store")
+	}
+	agent.wire.await(t, releasedOf(second))
+}
+
+// The fence abandons a pair whose outcome is being kept: its finished never goes, its outcome is
+// removed and the hello lists it abandoned (B85, B86).
+func TestTheFenceAbandonsADecidingPair(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	kept.hold = make(chan struct{})
+	agent := newMachine(t, 1, kept)
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	require.Eventually(t, func() bool { return !agent.Holding() }, 5*time.Second, 5*time.Millisecond, "deciding")
+	agent.Fence()
+	close(kept.hold)
+	agent.wire.await(t, releasedOf(run))
+	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
+	require.Eventually(t, func() bool { return !kept.hasOutcome(run) }, 5*time.Second, 5*time.Millisecond)
+	hello := agent.Hello(uuid.New(), "test", limits())
+	require.Equal(t, []protocol.RunFence{{Run: run, Fence: 1}}, hello.Abandoned)
+	require.Empty(t, hello.HeldRuns())
 }
