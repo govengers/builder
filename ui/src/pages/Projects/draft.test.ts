@@ -37,3 +37,33 @@ test('a new project starts with one recipe and sends no empty origin', () => {
   draft.image = 'example.com/go:1'
   expect(createRequest(draft)).toEqual({ name: 'shop', image: 'example.com/go:1', recipes: [{ name: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check' }] })
 })
+
+test('a new project with an https origin sends its default branch and its lists, one entry per line', () => {
+  const draft = draftOf(undefined)
+  Object.assign(draft, { name: 'shop', image: 'example.com/go:1', origin: ' https://example.com/shop.git ', defaultBranch: ' main ', protectedBranches: 'main\n  release/*  \n\n', warmRecipes: 'check' })
+  expect(createRequest(draft)).toMatchObject({ originUrl: 'https://example.com/shop.git', defaultBranch: 'main', protectedBranches: ['main', 'release/*'], warmRecipes: ['check'] })
+})
+
+test('a project without an origin sends none of its settings', () => {
+  const draft = draftOf(undefined)
+  Object.assign(draft, { name: 'shop', image: 'example.com/go:1', defaultBranch: 'main', protectedBranches: 'main' })
+  const request = createRequest(draft)
+  expect(request.defaultBranch).toBeUndefined()
+  expect(request.protectedBranches).toBeUndefined()
+})
+
+test('a changed origin sends its default branch even when the branch stays', () => {
+  const mirrored: ProjectItem = { ...project, originUrl: 'https://example.com/a.git', defaultBranch: 'main', protectedBranches: ['main'] }
+  const draft = draftOf(mirrored)
+  draft.origin = 'https://example.com/b.git'
+  expect(updateRequest(mirrored, draft)).toEqual({ originUrl: 'https://example.com/b.git', defaultBranch: 'main' })
+})
+
+test('an emptied list sends the empty list, an emptied origin clears it with its settings', () => {
+  const mirrored: ProjectItem = { ...project, originUrl: 'https://example.com/a.git', defaultBranch: 'main', protectedBranches: ['release/*'], warmRecipes: [] }
+  const draft = draftOf(mirrored)
+  draft.protectedBranches = ''
+  expect(updateRequest(mirrored, draft)).toEqual({ protectedBranches: [] })
+  draft.origin = ''
+  expect(updateRequest(mirrored, draft)).toEqual({ clearOriginUrl: true })
+})
