@@ -22,7 +22,7 @@ const { theme, set } = useTheme()
 const nav = computed(() => [
   { label: 'Live', to: { name: 'live' }, match: ['live', 'run'] },
   { label: 'Projects', to: { name: 'projects' }, match: ['projects', 'project'] },
-  ...(isAdmin() ? [{ label: 'Keys', to: { name: 'keys' }, match: ['keys'] }] : []),
+  ...(isAdmin() ? [{ label: 'Keys', to: { name: 'keys' }, match: ['keys'] }, { label: 'Fleet', to: { name: 'fleet' }, match: ['fleet'] }] : []),
 ])
 const dark = computed(() => theme.value === 'dark' || (theme.value === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches))
 const statusLabel = computed(() => ({ idle: 'idle', connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', ended: 'offline' })[status.value])

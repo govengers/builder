@@ -103,6 +103,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Check:       isAdmin, Handle: declarations.updateProject,
 		}),
 		declarations.runResource(),
+		declarations.agentRunResource(),
 		livewire.NewMutation("requestRun", http.MethodPost, "/runs", &livewire.MutationOptions[livewire.NoParameters, api.RequestRunRequest, api.RequestedRunItem]{
 			Description: "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
 			Check:       isMember, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.requestRun,
@@ -193,6 +194,30 @@ func (c *controllers) runResource() *livewire.Resource {
 				return nil, responseError(err)
 			}
 			return new(toRunItem(*run)), nil
+		},
+	})
+}
+
+// agentRunResource is the running runs that agents hold, oldest first (the Fleet page): the runs
+// narrowed by a scope of literals, so every plan reads runs_agent_running (B43: re-read on every
+// change of runs for every viewer).
+func (c *controllers) agentRunResource() *livewire.Resource {
+	return livewire.NewResource("agentRuns", "/agent-runs", &livewire.ResourceOptions[api.RunItem]{
+		Description:  "The running runs that agents hold (design B82, B83), oldest first; filter by agent.",
+		Tables:       []string{"runs"},
+		Read:         isAdmin,
+		Fields:       c.runs.Fields(),
+		DefaultSort:  []query.SortTerm{{Field: "createdAt"}, {Field: "id"}},
+		MaximumLimit: maximumPageSize,
+		CountCap:     CountCap,
+		Cursor:       true,
+		Scope:        c.runs.RunningOnAgents,
+		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.RunItem], error) {
+			page, err := c.runs.List(ctx, listQuery)
+			if err != nil {
+				return nil, responseError(err)
+			}
+			return &livewire.Page[api.RunItem]{Items: mapItems(page.Items, toRunItem), Total: page.Total, Next: page.Next}, nil
 		},
 	})
 }

@@ -259,3 +259,29 @@ func TestTheAPINamesEveryStageOfTheModel(t *testing.T) {
 	}
 	require.Equal(t, fromModel, api.Stages())
 }
+
+// The agents' running runs are an admin's read (the Fleet page): a member is refused (403) over
+// HTTP and on the socket, and an agent key authenticates nothing outside the agents' socket (401,
+// B82).
+func TestOnlyAnAdminReadsTheAgentsRunningRuns(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	_, memberKey := application.IssueKey(t, "member", model.RoleMember)
+	member := application.Client(t, memberKey)
+	_, err := member.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	requireRefusal(t, err, http.StatusForbidden)
+	pushes, err := member.SubscribeAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	if err == nil {
+		push := <-pushes
+		err = push.Err
+	}
+	requireRefusal(t, err, http.StatusForbidden)
+
+	_, agentKey := application.IssueAgentKey(t, "agent-1")
+	_, err = application.Client(t, agentKey).GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	requireRefusal(t, err, http.StatusUnauthorized)
+
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+}
