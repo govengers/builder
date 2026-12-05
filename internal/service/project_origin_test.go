@@ -67,3 +67,63 @@ func TestAChangeOfTheOriginResetsTheMirrorBeforeItCommits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://example.com/b.git", *read.OriginURL, "a change whose reset failed does not commit")
 }
+
+func TestAChangeThatKeepsTheGenerationsTakesNoLock(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	mirror := &mirrorResets{locks: service.NewProjectLocks()}
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks})
+	require.NoError(t, err)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	ctx := (&services{keys: keys}).acting(t, model.RoleAdmin)
+	created, err := projects.Create(ctx, model.NewProject{
+		Name: "mirrored", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"),
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	unlock := mirror.locks.Lock(created.ID) // a publication's transactions, say
+
+	_, err = projects.Update(ctx, "mirrored", model.ProjectChange{Image: new("sandbox:2")})
+
+	require.NoError(t, err, "an image's change does not wait for the project's lock")
+	unlock()
+	_, known := mirror.locks.CommittedGeneration(created.ID)
+	require.False(t, known)
+}
+
+func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	locks := service.NewProjectLocks()
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: &mirrorResets{locks: locks}, Locks: locks})
+	require.NoError(t, err)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	ctx := (&services{keys: keys}).acting(t, model.RoleAdmin)
+	created, err := projects.Create(ctx, model.NewProject{
+		Name: "mirrored", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"),
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{})}
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: store, Fence: fence{generation: created.OriginGeneration}, Locks: locks,
+		Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
+	})
+	require.NoError(t, err)
+	listed := map[string]string{"main": "a"}
+	publication := publication(service.MirrorStepProtected, listed, listed)
+	publication.Project, publication.OriginGeneration = created.ID, created.OriginGeneration
+	published := make(chan error, 1)
+	go func() { _, err := publisher.Publish(t.Context(), publication); published <- err }()
+	time.Sleep(50 * time.Millisecond) // past the fence's read, waiting for its hold
+
+	moved, err := projects.Update(ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.Greater(t, moved.OriginGeneration, created.OriginGeneration)
+	close(store.holdUntil)
+
+	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "B111: the former selection publishes nothing")
+	require.Empty(t, store.transactions)
+}

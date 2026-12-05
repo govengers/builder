@@ -103,8 +103,12 @@ type MirrorPublished struct {
 }
 
 // ResetMirror empties the project's mirror and marks it with the new URL generation; the caller
-// holds the project's lock (ProjectLocks). A reset deletes refs and writes a fresh blob: it needs
-// no hold of the objects (B117).
+// holds the project's lock (ProjectLocks). A reset takes no hold of the objects (B117): it deletes
+// refs, and its marker is a blob the reset writes. That blob may exist already, old and
+// unreachable (a reset to that generation that lost its commit), and a window whose repack read the
+// refs before the reset may then delete it under the new refs/origin/generation; every later mark
+// or publication writes it again first (git.Repositories.MarkMirror), so the mirror heals before
+// anything reads it, and a collection meanwhile is refused as `dangling`.
 func (p *MirrorPublisher) ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
 	return p.repositories.ResetMirror(ctx, project, urlGeneration)
 }
@@ -173,6 +177,11 @@ func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublica
 	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("mirror: publish: %w", err)
+	}
+	// A change of the default branch or the patterns that committed while this waited moved the
+	// origin generation without touching the refs' verify: its selection is no longer this one's.
+	if generation, known := p.locks.CommittedGeneration(publication.Project); known && generation != publication.OriginGeneration {
+		return model.ErrMirrorGenerationMoved
 	}
 	if p.trust != nil {
 		if withdrawn := plan.withdrawn(publication.Selection); len(withdrawn) > 0 {
