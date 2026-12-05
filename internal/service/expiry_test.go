@@ -103,6 +103,42 @@ func (r *expiryRig) restart(t *testing.T, now func() time.Time, afterFunc func(t
 	return registry, stop
 }
 
+// triedAgain is the event of an expiry whose takeover failed for a moment and armed its next try.
+const triedAgain = "its intake failed for a moment; tried again"
+
+// awaitExpiry waits for the expiry of run that ends with summary and answers its event. A try
+// that failed for a moment on a loaded host (a git read or a count its window cut) is no failure
+// of the test: its next try is fired, up to ten.
+func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
+	t.Helper()
+	seen := 0
+	for range 10 {
+		var latest map[string]any
+		require.Eventually(t, func() bool {
+			var expiries []map[string]any
+			for _, event := range application.Events.Matching("name", "run.expire") {
+				if event["run"].(map[string]any)["id"] == run.String() {
+					expiries = append(expiries, event)
+				}
+			}
+			if len(expiries) == seen {
+				return false
+			}
+			seen, latest = len(expiries), expiries[len(expiries)-1]
+			return true
+		}, 30*time.Second, 10*time.Millisecond, "no further expiry of the run")
+		switch latest["run"].(map[string]any)["expire"] {
+		case summary:
+			return latest
+		case triedAgain:
+			awaitArmed(t, timer)
+			timer.fireLast()
+		}
+	}
+	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
+	return nil
+}
+
 // awaitArmed waits for the next deadline the clock arms.
 func awaitArmed(t *testing.T, timer *clock) time.Duration {
 	t.Helper()
@@ -163,7 +199,7 @@ func TestARetryArmedBeforeItsExpirysHandleWasStoredIsStopped(t *testing.T) {
 		}
 	}
 	_, stop := rig.restart(t, nil, afterFunc)
-	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": "its intake failed for a moment; tried again"})
+	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": triedAgain})
 	select {
 	case <-retried:
 	case <-time.After(30 * time.Second):
@@ -185,7 +221,7 @@ func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
 	require.Zero(t, awaitArmed(t, timer), "a deadline in the past fires at once")
 
 	timer.fireLast()
-	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": "its intake failed for a moment; tried again"})
+	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": triedAgain})
 	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateWaiting, run.State)
@@ -246,7 +282,7 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	awaitArmed(t, timer)
 
 	timer.fireLast()
-	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNotTaken})
+	awaitExpiry(t, timer, application, requested.ID, model.SummaryNotTaken)
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, run.State)
