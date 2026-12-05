@@ -63,11 +63,15 @@ func reservePort() (*portReservation, error) {
 func tryReservePort(port uint32) (*portReservation, error) {
 	path := filepath.Join(os.TempDir(), fmt.Sprintf("builder-testdatabase-port-%d.lock", port))
 	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: a path of the port's own number
+	if errors.Is(err, os.ErrPermission) {
+		// Another user's lock file in a shared temporary directory: that user's port.
+		return nil, fmt.Errorf("port %d's lock belongs to another user: %w", port, errPortNotFree)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("lock of port %d: %w", port, err)
 	}
 	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrPermission) {
 		_ = lock.Close()
 		return nil, fmt.Errorf("port %d is another cluster's: %w", port, errPortNotFree)
 	}

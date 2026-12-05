@@ -98,7 +98,7 @@ func newRestartable(t *testing.T, pick portPicker) *Restartable {
 	// Registered before the first start: a start that gives up while the server still comes up
 	// leaves no server behind.
 	t.Cleanup(restartable.stopForGood)
-	require.NoError(t, restartable.startFirst(pick, filepath.Join(directory, "runtime")), "start PostgreSQL:\n%s", restartable.output.String())
+	require.NoError(t, restartable.startFirst(pick, startEmbedded, filepath.Join(directory, "runtime")), "start PostgreSQL:\n%s", restartable.output.String())
 	// The first incarnation logs into embedded-postgres's own temporary file, and so does this
 	// stop of it; restarted at once, every incarnation the test sees logs into serverLog.
 	restartable.Stop(t)
@@ -110,23 +110,35 @@ func newRestartable(t *testing.T, pick portPicker) *Restartable {
 // process outside the tests (the reservation keeps the tests' own clusters off it).
 const portTries = 5
 
-// startFirst starts the server for the first time, by embedded-postgres, which initialises its
-// data, on a port pick reserves. A port that something outside the tests took meanwhile, refused
-// by embedded-postgres before it writes anything or by the postmaster's bind, is given back and
-// another one taken; the data a refused bind leaves is reused by the next try.
-func (r *Restartable) startFirst(pick portPicker, runtime string) error {
+// clusterStarter starts a cluster as embedded-postgres does; startEmbedded in use, a test's own
+// in the package's tests.
+type clusterStarter func(configuration embeddedpostgres.Config) error
+
+// startEmbedded starts the cluster configuration describes by embedded-postgres.
+func startEmbedded(configuration embeddedpostgres.Config) error {
+	return embeddedpostgres.NewDatabase(configuration).Start()
+}
+
+// startFirst starts the server for the first time, by start, which initialises its data, on a
+// port pick reserves. A port that something outside the tests took meanwhile, refused by
+// embedded-postgres before it writes anything or by the postmaster's bind, is given back and
+// another one taken. Every try begins on an empty data directory: data a refused bind left was
+// initialised without its database, which embedded-postgres creates only with a new cluster.
+func (r *Restartable) startFirst(pick portPicker, start clusterStarter, runtime string) error {
 	var err error
 	for range portTries {
 		r.releasePort()
 		if r.reserved, err = pick(); err != nil {
 			return err
 		}
+		if err = os.RemoveAll(r.data); err != nil {
+			return fmt.Errorf("clear the data of a new cluster: %w", err)
+		}
 		r.port = r.reserved.port
 		r.url = fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/builder?sslmode=disable", r.port)
 		before := len(r.output.String())
-		configuration := embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(r.port).Database("builder").
-			RuntimePath(runtime).BinariesPath(r.binaries).DataPath(r.data).Logger(r.output).StartParameters(unsynced)
-		err = embeddedpostgres.NewDatabase(configuration).Start()
+		err = start(embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(r.port).Database("builder").
+			RuntimePath(runtime).BinariesPath(r.binaries).DataPath(r.data).Logger(r.output).StartParameters(unsynced))
 		if err == nil || !portTaken(err, r.port) && !bindRefused(r.output.String()[before:]) {
 			return err
 		}
@@ -153,9 +165,17 @@ func takenPortMessage(port uint32) string {
 	return fmt.Sprintf("process already listening on port %d", port)
 }
 
-// bindRefused says whether a postmaster's log says it could not bind its port.
+// bindRefused says whether a postmaster's log says its port was in use: a bind refused for that
+// reason, or no socket at all. A bind of IPv6 refused for another reason (a container without
+// IPv6 logs one on every start) is none.
 func bindRefused(log string) bool {
-	return strings.Contains(log, "could not bind IPv4 address") || strings.Contains(log, "could not bind IPv6 address")
+	for line := range strings.Lines(log) {
+		if strings.Contains(line, "could not bind") && strings.Contains(line, "Address already in use") ||
+			strings.Contains(line, "could not create any TCP/IP sockets") {
+			return true
+		}
+	}
+	return false
 }
 
 // URL is the database's connection URL.

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,15 +156,41 @@ func heldPort(t *testing.T) uint32 {
 	return uint32(listener.Addr().(*net.TCPAddr).Port) //nolint:gosec,forcetypeassert // G115: a TCP port fits 32 bits; a TCP listener
 }
 
-// heldPicks is a picker whose first taken picks are held ports, then reservePort's; picks counts
-// them.
-func heldPicks(t *testing.T, taken int, picks *int) portPicker {
+// unstarted is a cluster whose first start a test drives itself; its end stops whatever started.
+func unstarted(t *testing.T) (*Restartable, string) {
 	t.Helper()
+	directory := t.TempDir()
+	restartable := &Restartable{
+		binaries: binaries(directory), data: filepath.Join(directory, "data"), serverLog: filepath.Join(directory, "postgres.log"),
+		output: &lockedBuffer{}, fastStop: fastStop, immediateStop: immediateStop, killGrace: killGrace, waitGrace: waitGrace,
+	}
+	t.Cleanup(restartable.releasePort)
+	t.Cleanup(restartable.stopForGood)
+	return restartable, filepath.Join(directory, "runtime")
+}
+
+// numbered is a picker of the ports 21000, 21001, ... without locks, no port of the machine
+// involved; picks counts them.
+func numbered(picks *int) portPicker {
 	return func() (*portReservation, error) {
-		if *picks++; *picks <= taken {
-			return &portReservation{port: heldPort(t)}, nil
+		*picks++
+		return &portReservation{port: uint32(21000 + *picks)}, nil //nolint:gosec // G115: a small count
+	}
+}
+
+// refusing is a start that is refused for its port the first times: by embedded-postgres's check,
+// or, every other time, by the postmaster's bind, as its log says; then it starts.
+func refusing(restartable *Restartable, times int) clusterStarter {
+	starts := 0
+	return func(embeddedpostgres.Config) error {
+		if starts++; starts > times {
+			return nil
 		}
-		return reservePort()
+		if starts%2 == 0 {
+			_, _ = restartable.output.Write([]byte(`LOG:  could not bind IPv4 address "127.0.0.1": Address already in use` + "\n"))
+			return errors.New("pg_ctl: could not start server")
+		}
+		return errors.New(takenPortMessage(restartable.port))
 	}
 }
 
@@ -181,27 +208,56 @@ func TestEmbeddedPostgresRefusesATakenPortSo(t *testing.T) {
 	require.False(t, portTaken(err, port+1), "the port is part of the match")
 }
 
-// A first start whose port something outside the tests took is no failure: it takes another
-// port, as often as it has to within portTries.
+// A first start whose port something outside the tests took, by embedded-postgres's check or the
+// postmaster's bind, takes another port, as often as it has to within portTries.
 func TestAFirstStartTakesAnotherPortWhenItsPortIsTaken(t *testing.T) {
 	t.Parallel()
+	restartable, runtime := unstarted(t)
 	picks := 0
-	restartable := newRestartable(t, heldPicks(t, 2, &picks))
+	require.NoError(t, restartable.startFirst(numbered(&picks), refusing(restartable, 2), runtime))
 	require.Equal(t, 3, picks, "both taken ports were replaced")
-	require.GreaterOrEqual(t, restartable.port, uint32(portLow))
-	require.Less(t, restartable.port, uint32(portHigh))
+	require.Equal(t, uint32(21003), restartable.port)
 }
 
 // A first start whose ports are all taken gives up after portTries, saying so.
 func TestAFirstStartGivesUpAfterItsTries(t *testing.T) {
 	t.Parallel()
-	directory := t.TempDir()
-	restartable := &Restartable{binaries: binaries(directory), data: filepath.Join(directory, "data"), output: &lockedBuffer{}}
+	restartable, runtime := unstarted(t)
 	picks := 0
-	err := restartable.startFirst(heldPicks(t, portTries+1, &picks), filepath.Join(directory, "runtime"))
+	err := restartable.startFirst(numbered(&picks), refusing(restartable, portTries), runtime)
 	require.ErrorContains(t, err, "ports were taken")
-	require.True(t, portTaken(errors.Unwrap(err), restartable.port))
 	require.Equal(t, portTries, picks)
+}
+
+// On a real port held by a listener the first start takes another one from the clusters' range.
+func TestAFirstStartLeavesARealTakenPort(t *testing.T) {
+	t.Parallel()
+	held := heldPort(t)
+	first := true
+	restartable := newRestartable(t, func() (*portReservation, error) {
+		if first {
+			first = false
+			return &portReservation{port: held}, nil
+		}
+		return reservePort()
+	})
+	require.GreaterOrEqual(t, restartable.port, uint32(portLow))
+	require.Less(t, restartable.port, uint32(portHigh))
+}
+
+// A first start on data a refused bind left (initialised, without the database "builder") starts
+// a whole cluster: its database is there.
+func TestAFirstStartOnDataWithoutItsDatabaseStartsAWholeCluster(t *testing.T) {
+	t.Parallel()
+	restartable, runtime := unstarted(t)
+	// postgrestest unpacked the binaries before the tests began (binaries).
+	output, err := exec.CommandContext(t.Context(), filepath.Join(restartable.binaries, "bin", "initdb"), "-D", restartable.data, "-U", "postgres").CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.FileExists(t, filepath.Join(restartable.data, "PG_VERSION"))
+	require.NoError(t, restartable.startFirst(reservePort, startEmbedded, runtime), "start:\n%s", restartable.output.String())
+	connection, err := pgx.Connect(t.Context(), restartable.URL())
+	require.NoError(t, err, "the database builder exists")
+	require.NoError(t, connection.Close(t.Context()))
 }
 
 // Clusters running at once never share a port: a cluster's port is reserved for every other one,
@@ -217,28 +273,31 @@ func TestTwoClustersNeverShareAPort(t *testing.T) {
 }
 
 // A restart keeps its cluster's port, and no other cluster takes it while the server is down; the
-// port is given back at the test's end.
+// port is given back at the test's end, its lock closed.
 func TestARestartKeepsItsPortAndTheEndGivesItBack(t *testing.T) {
 	t.Parallel()
-	var port uint32
+	var reserved *portReservation
 	t.Run("a cluster", func(t *testing.T) {
 		restartable := NewRestartable(t)
-		port = restartable.port
+		reserved = restartable.reserved
+		port := restartable.port
 		restartable.Stop(t)
 		_, err := tryReservePort(port)
 		require.ErrorIs(t, err, errPortNotFree, "the stopped cluster keeps its port")
 		restartable.Start(t)
 		require.Equal(t, port, restartable.port)
+		require.NotNil(t, reserved.lock)
 	})
-	again, err := tryReservePort(port)
-	require.NoError(t, err, "the port is free again once its test ended")
-	again.release()
+	require.Nil(t, reserved.lock, "the test's end released the port's lock")
 }
 
-// A postmaster that could not bind its port is a taken port too: PostgreSQL's own words.
+// A postmaster whose port was in use is a taken port too, in PostgreSQL's own words; a bind of
+// IPv6 refused for another reason (no IPv6 in a container) is none.
 func TestAPostmasterThatCouldNotBindIsATakenPort(t *testing.T) {
 	t.Parallel()
 	require.True(t, bindRefused(`2026-12-05 12:00:00 UTC [1] LOG:  could not bind IPv4 address "127.0.0.1": Address already in use`))
 	require.True(t, bindRefused(`LOG:  could not bind IPv6 address "::1": Address already in use`))
+	require.True(t, bindRefused(`FATAL:  could not create any TCP/IP sockets`))
+	require.False(t, bindRefused(`LOG:  could not bind IPv6 address "::1": Cannot assign requested address`))
 	require.False(t, bindRefused(`LOG:  database system is ready to accept connections`))
 }
