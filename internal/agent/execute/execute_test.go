@@ -893,3 +893,29 @@ func gaugeOf(t *testing.T, registry *prometheus.Registry, name string) prometheu
 	t.Fatalf("no gauge %s", name)
 	return nil
 }
+
+// An execution's log starts empty: an earlier fence's log of the run that a crash left is not
+// appended to, and LogBytes is the new log's alone (B89).
+func TestAnExecutionsLogStartsEmpty(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: outputScript}
+	logs := logsOf(t, data)
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Logs: logs, Checkout: runtime.checkout,
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	run := uuid.New()
+	require.NoError(t, os.MkdirAll(logs.Directory(run), 0o750))
+	require.NoError(t, os.WriteFile(logs.Path(run), []byte("an earlier fence's log, left by a crash\n"), 0o600))
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: run, Fence: 2, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+	})
+	require.NoError(t, result.Release(t.Context()))
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, "some output", string(readLog(data, run)))
+	require.Equal(t, int64(len("some output")), result.LogBytes)
+}

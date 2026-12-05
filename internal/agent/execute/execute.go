@@ -327,6 +327,11 @@ func (r Result) Release(ctx context.Context) error {
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	e.metrics.executing.Inc()
 	defer e.metrics.executing.Dec()
+	// Each execution's log starts empty: a crash can leave an earlier fence's log of the run that
+	// no Settled removed, and runlog appends to what it finds (B89).
+	if err := os.Remove(e.options.Logs.Path(assignment.Run)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
+	}
 	writer, err := e.options.openLog(assignment.Run)
 	if err != nil {
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
