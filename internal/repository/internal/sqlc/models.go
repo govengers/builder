@@ -202,6 +202,9 @@ type RunFactsAll struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsDefault struct {
