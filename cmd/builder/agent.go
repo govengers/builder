@@ -16,12 +16,15 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/relay"
+	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/probe"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -119,7 +122,8 @@ func serveAgent() error {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values.dataDirectory, limits, logs, noWorkspaceCheckoutYet), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values.dataDirectory, limits, logs, noWorkspaceCheckoutYet, registry), Store: agent.NewFileStore(agentDirectory, emitter),
+		Relay: relayOf(logs, registry, emitter),
 	})
 	if err != nil {
 		return err
@@ -142,7 +146,9 @@ func serveAgent() error {
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
 // (B88) and checkout's workspaces, each sandbox under limits.
-func executionsOf(dataDirectory string, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+func executionsOf(
+	dataDirectory string, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout, registerer prometheus.Registerer,
+) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
 	return func(identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 		runner, err := agent.InstallRunner(filepath.Join(dataDirectory, "agent"), version)
 		if err != nil {
@@ -150,12 +156,27 @@ func executionsOf(dataDirectory string, limits protocol.Limits, logs *runlog.Log
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
-			Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: checkout,
+			Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: checkout, Registerer: registerer, Namespace: "builder",
 		})
 		if err != nil {
 			return nil, err
 		}
 		return agent.ExecutionsOf(executor, limits), nil
+	}
+}
+
+// relayOf builds the log relay (B89) on the agent's socket, over the executor's logs: a follower
+// wakes only through the Logs its writer writes through. A relay that cannot be built (its metric
+// refused) leaves the agent without one, said on a wide event: the leader then waits out B89's
+// bound for every log.
+func relayOf(logs *runlog.Logs, registerer prometheus.Registerer, emitter wideevent.Emitter) func(sender *socket.Socket) agent.Relay {
+	return func(sender *socket.Socket) agent.Relay {
+		built, err := relay.New(relay.Options{Logs: logs, Sender: sender, Registerer: registerer, Namespace: "builder"})
+		if err != nil {
+			wideevent.Begin(emitter, "agent.relay").Failure(err).Emit()
+			return nil
+		}
+		return built
 	}
 }
 

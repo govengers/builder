@@ -232,7 +232,7 @@ func TestARestoredLogIsCopiedEndedAndRemovedOnceSettled(t *testing.T) {
 	fixture.relay.Follow(pair, true)
 	fixture.connect(1, nil)
 	fixture.awaitCopy(t, 0, []byte("from before the restart"), 1)
-	fixture.relay.Settled(pair, false)
+	fixture.relay.Settled(pair, runs.EndSettled)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(fixture.logs.Directory(pair.Run))
 		return os.IsNotExist(err)
@@ -250,7 +250,7 @@ func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 	fixture.relay.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1})
 	fixture.relay.Deliver() // the sender delivers generation 0: every send fails
 	time.Sleep(50 * time.Millisecond)
-	fixture.relay.Settled(pair, false)
+	fixture.relay.Settled(pair, runs.EndSettled)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(fixture.logs.Path(pair.Run))
 		return os.IsNotExist(err)
@@ -272,10 +272,10 @@ func TestAFinalSettledRemovesTheLogBeforeItReturns(t *testing.T) {
 	_, err = writer.Write([]byte("of the retired fence"))
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
-	fixture.relay.Settled(pair, true)
+	fixture.relay.Settled(pair, runs.EndRetired)
 	_, err = os.Stat(fixture.logs.Directory(pair.Run))
 	require.True(t, os.IsNotExist(err), "gone when Settled returned")
-	fixture.relay.Settled(runs.Pair{Run: uuid.New(), Fence: 1}, true) // an unknown pair is ignored
+	fixture.relay.Settled(runs.Pair{Run: uuid.New(), Fence: 1}, runs.EndAbandoned) // an unknown pair is ignored
 }
 
 // The removal after a leader's settled, apart from the machine's worker, never takes a log a newer
@@ -294,7 +294,7 @@ func TestASettledRemovalLeavesANewerFencesLog(t *testing.T) {
 	require.NoError(t, err)
 	_, err = writer.Write([]byte("of the newer fence"))
 	require.NoError(t, err)
-	fixture.relay.Settled(older, false)
+	fixture.relay.Settled(older, runs.EndSettled)
 	time.Sleep(200 * time.Millisecond) // past the bound: the older copy removed what it could
 	require.NoError(t, writer.Close())
 	kept, err := os.ReadFile(fixture.logs.Path(older.Run))

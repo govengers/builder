@@ -89,16 +89,16 @@ func New(options Options) (*Relay, error) {
 	}, nil
 }
 
-// Follow makes the pair's log the relay's to copy until Settled (the machine's Follow). decided
-// says its execution ended before: a pair the agent restored with its kept outcome, whose log no
-// writer will touch again, so the relay marks it complete itself; a pair handed to the executor
-// now is complete once the executor ended it. The log need not exist yet.
-func (r *Relay) Follow(pair runs.Pair, decided bool) {
+// Follow makes the pair's log the relay's to copy until Settled (the machine's Follow). restored
+// says the agent restored the pair with its kept outcome after a restart: its log is final on disk
+// and no writer touches it again, so the relay marks it complete itself; a pair handed to the
+// executor now is complete once the executor ended it. The log need not exist yet.
+func (r *Relay) Follow(pair runs.Pair, restored bool) {
 	follower, err := r.options.Logs.Follow(pair.Run)
 	if err != nil {
 		return // housekeeping took it: nothing to copy
 	}
-	if decided {
+	if restored {
 		r.options.Logs.End(pair.Run)
 	}
 	r.mutex.Lock()
@@ -113,13 +113,13 @@ func (r *Relay) Follow(pair runs.Pair, decided bool) {
 	go copying.run()
 }
 
-// Settled says the leader wants no more of the pair's log (the machine's Settled). After the
-// leader's `settled` (final false) a cancelled run's tail and logEnd are still owed: the copy runs
-// on to its logEnd, within settledBound, then its log is removed. After a retire or an abandonment
-// (final true) the leader takes nothing more: the copy stops and the log is removed before
-// Settled returns, since the run's next fence writes the same path (B89). An unknown pair is
-// ignored.
-func (r *Relay) Settled(pair runs.Pair, final bool) {
+// Settled says the leader wants no more of the pair's log, and why (the machine's Settled). After
+// the leader's `settled` (runs.EndSettled) a cancelled run's tail and logEnd are still owed: the
+// copy runs on to its logEnd, within settledBound, then its log is removed. After a retire or an
+// abandonment the leader takes nothing more: the copy stops and the log is removed before Settled
+// returns, since the run's next fence writes the same path (B89). An unknown pair is ignored.
+func (r *Relay) Settled(pair runs.Pair, why runs.Ending) {
+	final := why != runs.EndSettled
 	r.mutex.Lock()
 	copying := r.copies[pair]
 	if copying == nil {
