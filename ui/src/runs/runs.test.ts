@@ -20,7 +20,7 @@ function run(change: Partial<RunItem>): RunItem {
     stages: {
       pushBeganAt: null, pushReceivedAt: null, packBytes: null, packObjects: null, slotGrantedAt: null, checkoutBeganAt: null, checkoutEndedAt: null,
       checkoutFiles: null, checkoutBytes: null, sandboxPreparedAt: null, imageReadyAt: null, networkCreatedAt: null, containerCreatedAt: null,
-      sandboxCreatedAt: null, commandStartedAt: null, commandEndedAt: null, sandboxRemovedAt: null, logBytes: null,
+      sandboxCreatedAt: null, commandStartedAt: null, commandEndedAt: null, sandboxRemovedAt: null, logBytes: null, deliveredAt: null, reportedAt: null,
     },
     ...change,
   }
