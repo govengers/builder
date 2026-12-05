@@ -12,6 +12,28 @@ import (
 	"github.com/google/uuid"
 )
 
+const clearForgottenSession = `-- name: ClearForgottenSession :execrows
+UPDATE agents SET forgotten_session = NULL
+WHERE key_id = $1 AND forgotten_session = $2 AND forgotten_at = $3
+`
+
+type ClearForgottenSessionParams struct {
+	KeyID       uuid.UUID
+	Session     *uuid.UUID
+	ForgottenAt *time.Time
+}
+
+// The forgotten session's hello was reconciled (B85): its runs were given up, and the session is
+// an ordinary one from now on. Only the forget the reconciliation answered (its time): a newer
+// forget, of this session or another, stays.
+func (q *Queries) ClearForgottenSession(ctx context.Context, arg ClearForgottenSessionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearForgottenSession, arg.KeyID, arg.Session, arg.ForgottenAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const connectAgent = `-- name: ConnectAgent :one
 INSERT INTO agents (key_id, session, version, cpus, memory_bytes, processes, capacity, generation, connected_at)
 SELECT k.id, $1, $2, $3, $4, $5, $6, 1, now()
@@ -21,7 +43,7 @@ ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
     connected_at = EXCLUDED.connected_at, disconnected_at = NULL
-RETURNING generation
+RETURNING generation, forgotten_session, forgotten_at
 `
 
 type ConnectAgentParams struct {
@@ -34,11 +56,17 @@ type ConnectAgentParams struct {
 	KeyID       uuid.UUID
 }
 
+type ConnectAgentRow struct {
+	Generation       int64
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
+}
+
 // An agent's hello (design B82): its row with the hello's session, version, limits and slots,
 // and the generation raised; the connection of that generation is the current one.
 // Only for an active agent key, which the insert locks (FOR SHARE): a revocation either precedes
 // it, and nothing is inserted, or waits for its commit and then reaches the hub's feed.
-func (q *Queries) ConnectAgent(ctx context.Context, arg ConnectAgentParams) (int64, error) {
+func (q *Queries) ConnectAgent(ctx context.Context, arg ConnectAgentParams) (ConnectAgentRow, error) {
 	row := q.db.QueryRow(ctx, connectAgent,
 		arg.Session,
 		arg.Version,
@@ -48,9 +76,9 @@ func (q *Queries) ConnectAgent(ctx context.Context, arg ConnectAgentParams) (int
 		arg.Capacity,
 		arg.KeyID,
 	)
-	var generation int64
-	err := row.Scan(&generation)
-	return generation, err
+	var i ConnectAgentRow
+	err := row.Scan(&i.Generation, &i.ForgottenSession, &i.ForgottenAt)
+	return i, err
 }
 
 const disconnectAgent = `-- name: DisconnectAgent :execrows
@@ -72,25 +100,87 @@ func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams
 	return result.RowsAffected(), nil
 }
 
+const forgetAgent = `-- name: ForgetAgent :execrows
+UPDATE agents SET forgotten_session = session, forgotten_at = now(), disconnected_at = coalesce(disconnected_at, now())
+WHERE key_id = $1
+`
+
+// An admin declares an agent gone (B85): the session it has now is the forgotten one. The hub
+// decides that the agent has no current connection, under the agent's lock, so none connects
+// meanwhile; a disconnect whose write was lost is written here.
+func (q *Queries) ForgetAgent(ctx context.Context, keyID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, forgetAgent, keyID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getAgent = `-- name: GetAgent :one
+SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
+FROM agents a JOIN api_keys k ON k.id = a.key_id
+WHERE a.key_id = $1
+`
+
+type GetAgentRow struct {
+	KeyID            uuid.UUID
+	Name             string
+	Session          uuid.UUID
+	Version          string
+	Cpus             float64
+	MemoryBytes      int64
+	Processes        int64
+	Capacity         int64
+	Generation       int64
+	ConnectedAt      time.Time
+	DisconnectedAt   *time.Time
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
+}
+
+func (q *Queries) GetAgent(ctx context.Context, keyID uuid.UUID) (GetAgentRow, error) {
+	row := q.db.QueryRow(ctx, getAgent, keyID)
+	var i GetAgentRow
+	err := row.Scan(
+		&i.KeyID,
+		&i.Name,
+		&i.Session,
+		&i.Version,
+		&i.Cpus,
+		&i.MemoryBytes,
+		&i.Processes,
+		&i.Capacity,
+		&i.Generation,
+		&i.ConnectedAt,
+		&i.DisconnectedAt,
+		&i.ForgottenSession,
+		&i.ForgottenAt,
+	)
+	return i, err
+}
+
 const listAgents = `-- name: ListAgents :many
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
-    a.connected_at, a.disconnected_at
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000
 `
 
 type ListAgentsRow struct {
-	KeyID          uuid.UUID
-	Name           string
-	Session        uuid.UUID
-	Version        string
-	Cpus           float64
-	MemoryBytes    int64
-	Processes      int64
-	Capacity       int64
-	Generation     int64
-	ConnectedAt    time.Time
-	DisconnectedAt *time.Time
+	KeyID            uuid.UUID
+	Name             string
+	Session          uuid.UUID
+	Version          string
+	Cpus             float64
+	MemoryBytes      int64
+	Processes        int64
+	Capacity         int64
+	Generation       int64
+	ConnectedAt      time.Time
+	DisconnectedAt   *time.Time
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
 }
 
 func (q *Queries) ListAgents(ctx context.Context) ([]ListAgentsRow, error) {
@@ -114,6 +204,8 @@ func (q *Queries) ListAgents(ctx context.Context) ([]ListAgentsRow, error) {
 			&i.Generation,
 			&i.ConnectedAt,
 			&i.DisconnectedAt,
+			&i.ForgottenSession,
+			&i.ForgottenAt,
 		); err != nil {
 			return nil, err
 		}

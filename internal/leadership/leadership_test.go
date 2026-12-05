@@ -590,6 +590,16 @@ func TestMigrateRefusesWhileAServerLeadsAndRunsAlone(t *testing.T) {
 	require.ErrorIs(t, err, leadership.ErrLeaderRunning, "one serialisation for both (DAT-005)")
 	require.Zero(t, ran)
 	leader.stop()
+	// The server ends the closed lock session's backend on its own time: wait until another session
+	// takes the lock (and lets it go), as TestTheLockIsReleasedOnlyByCloseAfterTheServerStopped does,
+	// so the migration finds it free.
+	administrator := administration(t, url)
+	waiting, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err = administrator.Exec(waiting, "SELECT pg_advisory_lock($1)", leadership.LockKey)
+	require.NoError(t, err, "the stopped leader released the lock")
+	_, err = administrator.Exec(t.Context(), "SELECT pg_advisory_unlock($1)", leadership.LockKey)
+	require.NoError(t, err)
 	require.NoError(t, leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), database.MigrateSession))
 	require.NoError(t, leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), count))
 	require.Equal(t, 1, ran)

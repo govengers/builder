@@ -14,6 +14,13 @@ SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = @id;
 
+-- name: GetRunAt :one
+-- A run as GetRun reads it, with the database's clock at the read: the time since its queue on
+-- one clock (design B99).
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at, clock_timestamp()::timestamptz AS read_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.id = @id;
+
 -- name: MoveRun :execrows
 -- One guarded statement per transition (design B62): it writes only while the run is still in
 -- the state its move was decided on, so of a cancel and a start that race exactly one wins and a
@@ -197,6 +204,18 @@ SELECT (pruned_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = @id FO
 INSERT INTO run_files (run_id, ended_at)
 SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE id = @id AND state IN ('finished', 'cancelled')
 ON CONFLICT (run_id) DO NOTHING;
+
+-- name: ListAgentRunsEndedSince :many
+-- The agents' runs that ended since a time (B89): their logs' copies may still take the last
+-- fence's bytes. A page at a time, the oldest ends first, after the run (after_ended_at, after_id)
+-- the previous page ended with.
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.agent_id IS NOT NULL AND runs.state IN ('finished', 'cancelled')
+  AND coalesce(runs.finished_at, runs.cancelled_at) >= @since::timestamptz
+  AND (coalesce(runs.finished_at, runs.cancelled_at), runs.id) > (@after_ended_at::timestamptz, @after_id::uuid)
+ORDER BY coalesce(runs.finished_at, runs.cancelled_at), runs.id
+LIMIT @maximum;
 
 -- name: ListRunningOfAgent :many
 -- The running runs of an agent, oldest first (B83, B86): what its welcome delivers again.

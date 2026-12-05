@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -325,6 +326,15 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 		return nil, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
 	return run, nil
+}
+
+// ByIDAt reads one run as ByID does, and the database's clock at the read.
+func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetRunAt(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
+	}
+	return toRun(row.Run, row.Project, row.FilesPrunedAt), row.ReadAt, nil
 }
 
 // openRunsPage is how many open runs one query reads.
@@ -671,6 +681,29 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
 	}
 	return written, nil
+}
+
+// EndedOnAgentsSince answers every agent's run that ended since a time, the oldest ends first
+// (B89), read perPage at a time.
+func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time, perPage int) ([]model.Run, error) {
+	var runs []model.Run
+	after, afterID := since, uuid.Nil
+	for {
+		rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, sqlc.ListAgentRunsEndedSinceParams{
+			Since: since, AfterEndedAt: after, AfterID: afterID, Maximum: int32(perPage), //nolint:gosec // G115: a page's size
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
+		}
+		for _, row := range rows {
+			run := toRun(row.Run, row.Project, row.FilesPrunedAt)
+			runs = append(runs, *run)
+			after, afterID = *cmp.Or(run.FinishedAt, run.CancelledAt), run.ID
+		}
+		if len(rows) < perPage {
+			return runs, nil
+		}
+	}
 }
 
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).

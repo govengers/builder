@@ -21,7 +21,9 @@ import (
 
 // AgentRecords is what the hub writes and reads of the agents (repository.AgentRepository).
 type AgentRecords interface {
-	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (int64, error)
+	Connect(ctx context.Context, key uuid.UUID, connection model.AgentConnection) (generation int64, forgotten *time.Time, err error)
+	Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error)
+	Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
@@ -53,6 +55,8 @@ type AgentConnection interface {
 type AgentObserver interface {
 	Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error)
 	Received(key uuid.UUID, generation int64, frameType string, frame []byte) error
+	// ReceivedLog is a binary frame of a current connection: log bytes (B89).
+	ReceivedLog(key uuid.UUID, generation int64, frame []byte) error
 	Disconnected(key uuid.UUID, generation int64)
 	// Revoked is an agent whose key was revoked or deleted, connected or not.
 	Revoked(key uuid.UUID)
@@ -223,6 +227,15 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 	return h.observer.Received(key, generation, frameType, frame)
 }
 
+// ReceiveLog hands a binary frame of an agent's connection to the observer, if it is the agent's
+// current connection (B89).
+func (h *AgentHub) ReceiveLog(key uuid.UUID, generation int64, frame []byte) error {
+	if h.observer == nil || !h.Current(key, generation) {
+		return nil
+	}
+	return h.observer.ReceivedLog(key, generation, frame)
+}
+
 // Grace is B85's grace, as welcome tells it.
 func (h *AgentHub) Grace() time.Duration { return h.grace }
 
@@ -256,13 +269,21 @@ func (h *AgentHub) Counted(outcome string) {
 // and the key is checked once more before the connection is answered: a revocation never leaves
 // a connection of its key behind.
 func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection, connection AgentConnection) (int64, AgentWelcome, error) {
-	unlockKey, err := h.lockKey(ctx, key)
+	// The agent's lock may be held by a give-up's attempt (agentdeadline.go): a hello waits for it
+	// within the agent's dial window, else the dial closes with 1013 and the agent dials again.
+	locking, cancelLocking := context.WithTimeout(ctx, agentWelcomeWait)
+	unlockKey, err := h.lockKey(locking, key)
+	cancelLocking()
 	if err != nil {
 		h.Counted(ConnectionFailed)
+		if ctx.Err() == nil {
+			connection.Close(protocol.CloseTryAgain, "the agent's runs are being decided; dial again")
+		}
 		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
-	generation, err := h.connect(ctx, key, hello)
+	generation, forgotten, err := h.connect(ctx, key, hello)
+	hello.Forgotten = forgotten
 	if err != nil {
 		return 0, AgentWelcome{}, err
 	}
@@ -295,21 +316,29 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		h.Disconnect(ctx, key, generation, err.reason)
 		return 0, AgentWelcome{}, err
 	}
+	welcome, err := h.welcome(ctx, key, generation, hello, connection)
+	if err != nil {
+		return 0, AgentWelcome{}, err
+	}
+	return generation, welcome, nil
+}
+
+// welcome asks the observer what the connection's welcome carries; one it cannot answer closes
+// the connection, which is then no connection, so nothing keeps it current.
+func (h *AgentHub) welcome(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
 	if h.observer == nil {
-		return generation, AgentWelcome{Assignments: []protocol.Assign{}}, nil
+		return AgentWelcome{Assignments: []protocol.Assign{}}, nil
 	}
 	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
 	if err != nil {
-		// No welcome: the connection is no connection, so nothing keeps it current.
 		if errors.Is(err, errAssignmentsInFlight) {
 			connection.Close(protocol.CloseTryAgain, "the agent's assignments are being written; dial again")
 		} else {
 			connection.Close(closeInternalError, "the record could not be read")
 		}
 		h.Disconnect(ctx, key, generation, DisconnectClosed)
-		return 0, AgentWelcome{}, err
 	}
-	return generation, welcome, nil
+	return welcome, err
 }
 
 // keyLock is one agent's lock, with the holders and waiters that keep it in keyLocks.
@@ -348,30 +377,30 @@ func (h *AgentHub) lockKey(ctx context.Context, key uuid.UUID) (func(), error) {
 }
 
 // connect writes the agent's hello, fenced and bounded.
-func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, error) {
+func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, *time.Time, error) {
 	writing, release := h.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
 	defer cancel()
-	generation, err := h.records.Connect(bounded, key, hello)
+	generation, forgotten, err := h.records.Connect(bounded, key, hello)
 	switch {
 	case err == nil:
-		return generation, nil
+		return generation, forgotten, nil
 	case errors.Is(err, model.ErrNotFound):
 		h.Counted(ConnectionUnauthorized)
-		return 0, err
+		return 0, nil, err
 	}
 	// A pause ended the write: the fence's cause tells it even when the server leads again by now.
 	if cause := context.Cause(writing); cause != nil && ctx.Err() == nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, errors.Join(cause, err)
+		return 0, nil, errors.Join(cause, err)
 	}
 	if admitError := h.Admit(); admitError != nil {
 		h.Counted(ConnectionNotLeader)
-		return 0, errors.Join(admitError, err)
+		return 0, nil, errors.Join(admitError, err)
 	}
 	h.Counted(ConnectionFailed)
-	return 0, err
+	return 0, nil, err
 }
 
 // closeGoingAway is the close of every agent connection at the server's stop.
@@ -774,6 +803,38 @@ func (h *AgentHub) connectedKeys() []uuid.UUID {
 	}
 	slices.SortFunc(keys, func(left, right uuid.UUID) int { return bytes.Compare(left[:], right[:]) })
 	return keys
+}
+
+// Forget declares an agent gone (B85, the admin's forgetAgent): refused while it has a current
+// connection (model.ErrConflict); the agent's lock keeps a hello from landing meanwhile, and the
+// write is fenced.
+func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error) {
+	unlockKey, err := h.lockKey(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockKey()
+	h.mutex.Lock()
+	_, connected := h.current[key]
+	h.mutex.Unlock()
+	if connected {
+		return nil, fmt.Errorf("forget agent %s: it is connected: %w", key, model.ErrConflict)
+	}
+	writing, release := h.fence(ctx)
+	defer release()
+	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+	defer cancel()
+	return h.records.Forget(bounded, key)
+}
+
+// Reconciled ends the forgotten treatment of the agent's session once its forgotten hello's runs
+// were given up (B85): one fenced, bounded write.
+func (h *AgentHub) Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error {
+	writing, release := h.fence(ctx)
+	defer release()
+	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+	defer cancel()
+	return h.records.Reconciled(bounded, key, session, forgottenAt)
 }
 
 // List answers the agents as the record knows them, the live resource agents' read.

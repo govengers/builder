@@ -37,6 +37,8 @@ type Remote interface {
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
 	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
+	// SnapshotCommitID is the id SnapshotCommit answers, computed without writing anything.
+	SnapshotCommitID(tree string) (string, error)
 	PackCount(project uuid.UUID) (int, error)
 }
 
@@ -700,11 +702,14 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	}
 	counting, stopCounting := countWindow(ctx, keepReserve)
 	counted, err := s.runs.CountPushed(counting, push.Project, snapshot)
+	windowEnded := counting.Err() != nil && ctx.Err() == nil // read before the stop cancels it
 	stopCounting()
-	if keepReserve > 0 && errors.Is(err, ErrCountCut) {
-		// The taking's window, not the count's own timeout, ended a count that got its slot late:
-		// that is the server's load, not the tree's size. The push is kept and counted later with
-		// its whole timeout, as when no count was free (B92).
+	if keepReserve > 0 && (errors.Is(err, ErrCountCut) || windowEnded && errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, model.ErrNotCounted)) {
+		// The taking's window, not the count's own timeout, ended a count that got its slot late,
+		// or the count's part of it ran out before the count answered (a slow snapshot read): that
+		// is the server's load, not the tree's size. The push is kept and counted later with its
+		// whole timeout, as when no count was free (B92); the cut stays on the push's event.
+		wideevent.FromContext(ctx).Err("git.count_error", err)
 		return nil, fmt.Errorf("%w: %w", ErrNoCount, err)
 	}
 	if errors.Is(err, model.ErrNotCounted) {

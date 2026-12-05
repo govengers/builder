@@ -24,6 +24,7 @@ health check of the compose deployment.
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
+| `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
 | `EXECUTION` | `server` | Who executes the runs (design B80): `server`, M1's executor in the server's process (until W8g), or `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84); `RUNS_AT_ONCE` counts only for `server`. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
@@ -58,7 +59,7 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
-| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
+| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`, and `ended_elsewhere` for an execution whose run another hand finished meanwhile: a run that ended before its start, or B81's stated limit of a forbidden copy, B66). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
 | `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `record`), and `verdict`: from its request to its verdict |
 | `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
 | `runs_log_bytes` | | a finished run's log size |

@@ -187,6 +187,17 @@ Prints the CLI's version.
 Not for people: the entry point of every sandbox, PID 1 under the agent (design B87). It refuses
 to start as any other pid and on any system but Linux.
 
+### `builder agent`
+
+Not for people: the agent of a host (design B80), a service of its own beside the server. It keeps
+`<data>/agent` (`DATA_DIRECTORY`, default `/var/lib/builder`), whose lock admits one agent per data
+directory: a second one waits as a standby until the first ends. Its instance id is written once
+into `<data>/agent/instance-id`, its session is new at every start (B82). `METRICS_ADDRESS`
+(default `:9091`) serves `/metrics`, `/api/health` and `/api/ready`; `builder agent probe` asks
+`/api/ready` and exits 0 when the agent is ready, 1 otherwise, for a container's healthcheck
+(B101). An unready agent says why on the wide event `agent.unready`. A standby stopped while it
+waits ends without an error. Until W8e's socket client the agent never reports ready.
+
 ## JSON events
 
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else

@@ -53,7 +53,7 @@ func toAgentItem(agent model.Agent) api.AgentItem {
 	return api.AgentItem{
 		ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, CPUs: agent.Limits.CPUs,
 		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
-		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt,
+		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt, ForgottenAt: agent.ForgottenAt,
 	}
 }
 
