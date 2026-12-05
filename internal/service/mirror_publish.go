@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/google/uuid"
 
@@ -17,16 +16,19 @@ import (
 
 // publishingRepositories publish a validated step into the project's repository (git.Repositories).
 type publishingRepositories interface {
+	Hold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error)
 	MirrorHeads(ctx context.Context, project uuid.UUID) (map[string]string, error)
 	PublishMirror(ctx context.Context, project uuid.UUID, urlGeneration int64, updates []git.MirrorRefUpdate) error
-	ImportMirror(ctx context.Context, project uuid.UUID, fetched *git.MirrorFetched) (bool, error)
+	MirrorPackNeeded(ctx context.Context, project uuid.UUID, fetched *git.MirrorFetched) (bool, error)
+	ImportMirror(project uuid.UUID, fetched *git.MirrorFetched) error
 	RepositoryBytes(project uuid.UUID) (int64, error)
-	FirstParentForward(ctx context.Context, directory, old, new string) (bool, error)
+	PackCount(project uuid.UUID) (int, error)
+	FirstParentForward(ctx context.Context, directory, old, new string, limits model.FetchLimits) (bool, error)
 }
 
 // TrustWithdrawal is told which protected branches lose their trust before the refs move, the
 // order B114 demands (removals before the change that causes them). W5b2's trust index is one;
-// until then nothing needs telling.
+// until then nothing needs telling. It is called under the project's lock: map operations only.
 type TrustWithdrawal interface {
 	Withdraw(project uuid.UUID, branches []string)
 }
@@ -39,29 +41,36 @@ type generationFence interface {
 
 // MirrorPublisher imports and publishes the steps of a fetch (B111), one project at a time.
 type MirrorPublisher struct {
-	repositories publishingRepositories
-	fence        generationFence
-	trust        TrustWithdrawal
-	maximumBytes int64
-	locks        sync.Map // uuid.UUID -> *sync.Mutex, the project's admission boundary (B114)
+	repositories   publishingRepositories
+	fence          generationFence
+	trust          TrustWithdrawal
+	locks          *ProjectLocks
+	consolidations Consolidations
+	maximumBytes   int64
 }
 
 // MirrorPublisherOptions are the dependencies of a MirrorPublisher.
 type MirrorPublisherOptions struct {
 	Repositories publishingRepositories // required
 	Fence        generationFence        // required
-	Trust        TrustWithdrawal        // optional until W5b2
+	Locks        *ProjectLocks          // required: the projects' admission boundaries, shared (B114)
+	// Consolidations take an import's request to merge the repository's packs, as an accept's
+	// (B75, B111). Required.
+	Consolidations Consolidations
+	Trust          TrustWithdrawal // optional until W5b2
 	// RepositoryMaximumBytes is ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES in bytes (B111).
 	RepositoryMaximumBytes int64
 }
 
 // NewMirrorPublisher fails without its required dependencies.
 func NewMirrorPublisher(options *MirrorPublisherOptions) (*MirrorPublisher, error) {
-	if options == nil || options.Repositories == nil || options.Fence == nil || options.RepositoryMaximumBytes < 1 {
-		return nil, errors.New("mirror publisher: Repositories, Fence and a positive RepositoryMaximumBytes are required")
+	if options == nil || options.Repositories == nil || options.Fence == nil || options.Locks == nil || options.Consolidations == nil ||
+		options.RepositoryMaximumBytes < 1 {
+		return nil, errors.New("mirror publisher: Repositories, Fence, Locks, Consolidations and a positive RepositoryMaximumBytes are required")
 	}
 	return &MirrorPublisher{
-		repositories: options.Repositories, fence: options.Fence, trust: options.Trust, maximumBytes: options.RepositoryMaximumBytes,
+		repositories: options.Repositories, fence: options.Fence, trust: options.Trust, locks: options.Locks,
+		consolidations: options.Consolidations, maximumBytes: options.RepositoryMaximumBytes,
 	}, nil
 }
 
@@ -79,21 +88,17 @@ type MirrorPublication struct {
 	Limits  model.FetchLimits
 }
 
-// MirrorPublished is what a publication changed.
+// MirrorPublished is what a publication changed: on an error, what it changed before it, so the
+// status and the trust know (B111: a failed publication keeps the removals it made).
 type MirrorPublished struct {
 	Deleted   []string
 	Rewritten []string // protected branches moved otherwise than forward
 	Created   []string
 	Moved     []string
 	Imported  bool
-}
-
-// lock is the project's admission boundary: publication, the index's changes and lookups.
-func (p *MirrorPublisher) lock(project uuid.UUID) func() {
-	held, _ := p.locks.LoadOrStore(project, &sync.Mutex{})
-	mutex := held.(*sync.Mutex) //nolint:forcetypeassert // the map holds these only
-	mutex.Lock()
-	return mutex.Unlock
+	// ConsolidationFailure is a failed request to merge the repository's packs after the import;
+	// the publication stands, the next import or accept asks again.
+	ConsolidationFailure error
 }
 
 // PublishDeletions publishes, before the step's fetch, the deletion of every mirror branch of the
@@ -105,13 +110,17 @@ func (p *MirrorPublisher) PublishDeletions(ctx context.Context, publication Mirr
 }
 
 // Publish imports the step's pack within the repository's bound and publishes its refs in two
-// transactions under the project's lock (B111): first the deletions, the rewrites of protected
-// branches and the mirror refs that stand in a new name's way, then the creations and forward
-// moves. It publishes only while ctx lives (the leader's) and only under the origin generation
-// and the URL generation the fetch began with.
+// transactions (B111): first the deletions, the rewrites of protected branches and the mirror refs
+// that stand in a new name's way, then the creations and forward moves. It publishes only while
+// ctx lives (the leader's), only under the origin generation the fetch began with (checked first),
+// and only under its URL generation (verified inside each transaction).
+//
+// The plan (the mirror's heads, the first-parent walks) is made without a lock or a hold. A step
+// with a pack then holds the repository's objects (B117's hold 3) from the presence check of a
+// refetch's pack through both transactions: no collection window reads the refs in between. The
+// project's lock (B114) is taken last, inside the hold, around the withdrawal of trust and the two
+// transactions only; their old values fail a plan that went stale meanwhile.
 func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublication) (*MirrorPublished, error) {
-	unlock := p.lock(publication.Project)
-	defer unlock()
 	if err := p.checkFence(ctx, publication); err != nil {
 		return nil, err
 	}
@@ -123,14 +132,22 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 	if err != nil {
 		return nil, err
 	}
-	published := plan.published()
+	published := &MirrorPublished{}
 	if publication.Fetched != nil {
-		if err := p.checkRoom(publication); err != nil {
+		held, release, err := p.repositories.Hold(ctx, publication.Project, model.HoldFetch)
+		if err != nil {
 			return nil, err
 		}
-		if published.Imported, err = p.repositories.ImportMirror(ctx, publication.Project, publication.Fetched); err != nil {
-			return nil, err
+		defer release()
+		ctx = held
+		if err := p.importPack(ctx, publication, published); err != nil {
+			return published, err
 		}
+	}
+	unlock := p.locks.Lock(publication.Project)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return published, fmt.Errorf("mirror: publish: %w", err)
 	}
 	if p.trust != nil {
 		if withdrawn := plan.withdrawn(publication.Selection); len(withdrawn) > 0 {
@@ -138,12 +155,36 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 		}
 	}
 	if err := p.repositories.PublishMirror(ctx, publication.Project, publication.URLGeneration, plan.first); err != nil {
-		return nil, err
+		return published, err
 	}
+	plan.publishedFirst(published)
 	if err := p.repositories.PublishMirror(ctx, publication.Project, publication.URLGeneration, plan.second); err != nil {
-		return nil, err
+		return published, err
 	}
+	plan.publishedSecond(published)
 	return published, nil
+}
+
+// importPack decides whether the step's pack is to be linked, checks the repository's room for a
+// pack that is, links it and asks for a consolidation as an accept does (B75, B111).
+func (p *MirrorPublisher) importPack(ctx context.Context, publication MirrorPublication, published *MirrorPublished) error {
+	needed, err := p.repositories.MirrorPackNeeded(ctx, publication.Project, publication.Fetched)
+	if err != nil || !needed {
+		return err
+	}
+	if err := p.checkRoom(publication); err != nil {
+		return err
+	}
+	if err := p.repositories.ImportMirror(publication.Project, publication.Fetched); err != nil {
+		return err
+	}
+	published.Imported = true
+	packs, err := p.repositories.PackCount(publication.Project)
+	if err == nil && packs > consolidationPacks {
+		err = p.consolidations.RequestConsolidation(ctx, publication.Project)
+	}
+	published.ConsolidationFailure = err
+	return nil
 }
 
 // checkFence: still leading, still the origin the fetch began with.
@@ -164,9 +205,6 @@ func (p *MirrorPublisher) checkFence(ctx context.Context, publication MirrorPubl
 // checkRoom: the repository's present pack bytes and the new pack stay within the bound, and the
 // other step's leave the pack limit free for the protected one (B111).
 func (p *MirrorPublisher) checkRoom(publication MirrorPublication) error {
-	if publication.Fetched.Pack == "" {
-		return nil
-	}
 	present, err := p.repositories.RepositoryBytes(publication.Project)
 	if err != nil {
 		return err
@@ -248,7 +286,7 @@ func (p *MirrorPublisher) forward(ctx context.Context, publication MirrorPublica
 	if !publication.Selection.Protects(branch) {
 		return true, nil
 	}
-	return p.repositories.FirstParentForward(ctx, publication.Fetched.Directory, old, head)
+	return p.repositories.FirstParentForward(ctx, publication.Fetched.Directory, old, head, publication.Limits)
 }
 
 // blockingRefs are the mirror branches whose name conflicts with a new branch's: a directory of
@@ -264,9 +302,8 @@ func blockingRefs(branch string, heads map[string]string) []string {
 	return blocking
 }
 
-// published summarises the plan.
-func (p *publicationPlan) published() *MirrorPublished {
-	published := &MirrorPublished{}
+// publishedFirst adds the first transaction's changes to what was published.
+func (p *publicationPlan) publishedFirst(published *MirrorPublished) {
 	for _, update := range p.first {
 		if update.New == "" {
 			published.Deleted = append(published.Deleted, update.Branch)
@@ -274,6 +311,10 @@ func (p *publicationPlan) published() *MirrorPublished {
 			published.Rewritten = append(published.Rewritten, update.Branch)
 		}
 	}
+}
+
+// publishedSecond adds the second transaction's changes to what was published.
+func (p *publicationPlan) publishedSecond(published *MirrorPublished) {
 	for _, update := range p.second {
 		if update.Old == "" {
 			published.Created = append(published.Created, update.Branch)
@@ -281,7 +322,6 @@ func (p *publicationPlan) published() *MirrorPublished {
 			published.Moved = append(published.Moved, update.Branch)
 		}
 	}
-	return published
 }
 
 // withdrawn are the protected branches the first transaction deletes or rewrites.
