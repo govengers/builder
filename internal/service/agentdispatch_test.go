@@ -483,14 +483,23 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 }
 
 // Another agent's report of a run never stops its owner's pending verdict: the owner's write,
-// held back by a row lock, is still written once the lock goes (B83, B86).
+// held back by a row lock, is still written once the lock goes (B83, B86). The backoff, asked after
+// each failed attempt, tells when the owner's first attempt and then the other's failed on the
+// lock, so no wall clock decides the order; the attempt bound of a second also bounds the welcome's
+// reads of the record, which a loaded runner must finish within it.
 func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	t.Parallel()
+	ownerFailed := make(chan struct{})
+	var once sync.Once
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
+		OnAgents: true, RecordAttemptTimeout: time.Second,
+		AgentVerdictBackoff: func(int) time.Duration {
+			once.Do(func() { close(ownerFailed) }) // the owner's first attempt failed on the lock
+			return 100 * time.Millisecond
+		},
 	})
 	_, key := application.IssueAgentKey(t, "agent-1")
-	_, otherKey := application.IssueAgentKey(t, "agent-2")
+	otherID, otherKey := application.IssueAgentKey(t, "agent-2")
 	_, commit := project(t, application)
 	owner := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	owner.Hello(testapplication.NewHello())
@@ -508,9 +517,13 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 
 	green, red := 0, 1
 	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
-	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // the owner's first attempts fail on the lock
+	select {
+	case <-ownerFailed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the owner's first attempt never failed on the lock")
+	}
 	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
-	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // the other's report is registered meanwhile
+	application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String(), "agent.key": otherID.String()}) // refused
 	require.NoError(t, locking.Rollback(t.Context()))
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
