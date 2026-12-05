@@ -2,6 +2,9 @@ package controller_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"testing"
 	"time"
@@ -284,4 +287,112 @@ func TestOnlyAnAdminReadsTheAgentsRunningRuns(t *testing.T) {
 	admin := application.Client(t, testapplication.AdminKey)
 	_, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
 	require.NoError(t, err)
+}
+
+// agentRuns holds exactly the running runs an agent holds: not a queued run, not a running run
+// without an agent, not an agent's finished or cancelled run; and a run leaves it when it finishes
+// and when it is cancelled, on the read and on the live subscription (B1). The rows are written
+// directly, with an idle dispatcher, so each state is exactly as written.
+func TestTheAgentsRunningRunsAreTheRunningRunsAgentsHold(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err := admin.CreateProject(t.Context(), projectRequest("fleet"), nil)
+	require.NoError(t, err)
+	template, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "fleet", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	agent, _ := application.IssueAgentKey(t, "agent-1")
+	insert := func(fields string) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		_, err := application.Pool.Exec(t.Context(), `
+			INSERT INTO runs SELECT (jsonb_populate_record(r, jsonb_build_object('id', $2::uuid, 'push_token_hash', NULL,
+				'commit_hash', $3::text) || $4::jsonb)).* FROM runs r WHERE r.id = $1`, template.ID, id, commitHash, fields)
+		require.NoError(t, err)
+		return id
+	}
+	onAgent := fmt.Sprintf(`"agent_id": %q, "agent_session": %q`, agent, uuid.New())
+	held := insert(`{"state": "running", ` + onAgent + `}`)
+	other := insert(`{"state": "running", ` + onAgent + `}`)
+	insert(`{"state": "running"}`) // the server's own execution: no agent
+	insert(`{"state": "queued"}`)
+	insert(`{"state": "finished", "verdict": "green", "finished_at": "2026-12-05T10:00:00Z", ` + onAgent + `}`)
+	insert(`{"state": "cancelled", "cancelled_at": "2026-12-05T10:00:00Z", ` + onAgent + `}`)
+
+	read := func() []uuid.UUID {
+		t.Helper()
+		page, err := admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+		require.NoError(t, err)
+		ids := make([]uuid.UUID, 0, len(page.Items))
+		for _, run := range page.Items {
+			ids = append(ids, run.ID)
+		}
+		return ids
+	}
+	require.ElementsMatch(t, []uuid.UUID{held, other}, read())
+	live := followIDs(t, admin)
+	live.await(t, held, other)
+
+	_, err = application.Pool.Exec(t.Context(), `UPDATE runs SET state = 'finished', verdict = 'green', finished_at = now() WHERE id = $1`, held)
+	require.NoError(t, err)
+	live.await(t, other)
+	require.Equal(t, []uuid.UUID{other}, read())
+	_, err = application.Pool.Exec(t.Context(), `UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, other)
+	require.NoError(t, err)
+	live.await(t)
+	require.Empty(t, read())
+}
+
+// liveIDs are the ids a subscription of agentRuns holds, as its pushes say.
+type liveIDs struct {
+	pushes <-chan client.Push[livewire.ListResponse[api.RunItem]]
+	ids    map[uuid.UUID]bool
+}
+
+func followIDs(t *testing.T, admin *apiclient.Client) *liveIDs {
+	t.Helper()
+	pushes, err := admin.SubscribeAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	return &liveIDs{pushes: pushes, ids: map[uuid.UUID]bool{}}
+}
+
+// await takes pushes until the subscription holds exactly want, within 10 s.
+func (l *liveIDs) await(t *testing.T, want ...uuid.UUID) {
+	t.Helper()
+	expected := map[uuid.UUID]bool{}
+	for _, id := range want {
+		expected[id] = true
+	}
+	deadline := time.After(10 * time.Second)
+	for !maps.Equal(l.ids, expected) {
+		select {
+		case push := <-l.pushes:
+			require.NoError(t, push.Err)
+			l.apply(t, push)
+		case <-deadline:
+			t.Fatalf("the subscription holds %v, not %v", l.ids, expected)
+		}
+	}
+}
+
+func (l *liveIDs) apply(t *testing.T, push client.Push[livewire.ListResponse[api.RunItem]]) {
+	t.Helper()
+	if push.Kind == livewire.PushSnapshot {
+		clear(l.ids)
+		for _, run := range push.Data.Items {
+			l.ids[run.ID] = true
+		}
+		return
+	}
+	if push.Change == nil {
+		return
+	}
+	for _, removed := range push.Change.Removes {
+		delete(l.ids, uuid.MustParse(removed))
+	}
+	for _, upserted := range push.Change.Upserts {
+		var run api.RunItem
+		require.NoError(t, json.Unmarshal(upserted, &run))
+		l.ids[run.ID] = true
+	}
 }
