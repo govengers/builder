@@ -2,7 +2,9 @@ package execute_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
@@ -38,4 +40,32 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 	entries, err := os.ReadDir(directory)
 	require.NoError(t, err)
 	require.Len(t, entries, 2, "no temporary file left")
+}
+
+// A run's file syncs the parent of every directory its write created, deepest first, then the
+// run's directory after the rename; a failed sync is the write's error (B86). Not parallel: it
+// replaces the package's sync.
+func TestTheRunsDirectoriesAreSyncedUpToTheFirstThatExisted(t *testing.T) { //nolint:paralleltest // replaces a package variable
+	root := t.TempDir()
+	var synced []string
+	original := *execute.SyncDirectory
+	t.Cleanup(func() { *execute.SyncDirectory = original })
+	*execute.SyncDirectory = func(directory string) error {
+		synced = append(synced, directory)
+		return original(directory)
+	}
+	agentDirectory := filepath.Join(root, "agent")
+	run := uuid.New()
+	directory := execute.RunDirectory(agentDirectory, run)
+	require.NoError(t, execute.WriteOutcome(directory, execute.Outcome{Run: run, Fence: 1}))
+	require.Equal(t, []string{filepath.Join(agentDirectory, "runs"), agentDirectory, root, directory}, synced)
+
+	failing := errors.New("the disk failed")
+	*execute.SyncDirectory = func(directory string) error {
+		if directory == filepath.Join(agentDirectory, "runs") {
+			return failing
+		}
+		return nil
+	}
+	require.ErrorIs(t, execute.WriteOutcome(execute.RunDirectory(agentDirectory, uuid.New()), execute.Outcome{Fence: 1}), failing)
 }
