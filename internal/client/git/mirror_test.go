@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -526,4 +527,45 @@ func TestOnlyGitsOwnLinesTellALimitOrAGoneRef(t *testing.T) {
 		require.False(t, git.GitSays(origin, "Out of memory") || git.GitSays(origin, "died of signal 24") || git.GitSays(origin, "couldn't find remote ref"),
 			"the origin's sideband says nothing of this server's processes: %q", origin)
 	}
+}
+
+// boundRecorder runs the programs and records their invocations, for their bounds.
+type boundRecorder struct {
+	mutex       sync.Mutex
+	invocations []process.Invocation
+}
+
+func (r *boundRecorder) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	r.mutex.Lock()
+	r.invocations = append(r.invocations, invocation)
+	r.mutex.Unlock()
+	return process.Exec{}.Run(ctx, invocation)
+}
+
+func TestAStepsGitKeepsSixtyFourKibibytesOfItsStandardError(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	served.commitFile("README", "first\n")
+	runner := &boundRecorder{}
+	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+
+	_, err = repositories.FetchMirror(t.Context(), mirrorFetch(project, served.url(), []string{"main"}, nil))
+	require.NoError(t, err)
+	_, err = repositories.MirrorHeads(t.Context(), project)
+	require.NoError(t, err)
+
+	bound := func(argument string) int {
+		for _, invocation := range runner.invocations {
+			if slices.Contains(invocation.Arguments, argument) {
+				return invocation.StderrBound
+			}
+		}
+		t.Fatalf("no git call with %s", argument)
+		return 0
+	}
+	require.Equal(t, 64<<10, bound("fetch"), "B111: the origin's text is read with a bound of 64 KiB")
+	require.Zero(t, bound("refs/origin/heads/"), "a call outside a step keeps the general bound")
 }

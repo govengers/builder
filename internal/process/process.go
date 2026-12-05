@@ -5,6 +5,7 @@ package process
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,9 @@ type Invocation struct {
 	// starts that keeps them: a lock the program's whole group holds (B75). Every other
 	// descriptor of the server is closed on exec.
 	ExtraFiles []*os.File
+	// StderrBound is how many bytes of a captured standard error are kept; 0 keeps the general
+	// bound (4 MiB). A mirror's git processes keep 64 KiB (B111): their text carries the origin's.
+	StderrBound int
 }
 
 // Result is what a program printed where the invocation did not name a writer.
@@ -50,7 +54,25 @@ type ExitError struct {
 }
 
 func (e *ExitError) Error() string {
-	return fmt.Sprintf("%s %s: exit status %d: %s", e.Program, e.Argument, e.Code, strings.TrimSpace(e.Stderr))
+	return fmt.Sprintf("%s %s: exit status %d: %s", e.Program, e.Argument, e.Code, stderrExcerpt(e.Stderr))
+}
+
+// errorExcerptBytes bounds the standard error an ExitError's text carries: its end, where a
+// program says why it failed. The whole capture stays in Stderr for whoever classifies it.
+const errorExcerptBytes = 1024
+
+// stderrExcerpt is the end of a program's standard error, at most errorExcerptBytes, cut at a
+// line's start when one is near.
+func stderrExcerpt(stderr string) string {
+	stderr = strings.TrimSpace(stderr)
+	if len(stderr) <= errorExcerptBytes {
+		return stderr
+	}
+	tail := stderr[len(stderr)-errorExcerptBytes:]
+	if line := strings.IndexByte(tail, '\n'); line >= 0 && line < errorExcerptBytes/2 {
+		tail = tail[line+1:]
+	}
+	return fmt.Sprintf("[%d bytes before] %s", len(stderr)-len(tail), strings.ToValidUTF8(tail, ""))
 }
 
 // Runner runs a program to its end. It answers an *ExitError for a non-zero exit status, ctx's
@@ -84,7 +106,7 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 		group.Starts(command)
 	}
 	stdout := &limitedBuffer{limit: maximumCaptured}
-	stderr := &limitedBuffer{limit: maximumCaptured}
+	stderr := &limitedBuffer{limit: cmp.Or(invocation.StderrBound, maximumCaptured)}
 	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)
 	err := run(command, group)
 	result := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}

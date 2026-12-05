@@ -67,3 +67,27 @@ func TestTheCapturingWriterHasNoReadFromThatWouldBypassItsBound(t *testing.T) {
 	_, readsFrom := process.CapturingWriter().(io.ReaderFrom)
 	require.False(t, readsFrom, "io.Copy would call ReadFrom and never the bounded Write")
 }
+
+func TestAnInvocationBoundsItsStandardErrorBelowTheGeneralBound(t *testing.T) {
+	t.Parallel()
+	script := "head -c 200000 /dev/zero >&2; head -c 200000 /dev/zero; exit 1"
+
+	result, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}, StderrBound: 64 << 10})
+
+	require.Error(t, err)
+	require.Len(t, result.Stderr, 64<<10)
+	require.Len(t, result.Stdout, 200000, "standard output keeps the general bound")
+}
+
+func TestAnExitErrorsTextCarriesTheEndOfItsStandardError(t *testing.T) {
+	t.Parallel()
+	stderr := strings.Repeat("remote: counting objects\n", 400) + "fatal: the reason\n"
+	exitError := &process.ExitError{Program: "git", Argument: "fetch", Code: 128, Stderr: stderr}
+
+	text := exitError.Error()
+
+	require.Less(t, len(text), 1200)
+	require.True(t, strings.HasSuffix(text, "fatal: the reason"), text)
+	require.Contains(t, text, "bytes before]")
+	require.Equal(t, "git fetch: exit status 128: short", (&process.ExitError{Program: "git", Argument: "fetch", Code: 128, Stderr: "short\n"}).Error())
+}
