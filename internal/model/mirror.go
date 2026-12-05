@@ -18,6 +18,9 @@ var (
 	ErrFetchBounded = errors.New("the fetch passed a limit")
 	// ErrOriginRefGone is a name the listing had and the origin lost before the fetch.
 	ErrOriginRefGone = errors.New("a listed branch is gone from the origin")
+	// ErrMirrorGenerationMoved is a publication of a fetch whose origin changed since it began:
+	// it publishes nothing (B110, B111).
+	ErrMirrorGenerationMoved = errors.New("the project's origin changed since the fetch began")
 )
 
 // FetchRejection names the check that refused a fetch step.
@@ -60,6 +63,8 @@ const (
 	LimitCPU    FetchLimit = "cpu"
 	LimitMemory FetchLimit = "address_space"
 	LimitCount  FetchLimit = "branches"
+	// LimitRepository: the project's repository would pass ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES.
+	LimitRepository FetchLimit = "repository"
 	// LimitObjects: a pack with more objects than PackObjects, or more objects the heads need
 	// missing from the pack than that.
 	LimitObjects FetchLimit = "objects"
@@ -155,14 +160,19 @@ func (p BranchPattern) ListingPrefix() string {
 	return "refs/heads/" + prefix
 }
 
-// maximumComponentLength is a file name's bound on the file systems the data directory lives on.
-const maximumComponentLength = 255
+// A branch name's bounds: a component is a loose ref's file name, which git's lock file extends by
+// `.lock` within the file systems' 255 bytes; the whole name bounds the ref's path below the
+// repository and git's text about it.
+const (
+	maximumComponentLength = 255 - len(".lock")
+	maximumBranchLength    = 1024
+)
 
 // ValidBranchName approximates `git check-ref-format --branch` for a name without refs/heads/:
 // components that do not begin with a dot or end with .lock, no `..`, no control character,
 // space, `~ ^ : ? * [ \`, no `@{`, not `@`, no empty component, no trailing dot or slash.
 func ValidBranchName(name string) bool {
-	if name == "" || name == "@" || strings.HasSuffix(name, ".") || strings.Contains(name, "..") ||
+	if name == "" || len(name) > maximumBranchLength || name == "@" || strings.HasSuffix(name, ".") || strings.Contains(name, "..") ||
 		strings.Contains(name, "@{") || strings.ContainsAny(name, " ~^:?*[\\") {
 		return false
 	}
@@ -172,8 +182,8 @@ func ValidBranchName(name string) bool {
 		}
 	}
 	for component := range strings.SplitSeq(name, "/") {
-		// A component over 255 bytes would pass the scratch repository's reftable and fail the
-		// publication as a loose ref of the project's repository.
+		// A longer component would pass the scratch repository's reftable and fail the publication
+		// as a loose ref of the project's repository: its lock file's name passes 255 bytes.
 		if component == "" || len(component) > maximumComponentLength || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
 			return false
 		}
