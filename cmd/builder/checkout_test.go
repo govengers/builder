@@ -3,17 +3,22 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -89,4 +94,75 @@ func TestARunOnAnAgentEndsErroredUntilTheWorkspaceCheckout(t *testing.T) {
 	release, err := execution.Release(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, release.Sandbox)
+}
+
+// TestMain lets this test binary be the fetch's supervisor, as the agent's own binary is.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "agent" && os.Args[2] == hostshare.SupervisorCommand {
+		os.Exit(runAgent(os.Args[2:], os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+// git runs git in gitDirectory (none: no repository) with input and answers its trimmed output.
+func git(t *testing.T, gitDirectory, input string, arguments ...string) string {
+	t.Helper()
+	if gitDirectory != "" {
+		arguments = append([]string{"--git-dir=" + gitDirectory}, arguments...)
+	}
+	command := exec.CommandContext(t.Context(), "git", arguments...)
+	command.Stdin = strings.NewReader(input)
+	command.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "git %v: %s", arguments, output)
+	return strings.TrimSpace(string(output))
+}
+
+// A run's commit is fetched from the server's repository into the agent's real store before its
+// checkout starts, which finds the commit's tree there; the pin is gone once the run ended and the
+// objects stay (B80, B92, B99).
+func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
+	t.Parallel()
+	data, err := os.MkdirTemp("/tmp", "builder-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	project := uuid.New()
+	repository := filepath.Join(data, "git", project.String()+".git")
+	git(t, "", "", "init", "--quiet", "--bare", repository)
+	for _, name := range []string{"builder-collection.gate", "builder-collection.lock"} { // the server's, as it makes them (B117)
+		require.NoError(t, os.WriteFile(filepath.Join(repository, name), nil, 0o644)) //nolint:gosec // G306: the agent reads them
+	}
+	blob := git(t, repository, "the tree's file\n", "hash-object", "-w", "--stdin")
+	tree := git(t, repository, "100644 blob "+blob+"\tfile.txt\n", "mktree")
+	commit := git(t, repository, "", "commit-tree", tree, "-m", "the run's commit")
+
+	objects, err := objectStore(filepath.Join(data, "agent"), data, prometheus.NewRegistry())
+	require.NoError(t, err)
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	foundTree := ""
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"), Runtime: runtimeBeforeTheContainer{},
+		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs,
+		Checkout: func(ctx context.Context, assignment execute.Assignment, _ string) error {
+			foundTree = git(t, objects.GitDirectory(assignment.Project), "", "rev-parse", assignment.Commit+"^{tree}")
+			return &execute.SummaryError{Summary: "the test's checkout ends here", Err: errors.New("enough")}
+		},
+	})
+	require.NoError(t, err)
+	run := uuid.New()
+	execution := agent.ExecutionsOf(executor, objects, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}).Execute(t.Context(), protocol.Assign{
+		Type: protocol.TypeAssign, Run: run, Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
+		Command: []string{"true"}, Timeout: 60,
+	}, func(time.Time) {})
+
+	require.Equal(t, "the test's checkout ends here", execution.Outcome.Summary)
+	require.Equal(t, tree, foundTree, "the checkout found the commit's tree in the store")
+	var stages map[string]int64
+	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
+	require.Contains(t, stages, "fetch")
+	require.Empty(t, git(t, objects.GitDirectory(project), "", "for-each-ref", "refs/pins/"+run.String()+"/"), "the pin went with the run")
+	require.Equal(t, "the tree's file", git(t, objects.GitDirectory(project), "", "cat-file", "blob", blob), "the objects stay until a prune")
+	_, err = execution.Release(t.Context())
+	require.NoError(t, err)
 }

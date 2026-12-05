@@ -33,7 +33,8 @@ type Executions interface {
 // ExecutionsOf adapts W8f's executor to Executions: each assignment's objects are fetched into the
 // agent's store first (stage `fetch`, B80, B92, B99), pinned by the run's id until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
-// the job's environment of B87. The workspace's checkout reads the store itself.
+// the job's environment of B87. The workspace's checkout reads the store itself: the execution,
+// and with it the checkout, starts only once the run's fetch succeeded.
 func ExecutionsOf(executor *execute.Executor, objects hostshare.Objects, limits protocol.Limits) Executions {
 	return &executions{
 		executor: executor,
