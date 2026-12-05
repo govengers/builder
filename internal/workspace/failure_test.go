@@ -86,7 +86,7 @@ func TestAPanicWhileWritingLeavesNoGitRunning(t *testing.T) {
 		fmt.Fprintf(&listing, "100644 blob %s\tfile-with-a-name-of-some-length-%04d.txt\n", blob, index)
 	}
 	commit := source.git("commit-tree", source.gitInput(listing.String(), "mktree"), "-m", "wide")
-	counting := &countingRunner{}
+	counting := &countingRunner{linger: "ls-tree"}
 	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: counting, MaximumEntries: testMaximumEntries})
 	require.NoError(t, err)
 	workspace.PanicBeforeWriting(workspaces, "file-with-a-name-of-some-length-0001.txt")
@@ -145,9 +145,12 @@ func recovered(work func()) (value any) {
 }
 
 // countingRunner runs every program as process.Exec does and counts those running, and the
-// operating system pipes handed to them that are still open.
+// operating system pipes handed to them that are still open. The git command named by linger
+// returns 200 ms after it ended, as a slow reaping might: a caller that does not wait for it then
+// finds it still running, whatever the timing.
 type countingRunner struct {
 	running atomic.Int64
+	linger  string
 	mutex   sync.Mutex
 	pipes   []*os.File
 }
@@ -155,6 +158,9 @@ type countingRunner struct {
 func (r *countingRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
 	r.running.Add(1)
 	defer r.running.Add(-1)
+	if r.linger != "" && slices.Contains(invocation.Arguments, r.linger) {
+		defer time.Sleep(200 * time.Millisecond)
+	}
 	r.mutex.Lock()
 	for _, stream := range []any{invocation.Stdin, invocation.Stdout} {
 		if file, isFile := stream.(*os.File); isFile {
