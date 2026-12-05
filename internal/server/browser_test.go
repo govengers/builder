@@ -527,3 +527,31 @@ func TestAnOpenLogStreamEndsWithItsReplacedExpiredOrRefusedSession(t *testing.T)
 		closesGone(t, bearer)
 	})
 }
+
+// The UI shows who requested a run by the key's name (docs/ui.md): the answer of requestRun, the
+// run's item and the runs list carry it.
+func TestARunNamesTheKeyThatRequestedIt(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "named", Image: "sandbox:1", Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}}}, nil)
+	require.NoError(t, err)
+	_, key := application.IssueKey(t, "ci-runner", model.RoleMember)
+	member := application.Client(t, key)
+	requested, err := member.RequestRun(t.Context(), api.RequestRunRequest{Project: "named", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "ci-runner", requested.Run.RequestedByName, "the answer of requestRun")
+	item, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.Equal(t, "ci-runner", item.RequestedByName, "the run's item, read by another key")
+	list, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{})
+	require.NoError(t, err)
+	found := false
+	for _, run := range list.Items {
+		if run.ID == requested.ID {
+			found = true
+			require.Equal(t, "ci-runner", run.RequestedByName, "the runs list")
+		}
+	}
+	require.True(t, found, "the run is in the list")
+}
