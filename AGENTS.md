@@ -10,8 +10,12 @@ review, run `builder run check` from a clean worktree at exactly the commit you 
 run id, the verdict line, the commit and the snapshot's tree id (the CLI's first line). Before a merge, run it
 on the merge result (a temporary worktree with `origin/main` merged into the head) and report that tree too.
 What builder's sandbox cannot run stays local or in CI: `just openapi-check` (it needs history), `just ui-e2e`
-when `ui/` changed (a browser), `builder run vulncheck` when `go.mod` or `go.sum` changed, and `just test-docker`
-(the Docker workflow runs it on changes of the executor, the runner and the agent).
+when `ui/` changed (a browser), `builder run vulncheck` when `go.mod` or `go.sum` changed, `just test-docker` (the
+Docker workflow runs it on every pull request that touches the code it compiles), and the server image's build and
+the compose proof: before merging a change of `docker/**` or `deploy/**`, dispatch the workflow "Sandbox and
+compose" on the branch (`gh workflow run sandbox.yml --ref <branch>`) and report its run. Pull requests no agent
+opened (Dependabot) and workflow-only changes get no automatic check but the Docker workflow's: check them with
+`builder run check` before merging.
 
 - A decision of `docs/design.md` (B1, B2, ...) is cited in code comments and pull requests by its number. A change that needs another decision edits the row in the same pull request.
 - Speed decides (B1 to B8): no polling, nothing per job that can be done ahead, PostgreSQL off the hot path.

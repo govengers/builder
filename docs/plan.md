@@ -2,7 +2,8 @@
 
 Milestones are vertical slices (design B51). A work package is one pull request: implemented,
 reviewed twice (correctness, standards and specification by two independent reviewers), builder's own
-`check` green on the head and on the merge result (AGENTS.md; GitHub CI gates a release), merged. `Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
+`check` green on the head and on the merge result (AGENTS.md; GitHub CI gates a release), merged.
+`Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
 
 ## M1: walking skeleton (caller, snapshot, push, sandbox, log, verdict)
 

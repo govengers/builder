@@ -3,12 +3,13 @@ name: CI
 # builder's pipeline, from the govengers service template (govengers/standards templates/service).
 #
 # A change is checked by builder itself before it is pushed for review and before it is merged (`builder run
-# check`, the recipe of the project builder; CLAUDE.md): this pipeline gates a release, not a push. It
+# check`, the recipe of the project builder; AGENTS.md): this pipeline gates a release, not a push. It
 # runs on v* tags, nightly and on demand, in parallel jobs: lint and vulncheck, unit tests
 # of changed and affected packages (TST-014), the end-to-end suite unless server and suite are unchanged (TST-015),
 # the UI's `just test-typescript`, the browser journeys the change needs (`just ui-e2e`, TST-020), one job per recipe
-# in `recipes`, and the image, built beside them. The required check judges the run against the cap of
-# 600 s, the one hard time limit; the warm and cold budgets only warn. A v* tag then tags and attests the image
+# in `recipes`, and the image, built beside them. go-service's hot path cap (TST-018) judges only pull requests and
+# pushes to main, which this pipeline no longer runs: a release is bounded by every job's timeout of a full run (60
+# minutes), not by 600 s. A v* tag then tags and attests the image
 # :1.2.3 and the moving :1.2, :1, :latest; no :main image is published any more. Nightly, on v* tags and on
 # demand (workflow_dispatch): every test uncached and shuffled, every journey and a fresh vulnerability scan, so a
 # flaky test cannot hide in the cache for longer than a day and a release is never tested from the cache. A red
@@ -24,11 +25,10 @@ on:
 permissions:
   contents: read
 
-# One group per ref and event: a new push to a pull request cancels its older run; pushes to main, tags and full
-# runs always finish, and a full run never waits for a push or the other way round (TST-021).
+# One group per ref and event: tags and full runs always finish, and a nightly run never waits for a tag's or the
+# other way round (TST-021).
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   service:
@@ -47,7 +47,7 @@ jobs:
       # runner, its start and a cache restore, more than these recipes take
       recipes: '["ci-checks"]'
       browser: ui-e2e # the browser journeys the change needs, one job per shard (TST-020)
-      hot-path-seconds: 600 # TST-018: the cap from the run's start to the pushed image; fails the run over it
+      hot-path-seconds: 600 # the image built beside the checks; the cap itself judges no run of this pipeline (above)
       budget-warm-seconds: 300 # early warning over 5 minutes (+20 %) with warm caches, never a failure
       budget-cold-seconds: 480 # and over 8 minutes cold
     permissions:
