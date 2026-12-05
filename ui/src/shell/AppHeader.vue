@@ -21,6 +21,7 @@ const { theme, set } = useTheme()
 
 const nav = computed(() => [
   { label: 'Live', to: { name: 'live' }, match: ['live', 'run'] },
+  { label: 'Insights', to: { name: 'insights' }, match: ['insights'] },
   { label: 'Projects', to: { name: 'projects' }, match: ['projects', 'project'] },
   ...(isAdmin() ? [{ label: 'Keys', to: { name: 'keys' }, match: ['keys'] }, { label: 'Fleet', to: { name: 'fleet' }, match: ['fleet'] }] : []),
 ])

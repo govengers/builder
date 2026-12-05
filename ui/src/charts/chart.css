@@ -1,0 +1,20 @@
+/* The bar and line charts' anatomy (StackedBars, TrendLines): a recessive grid and axis text in the
+   text inks, thin marks, a legend and a table view beside every plot. */
+.chart { display: grid; gap: var(--ui-space-2); margin: 0; min-width: 0; }
+.chart__plot { width: 100%; height: auto; overflow: visible; display: block; }
+.chart__grid line { stroke: var(--chart-grid); stroke-width: 1; }
+.chart__grid text, .chart__x { fill: var(--ui-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.chart__line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart__marker { stroke: var(--ui-surface); stroke-width: 2; }
+.chart__direct { fill: var(--ui-ink); font-size: 11px; }
+.chart__hit { fill: transparent; outline: none; }
+.chart__hit:focus-visible { fill: var(--chart-grid); opacity: 0.5; }
+.chart__legend { display: flex; flex-wrap: wrap; gap: var(--ui-space-1) var(--ui-space-4); margin: 0; padding: 0; list-style: none; color: var(--ui-muted); font-size: var(--ui-text-xs); }
+.chart__legend li { display: inline-flex; align-items: center; gap: 6px; }
+.chart__legend i { width: 10px; height: 10px; border-radius: 2.5px; flex: none; }
+.chart__table summary { color: var(--ui-muted); font-size: var(--ui-text-xs); cursor: pointer; }
+.chart__table table { width: 100%; margin-top: var(--ui-space-2); border-collapse: collapse; font-size: var(--ui-text-xs); }
+.chart__table caption { text-align: left; color: var(--ui-muted); padding-bottom: var(--ui-space-1); }
+.chart__table th, .chart__table td { padding: 2px var(--ui-space-2); border-top: var(--ui-border-width) solid var(--ui-border); text-align: right; }
+.chart__table th:first-child { text-align: left; font-weight: var(--ui-weight-medium); }
+.chart__empty { padding: var(--ui-space-6) 0; color: var(--ui-muted); font-size: var(--ui-text-sm); text-align: center; }
