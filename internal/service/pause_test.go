@@ -109,8 +109,11 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	deadlines := make(chan func(), 4)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait,
-		Execution: testapplication.ExecutionOptions{AfterFunc: func(_ time.Duration, work func()) func() bool {
-			deadlines <- work
+		Execution: testapplication.ExecutionOptions{AfterFunc: func(delay time.Duration, work func()) func() bool {
+			if delay < time.Minute { // a retry's backoff (a failed read of a change), no deadline: it runs
+				return time.AfterFunc(delay, work).Stop
+			}
+			deadlines <- work // a waiting deadline, ten minutes away: the test fires it
 			return func() bool { return true }
 		}},
 	})
@@ -121,6 +124,7 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	require.Equal(t, run, <-command.started)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
+	<-deadlines           // the run with ref's, armed while it waited for its intake; it was queued since
 	expire := <-deadlines // the waiting run's deadline
 	reader, err := application.Execution.LogService.Follow(t.Context(), run)
 	require.NoError(t, err)
