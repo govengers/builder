@@ -1,0 +1,214 @@
+//go:build docker
+
+package docker
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/moby/moby/api/types/events"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/engine"
+	agentexecute "github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/client/docker"
+	"github.com/govengers/builder/internal/model"
+)
+
+// agentSide is an agent's executor on this daemon (W8f): its own Engine API client and event
+// stream, the cgroups of the host, the runner built for the daemon's Linux.
+type agentSide struct {
+	executor *agentexecute.Executor
+	engine   *engine.Engine
+	imageID  string
+	instance string
+
+	mutex  sync.Mutex
+	output map[uuid.UUID]*strings.Builder
+}
+
+// newAgentSide wires an executor the way the agent does; dropOOM drops the runtime's oom events,
+// as a daemon that never sends one (B88: 3 of 20 memory kills on Docker 28 came with neither).
+func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
+	t.Helper()
+	binaries := buildRunnerBinaries(t)
+	socket, err := docker.EngineSocket(os.Environ())
+	require.NoError(t, err)
+	side := &agentSide{instance: "docker-suite-" + uuid.NewString(), output: map[uuid.UUID]*strings.Builder{}}
+	opened := make(chan struct{}, 1)
+	var executor *agentexecute.Executor
+	side.engine, err = engine.New(&engine.Options{
+		Socket: socket, Instance: side.instance, Registerer: prometheus.NewRegistry(), Namespace: "builder",
+		ContainerEvent: func(event events.Message) {
+			switch {
+			case event.Action == events.ActionDie:
+				executor.ContainerDied(event.Actor.ID)
+			case event.Action == events.ActionOOM && !dropOOM:
+				executor.ContainerOOM(event.Actor.ID)
+			}
+		},
+		Opened: func(reopened bool) {
+			if reopened {
+				go executor.Resync(context.Background())
+			}
+			select {
+			case opened <- struct{}{}:
+			default:
+			}
+		},
+	})
+	require.NoError(t, err)
+	executor, err = agentexecute.New(agentexecute.Options{
+		DataDirectory: sharedDirectory(t), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
+		Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, Labels: map[string]string{"builder.test": "1"},
+		Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
+			if err := os.Chmod(workspace, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it
+				return err
+			}
+			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
+		},
+		Output: side.write,
+	})
+	require.NoError(t, err)
+	side.executor = executor
+	ctx, cancel := context.WithCancel(context.Background())
+	watched := make(chan error, 1)
+	go func() { watched <- side.engine.Watch(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.ErrorIs(t, <-watched, context.Canceled)
+		_ = side.engine.Close()
+	})
+	t.Cleanup(func() { side.requireNothingLeft(t) }) // runs before the stream ends
+	select {
+	case <-opened: // events of the first sandbox reach it
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event stream did not open")
+	}
+	dockerCommand(t, "pull", "--quiet", image)
+	side.imageID, err = side.engine.Digest(t.Context(), image)
+	require.NoError(t, err)
+	return side
+}
+
+func (s *agentSide) write(run uuid.UUID, data []byte) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.output[run] == nil {
+		s.output[run] = &strings.Builder{}
+	}
+	_, _ = s.output[run].Write(data) // a strings.Builder never fails
+}
+
+// execute runs the command as an assignment to its verdict and releases the sandbox, as the agent
+// does once the verdict was saved and sent.
+func (s *agentSide) execute(t *testing.T, imageID string, timeout time.Duration, memory int64, command ...string) (agentexecute.Result, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	assignment := agentexecute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: imageID, Command: command, Timeout: timeout,
+		Limits: agentexecute.Limits{CPUs: 1, Memory: memory, Processes: 128},
+	}
+	result := s.executor.Execute(ctx, assignment)
+	result.Release(ctx)
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	output := ""
+	if s.output[assignment.Run] != nil {
+		output = s.output[assignment.Run].String()
+	}
+	return result, output
+}
+
+// requireNothingLeft fails the test for a container or network of the instance left behind, and
+// removes it.
+func (s *agentSide) requireNothingLeft(t *testing.T) {
+	t.Helper()
+	filter := "label=builder.agent=" + s.instance
+	ctx := context.Background() // the test's context ended before its cleanup
+	containers, err := exec.CommandContext(ctx, "docker", "ps", "--all", "--quiet", "--filter", filter).Output()
+	require.NoError(t, err)
+	networks, err := exec.CommandContext(ctx, "docker", "network", "ls", "--quiet", "--filter", filter).Output()
+	require.NoError(t, err)
+	left := strings.Fields(string(containers) + " " + string(networks))
+	for _, id := range left {
+		_ = exec.CommandContext(ctx, "docker", "rm", "--force", id).Run()
+		_ = exec.CommandContext(ctx, "docker", "network", "rm", id).Run()
+	}
+	require.Empty(t, left, "the release removes the sandbox's container and network")
+}
+
+// The start check of B88 on this daemon: the systemd driver on cgroup v2, and a probe's cgroup at
+// <root>/system.slice/docker-<id>.scope, read without leaving the probe behind.
+func TestTheAgentsStartCheckProvesThisHostsCgroups(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	require.NoError(t, side.executor.ProveCgroups(t.Context(), side.imageID))
+}
+
+// A run end to end on the runtime: the workspace checked out, the output relayed, the status
+// decided by B88's fast path, the sandbox removed at the release (B86 to B90).
+func TestARunEndsByItsStatus(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+
+	green, output := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", `cat /workspace/tree.txt; id -u; echo "$HOME $CI $GOCACHE"`)
+	require.Equal(t, model.VerdictGreen, green.Outcome.Verdict, green.Outcome.Summary)
+	require.Equal(t, "the run's tree\n1000\n/home/builder true /cache/go-build\n", output)
+	require.False(t, green.Stages.Started.IsZero())
+
+	red, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "exit 3")
+	require.Equal(t, model.VerdictRed, red.Outcome.Verdict)
+	require.Equal(t, 3, *red.Outcome.ExitCode)
+
+	missing, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "just", "check")
+	require.Equal(t, model.VerdictErrored, missing.Outcome.Verdict)
+	require.Contains(t, missing.Outcome.Summary, "the command did not start")
+}
+
+// A command past its timeout is stopped and red (B88).
+func TestARunPastItsTimeoutIsRed(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, _ := side.execute(t, side.imageID, time.Second, 256<<20, "sleep", "300")
+	require.Equal(t, model.VerdictRed, result.Outcome.Verdict)
+	require.Equal(t, "timed out after 1 s", result.Outcome.Summary)
+}
+
+// A job killed for memory is errored "killed for memory", with the runtime's oom event and without
+// it: the cgroup's counter, or the runtime's OOMKilled when the kernel took the runner too (B88).
+func TestARunKilledForMemoryIsErrored(t *testing.T) {
+	t.Parallel()
+	for _, dropOOM := range []bool{false, true} {
+		side := newAgentSide(t, dropOOM)
+		result, _ := side.execute(t, side.imageID, time.Minute, 32<<20, "sh", "-c", "tail /dev/zero; exit 0")
+		require.Equal(t, model.VerdictErrored, result.Outcome.Verdict, "oom events dropped: %v", dropOOM)
+		require.Equal(t, agentexecute.SummaryKilledForMemory, result.Outcome.Summary, "oom events dropped: %v", dropOOM)
+	}
+}
+
+// An image's HEALTHCHECK never runs in a sandbox (B90): it would write the workspace.
+func TestAnImagesHealthcheckNeverRuns(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	tag := "builder-test/healthcheck-" + uuid.NewString()[:8] + ":1"
+	build := exec.CommandContext(t.Context(), "docker", "build", "--quiet", "--label", "builder.test=1", "--tag", tag, "-")
+	build.Stdin = strings.NewReader("FROM " + image + "\nHEALTHCHECK --interval=1s --start-period=0s CMD touch /workspace/healthcheck-ran\n")
+	built, err := build.CombinedOutput()
+	require.NoError(t, err, string(built))
+	t.Cleanup(func() { _ = exec.CommandContext(context.Background(), "docker", "rmi", "--force", tag).Run() })
+	id, err := side.engine.Digest(t.Context(), tag)
+	require.NoError(t, err)
+	result, output := side.execute(t, id, time.Minute, 256<<20, "sh", "-c", "sleep 4; ls /workspace")
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, "tree.txt\n", output, "no health check wrote the workspace")
+}
