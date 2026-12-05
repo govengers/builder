@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/google/uuid"
 	"github.com/govengers/telemetry"
@@ -406,4 +411,159 @@ func TestAnUnreadableStoreEndsTheStartWithoutALeak(t *testing.T) {
 	cancel, ended := startHost(t, application, key, hosting{session: uuid.New(), store: unreadableStore{newMemoryStore()}})
 	defer cancel()
 	require.ErrorContains(t, <-ended, "the disk is gone")
+}
+
+// leaderFake is a leader of one connection: it welcomes the agent, assigns run, settles every
+// finished and records the agent's frames until the connection ends.
+type leaderFake struct {
+	server *httptest.Server
+	mutex  sync.Mutex
+	frames []json.RawMessage
+	closed chan struct{}
+}
+
+func newLeaderFake(t *testing.T, run uuid.UUID) *leaderFake {
+	t.Helper()
+	fake := &leaderFake{closed: make(chan struct{})}
+	var once sync.Once
+	upgrader := websocket.Upgrader{Subprotocols: []string{protocol.Subprotocol}}
+	fake.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		first := false
+		once.Do(func() { first = true })
+		if !first {
+			return // one connection: a redial after the stop finds none
+		}
+		defer close(fake.closed)
+		if _, _, err := conn.ReadMessage(); err != nil { // the hello
+			return
+		}
+		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
+		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			fake.mutex.Lock()
+			fake.frames = append(fake.frames, data)
+			fake.mutex.Unlock()
+			if frameType, _ := protocol.TypeOf(data); frameType == protocol.TypeFinished {
+				_ = conn.WriteJSON(protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"})
+			}
+		}
+	}))
+	t.Cleanup(fake.server.Close)
+	return fake
+}
+
+// received are the agent's frames the leader read, decoded as their types say.
+func (f *leaderFake) received(t *testing.T) []any {
+	t.Helper()
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	var frames []any
+	for _, data := range f.frames {
+		frameType, err := protocol.TypeOf(data)
+		require.NoError(t, err)
+		switch frameType {
+		case protocol.TypeReleased:
+			var released protocol.Released
+			require.NoError(t, json.Unmarshal(data, &released))
+			frames = append(frames, released)
+		case protocol.TypeCapacity:
+			var capacity protocol.CapacityReport
+			require.NoError(t, json.Unmarshal(data, &capacity))
+			frames = append(frames, capacity)
+		}
+	}
+	return frames
+}
+
+// The agent's stop writes its run's released and its last capacity, with no slot occupied, before
+// its socket closes: the leader's view of its slots is right without a restart (B84, B86).
+func TestTheStopsLastFramesReachTheLeader(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	leader := newLeaderFake(t, run)
+	runtimeSocket, _ := runtimeAnswering(t)
+	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(),
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	var stopping atomic.Bool
+	agent.SlowSender(host, func() {
+		if stopping.Load() {
+			time.Sleep(100 * time.Millisecond) //nolint:forbidigo // a slow connection during the stop
+		}
+	})
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	require.Equal(t, run, <-executor.started)
+	stopping.Store(true)
+	cancel()
+	require.NoError(t, <-ended)
+	<-leader.closed
+	frames := leader.received(t)
+	released := slices.IndexFunc(frames, func(frame any) bool { r, ok := frame.(protocol.Released); return ok && r.Run == run })
+	require.GreaterOrEqual(t, released, 0, "the stopped run's released reached the leader")
+	last, ok := frames[len(frames)-1].(protocol.CapacityReport)
+	require.True(t, ok, "the last frame is a capacity")
+	require.Empty(t, last.Occupied, "the last capacity has no slot occupied")
+	require.Zero(t, last.Free, "a stopped agent offers no slot")
+}
+
+// A sandbox's removal that waits for its context does not hold the agent's stop past its bound:
+// the end of the state machine ends it (B86).
+func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	commit := project(t, application)
+	runtimeSocket, _ := runtimeAnswering(t)
+	executor := blockedRemovals{started: make(chan uuid.UUID, 1)}
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(), StopBound: time.Second,
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	requestRef(t, application, commit)
+	<-executor.started
+	cancel()
+	select {
+	case err := <-ended:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop outlived its bound of 1 s by far")
+	}
+}
+
+// blockedRemovals executes until its context ends; its sandbox's removal waits for its own.
+type blockedRemovals struct{ started chan uuid.UUID }
+
+func (b blockedRemovals) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
+	started(time.Now())
+	b.started <- assign.Run
+	<-ctx.Done()
+	return runs.Execution{
+		Outcome: protocol.Outcome{Verdict: "errored", Summary: "stopped"},
+		Release: func(ctx context.Context) (runs.Release, error) {
+			<-ctx.Done()
+			return runs.Release{}, ctx.Err()
+		},
+	}
 }

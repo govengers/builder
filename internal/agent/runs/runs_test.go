@@ -844,13 +844,20 @@ func TestNothingStartsWhileTheAgentCleans(t *testing.T) {
 	agent.wire.await(t, startedOf(assigned, 1))
 }
 
-// Flush returns once the stop's last frames were written: a slow sender holds it (B84, B86).
+// Flush returns once the stop's last frames were written: a sender that holds the last capacity,
+// with nothing else queued, holds it (B84, B86).
 func TestFlushWaitsForTheLastFrames(t *testing.T) {
 	t.Parallel()
 	agent := newMachine(t, 1, nil)
 	run := uuid.New()
 	agent.wire.holding, agent.wire.release = make(chan struct{}), make(chan struct{})
-	agent.wire.hold = releasedOf(run)
+	var released sync.Once
+	letGo := func() { released.Do(func() { close(agent.wire.release) }) }
+	t.Cleanup(letGo) // runs before the machine's cleanup, should the test fail while it holds
+	agent.wire.hold = func(frame any) bool {
+		capacity, ok := frame.(protocol.CapacityReport)
+		return ok && capacity.Free == 0 && len(capacity.Occupied) == 0 // the stop's last
+	}
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
 	agent.wire.await(t, startedOf(run, 1))
 	stopped := make(chan struct{})
@@ -869,13 +876,52 @@ func TestFlushWaitsForTheLastFrames(t *testing.T) {
 	}()
 	select {
 	case <-flushed:
-		t.Fatal("Flush returned before the released frame was written")
+		t.Fatal("Flush returned before the last capacity was written")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(agent.wire.release)
+	letGo()
 	<-flushed
 	frames := agent.wire.sent()
 	require.Positive(t, count(frames, releasedOf(run)))
-	require.Equal(t, 0, lastCapacity(frames).Free, "the stop's capacity went out last")
-	require.Empty(t, lastCapacity(frames).Occupied)
+	require.Equal(t, 0, lastCapacity(frames).Free)
+	require.Empty(t, lastCapacity(frames).Occupied, "the stop's last capacity went out")
+}
+
+// Close ends a sandbox's removal that waits for its context: Wait does not outlive it (B86).
+func TestCloseEndsARemovalInFlight(t *testing.T) {
+	t.Parallel()
+	removing, giveUp := make(chan struct{}), make(chan struct{})
+	executor := executorFunc(func(ctx context.Context, assign protocol.Assign, started func(time.Time)) runs.Execution {
+		started(time.Now())
+		return runs.Execution{Outcome: protocol.Outcome{Verdict: "green"}, Release: func(ctx context.Context) (runs.Release, error) {
+			close(removing)
+			select {
+			case <-ctx.Done():
+			case <-giveUp: // the test failed: its cleanup must not hang
+			}
+			return runs.Release{}, errors.New("removal interrupted")
+		}}
+	})
+	agent := newMachineWith(t, 1, nil, func(options *runs.Options) { options.Executor = executor })
+	t.Cleanup(func() { close(giveUp) })
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, uuid.New(), 1, 1)))
+	<-removing
+	agent.Close()
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		agent.Wait()
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait outlived Close while a removal waited for its context")
+	}
+}
+
+// executorFunc is an Executor of one function.
+type executorFunc func(ctx context.Context, assign protocol.Assign, started func(time.Time)) runs.Execution
+
+func (f executorFunc) Execute(ctx context.Context, assign protocol.Assign, started func(time.Time)) runs.Execution {
+	return f(ctx, assign, started)
 }

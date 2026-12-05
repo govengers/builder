@@ -527,11 +527,21 @@ func (m *Machine) release(kept *pair, execution Execution) (Release, bool) {
 	if execution.Release == nil {
 		return Release{}, true
 	}
+	// The removal's context ends with the machine (Close), so no removal outlives it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.wait.Go(func() { // the execution's goroutine holds the group: Wait cannot have returned
+		select {
+		case <-m.closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	})
 	var release Release
 	counted := false
 	removed := m.retry("runs.leftover", Pair{Run: kept.assign.Run, Fence: kept.assign.Fence}, func() error {
 		var err error
-		release, err = execution.Release(context.Background())
+		release, err = execution.Release(ctx)
 		if err != nil && !counted {
 			counted = true
 			m.leftover(1)
@@ -672,9 +682,9 @@ func (m *Machine) Holding() bool {
 	return slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), func(kept *pair) bool { return kept.state.executes() })
 }
 
-// Close ends the queue's sender, the store's removals and the retries of durable writes and
-// removals; the agent's next start takes what is left (B86). It cancels no execution: Stop or
-// Fence first, then Close, then Wait.
+// Close ends the queue's sender, the store's removals, the retries of durable writes and
+// removals and the context of every sandbox's removal in flight; the agent's next start takes
+// what is left (B86). It cancels no execution: Stop or Fence first, then Close, then Wait.
 func (m *Machine) Close() { m.closeOnce.Do(func() { close(m.closing) }) }
 
 // Wait waits for every execution and the queue's sender to end; Close or a stop ends them.

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,7 +38,9 @@ type HostOptions struct {
 	Registerer   prometheus.Registerer
 	Namespace    string
 	// Rhythm is the socket's timing, zero for B82's and B85's.
-	Rhythm          socket.Rhythm
+	Rhythm socket.Rhythm
+	// StopBound bounds the agent's stop, zero for B86's 25 s.
+	StopBound       time.Duration
 	Executor        runs.Executor
 	Store           runs.Store
 	RemoveLeftovers func(ctx context.Context) error
@@ -52,6 +55,8 @@ type Host struct {
 	machine atomic.Pointer[runs.Machine]
 	// cleaned is the start's removal of what an earlier process left, done (B86).
 	cleaned atomic.Bool
+	// sending, nil but in tests, is called before each frame is written: a slow sender.
+	sending func()
 }
 
 // NewHost checks the options.
@@ -119,7 +124,12 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	var connection *socket.Socket
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: h.options.Executor, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
-		Send: func(generation int64, frame any) error { return connection.Send(generation, frame) },
+		Send: func(generation int64, frame any) error {
+			if h.sending != nil {
+				h.sending()
+			}
+			return connection.Send(generation, frame)
+		},
 	})
 	if err != nil {
 		return err
@@ -162,10 +172,13 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		case <-running.Done():
 			return nil // another task ended the agent
 		}
-		bounded, cancel := context.WithTimeout(context.Background(), stopBound)
-		defer cancel()
-		machine.Stop(bounded)
-		machine.Flush(bounded)
+		bound := cmp.Or(h.options.StopBound, stopBound)
+		flushing, cancelFlush := context.WithTimeout(context.Background(), bound)
+		defer cancelFlush()
+		stopping, cancelStop := context.WithTimeout(flushing, bound-time.Duration(float64(bound)*float64(flushShare)/float64(stopBound)))
+		defer cancelStop()
+		machine.Stop(stopping)
+		machine.Flush(flushing)
 		return errStopDone
 	}
 	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, stop}, []task{
@@ -175,8 +188,13 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 }
 
 // stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
-// container's usual termination grace.
-const stopBound = 25 * time.Second
+// container's usual termination grace; of it, flushShare is kept for the last frames, so a stop
+// that waits on a verdict the leader never settles still writes its last capacity. A shorter
+// StopBound keeps the same share.
+const (
+	stopBound  = 25 * time.Second
+	flushShare = 3 * time.Second
+)
 
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
