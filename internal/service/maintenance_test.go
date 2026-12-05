@@ -164,7 +164,9 @@ func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		run, err := application.Runs.ByID(t.Context(), requested.ID)
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.MaintenanceUntil != nil && run.MaintenanceUntil.Equal(end)
 	}, 10*time.Second, 20*time.Millisecond, "the intake moved the deadline")
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
@@ -341,9 +343,12 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
-	ctx := context.WithoutCancel(t.Context()) // the check may outlive the test by one tick
 	require.Never(t, func() bool {
-		run, err := application.Runs.ByID(ctx, requested.ID)
+		// The look may outlive the test by one tick (require.Never leaves its last one running), so
+		// not the test's context, but a bound of its own: the pool's close in the cleanup waits for it.
+		look, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.State != model.RunStateWaiting
 	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
 	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)

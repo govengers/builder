@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { barPath, durationTick, labelled, segmentsOf, ticks } from './chart'
+import { barPath, durationTick, durationTicks, labelled, segmentsOf, ticks } from './chart'
 
 test('the scale has round ticks from zero past the largest value', () => {
   expect(ticks(9)).toEqual([0, 2.5, 5, 7.5, 10])
@@ -39,5 +39,20 @@ test('a duration tick has the precision of its step: a fine scale never reads 0.
   expect(durationTick(750, 250, clock)).toBe('750 ms')
   expect(durationTick(2500, 2500, clock)).toBe('2.5 s')
   expect(durationTick(30_000, 10_000, clock)).toBe('30 s')
-  expect(durationTick(600_000, 300_000, clock)).toBe('clock 600000')
+  expect(durationTick(600_000, 300_000, clock)).toBe('10 min')
+  expect(durationTick(5_400_000, 1_800_000, clock)).toBe('1 h 30 min')
+  expect(durationTick(7_200_000, 3_600_000, clock)).toBe('2 h')
+})
+
+test('a duration scale from a minute\'s step on has whole minutes or hours, never 3 min 20 s', () => {
+  const minute = 60_000
+  const saved = durationTicks(10 * minute) // the time saved by replay of a week
+  expect(saved).toEqual([0, 5, 10].map((count) => count * minute))
+  expect(saved.map((tick) => durationTick(tick, saved[1]!, String))).toEqual(['0 min', '5 min', '10 min'])
+  expect(durationTicks(3 * 60 * minute)).toEqual([0, 1, 2, 3].map((count) => count * 60 * minute))
+  expect(durationTicks(80)).toEqual(ticks(80)) // under a minute's step, the decimal ticks
+  // a rough step under a minute whose decimal step is 100 s: whole minutes, not 1 min 40 s and 3 min 20 s
+  const boundary = durationTicks(220_000)
+  expect(boundary).toEqual([0, 1, 2, 3, 4].map((count) => count * minute))
+  expect(boundary.map((tick) => durationTick(tick, boundary[1]!, String))).toEqual(['0 min', '1 min', '2 min', '3 min', '4 min'])
 })

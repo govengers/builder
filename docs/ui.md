@@ -44,7 +44,7 @@ that changes state live on the Live page) run on every change.
 
 Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
 `dd.MM.yyyy`, a clock time `HH:mm`, in the browser's time zone (the copy of govengers/ui's
-`format.ts` keeps its number and size helpers only); durations through `formatClock` (`ui/src/runs/time.ts`).
+`format.ts` keeps its number and size helpers only); durations through `formatClock` (`ui/src/runs/time.ts`), except a chart's scale ticks, which take their precision from the scale's step (`durationTick` in `ui/src/charts/chart.ts`: "25 ms", "0.25 s", "10 min", "2 h").
 No page formats a date with `toLocaleString` or `Intl` defaults.
 
 Surfaces, ink and lines are the library's tokens in both themes; the data palette (status tones,
@@ -204,7 +204,8 @@ runs; weeks carry no percentile. Every chart has a legend and a table view (the 
 below 3:1 against the light surface, validated with the dataviz validator, so the numbers never rest
 on colour alone); a chart without data says so instead of drawing an empty scale. A line marks every
 isolated day between gaps, which has no segment, and a duration scale takes its ticks' precision from
-its step (milliseconds under a second's step), so a fine scale never reads "0.0 s" throughout. The
+its step (milliseconds under a second's step, whole minutes or hours from a minute's step, never
+"3 min 20 s"), so a fine scale never reads "0.0 s" throughout. The
 scope is a search field over the projects (the first 20 whose name starts with what it holds): taking
 a name narrows the page to the project of exactly that name (typed in any case; names are lower
 case), an unknown name is said so in a live region that is always there and changes nothing. The

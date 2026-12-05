@@ -564,9 +564,11 @@ func hangingGit(t *testing.T) *hanging {
 	directory := t.TempDir()
 	created := &hanging{path: filepath.Join(directory, "git"), started: filepath.Join(directory, "started")}
 	// The descendants ignore SIGTERM (an ignored signal stays ignored across exec): only the group's
-	// SIGKILL ends them. The started file names the group's leader, git's pid.
+	// SIGKILL ends them. The started file names the group's leader, git's pid; it is written aside
+	// and renamed, so a reader never sees it created but not yet written.
 	descendant := "(trap '' TERM; exec sleep 60) & "
-	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) " + descendant + descendant + "echo $$ > '" + created.started + "'; wait; exit 0;; esac\nexec git \"$@\"\n"
+	announce := "echo $$ > '" + created.started + ".writing' && mv '" + created.started + ".writing' '" + created.started + "'; "
+	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) " + descendant + descendant + announce + "wait; exit 0;; esac\nexec git \"$@\"\n"
 	require.NoError(t, os.WriteFile(created.path, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
 	return created
 }

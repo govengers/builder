@@ -53,7 +53,8 @@ func (r *Repositories) MirrorHeads(ctx context.Context, project uuid.UUID) (map[
 
 // MarkMirror makes sure the mirror is marked with the project's URL generation (B111): a mirror
 // marked with another, or not at all, is emptied and marked in one transaction, so a mirror of a
-// former origin is never published into or indexed. It answers whether it emptied anything.
+// former origin is never published into or indexed. It answers whether it emptied anything. Its
+// caller holds the project's lock: a reset is a transaction of the mirror's refs.
 func (r *Repositories) MarkMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error) {
 	marker, err := r.generationMarker(ctx, project, urlGeneration)
 	if err != nil {
@@ -90,7 +91,8 @@ func (r *Repositories) hideMirror(ctx context.Context, project uuid.UUID) error 
 }
 
 // ResetMirror deletes every mirror branch and marks the mirror with urlGeneration in one
-// transaction: the step of a change of originUrl before its commit (B110), and MarkMirror's.
+// transaction: the step of a change of originUrl before its commit (B110), and MarkMirror's. The
+// caller holds the project's lock, as for every transaction of the mirror's refs.
 func (r *Repositories) ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
 	marker, err := r.generationMarker(ctx, project, urlGeneration)
 	if err != nil {
@@ -105,8 +107,47 @@ func (r *Repositories) ResetMirror(ctx context.Context, project uuid.UUID, urlGe
 		fmt.Fprintf(&commands, "delete %s%s %s\n", mirrorRefs, branch, id)
 	}
 	fmt.Fprintf(&commands, "update %s %s\n", mirrorGenerationRef, marker)
-	_, err = r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	return r.mirrorTransaction(ctx, project, commands.String())
+}
+
+// mirrorTransaction runs one `git update-ref --stdin` transaction of the mirror's refs. The caller
+// holds the project's lock (B114), under which the server alone writes refs/origin/: a lock file
+// there is one a transaction left when it was killed, and it is removed first, else every later
+// transaction naming its ref would fail. git is ended with SIGTERM, never a kill mid-transaction,
+// so it removes its own lock files.
+func (r *Repositories) mirrorTransaction(ctx context.Context, project uuid.UUID, commands string) error {
+	if err := removeMirrorLocks(r.Path(project)); err != nil {
+		return err
+	}
+	_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands), interrupt: true})
 	return err
+}
+
+// removeMirrorLocks removes the lock files below a repository's refs/origin/ (B111), through
+// os.Root, so no link leads the removal out of the repository.
+func removeMirrorLocks(repository string) error {
+	root, err := os.OpenRoot(repository)
+	if err != nil {
+		return fmt.Errorf("git: remove the mirror's lock files: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	err = fs.WalkDir(root.FS(), "refs/origin", func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
+			return err
+		case !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lock"):
+			if err := root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("git: remove the mirror's lock files: %w", err)
+	}
+	return nil
 }
 
 // PublishMirror changes mirror refs in one `git update-ref --stdin` transaction, every old value
@@ -137,7 +178,7 @@ func (r *Repositories) PublishMirror(ctx context.Context, project uuid.UUID, url
 			fmt.Fprintf(&commands, "update %s %s %s\n", name, update.New, update.Old)
 		}
 	}
-	_, err = r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	err = r.mirrorTransaction(ctx, project, commands.String())
 	if err == nil {
 		return nil
 	}
@@ -151,7 +192,8 @@ func (r *Repositories) PublishMirror(ctx context.Context, project uuid.UUID, url
 	return fmt.Errorf("git: publish the mirror: %w", err)
 }
 
-// generationMarker is the blob that names a URL generation, written into the project's objects.
+// generationMarker is the blob that names a URL generation, written into the project's objects
+// every time: a marker a window deleted under its ref is written again by the next mark.
 func (r *Repositories) generationMarker(ctx context.Context, project uuid.UUID, urlGeneration int64) (string, error) {
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err

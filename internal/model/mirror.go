@@ -131,9 +131,13 @@ func NewFetchLimits(packMebibytes int64) FetchLimits {
 type BranchPattern string
 
 // ValidateBranchPattern checks a pattern: a branch name git accepts once its `*` is replaced,
-// with at most one `*`.
+// with at most one `*`, named without refs/heads/ (a pattern `refs/heads/main` would protect a
+// branch of that literal name, an admin's likely slip). `*` alone protects every branch of one
+// path component.
 func ValidateBranchPattern(pattern string) error {
 	switch {
+	case strings.HasPrefix(pattern, "refs/"):
+		return fmt.Errorf("%w: a branch pattern names the branch without refs/heads/", ErrInvalid)
 	case strings.Count(pattern, "*") > 1:
 		return fmt.Errorf("%w: a branch pattern has at most one *", ErrInvalid)
 	case !ValidBranchName(strings.Replace(pattern, "*", "x", 1)):

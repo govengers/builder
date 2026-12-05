@@ -640,8 +640,10 @@ func TestAnExecutionThatPanickedLeavesTheLogToTheNextAttempt(t *testing.T) {
 func readFrom(t *testing.T, reader *service.LogReader, offset int64) string {
 	t.Helper()
 	var read bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	for {
-		size, complete, err := reader.Wait(t.Context(), offset)
+		size, complete, err := reader.Wait(ctx, offset)
 		require.NoError(t, err)
 		chunk := make([]byte, size-offset)
 		count, err := reader.ReadAt(chunk, offset)
