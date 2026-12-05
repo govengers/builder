@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -17,8 +18,11 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/probe"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // agentUsage is the agent's command line: no argument runs the agent, `probe` checks a running one.
@@ -100,12 +104,18 @@ func serveAgent() error {
 	config.Print()
 	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
 	registry := telemetry.NewRegistry()
+	agentDirectory := filepath.Join(values.dataDirectory, "agent")
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<run>/log (B89)
+	if err != nil {
+		return err
+	}
+	limits := protocol.Limits{
+		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce,
-		Limits: protocol.Limits{
-			CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
-		},
+		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
+		Executions: executionsOf(values.dataDirectory, limits, logs, noWorkspaceCheckoutYet), Store: agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err
@@ -123,6 +133,40 @@ func serveAgent() error {
 		return err
 	}
 	return running.Run(ctx)
+}
+
+// executionsOf builds the agent's executions once it holds its directory and knows its instance:
+// its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
+// (B88) and checkout's workspaces, each sandbox under limits.
+func executionsOf(dataDirectory string, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+	return func(identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
+		runner, err := agent.InstallRunner(filepath.Join(dataDirectory, "agent"), version)
+		if err != nil {
+			return nil, err
+		}
+		executor, err := execute.New(execute.Options{
+			DataDirectory: dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
+			Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: checkout,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return agent.ExecutionsOf(executor, limits), nil
+	}
+}
+
+// summaryNoWorkspaceCheckoutYet is the verdict of every run on an agent until W9a's workspace
+// checkout (A3) replaces noWorkspaceCheckoutYet.
+const summaryNoWorkspaceCheckoutYet = "the sandbox could not be prepared: no workspace checkout yet (W9a A3)"
+
+// errNoWorkspaceCheckoutYet is noWorkspaceCheckoutYet's cause.
+var errNoWorkspaceCheckoutYet = errors.New("the agent has no workspace checkout before W9a A3")
+
+// noWorkspaceCheckoutYet is the agent's checkout until W9a A3 brings the workspace writer: it
+// writes nothing and refuses, so every run on an agent ends errored with
+// summaryNoWorkspaceCheckoutYet. A3 removes it.
+func noWorkspaceCheckoutYet(context.Context, execute.Assignment, string) error {
+	return &execute.SummaryError{Summary: summaryNoWorkspaceCheckoutYet, Err: errNoWorkspaceCheckoutYet}
 }
 
 // probeAgent asks the agent in the same container for /api/ready and answers the exit code: 0 when it
