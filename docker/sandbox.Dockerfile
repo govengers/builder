@@ -24,6 +24,18 @@ FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb472
 # instead of downloading one per run.
 FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
 
+# git from trixie-backports: trixie's own git is 2.47, and the origin mirror (B111) needs 2.50 or later, so its
+# tests would skip in this image. Pinned to the minor version as docker/server.Dockerfile pins its packages
+# (backports keeps only the newest release); the check fails the build when an older git is the one on PATH.
+RUN set -eux; \
+    printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
+        > /etc/apt/sources.list.d/trixie-backports.sources; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends -t trixie-backports 'git=1:2.53.*'; \
+    rm -rf /var/lib/apt/lists/*; \
+    version="$(git --version | cut -d' ' -f3)"; \
+    dpkg --compare-versions "${version}" ge 2.50 || { echo "git ${version} is older than 2.50" >&2; exit 1; }
+
 ARG TARGETARCH
 ARG JUST_VERSION=1.59.0
 # just from its release, checked against the release's SHA256SUMS
