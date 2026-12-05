@@ -1,0 +1,23 @@
+/*
+ * The data palette of builder's charts and status marks, from docs/mockups/live.html, which
+ * validated it for colour-blind separation: status tones (good, warning, serious, critical), the
+ * series s1 to s6 and neutral. Surfaces, ink and lines stay the library's tokens (ui/tokens.css);
+ * these are the colours of marks only. Text is never drawn in a series colour.
+ */
+:root {
+  --chart-good: #0aac23;
+  --chart-warning: #fbb315;
+  --chart-serious: #f18a59;
+  --chart-critical: #dc3c3d;
+  --chart-s1: light-dark(#257de0, #338ced);
+  --chart-s2: light-dark(#f47230, #e76624);
+  --chart-s3: light-dark(#00b894, #00a888);
+  --chart-s4: light-dark(#f2a600, #d28e05);
+  --chart-s5: light-dark(#ee7fac, #e24d8b);
+  --chart-s6: light-dark(#6a4ce2, #9887ef);
+  --chart-neutral: light-dark(#a1a1aa, #52525b);
+  --chart-grid: light-dark(#ececef, #2a2a2f);
+  --chart-axis: light-dark(#c2c2c8, #47474d);
+  /* the text of a delta that is good news: a step darker than the mark in light, lighter in dark */
+  --chart-good-ink: light-dark(#006c10, #53c556);
+}

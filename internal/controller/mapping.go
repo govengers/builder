@@ -29,10 +29,10 @@ func toRunItem(run model.Run) api.RunItem {
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
 		State: api.RunState(run.State), ExitCode: run.ExitCode, ServerVersion: optionalText(run.ServerVersion),
 		Stages: toRunStages(run.Stages), StageDurations: toStageDurations(run.StageDurations()),
-		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
+		Summary: run.Summary, RequestedBy: run.RequestedBy, RequestedByName: run.RequestedByName, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
-		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil,
+		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil, AgentID: run.AgentID,
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
@@ -69,7 +69,7 @@ func toRunStages(stages model.Stages) api.RunStages {
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated,
 		CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes: stages.LogBytes,
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported,
 	}
 }
 

@@ -68,7 +68,7 @@ func (r *KeyRepository) Create(ctx context.Context, key model.NewAPIKey, keyHash
 	var created *model.APIKey
 	change := Change{Operation: "createKey", Parameters: map[string]string{"name": key.Name, "role": string(key.Role)}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
+		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{ID: key.ID, Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
 		created = toAPIKey(row)
 		return err
 	})
@@ -87,14 +87,31 @@ func (r *KeyRepository) ActiveByHash(ctx context.Context, keyHash []byte) (*mode
 	return toAPIKey(row), nil
 }
 
+// ActiveByID answers the active key of that id, or model.ErrNotFound: a revoked key is none.
+func (r *KeyRepository) ActiveByID(ctx context.Context, id uuid.UUID) (*model.APIKey, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetActiveAPIKeyByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("find key %s: %w", id, mapError(err))
+	}
+	return toAPIKey(row), nil
+}
+
 // Revoke revokes a key after guard approved it with the key and the count of active admin
 // keys, all locked in one transaction, so two revocations cannot both pass (INT-006).
 func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(target model.APIKey, activeAdmins int) error) (*model.APIKey, error) {
 	var revoked *model.APIKey
 	change := Change{Operation: "revokeKey", Parameters: map[string]string{"id": id.String()}}
-	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+	// one lock order for every revocation (the active admins, then the acting key, then the
+	// target): the acting admin's key is among the locked admins, so holding it adds no wait
+	err := r.transactions.writeHoldingCallerItself(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		if err := writeKind(ctx, queries, kindRevoke); err != nil {
+			return err
+		}
 		activeAdmins, err := queries.LockActiveAdminKeys(ctx)
 		if err != nil {
+			return err
+		}
+		if err := holdCaller(ctx, queries); err != nil {
 			return err
 		}
 		locked, err := queries.LockAPIKey(ctx, id)

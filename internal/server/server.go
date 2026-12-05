@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -39,13 +40,16 @@ const Namespace = "builder"
 // probes are the health routes: no wide event and no request metrics (LAY-004).
 var probes = []string{health.LivenessRoute, health.ReadinessRoute}
 
-// Options configures the router; every field is required but Public, Agents, Authenticated and Available. Public
-// mounts routes on the router's root outside the API key, with the wide events and the request
-// metrics of every route: the git remote, which takes HTTP basic authentication with a run's push
-// token (design B64). Authenticated mounts routes beside livewire's, behind the API key: the log
-// stream (B72). Available, when set, answers an error while the server cannot serve the API (a
-// server that does not lead its installation, B81): every route but the health routes and the
-// version answers 503 then; sockets already open stay.
+// Options configures the router; every field is required but Public, Agents, Authenticated, UI,
+// TrustedOrigins and Available. Public mounts routes on the router's root outside the API key,
+// with the wide events and the request metrics of every route: the git remote, which takes HTTP
+// basic authentication with a run's push token (design B64). Authenticated mounts routes beside
+// livewire's, behind the API key or the session: the log stream (B72). UI serves every GET outside
+// the API, the session and the git routes: the embedded UI (internal/web, DEP-001); without it
+// those paths answer 404 too. Available, when set, answers an error while the server cannot serve
+// the API (a server that does not lead its installation, B81): every route but the health routes,
+// the version, the agents' socket and the UI's files answers 503 then, the sign-in and the session
+// included; sockets already open stay.
 type Options struct {
 	Engine         *livewire.Engine
 	Authentication *authentication.Authentication
@@ -58,12 +62,19 @@ type Options struct {
 	// does not lead closes an agent's dial with 4503 instead of answering 503.
 	Agents        func(router gin.IRouter)
 	Authenticated func(router gin.IRouter)
-	Available     func() error
+	UI            http.Handler
+	// TrustedOrigins are the origins (ALLOWED_ORIGINS) a browser's write and socket may come from
+	// besides the server's own.
+	TrustedOrigins []string
+	Available      func() error
 	// Fence, when set, bounds a request's database work by the leadership (B81): a pause ends
 	// its context. A socket's upgrade is not fenced: the socket outlives a pause, its units are
 	// fenced one by one (NewUnitStarter).
 	Fence func(ctx context.Context) (context.Context, context.CancelFunc)
 }
+
+// serverPaths are the paths the UI never answers: an unknown path at or below them is a JSON 404.
+var serverPaths = []string{"/api", "/auth", "/git"}
 
 // version is the body of VersionPath.
 type version struct {
@@ -95,17 +106,24 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	crossOrigin, err := newCrossOrigin(options.TrustedOrigins)
+	if err != nil {
+		return nil, err
+	}
 	router := gin.New()
-	router.Use(recovery(), wideEvents, countQueries, requestMetrics)
-	router.NoRoute(func(ginContext *gin.Context) { writeError(ginContext, livewire.NotFound()) })
+	router.Use(recovery(), wideEvents, countQueries, requestMetrics, crossOrigin)
+	router.NoRoute(notFound(options.UI))
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })
 	if options.Agents != nil {
 		options.Agents(router)
 	}
 	if options.Available != nil {
-		router.Use(available(options.Available, options.Fence))
+		router.Use(available(options.Available, options.Fence, options.UI))
 	}
+	// A browser's sign-in with a key and its session (docs/ui.md), outside the API's key; after
+	// Available: a sign-in reads the keys and the sessions.
+	authginadapter.RegisterRoutes(router, options.Authentication.Routes())
 	if options.Public != nil {
 		options.Public(router)
 	}
@@ -127,11 +145,47 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	return router, nil
 }
 
-// available answers 503 while the server cannot serve, and fences every request but a socket's
-// upgrade, before authentication, which reads the
-// record too; the error is recorded on the request's wide event.
-func available(check func() error, fence func(ctx context.Context) (context.Context, context.CancelFunc)) gin.HandlerFunc {
+// notFound answers what no route serves: a GET or HEAD outside the server's own paths is the UI's
+// (registered last, API-010), anything else the one error body.
+func notFound(ui http.Handler) gin.HandlerFunc {
 	return func(ginContext *gin.Context) {
+		request := ginContext.Request
+		if servesUI(ui, request) {
+			ginContext.Status(http.StatusOK) // gin presets 404 for what no route serves
+			ui.ServeHTTP(ginContext.Writer, request)
+			return
+		}
+		writeError(ginContext, livewire.NotFound())
+	}
+}
+
+// isServerPath says whether path names the server's own routes, however it is written: cleaned
+// and in any case, so neither "//api/x", "/x/../api" nor "/API" reaches the UI.
+func isServerPath(raw string) bool {
+	path := cleanPath(raw)
+	for _, prefix := range serverPaths {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// servesUI says whether the UI answers request: a GET or HEAD outside the server's own paths.
+func servesUI(ui http.Handler, request *http.Request) bool {
+	return ui != nil && (request.Method == http.MethodGet || request.Method == http.MethodHead) && !isServerPath(request.URL.Path)
+}
+
+// available answers 503 while the server cannot serve, and fences every request but a socket's
+// upgrade, before authentication, which reads the record too; the error is recorded on the
+// request's wide event. A request for the UI's files passes: they are embedded, and a page that
+// loads during a pause shows the 503 of its first API request with a retry.
+func available(check func() error, fence func(ctx context.Context) (context.Context, context.CancelFunc), ui http.Handler) gin.HandlerFunc {
+	return func(ginContext *gin.Context) {
+		if servesUI(ui, ginContext.Request) {
+			ginContext.Next() // the UI's files read no record; the page's own requests get the 503
+			return
+		}
 		err := check()
 		if err == nil {
 			if fence != nil && !websocket.IsWebSocketUpgrade(ginContext.Request) {

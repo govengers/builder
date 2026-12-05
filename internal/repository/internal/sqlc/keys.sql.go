@@ -64,21 +64,45 @@ func (q *Queries) GetActiveAPIKeyByHash(ctx context.Context, keyHash []byte) (Ap
 	return i, err
 }
 
+const getActiveAPIKeyByID = `-- name: GetActiveAPIKeyByID :one
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at
+FROM api_keys WHERE id = $1 AND revoked_at IS NULL
+`
+
+func (q *Queries) GetActiveAPIKeyByID(ctx context.Context, id uuid.UUID) (ApiKey, error) {
+	row := q.db.QueryRow(ctx, getActiveAPIKeyByID, id)
+	var i ApiKey
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Role,
+		&i.KeyHash,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.RevokedBy,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const insertAPIKey = `-- name: InsertAPIKey :one
-INSERT INTO api_keys (name, role, key_hash, created_by)
-VALUES ($1, $2, $3, $4)
+INSERT INTO api_keys (id, name, role, key_hash, created_by)
+VALUES (coalesce($1::uuid, uuidv7()), $2, $3, $4, $5)
 RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at
 `
 
 type InsertAPIKeyParams struct {
+	ID        *uuid.UUID
 	Name      string
 	Role      string
 	KeyHash   []byte
 	CreatedBy *uuid.UUID
 }
 
+// The key's id is its creator's when it chose one (a client id, D18), else the database's.
 func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) (ApiKey, error) {
 	row := q.db.QueryRow(ctx, insertAPIKey,
+		arg.ID,
 		arg.Name,
 		arg.Role,
 		arg.KeyHash,
@@ -177,11 +201,12 @@ func (q *Queries) LockAPIKey(ctx context.Context, id uuid.UUID) (ApiKey, error) 
 
 const lockActiveAdminKeys = `-- name: LockActiveAdminKeys :one
 SELECT count(*) FROM (
-    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL FOR UPDATE
+    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL ORDER BY id FOR UPDATE
 ) AS admins
 `
 
 // Locks every active admin key and counts them, so two revocations cannot both leave none.
+// In id order, so two revocations lock them in the same order and never deadlock.
 func (q *Queries) LockActiveAdminKeys(ctx context.Context) (int64, error) {
 	row := q.db.QueryRow(ctx, lockActiveAdminKeys)
 	var count int64
@@ -213,5 +238,37 @@ func (q *Queries) RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (Api
 		&i.RevokedBy,
 		&i.RevokedAt,
 	)
+	return i, err
+}
+
+const shareActiveAPIKey = `-- name: ShareActiveAPIKey :one
+SELECT id FROM api_keys WHERE id = $1 AND revoked_at IS NULL FOR SHARE
+`
+
+// Holds the acting key of a write against its revocation until the write commits: a revocation
+// that committed first leaves no row, one that comes later waits for the write.
+func (q *Queries) ShareActiveAPIKey(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, shareActiveAPIKey, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const swapWriteKind = `-- name: SwapWriteKind :one
+WITH previous AS (SELECT coalesce(current_setting('builder.write_kind', true), '') AS kind)
+SELECT previous.kind::text AS previous, set_config('builder.write_kind', $1::text, true) AS current FROM previous
+`
+
+type SwapWriteKindRow struct {
+	Previous string
+	Current  string
+}
+
+// The kind of the writes this transaction made so far (” for none), set to kind from now on; a
+// setting local to the transaction, so a batch's calls see each other's and nothing outlives it.
+func (q *Queries) SwapWriteKind(ctx context.Context, kind string) (SwapWriteKindRow, error) {
+	row := q.db.QueryRow(ctx, swapWriteKind, kind)
+	var i SwapWriteKindRow
+	err := row.Scan(&i.Previous, &i.Current)
 	return i, err
 }

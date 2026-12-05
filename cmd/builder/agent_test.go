@@ -21,7 +21,7 @@ func agentReady(t *testing.T, status int) {
 	t.Setenv("METRICS_ADDRESS", server.Listener.Addr().String())
 }
 
-// `builder agent probe` exits 0 when the agent's /ready answers 200, else 1 with the reason (B101).
+// `builder agent probe` exits 0 when the agent's /api/ready answers 200, else 1 with the reason (B101).
 func TestTheAgentProbeAsksReady(t *testing.T) {
 	agentReady(t, http.StatusOK)
 	var output strings.Builder

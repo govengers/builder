@@ -22,6 +22,7 @@ export interface AgentItem {
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
 export interface CreateKeyRequest {
+  id?: string
   name: string
   role: Role
 }
@@ -139,6 +140,7 @@ export interface RunItem {
   exitCode: number | null
   summary: string
   requestedBy: string
+  requestedByName: string
   cancelledBy: string | null
   createdAt: string
   queuedAt: string | null
@@ -154,6 +156,7 @@ export interface RunItem {
   savedSeconds: number | null
   filesPrunedAt: string | null
   maintenanceUntil: string | null
+  agentId: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */
@@ -176,13 +179,15 @@ export interface RunStages {
   commandEndedAt: string | null
   sandboxRemovedAt: string | null
   logBytes: number | null
+  deliveredAt: string | null
+  reportedAt: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunState */
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
 
 /** github.com/govengers/builder/pkg/api.Stage */
-export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'record' | 'verdict'
+export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'assign' | 'deliver' | 'report' | 'record' | 'verdict'
 
 /** github.com/govengers/builder/pkg/api.StageDuration */
 export interface StageDuration {

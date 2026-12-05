@@ -26,14 +26,15 @@ INSERT INTO run_facts (
     slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
     container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
     remove_milliseconds, record_milliseconds, verdict_milliseconds, pack_bytes, pack_objects,
-    checkout_files, checkout_bytes, log_bytes
+    checkout_files, checkout_bytes, log_bytes, assign_milliseconds, deliver_milliseconds, report_milliseconds
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7,
     $8, $9, $10, $11, $12, $13, $14, $15, $16,
     $17, $18, $19, $20, $21,
     $22, $23, $24, $25, $26,
     $27, $28, $29, $30, $31,
-    $32, $33, $34, $35, $36
+    $32, $33, $34, $35, $36, $37, $38,
+    $39
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING
 `
@@ -81,6 +82,9 @@ type InsertRunFactParams struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 // One fact per finished run (design B41), written after its verdict was committed; a fact that
@@ -125,6 +129,9 @@ func (q *Queries) InsertRunFact(ctx context.Context, arg []InsertRunFactParams) 
 			a.CheckoutFiles,
 			a.CheckoutBytes,
 			a.LogBytes,
+			a.AssignMilliseconds,
+			a.DeliverMilliseconds,
+			a.ReportMilliseconds,
 		}
 		batch.Queue(insertRunFact, vals...)
 	}

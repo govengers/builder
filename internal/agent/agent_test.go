@@ -23,10 +23,13 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/testdatabase"
 )
 
+var postgres = testdatabase.NewServer()
+
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	goleak.VerifyTestMain(postgres.Main(m))
 }
 
 // liveness bounds a wait for what must come, not how soon: an agent's start publishes its
@@ -121,7 +124,7 @@ func (s *started) get(t *testing.T, route string) (int, string) {
 	return response.StatusCode, string(body)
 }
 
-// The agent serves /metrics and /health from its start, and /ready as its checks say (B101).
+// The agent serves /metrics and /api/health from its start, and /api/ready as its checks say (B101).
 func TestTheAgentServesItsMetricsHealthAndReadiness(t *testing.T) {
 	t.Parallel()
 	var mutex sync.Mutex
@@ -237,6 +240,8 @@ func TestAStandbyWithoutItsListenerEnds(t *testing.T) {
 	case <-time.After(liveness):
 		require.FailNow(t, "a standby without its listener kept waiting")
 	}
+	failed := standby.events.await(t, "startup.agent")
+	require.Equal(t, "failure", failed["outcome"], "a listener's failure is no stop")
 }
 
 // A standby stopped while it waits for the lock ends without an error: a rollout or a stop of a
@@ -254,15 +259,15 @@ func TestAStandbyStoppedWhileItWaitsEndsWithoutAnError(t *testing.T) {
 	require.Equal(t, "stopped while it waited for the data directory", field(stopped, "agent", "state"))
 }
 
-// An unready agent says why on a wide event of its own; /api/ready's body names only the check
+// An unready agent says why on the wide event health.check, as the server does; /api/ready's body names only the check
 // (LAY-004).
 func TestAnUnreadyAgentSaysWhy(t *testing.T) {
 	t.Parallel()
 	running := start(t, t.TempDir(), func() error { return errors.New("no connection to the server") })
 	status, _ := running.get(t, health.ReadinessRoute)
 	require.Equal(t, http.StatusServiceUnavailable, status)
-	unready := running.events.await(t, "agent.unready")
-	require.Equal(t, "server", field(unready, "check", "name"))
+	unready := running.events.await(t, "health.check")
+	require.Equal(t, "server", field(unready, "health", "check"))
 	require.Contains(t, fmt.Sprint(unready["error"]), "no connection to the server")
 }
 
@@ -279,4 +284,35 @@ func TestABrokenInstanceIDIsReplacedLoudly(t *testing.T) {
 	require.Contains(t, fmt.Sprint(field(started, "agent", "instance_error")), "holds no id")
 	_, err := uuid.Parse(fmt.Sprint(field(started, "agent", "instance")))
 	require.NoError(t, err, "a new instance")
+}
+
+// A stop is no failure, also when the agent's work returns as the stop comes: Run answers nil;
+// work that ends before any stop ends the agent with an error.
+func TestAStopIsNoFailureAndWorkThatEndsIsOne(t *testing.T) {
+	t.Parallel()
+	for range 50 {
+		listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		recorded := newEvents()
+		running, err := agent.New(&agent.Options{
+			DataDirectory: t.TempDir(), MetricsListener: listener, Registry: telemetry.NewRegistry(), Emitter: recorded.emitter(), Version: "test",
+			Start: func(ctx context.Context, _ agent.Identity) error { <-ctx.Done(); return nil },
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		ended := make(chan error, 1)
+		go func() { ended <- running.Run(ctx) }()
+		recorded.await(t, "startup.agent")
+		cancel()
+		require.NoError(t, <-ended, "a SIGTERM exits 0")
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	running, err := agent.New(&agent.Options{
+		DataDirectory: t.TempDir(), MetricsListener: listener, Registry: telemetry.NewRegistry(), Emitter: newEvents().emitter(), Version: "test",
+		Start: func(context.Context, agent.Identity) error { return nil },
+	})
+	require.NoError(t, err)
+	require.ErrorContains(t, running.Run(t.Context()), "its work ended before its stop")
 }

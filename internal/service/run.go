@@ -119,6 +119,11 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 // Fields are the fields a run read filters, sorts and searches by.
 func (s *RunService) Fields() query.Fields { return repository.RunFields() }
 
+// RunningOnAgents narrows a read of runs to the running runs that agents hold (the Fleet page).
+func (s *RunService) RunningOnAgents(context.Context) (query.Predicate, error) {
+	return repository.RunningOnAgents, nil
+}
+
 // List reads one page of runs.
 func (s *RunService) List(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
 	return s.runs.List(ctx, listQuery)
@@ -569,9 +574,9 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 
 // Assign moves a queued run to running on the agent of key and session, with its fence raised
 // (B83): one guarded move.
-func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID) (*model.Run, error) {
+func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID, taken time.Time) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
-		assigned, err := current.Assigned(agent, session)
+		assigned, err := current.Assigned(agent, session, taken)
 		assigned.ServerVersion = s.version
 		return assigned, err
 	})

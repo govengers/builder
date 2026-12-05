@@ -8,3 +8,6 @@ func SetUnlockTimeout(timeout time.Duration) time.Duration {
 	unlockTimeout = timeout
 	return before
 }
+
+// RunSQL is what the filterable reads of runs read from, for a test of their plans.
+var RunSQL = runSQL
