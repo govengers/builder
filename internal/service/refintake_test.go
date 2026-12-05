@@ -672,7 +672,9 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	require.Equal(t, model.RunStateWaiting, waiting.State, "no count was free")
 	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
 	require.NoError(t, err, "its snapshot is kept")
-	application.Events.AwaitFields(t, map[string]string{"git.push": "waiting for a count", "run.id": requested.ID.String()})
+	kept := application.Events.AwaitFields(t, map[string]string{"git.push": "waiting for a count", "run.id": requested.ID.String()})
+	require.Contains(t, kept["git"], "keep_duration", "the keep's duration against its reserve (B92)")
+	require.Contains(t, kept["git"], "keep_reserve")
 
 	close(trees.release)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String()})

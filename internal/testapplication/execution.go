@@ -311,7 +311,8 @@ type ExecutionOptions struct {
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
 	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero;
-	// KeepReserve is the part of it kept for keeping a push without a free count, a tenth when zero.
+	// KeepReserve is the part of it kept for keeping a push without a free count, the intake
+	// service's default when zero.
 	RecoveryTimeout time.Duration
 	KeepReserve     time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).

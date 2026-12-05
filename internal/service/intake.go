@@ -151,8 +151,8 @@ type IntakeServiceOptions struct {
 	// included; 30 s when zero.
 	RecoveryTimeout time.Duration
 	// KeepReserve is the part of a push's recovery window kept for keeping a push that found no
-	// free count (B92); a tenth of RecoveryTimeout when zero. Tests with a short window set more,
-	// so the keep's git calls never race a busy runner.
+	// free count (B92); defaultKeepReserve of RecoveryTimeout when zero. Tests with a short window
+	// set their own, so the keep's git calls never race a busy runner.
 	KeepReserve time.Duration
 	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
 	// leader before it writes (B81).
@@ -185,7 +185,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, recoveryTimeout/keepShare), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
+		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
 		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
 	}, nil
 }
@@ -428,8 +428,11 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 		return nil
 	case errors.Is(err, ErrNoCount):
 		// The push landed, but no count was free within its taking: the snapshot is kept, and the
-		// run's intake is taken again later, as a run with ref's is (B92).
+		// run's intake is taken again later, as a run with ref's is (B92). The keep's duration
+		// against its reserve shows whether the reserve holds on the host (B92).
+		keeping := time.Now()
 		err := s.keepForCount(ctx, push)
+		we.Duration("git.keep_duration", time.Since(keeping)).Duration("git.keep_reserve", s.keepReserve())
 		if errors.Is(err, model.ErrConflict) {
 			s.pushes.WithLabelValues("late").Inc()
 			we.String("git.push", "late")
@@ -543,13 +546,23 @@ func countWindow(ctx context.Context, reserve time.Duration) (context.Context, c
 	return context.WithDeadline(ctx, deadline.Add(-reserve))
 }
 
-// keepReserve is the part of a push's recovery window kept for keepForCount: a tenth, 3 s at the
-// default (KeepReserve). The keep is a read of the pushed ref and one ref transaction,
-// milliseconds; the rest is the count's (its slot wait and its 20 s timeout).
+// keepReserve is the part of a push's recovery window kept for keepForCount (KeepReserve), 10 s
+// of the default 30 s; the rest is the count's (its slot wait and its 20 s timeout).
 func (s *IntakeService) keepReserve() time.Duration { return s.reserve }
+
+// defaultKeepReserve is the keep's part of a recovery window: a tenth, but at least keepFloor,
+// and never more than half the window, which stays the count's. The keep is a read of the pushed
+// ref and one ref transaction: milliseconds on an idle host, up to 0.1 s on builder's sandbox
+// under a full test suite, more than 4.5 s on a loaded CI runner (B92).
+func defaultKeepReserve(recoveryTimeout time.Duration) time.Duration {
+	return max(recoveryTimeout/keepShare, min(keepFloor, recoveryTimeout/2))
+}
 
 // keepShare: a tenth of the recovery window is kept for keepForCount unless KeepReserve says otherwise.
 const keepShare = 10
+
+// keepFloor is the least a keep gets of a long enough window: twice the slowest keep measured.
+const keepFloor = 10 * time.Second
 
 // defaultRecoveryTimeout bounds taking a push after its client went (B66).
 const defaultRecoveryTimeout = 30 * time.Second
