@@ -62,15 +62,27 @@ const defaultTimeout = 10 * time.Minute
 // Store is version 1 of Objects: fetches by path from the server's repositories.
 type Store struct {
 	options Options
-	bytes   *prometheus.GaugeVec
-	packs   *prometheus.GaugeVec
+	bytes   prometheus.Gauge
+	packs   prometheus.Gauge
 	// creating guards each project's store while it is created, once.
 	creating sync.Map // uuid.UUID -> *sync.Mutex
-	// fetching admits one fetch per project's store at a time: git writes a shallow store's
-	// `shallow` file under a lock of its own, which a second fetch at once fails on.
+	// fetching admits one git process per project's store at a time, a fetch or an unpin: git
+	// writes a shallow store's `shallow` file under a lock of its own, which a second fetch at once
+	// fails on, and every lock file found at the start of a turn is stale.
 	fetching sync.Map // uuid.UUID -> chan struct{} of capacity 1
+	// accounts are the stores' sizes, kept as running totals: a store is read whole once, at its
+	// first fetch in this process, and every later fetch adds the files of its new pack.
+	accountsMutex sync.Mutex
+	accounts      map[uuid.UUID]*account
 	// afterStart is a test's seam (export_test.go): it runs once a fetch's process started.
 	afterStart func()
+}
+
+// account is one store's size: its bytes, its packs, and the files of its packs directory known.
+type account struct {
+	bytes int64
+	packs int
+	known map[string]bool
 }
 
 var _ Objects = (*Store)(nil)
@@ -90,15 +102,15 @@ func New(options *Options) (*Store, error) {
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout
 	}
-	store := &Store{options: resolved, afterStart: func() {}}
-	store.bytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	store := &Store{options: resolved, afterStart: func() {}, accounts: map[uuid.UUID]*account{}}
+	store.bytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
-		Help: "Bytes of the agent's object store per project, measured after each fetch; it only grows until W9b prunes unpinned objects (design B92).",
-	}, []string{"project"})
-	store.packs = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. It only grows until W9b prunes and compacts the stores (design B92).",
+	})
+	store.packs = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_packs",
-		Help: "Packs of the agent's object store per project, measured after each fetch: one more per fetch until W9b compacts the store, and each slows a preparation's lookups (design B92).",
-	}, []string{"project"})
+		Help: "Packs of the agent's object stores, all projects together: one more per fetch until W9b compacts them, and each slows a preparation's lookups (design B92).",
+	})
 	for _, collector := range []prometheus.Collector{store.bytes, store.packs} {
 		if err := resolved.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("hostshare: register metrics: %w", err)

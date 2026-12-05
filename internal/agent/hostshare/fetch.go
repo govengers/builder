@@ -42,6 +42,12 @@ func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commit
 		return "", fmt.Errorf("hostshare: wait for another fetch of %s: %w", project, err)
 	}
 	defer release()
+	if err := s.requireServerRepository(project); err != nil {
+		return "", err
+	}
+	if err := s.removeStaleLocks(project); err != nil {
+		return "", err
+	}
 	repository := s.serverRepository(project)
 	lock, err := takeHold(ctx, repository)
 	if err != nil {
@@ -88,6 +94,8 @@ func (s *Store) runFetch(ctx context.Context, lock *os.File, arguments []string)
 	command.Stderr = &limitedBuffer{buffer: &stderr, limit: stderrLimit}
 	group := &process.Group{}
 	group.Starts(command) // ctx's end kills the whole group
+	// before the start: the timeout program's own clock starts later
+	began := time.Now()
 	started := command.Start()
 	closeError := lock.Close() // the fetch's process group holds the lock now, the agent no longer
 	if started != nil {
@@ -112,12 +120,13 @@ func (s *Store) runFetch(ctx context.Context, lock *os.File, arguments []string)
 	if closeError != nil {
 		return errors.Join(err, fmt.Errorf("close the agent's lock: %w", closeError))
 	}
-	return classify(ctx, command, err, stderr.String())
+	return classify(ctx, command, err, stderr.String(), time.Since(began) >= s.options.Timeout)
 }
 
-// classify names a fetch's failure: the caller's end, the timeout's kill, a commit the server
-// lacks, or git's own words.
-func classify(ctx context.Context, command *exec.Cmd, err error, stderr string) error {
+// classify names a fetch's failure: the caller's end, the timeout's kill (a kill once the timeout
+// passed: a kill before it, the kernel's for memory, is no timeout), a commit the server lacks, or
+// git's own words.
+func classify(ctx context.Context, command *exec.Cmd, err error, stderr string, timeUp bool) error {
 	if err == nil {
 		return nil
 	}
@@ -127,7 +136,7 @@ func classify(ctx context.Context, command *exec.Cmd, err error, stderr string) 
 		return fmt.Errorf("%w: %w", ctx.Err(), err)
 	case strings.Contains(stderr, "not our ref"), strings.Contains(stderr, "unadvertised object"), strings.Contains(stderr, "couldn't find remote ref"):
 		return fmt.Errorf("%w: %s", ErrCommitMissing, stderr)
-	case killedByTimeout(command):
+	case timeUp && killedByTimeout(command):
 		return fmt.Errorf("%w: %w", ErrTimedOut, err)
 	default:
 		return fmt.Errorf("%w: %s", err, stderr)
@@ -148,18 +157,17 @@ func killedByTimeout(command *exec.Cmd) bool {
 	return code == 124 || code == 137
 }
 
-// measure sets the store's gauges after a fetch and names them on the caller's wide event: the
-// store gains one pack per fetch and only grows until W9b prunes and compacts it (B92).
+// measure counts the fetch's new pack into the stores' gauges and names the store's own size on
+// the caller's wide event: the store gains one pack per fetch and only grows until W9b prunes and
+// compacts it (B92).
 func (s *Store) measure(ctx context.Context, project uuid.UUID) {
-	size, packs, err := s.size(project)
+	size, err := s.account(project)
 	we := wideevent.FromContext(ctx)
 	if err != nil {
 		we.Err("store.size_error", err)
 		return
 	}
-	s.bytes.WithLabelValues(project.String()).Set(float64(size))
-	s.packs.WithLabelValues(project.String()).Set(float64(packs))
-	we.Int64("store.bytes", size).Int("store.packs", packs)
+	we.Int64("store.bytes", size.bytes).Int("store.packs", size.packs)
 }
 
 // Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin. It takes the
@@ -172,7 +180,10 @@ func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error 
 	if err != nil {
 		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
 	}
-	defer release()
+	defer release() // held across the listing and the deletion
+	if err := s.removeStaleLocks(project); err != nil {
+		return err
+	}
 	store := s.GitDirectory(project)
 	if _, err := os.Stat(store); errors.Is(err, os.ErrNotExist) {
 		return nil // nothing was fetched, nothing is pinned

@@ -72,14 +72,23 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
 	return nil
 }
 
+// requireServerRepository answers ErrNoRepository for a project whose server repository is not
+// there (never made, or gone since the store was), at every fetch.
+func (s *Store) requireServerRepository(project uuid.UUID) error {
+	if _, err := os.Stat(filepath.Join(s.serverRepository(project), "HEAD")); errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNoRepository, project)
+	} else if err != nil {
+		return fmt.Errorf("hostshare: read the server's repository of %s: %w", project, err)
+	}
+	return nil
+}
+
 // objectFormat is the object format of the server's repository of the project.
 func (s *Store) objectFormat(ctx context.Context, project uuid.UUID) (string, error) {
-	repository := s.serverRepository(project)
-	if _, err := os.Stat(filepath.Join(repository, "HEAD")); errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("%w: %s", ErrNoRepository, project)
-	} else if err != nil {
-		return "", fmt.Errorf("hostshare: read the server's repository of %s: %w", project, err)
+	if err := s.requireServerRepository(project); err != nil {
+		return "", err
 	}
+	repository := s.serverRepository(project)
 	output, err := s.git(ctx, repository, "rev-parse", "--show-object-format")
 	if err != nil {
 		return "", fmt.Errorf("hostshare: read the object format of %s: %w", project, err)
@@ -118,28 +127,118 @@ func (s *Store) environment() []string {
 	}
 }
 
-// size is the bytes of the store's objects and the number of its packs.
-func (s *Store) size(project uuid.UUID) (int64, int, error) {
-	var total int64
-	packs := 0
-	err := filepath.WalkDir(filepath.Join(s.GitDirectory(project), "objects"), func(path string, entry fs.DirEntry, err error) error {
+// account answers the project's store's size after a fetch: read whole at the store's first
+// fetch in this process, then by its packs directory's new files alone (each fetch writes one
+// pack, B92), stat'ing only those. The caller holds the store's turn. The stores' totals are the
+// gauges.
+func (s *Store) account(project uuid.UUID) (account, error) {
+	s.accountsMutex.Lock()
+	defer s.accountsMutex.Unlock()
+	current, found := s.accounts[project]
+	if !found {
+		read, err := s.readWhole(project)
 		if err != nil {
+			return account{}, err
+		}
+		s.accounts[project] = read
+		s.bytes.Add(float64(read.bytes))
+		s.packs.Add(float64(read.packs))
+		return *read, nil
+	}
+	directory := filepath.Join(s.GitDirectory(project), "objects", "pack")
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return account{}, err
+	}
+	for _, entry := range entries {
+		if current.known[entry.Name()] || !entry.Type().IsRegular() {
+			continue
+		}
+		information, err := entry.Info()
+		if err != nil {
+			return account{}, err
+		}
+		current.known[entry.Name()] = true
+		current.bytes += information.Size()
+		s.bytes.Add(float64(information.Size()))
+		if strings.HasSuffix(entry.Name(), ".pack") {
+			current.packs++
+			s.packs.Inc()
+		}
+	}
+	return *current, nil
+}
+
+// readWhole reads the size of every file of the store's objects once.
+func (s *Store) readWhole(project uuid.UUID) (*account, error) {
+	read := &account{known: map[string]bool{}}
+	packs := filepath.Join(s.GitDirectory(project), "objects", "pack")
+	err := filepath.WalkDir(filepath.Join(s.GitDirectory(project), "objects"), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.Type().IsRegular() {
 			return err
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		if strings.HasSuffix(path, ".pack") {
-			packs++
 		}
 		information, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		total += information.Size()
+		read.bytes += information.Size()
+		if filepath.Dir(path) == packs {
+			read.known[entry.Name()] = true
+			if strings.HasSuffix(path, ".pack") {
+				read.packs++
+			}
+		}
 		return nil
 	})
-	return total, packs, err
+	return read, err
+}
+
+// staleLocks are the lock files git takes in a bare store that fetches and deletes refs. The
+// store's turn admits one git process at a time and one agent owns the data directory (B82), so a
+// lock present at the start of a turn was left by a process that died (a canceled or timed out
+// fetch) and would fail every later one.
+var staleLocks = []string{
+	"shallow.lock", "HEAD.lock", "config.lock", "packed-refs.lock",
+	filepath.Join("objects", "info", "packs.lock"), filepath.Join("objects", "info", "alternates.lock"),
+	filepath.Join("objects", "info", "commit-graph.lock"),
+}
+
+// removeStaleLocks removes the store's stale lock files: those of staleLocks and every *.lock
+// below refs/. The caller holds the store's turn.
+func (s *Store) removeStaleLocks(project uuid.UUID) error {
+	store := s.GitDirectory(project)
+	var failures []error
+	for _, name := range staleLocks {
+		if err := os.Remove(filepath.Join(store, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failures = append(failures, err)
+		}
+	}
+	root, err := os.OpenRoot(store)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(failures...)
+	}
+	if err != nil {
+		return fmt.Errorf("hostshare: open the store of %s: %w", project, err)
+	}
+	defer func() { _ = root.Close() }() // read and removals done
+	err = fs.WalkDir(root.FS(), "refs", func(path string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".lock") {
+			if err := root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				failures = append(failures, err)
+			}
+		}
+		return nil
+	})
+	if err := errors.Join(append(failures, err)...); err != nil {
+		return fmt.Errorf("hostshare: remove the stale locks of %s: %w", project, err)
+	}
+	return nil
 }
 
 // stderrLimit bounds what a git process's standard error keeps: enough to classify its failure.
