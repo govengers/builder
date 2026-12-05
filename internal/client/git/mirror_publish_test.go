@@ -292,3 +292,26 @@ func TestAMarkerAWindowDeletedIsWrittenAgainByTheNextMark(t *testing.T) {
 	require.False(t, emptied, "the same generation: nothing to empty")
 	require.Equal(t, "blob", runGit(t, path, "cat-file", "-t", marker), "the marker is back under its ref")
 }
+
+func TestALockFileAKilledTransactionLeftIsRemovedByTheNext(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	first := served.commitFile("README", "first\n")
+	second := served.commitFile("README", "second\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	publish(t, repositories, project, served)
+	stale := filepath.Join(repositories.Path(project), "refs", "origin", "heads", "main.lock")
+
+	require.NoError(t, os.WriteFile(stale, []byte(first+"\n"), 0o600), "a publication's transaction killed mid-way")
+	require.NoError(t, repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", Old: second, New: first}}))
+	require.NoFileExists(t, stale)
+
+	require.NoError(t, os.WriteFile(stale, []byte(second+"\n"), 0o600), "a reset killed mid-way")
+	require.NoError(t, repositories.ResetMirror(t.Context(), project, 2))
+	require.NoFileExists(t, stale)
+	heads, err := repositories.MirrorHeads(t.Context(), project)
+	require.NoError(t, err)
+	require.Empty(t, heads)
+}

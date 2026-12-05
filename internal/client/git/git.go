@@ -554,6 +554,8 @@ type gitCall struct {
 	extraFiles []*os.File
 	// limits run git through limit-exec (B111), when the Repositories have its executable.
 	limits *model.FetchLimits
+	// interrupt ends git with SIGTERM when ctx ends, so a ref transaction removes its lock files.
+	interrupt bool
 }
 
 // mirrorStderrBytes is the bound of a mirror's git process's standard error (B111).
@@ -571,7 +573,7 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	}
 	invocation := process.Invocation{
 		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(r.home), call.environment...),
-		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
+		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, Interrupt: call.interrupt, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
 	}
 	if call.limits != nil {
 		invocation.StderrBound = mirrorStderrBytes // a step's git: its text carries the origin's (B111)
