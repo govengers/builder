@@ -1,0 +1,135 @@
+<script setup lang="ts">
+// Insights (design B118): where the runs' time goes and how they end, over the last weeks, from the
+// rollups the server keeps of the fact records; one live read (insights), pushed when a batch of
+// facts was rolled up, never per run. The page groups the stages for one chart and names the
+// numbers; it adds up nothing itself. Every chart has a legend and a table view (docs/ui.md).
+import { computed, ref } from 'vue'
+import { live } from '@/api/api'
+import type { InsightsTotal } from '@/api/types'
+import { useLive, useLiveList } from '@/api/vue'
+import StackedBars from '@/charts/StackedBars.vue'
+import StatTile from '@/charts/StatTile.vue'
+import TrendLines from '@/charts/TrendLines.vue'
+import type { Series } from '@/charts/chart'
+import { formatCalendarDay } from '@/datetime'
+import { describeError } from '@/errors'
+import { formatClock } from '@/runs/time'
+import Banner from '@/ui/Banner/Banner.vue'
+import Button from '@/ui/Button/Button.vue'
+import Field from '@/ui/Field/Field.vue'
+import Page from '@/ui/Page/Page.vue'
+import PageHeader from '@/ui/PageHeader/PageHeader.vue'
+import Select from '@/ui/Select/Select.vue'
+import Skeleton from '@/ui/Skeleton/Skeleton.vue'
+import { meanLoop, periodOf, share, stageGroups, timeByGroup } from './insights'
+
+const project = ref('')
+const weeks = ref(8)
+const weekOptions = [4, 8, 13, 26].map((count) => ({ value: count, label: `${count} weeks` }))
+const projects = useLiveList(live.projects, { sort: ['name'], limit: 100 })
+const scopes = computed(() => [{ value: '', label: 'Every project' }, ...projects.items.value.map((each) => ({ value: each.name, label: each.name }))])
+const read = useLive(live.insights, () => ({ ...(project.value === '' ? {} : { project: project.value }), weeks: weeks.value }))
+
+const insights = computed(() => read.data.value)
+const weekRows = computed(() => insights.value?.weeks ?? [])
+const dayRows = computed(() => insights.value?.days ?? [])
+const weekLabels = computed(() => weekRows.value.map((week) => formatCalendarDay(week.day, false)))
+const dayLabels = computed(() => dayRows.value.map((day) => formatCalendarDay(day.day, false)))
+const period = computed(() => (insights.value === undefined ? undefined : periodOf(insights.value)))
+
+const perWeek = (pick: (week: InsightsTotal) => number): number[] => weekRows.value.map(pick)
+const timeSeries = computed<Series[]>(() => stageGroups.map((group) => ({
+  key: group.key, label: group.label, colour: group.colour, values: weekRows.value.map((week) => timeByGroup(week)[group.key]),
+})))
+const verdictSeries = computed<Series[]>(() => [
+  { key: 'green', label: 'Green', colour: 'var(--chart-good)', values: perWeek((week) => week.green) },
+  { key: 'red', label: 'Red', colour: 'var(--chart-critical)', values: perWeek((week) => week.red) },
+  { key: 'errored', label: 'Errored', colour: 'var(--chart-serious)', values: perWeek((week) => week.errored) },
+])
+const verdictTimeSeries = computed<Series[]>(() => [
+  { key: 'median', label: 'Median', colour: 'var(--chart-s1)', values: dayRows.value.map((day) => day.timeToVerdictMedianMs) },
+  { key: 'p90', label: '90th percentile', colour: 'var(--chart-s2)', values: dayRows.value.map((day) => day.timeToVerdictPercentile90Ms) },
+])
+const loopSeries = computed<Series[]>(() => [
+  { key: 'fixed', label: 'Fix loops', colour: 'var(--chart-s1)', values: perWeek((week) => week.fixLoops) },
+  { key: 'abandoned', label: 'Abandoned (open 14 days)', colour: 'var(--chart-s2)', values: perWeek((week) => week.abandonedLoops) },
+])
+const savedSeries = computed<Series[]>(() => [
+  { key: 'saved', label: 'Saved by replay', colour: 'var(--chart-s3)', values: perWeek((week) => week.savedSeconds * 1000) },
+])
+
+const count = (value: number): string => String(Math.round(value))
+const clock = (milliseconds: number): string => formatClock(milliseconds)
+const percent = (value: number | undefined): string => (value === undefined ? '-' : `${value} %`)
+</script>
+
+<template>
+  <Page width="full" data-page="insights" class="insights">
+    <PageHeader title="Insights" subtitle="Where the runs' time goes and how they end, week by week, from the fact records.">
+      <template #actions>
+        <Field label="Scope" hide-label><Select v-model="project" :options="scopes" name="project" size="sm" /></Field>
+        <Field label="Weeks" hide-label><Select v-model="weeks" :options="weekOptions" name="weeks" size="sm" /></Field>
+      </template>
+    </PageHeader>
+    <p class="note" data-note="counted">
+      Counts the runs that ended: a cancelled run is not counted, and a replayed run counts in the verdicts and the time saved,
+      never in the time of the stages, since it executed nothing.<template v-if="insights"> Days of {{ insights.timeZone }}.</template>
+    </p>
+    <Banner v-if="read.error.value" variant="danger">
+      The insights could not be read ({{ describeError(read.error.value) }}).
+      <template #action><Button size="sm" @click="read.retry()">Retry</Button></template>
+    </Banner>
+    <Skeleton v-else-if="read.loading.value" :lines="6" />
+    <template v-else-if="insights && period">
+      <section class="tiles" aria-label="The period">
+        <StatTile label="Runs ended" :period="`${weeks} weeks`" :value="count(period.runs)"
+          :foot="`${period.green} green · ${period.red} red · ${period.errored} errored`" />
+        <StatTile label="Green" :period="`${weeks} weeks`" :value="percent(share(period.green, period.runs))" :foot="`of ${period.runs} runs`" />
+        <StatTile label="Fix loops" :period="`${weeks} weeks`" :value="count(period.fixLoops)"
+          :foot="`mean ${meanLoop(period.fixLoops, period.fixLoopSeconds) === undefined ? '-' : clock(meanLoop(period.fixLoops, period.fixLoopSeconds)!)} · ${period.abandonedLoops} abandoned`" />
+        <StatTile label="Saved by replay" :period="`${weeks} weeks`" :value="clock(period.savedSeconds * 1000)" :foot="`${period.replayed} runs answered from the record`" good />
+      </section>
+      <section class="card wide" aria-labelledby="time">
+        <h2 id="time">Where the time goes</h2>
+        <p class="sub">The time the executed runs spent in each group of stages, added up per week (Monday first).</p>
+        <StackedBars label="Time of the executed runs by group of stages, per week" :categories="weekLabels" :series="timeSeries" :format="clock" :width="1280" />
+      </section>
+      <div class="grid">
+        <section class="card" aria-labelledby="verdicts">
+          <h2 id="verdicts">Verdicts</h2>
+          <p class="sub">Runs that ended, per week.</p>
+          <StackedBars label="Runs that ended by verdict, per week" :categories="weekLabels" :series="verdictSeries" :format="count" whole />
+        </section>
+        <section class="card" aria-labelledby="to-verdict">
+          <h2 id="to-verdict">Time to verdict</h2>
+          <p class="sub">From the request to the verdict, per day; a day without runs leaves a gap.</p>
+          <TrendLines label="Time to verdict per day, median and 90th percentile" :categories="dayLabels" :series="verdictTimeSeries" :format="clock" />
+        </section>
+        <section class="card" aria-labelledby="loops">
+          <h2 id="loops">Fix loops</h2>
+          <p class="sub">From a recipe's first failure after a green run to its next green, ended within 14 days; open longer, abandoned.</p>
+          <StackedBars label="Fix loops ended and loops abandoned, per week" :categories="weekLabels" :series="loopSeries" :format="count" whole />
+        </section>
+        <section class="card" aria-labelledby="saved">
+          <h2 id="saved">Saved by replay</h2>
+          <p class="sub">The execution time of the runs that answered others from the record, per week.</p>
+          <StackedBars label="Time saved by replay, per week" :categories="weekLabels" :series="savedSeries" :format="clock" />
+        </section>
+      </div>
+    </template>
+  </Page>
+</template>
+
+<style scoped>
+.insights { max-width: 105rem; }
+.note { color: var(--ui-muted); font-size: var(--ui-text-sm); }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--ui-space-4); }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ui-space-4); }
+.card { display: grid; gap: var(--ui-space-2); min-width: 0; padding: var(--ui-space-4) var(--ui-space-5); border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-card); background: var(--ui-surface); }
+h2 { font-size: var(--ui-text-sm); font-weight: var(--ui-weight-semibold); }
+.sub { color: var(--ui-muted); font-size: var(--ui-text-xs); }
+@media (max-width: 78rem) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
