@@ -439,3 +439,22 @@ func (f *rollupFixture) dayOf(t *testing.T, date time.Time) model.RunRollup {
 	t.Helper()
 	return f.day(t, "", date)
 }
+
+// Days tile the timeline: where a fall back repeats midnight, the time between its first and its
+// second occurrence belongs to the later date, also a run whose clock still read the earlier date
+// (B118). Casey fell back from 02:00 +11 to 23:00 +08 on 5 March 2010: midnight came at 13:00 and
+// again at 16:00 UTC, and a run at 23:30 +08 (15:30 UTC) counts on 5 March, not on 4 March.
+func TestTheTimeBetweenARepeatedMidnightsOccurrencesBelongsToTheLaterDate(t *testing.T) {
+	t.Parallel()
+	casey, err := time.LoadLocation("Antarctica/Casey")
+	require.NoError(t, err)
+	fixture := newRollupFixtureIn(t, time.Date(2010, 3, 6, 12, 0, 0, 0, casey), 7, casey)
+	fixture.record(t, "check", time.Date(2010, 3, 4, 15, 30, 0, 0, time.UTC), model.VerdictGreen)
+
+	fixture.facts.RollUp(t.Context())
+	runs := []int{
+		fixture.dayOf(t, time.Date(2010, 3, 4, 0, 0, 0, 0, time.UTC)).Runs,
+		fixture.dayOf(t, time.Date(2010, 3, 5, 0, 0, 0, 0, time.UTC)).Runs,
+	}
+	require.Equal(t, []int{0, 1}, runs)
+}

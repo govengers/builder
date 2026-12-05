@@ -55,6 +55,10 @@ func TestARepeatedMidnightBeginsAtItsFirstOccurrence(t *testing.T) {
 	starts := model.DayStart(date(2021, 10, 29), amman)
 	require.Equal(t, time.Date(2021, 10, 28, 21, 0, 0, 0, time.UTC), starts.UTC())
 	require.Equal(t, time.Date(2021, 10, 29, 22, 0, 0, 0, time.UTC), model.DayStart(date(2021, 10, 30), amman).UTC(), "a day of 25 hours")
+	casey, err := time.LoadLocation("Antarctica/Casey")
+	require.NoError(t, err)
+	require.Equal(t, time.Date(2010, 3, 4, 13, 0, 0, 0, time.UTC), model.DayStart(date(2010, 3, 5), casey).UTC(),
+		"Casey's 5 March 2010 began at 00:00 +11; the clock read 4 March again from 23:00 +08")
 }
 
 // A date steps by the calendar: from a day whose midnight was skipped the next date is the next
