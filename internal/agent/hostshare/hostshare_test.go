@@ -277,6 +277,59 @@ func TestANewAgentWaitsForTheLastProcessOfAnOldFetch(t *testing.T) {
 	require.NoFileExists(t, shallowLock)
 }
 
+// A supervisor killed itself (the one case B117's bound leaves to the container's end) leaves git's
+// group running: it keeps the store's ownership, so a new fetch waits and clears nothing until
+// the group is gone (review of #97).
+func TestAKilledSupervisorsGroupKeepsTheStore(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	hanging := hangingGit(t)
+	_, supervisor := playAgentFetching(t, server, commit, hanging)
+	group := hanging.group(t)
+	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL) })
+	require.NoError(t, syscall.Kill(supervisor, syscall.SIGKILL))
+	next := server.store(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, err := next.Fetch(ctx, server.project, "next", commit)
+
+	require.ErrorContains(t, err, "own the store", "git's group still holds the store")
+	require.NoError(t, syscall.Kill(-group, syscall.SIGKILL))
+	_, err = next.Fetch(t.Context(), server.project, "next", commit)
+	require.NoError(t, err)
+}
+
+// An unpin's deletion holds the store as long as it runs: killed with its agent mid-deletion, it
+// still ends before a new agent's fetch of the same pin writes, so it never deletes that pin
+// (review of #97: the surviving update-ref deleted the new agent's pin).
+func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	_, err := server.store(t).Fetch(t.Context(), server.project, "victim", commit)
+	require.NoError(t, err)
+	directory := t.TempDir()
+	started := filepath.Join(directory, "started")
+	slow := filepath.Join(directory, "git")
+	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) echo started > '" + started + "'; sleep 2;; esac\nexec git \"$@\"\n"
+	require.NoError(t, os.WriteFile(slow, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	agent := exec.CommandContext(t.Context(), os.Args[0])         //nolint:gosec // G204: this test binary, playing an agent
+	agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableGit+"="+slow, variableUnpin+"=victim")
+	require.NoError(t, agent.Start())
+	require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 30*time.Second, 10*time.Millisecond, "the deletion runs")
+	require.NoError(t, agent.Process.Kill())
+	_ = agent.Wait()
+	next := server.store(t)
+
+	_, err = next.Fetch(t.Context(), server.project, "victim", commit)
+
+	require.NoError(t, err)
+	time.Sleep(3 * time.Second) // past the old deletion's end, had it run on
+	require.Equal(t, commit, gitIn(t, next.GitDirectory(server.project), "rev-parse", "refs/pins/victim/"+commit), "the new fetch's pin stays")
+}
+
 // playAgentFetching starts this test binary as an agent that fetches commit with the hanging git
 // and answers it and the fetch's supervisor's pid once the git's descendants started.
 func playAgentFetching(t *testing.T, server *server, commit string, hanging *hanging) (*exec.Cmd, int) {
@@ -466,7 +519,7 @@ func TestAKillBeforeTheTimeoutIsNoTimeout(t *testing.T) {
 }
 
 // hanging is a git whose fetch never ends: it starts two descendants that hold every file it
-// was handed (the locks), says so in a file, and waits for them.
+// was handed (the locks) and ignore SIGTERM, says so in a file, and waits for them.
 type hanging struct {
 	path    string
 	started string
@@ -476,7 +529,10 @@ func hangingGit(t *testing.T) *hanging {
 	t.Helper()
 	directory := t.TempDir()
 	created := &hanging{path: filepath.Join(directory, "git"), started: filepath.Join(directory, "started")}
-	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) sleep 60 & sleep 60 & echo started > '" + created.started + "'; wait; exit 0;; esac\nexec git \"$@\"\n"
+	// The descendants ignore SIGTERM (an ignored signal stays ignored across exec): only the group's
+	// SIGKILL ends them. The started file names the group's leader, git's pid.
+	descendant := "(trap '' TERM; exec sleep 60) & "
+	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) " + descendant + descendant + "echo $$ > '" + created.started + "'; wait; exit 0;; esac\nexec git \"$@\"\n"
 	require.NoError(t, os.WriteFile(created.path, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
 	return created
 }
@@ -494,6 +550,17 @@ func (h *hanging) requireStarted(t *testing.T) {
 	t.Helper()
 	h.awaitStarted()
 	require.FileExists(t, h.started, "the fetch's descendants started")
+}
+
+// group is the hanging git's process group, its leader's pid.
+func (h *hanging) group(t *testing.T) int {
+	t.Helper()
+	h.requireStarted(t)
+	content, err := os.ReadFile(h.started)
+	require.NoError(t, err)
+	leader, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	require.NoError(t, err)
+	return leader
 }
 
 // server is a test's data directory with one project's bare repository, as the server keeps it.

@@ -15,6 +15,8 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/process"
 )
 
 // waitDelay bounds how long a fetch's end waits for its output once its process group was killed.
@@ -92,7 +94,8 @@ func (s *Store) admit(ctx context.Context, project uuid.UUID) (func(), error) {
 // after the start, so both are held exactly as long as the fetch's processes live; it ends a fetch
 // early (ctx) by closing its end of the pipe, never by killing the supervisor, which would leave
 // git's group without its keeper. The forking thread is locked until the supervisor ended: the
-// supervisor's parent-death signal (Linux) follows that thread, not the agent's process.
+// supervisor's parent-death signal (Linux) follows that thread, not the agent's process. (Covered
+// by reading only: no test ends the forking thread of a fetch.)
 func (s *Store) runFetch(ctx context.Context, held []*os.File, arguments []string) error {
 	closeHeld := func() error {
 		var failures []error
@@ -225,11 +228,19 @@ func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error 
 	if deletions.Len() == 0 {
 		return nil
 	}
+	// The deletion inherits the store's lock: should the agent die while it runs, a new owner
+	// waits until it ended, so it never deletes a pin a later fetch wrote.
 	command := exec.CommandContext(ctx, s.options.Git, append(baseArguments(), "--git-dir="+store, "update-ref", "--stdin")...) //nolint:gosec // G204: the store's own executable and arguments
 	command.Env = s.environment()
 	command.Stdin = strings.NewReader(deletions.String())
-	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("hostshare: delete the pins of %s: %w: %s", pin, err, strings.TrimSpace(string(output)))
+	command.ExtraFiles = []*os.File{owned}
+	command.WaitDelay = waitDelay
+	var output bytes.Buffer
+	command.Stdout, command.Stderr = &output, &output
+	group := &process.Group{}
+	group.Starts(command) // ctx's end kills its whole group
+	if err := process.RunInGroup(command, group); err != nil {
+		return fmt.Errorf("hostshare: delete the pins of %s: %w: %s", pin, err, strings.TrimSpace(output.String()))
 	}
 	return nil
 }

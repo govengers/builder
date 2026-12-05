@@ -61,11 +61,7 @@ func Supervise(arguments []string, stdin io.Reader, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "builder agent %s: %v\n", SupervisorCommand, err)
 		return supervisorAgentGone
 	}
-	// Both are always handed: a descriptor not handed may be one the runtime opened itself.
-	held := make([]*os.File, 0, len(heldDescriptors))
-	for _, descriptor := range heldDescriptors {
-		held = append(held, os.NewFile(descriptor, "a file the agent holds for the fetch"))
-	}
+	held := heldFiles()
 	timer := time.AfterFunc(deadline, func() { cancel(errDeadline) })
 	defer timer.Stop()
 	watchTheAgent(ctx, cancel, stdin, terminated)
@@ -95,6 +91,17 @@ func Supervise(arguments []string, stdin io.Reader, stderr io.Writer) int {
 		return supervisorBadRequest
 	}
 	return 0
+}
+
+// heldFiles are the files the agent handed: both always, since a descriptor not handed may be one
+// the runtime opened itself. Close-on-exec: git gets them by ExtraFiles alone, never by leaking.
+func heldFiles() []*os.File {
+	held := make([]*os.File, 0, len(heldDescriptors))
+	for _, descriptor := range heldDescriptors {
+		syscall.CloseOnExec(int(descriptor))
+		held = append(held, os.NewFile(descriptor, "a file the agent holds for the fetch"))
+	}
+	return held
 }
 
 // watchTheAgent cancels the fetch when the agent goes: the end of the agent's end of the pipe, or

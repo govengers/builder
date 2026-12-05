@@ -19,6 +19,7 @@ const (
 	variableProject  = "BUILDER_HOSTSHARE_TEST_PROJECT"
 	variableCommit   = "BUILDER_HOSTSHARE_TEST_COMMIT"
 	variableGit      = "BUILDER_HOSTSHARE_TEST_GIT"
+	variableUnpin    = "BUILDER_HOSTSHARE_TEST_UNPIN" // the pin the played agent unpins, instead of fetching
 	announcedStarted = "the fetch started"
 )
 
@@ -33,7 +34,7 @@ func TestMain(m *testing.M) {
 }
 
 // playAgent fetches the commit with a git that never ends, says once its supervisor started, and
-// waits to be killed.
+// waits to be killed; or unpins a pin with a git whose deletion is slow.
 func playAgent(data string) int {
 	store, err := hostshare.New(&hostshare.Options{
 		DataDirectory: data, Home: os.TempDir(), Registerer: prometheus.NewRegistry(), Git: os.Getenv(variableGit),
@@ -41,6 +42,10 @@ func playAgent(data string) int {
 	if err != nil {
 		fmt.Println(err)
 		return 2
+	}
+	if pin := os.Getenv(variableUnpin); pin != "" {
+		fmt.Println(store.Unpin(context.Background(), uuid.MustParse(os.Getenv(variableProject)), pin))
+		return 1
 	}
 	hostshare.AnnounceStart(store, func(supervisor int) { fmt.Println(announcedStarted, supervisor) })
 	_, err = store.Fetch(context.Background(), uuid.MustParse(os.Getenv(variableProject)), "played", os.Getenv(variableCommit))
