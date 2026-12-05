@@ -26,7 +26,7 @@ import Button from '@/ui/Button/Button.vue'
 import EmptyState from '@/ui/EmptyState/EmptyState.vue'
 import Page from '@/ui/Page/Page.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
-import RunRow from './RunRow.vue'
+import RunRow from '@/runs/RunRow.vue'
 
 /** At most this many runs per list; the server's page limit. */
 const limit = 100

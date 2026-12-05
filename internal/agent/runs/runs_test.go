@@ -755,9 +755,9 @@ func TestAStalledRemovalHoldsNotTheFence(t *testing.T) {
 	agent.wire.await(t, releasedOf(second))
 }
 
-// The fence abandons a pair whose outcome is being kept: its finished never goes, its outcome is
-// removed and the hello lists it abandoned (B85, B86).
-func TestTheFenceAbandonsADecidingPair(t *testing.T) {
+// A pair whose execution ended before the fence keeps its outcome: the fence abandons only what
+// runs or waits; after the next welcome finished goes again and the hello holds it (B85, B86).
+func TestADecidingPairKeepsItsOutcomeThroughTheFence(t *testing.T) {
 	t.Parallel()
 	kept := newStore()
 	kept.hold = make(chan struct{})
@@ -766,12 +766,51 @@ func TestTheFenceAbandonsADecidingPair(t *testing.T) {
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
 	agent.executions.end(runs.Pair{Run: run, Fence: 1})
 	require.Eventually(t, func() bool { return !agent.Holding() }, 5*time.Second, 5*time.Millisecond, "deciding")
+	agent.wire.connect(false) // the fence follows a lost leader
 	agent.Fence()
 	close(kept.hold)
-	agent.wire.await(t, releasedOf(run))
-	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
-	require.Eventually(t, func() bool { return !kept.hasOutcome(run) }, 5*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return kept.hasReleased(run) }, 5*time.Second, 5*time.Millisecond)
+	require.True(t, kept.hasOutcome(run), "kept")
+
 	hello := agent.Hello(uuid.New(), "test", limits())
-	require.Equal(t, []protocol.RunFence{{Run: run, Fence: 1}}, hello.Abandoned)
-	require.Empty(t, hello.HeldRuns())
+	require.Empty(t, hello.Abandoned)
+	require.Len(t, hello.HeldRuns(), 1)
+	require.Equal(t, "green", hello.HeldRuns()[0].Outcome.Verdict)
+	agent.wire.connect(true)
+	agent.welcome(2)
+	agent.Deliver()
+	agent.wire.await(t, finishedOf(run))
+}
+
+// A pair whose outcome was kept during the fence is held and reported after a restart too (B86).
+func TestADecidingPairsOutcomeOutlastsTheFenceAndARestart(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	kept.hold = make(chan struct{})
+	first := newMachine(t, 1, kept)
+	run := uuid.New()
+	require.NoError(t, first.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	first.executions.end(runs.Pair{Run: run, Fence: 1})
+	require.Eventually(t, func() bool { return !first.Holding() }, 5*time.Second, 5*time.Millisecond, "deciding")
+	first.wire.connect(false)
+	first.Fence()
+	close(kept.hold)
+	require.Eventually(t, func() bool { return kept.hasReleased(run) }, 5*time.Second, 5*time.Millisecond)
+	first.Close()
+	first.Wait()
+
+	kept.hold = nil
+	again := newMachine(t, 1, kept)
+	require.NoError(t, again.Restore())
+	hello := again.Hello(uuid.New(), "test", limits())
+	require.Empty(t, hello.Abandoned)
+	held := hello.HeldRuns()
+	require.Len(t, held, 1)
+	require.Equal(t, run, held[0].Run)
+	require.Equal(t, "green", held[0].Outcome.Verdict)
+	again.welcome(3)
+	again.Deliver()
+	again.wire.await(t, finishedOf(run))
+	require.NoError(t, again.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
+	require.Eventually(t, func() bool { return !kept.hasOutcome(run) }, 5*time.Second, 5*time.Millisecond, "settled drops it")
 }
