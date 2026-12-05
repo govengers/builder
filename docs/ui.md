@@ -98,7 +98,7 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
 | `/keys` | API keys (an admin's, in the navigation for admins only): create with a role, the secret shown once, revoke behind a confirmation | the live list of keys, `createKey`, `revokeKey` |
 | `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list `agentRuns` (the running runs agents hold), `forgetAgent`, `runHousekeeping` |
-| `/insights` | Insights: the period's runs, green share, fix loops and time saved; where the time goes by group of stages per week; the verdicts per week; the time to verdict per day; the fix loops per week; the time saved by replay per week; every project or one, 4 to 26 weeks | the live object `insights` (B118) and the live list of projects |
+| `/insights` | Insights: the period's runs, green share, fix loops and time saved; where the time goes by group of stages per week; the verdicts per week; the time to verdict per day; the fix loops per week; the time saved by replay per week; every project or one (searched), 4 to 26 weeks | the live object `insights` (B118) and the live list of projects |
 
 No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
 that clock at the local midnight (a timer set for midnight would fire late after the machine slept
@@ -189,15 +189,24 @@ model's stages: the agent's `assign`, `deliver` and `report` had reached clients
 The Insights page reads the live object `insights` (design B118): the rollups the fact service keeps
 of the fact records, per day of the server's `TIME_ZONE`, pushed after a batch of facts was rolled up
 and never per change of a run. It adds up nothing the server did not: the tiles are the sums of the
-read's weeks, and "where the time goes" groups the stages of B8 into five groups (push and intake,
-queue and slot, sandbox prepared, command, removal and record) in the palette's fixed order s1 to s5;
-`groupOfStage` is typed over every stage, so a stage the server adds fails the type check until it has
-a group. A line under the title says what is counted: cancelled runs are not, a replayed run counts in
+read's weeks, and "where the time goes" groups the stages of B8 into six groups (push and intake,
+queue and slot, sandbox prepared, on the agent, command, removal and record), each with its own
+palette colour that follows the group (on the agent, added last, is s6). An agent's run records
+`report` from the agent's receipt of its assignment to the leader's receipt of its verdict, its whole
+execution until the agent records its own stages, so `report` is the group "On the agent (unsplit)",
+never Command or the removal, and the line under the title says so; `groupOfStage` is typed over
+every stage, so a stage the server adds fails the type check until it has a group. A line under the title says what is counted: cancelled runs are not, a replayed run counts in
 the verdicts and the time saved, never in stage time. The verdicts use the status colours with their
 names; the time to verdict is two lines (median, 90th percentile) per day with a gap for a day without
 runs; weeks carry no percentile. Every chart has a legend and a table view (the series hues fall
 below 3:1 against the light surface, validated with the dataviz validator, so the numbers never rest
-on colour alone); a chart without data says so instead of drawing an empty scale.
+on colour alone); a chart without data says so instead of drawing an empty scale. A line marks every
+isolated day between gaps, which has no segment, and a duration scale takes its ticks' precision from
+its step (milliseconds under a second's step), so a fine scale never reads "0.0 s" throughout. The
+scope is a search field over the projects (the first 20 whose name starts with what it holds): taking
+a name narrows the page to the project of exactly that name, an unknown name is said so and changes
+nothing. The figures shown name the scope and weeks of the answer they come from; after a change of
+either they stay dimmed and marked as updating until the new answer arrives.
 
 ## A paused server (W8b, design B81)
 

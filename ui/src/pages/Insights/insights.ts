@@ -4,30 +4,41 @@
 // a stage the server adds fails the type check until it has a group).
 import type { InsightsItem, InsightsTotal, Stage } from '@/api/types'
 
-export type StageGroup = 'intake' | 'queue' | 'prepare' | 'command' | 'finish'
+export type StageGroup = 'intake' | 'queue' | 'prepare' | 'agent' | 'command' | 'finish'
 
-/** The groups in the chart's fixed order, each with its series colour (palette.css, s1 to s5 in order). */
+/**
+ * The groups in the chart's fixed order, each with its series colour from palette.css. The colours
+ * follow the group, never its position: the agent's group, added later, has s6.
+ */
 export const stageGroups: { key: StageGroup; label: string; colour: string }[] = [
   { key: 'intake', label: 'Push and intake', colour: 'var(--chart-s1)' },
   { key: 'queue', label: 'Queue and slot', colour: 'var(--chart-s2)' },
   { key: 'prepare', label: 'Sandbox prepared', colour: 'var(--chart-s3)' },
+  { key: 'agent', label: 'On the agent (unsplit)', colour: 'var(--chart-s6)' },
   { key: 'command', label: 'Command', colour: 'var(--chart-s4)' },
   { key: 'finish', label: 'Removal and record', colour: 'var(--chart-s5)' },
 ]
 
-/** Which group each stage's time counts in; verdict (request to verdict) spans them all and counts in none. */
+/**
+ * Which group each stage's time counts in; verdict (request to verdict) spans them all and counts in
+ * none. report is an agent's run's time from the agent's receipt of its assignment to the leader's
+ * receipt of its verdict (B8, B99): until the agent records its own stages (fetch, claim, apply,
+ * handoff, command, collect), the whole execution on the agent falls into it, so it is a group of
+ * its own, never Command's or the removal's.
+ */
 export const groupOfStage: Record<Exclude<Stage, 'verdict'>, StageGroup> = {
   request: 'intake', push: 'intake', intake: 'intake',
   queue: 'queue', slot: 'queue',
   checkout: 'prepare', prepare: 'prepare', image: 'prepare', network: 'prepare', container: 'prepare', events: 'prepare',
   start: 'prepare', launch: 'prepare', assign: 'prepare', deliver: 'prepare',
+  report: 'agent',
   command: 'command',
-  remove: 'finish', report: 'finish', record: 'finish',
+  remove: 'finish', record: 'finish',
 }
 
 /** The milliseconds the executed runs of a day or week spent in each group. */
 export function timeByGroup(total: InsightsTotal): Record<StageGroup, number> {
-  const time: Record<StageGroup, number> = { intake: 0, queue: 0, prepare: 0, command: 0, finish: 0 }
+  const time: Record<StageGroup, number> = { intake: 0, queue: 0, prepare: 0, agent: 0, command: 0, finish: 0 }
   for (const stage of total.stages ?? []) {
     if (stage.stage === 'verdict') continue
     time[groupOfStage[stage.stage]] += stage.milliseconds

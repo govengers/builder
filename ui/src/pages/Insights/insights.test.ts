@@ -7,8 +7,10 @@ const total = (change: Partial<InsightsTotal>): InsightsTotal => ({
   timeToVerdictPercentile90Ms: null, stages: [], fixLoops: 0, fixLoopSeconds: 0, fixLoopMedianSeconds: null, abandonedLoops: 0, ...change,
 })
 
-test('every group of the chart has its own series colour, in the palette\'s order', () => {
-  expect(stageGroups.map((group) => group.colour)).toEqual(['var(--chart-s1)', 'var(--chart-s2)', 'var(--chart-s3)', 'var(--chart-s4)', 'var(--chart-s5)'])
+test('every group of the chart has its own series colour of the palette', () => {
+  const colours = stageGroups.map((group) => group.colour)
+  expect(new Set(colours).size).toBe(colours.length)
+  expect(colours.every((colour) => /^var\(--chart-s[1-6]\)$/.test(colour))).toBe(true)
   expect(new Set(Object.values(groupOfStage))).toEqual(new Set(stageGroups.map((group) => group.key)))
 })
 
@@ -19,7 +21,21 @@ test('the stages add up into their groups; the time to verdict counts in none', 
       { stage: 'command', milliseconds: 7_200_000, runs: 3 }, { stage: 'verdict', milliseconds: 99_000_000, runs: 3 },
     ],
   }))
-  expect(time).toEqual({ intake: 0, queue: 3_600_000, prepare: 0, command: 7_200_000, finish: 0 })
+  expect(time).toEqual({ intake: 0, queue: 3_600_000, prepare: 0, agent: 0, command: 7_200_000, finish: 0 })
+})
+
+test('an agent\'s run counts its unsplit execution on the agent, not in Command or the removal', () => {
+  // as an agent's run records it today: intake to deliver, then report up to the leader's receipt of its verdict
+  const time = timeByGroup(total({
+    stages: [
+      { stage: 'intake', milliseconds: 20, runs: 1 }, { stage: 'queue', milliseconds: 40, runs: 1 },
+      { stage: 'assign', milliseconds: 5, runs: 1 }, { stage: 'deliver', milliseconds: 10, runs: 1 },
+      { stage: 'report', milliseconds: 95_000, runs: 1 }, { stage: 'record', milliseconds: 3, runs: 1 },
+    ],
+  }))
+  expect(time.agent).toBe(95_000)
+  expect(time.command).toBe(0)
+  expect(time.finish).toBe(3)
 })
 
 test('the period adds up its weeks; the mean loop and the share of nothing are none', () => {

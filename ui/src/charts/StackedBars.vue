@@ -12,6 +12,8 @@ const props = defineProps<{
   categories: string[]
   series: Series[]
   format: (value: number) => string
+  /** A tick of the scale, given the scale's step; format's when none. */
+  tickFormat?: ((value: number, step: number) => string) | undefined
   /** The values are counts: whole ticks only. */
   whole?: boolean | undefined
   /** The drawing's width; a chart across the page draws wider, so its text keeps its size. */
@@ -22,6 +24,7 @@ const width = computed(() => props.width ?? 640)
 const totals = computed(() => props.categories.map((_, index) => props.series.reduce((sum, each) => sum + (each.values[index] ?? 0), 0)))
 const scale = computed(() => ticks(Math.max(0, ...totals.value), props.whole))
 const top = computed(() => scale.value[scale.value.length - 1] ?? 1)
+const tickLabel = (tick: number): string => props.tickFormat?.(tick, (scale.value[1] ?? 1) - (scale.value[0] ?? 0)) ?? props.format(tick)
 const inner = computed(() => ({ width: width.value - plot.left - plot.right, height: plot.height - plot.top - plot.bottom }))
 const bottom = plot.top + plot.height - plot.top - plot.bottom
 const y = (value: number): number => bottom - (value / top.value) * inner.value.height
@@ -59,7 +62,7 @@ const content = (index: number): TipContent => ({
       <g class="chart__grid">
         <template v-for="tick in scale" :key="tick">
           <line :x1="plot.left" :x2="width - plot.right" :y1="y(tick)" :y2="y(tick)" />
-          <text :x="plot.left - 6" :y="y(tick)" dy="0.32em" text-anchor="end">{{ format(tick) }}</text>
+          <text :x="plot.left - 6" :y="y(tick)" dy="0.32em" text-anchor="end">{{ tickLabel(tick) }}</text>
         </template>
       </g>
       <g v-for="column in columns" :key="column.category">

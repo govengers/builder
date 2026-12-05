@@ -1,39 +1,6 @@
 // covers: ui/src/pages/Keys
-import { expect, test, type Page, type WebSocketRoute } from '@playwright/test'
-import { api, signIn, unique } from './helpers'
-
-interface Frame { id: string; op?: string; target?: string; body?: { id?: string }; idempotencyKey?: string }
-
-/**
- * Routes the live socket through the test: `sent` sees every frame the page sends and may answer it
- * itself (returning true keeps it from the server); `answered` sees every answer of the server
- * to a frame the page sent and may hold it back (returning true), with the page's socket.
- */
-async function hookSocket(page: Page, hooks: {
-  sent?: (frame: Frame, page: WebSocketRoute) => boolean
-  answered?: (request: Frame, answer: { id: string }, page: WebSocketRoute) => boolean | Promise<boolean>
-}): Promise<void> {
-  await page.routeWebSocket(/\/api\/v1\/socket/, (socket) => {
-    const server = socket.connectToServer()
-    const requests = new Map<string, Frame>()
-    socket.onMessage((message) => {
-      const frame = typeof message === 'string' ? (JSON.parse(message) as Frame) : undefined
-      if (frame !== undefined) {
-        requests.set(frame.id, frame)
-        if (hooks.sent?.(frame, socket) === true) return
-      }
-      server.send(message)
-    })
-    server.onMessage(async (message) => {
-      if (typeof message === 'string') {
-        const answer = JSON.parse(message) as { id?: string }
-        const request = answer.id === undefined ? undefined : requests.get(answer.id)
-        if (request !== undefined && hooks.answered !== undefined && (await hooks.answered(request, answer as { id: string }, socket))) return
-      }
-      socket.send(message)
-    })
-  })
-}
+import { expect, test, type Page } from '@playwright/test'
+import { api, hookSocket, signIn, unique, type Frame } from './helpers'
 
 /** Creates a key of the name and role through the page's dialog, up to its answer. */
 async function startCreate(page: Page, name: string, role = 'member'): Promise<void> {

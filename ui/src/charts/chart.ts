@@ -37,3 +37,39 @@ export function barPath(x: number, y: number, width: number, bottom: number, rad
   const r = Math.max(0, Math.min(radius, width / 2, bottom - y))
   return `M${x},${bottom}V${y + r}Q${x},${y} ${x + r},${y}H${x + width - r}Q${x + width},${y} ${x + width},${y + r}V${bottom}Z`
 }
+
+/** The runs of consecutive values a line draws, as indexes: a missing value (null) ends a run. A run of one is an isolated day, drawn as a marker. */
+export function segmentsOf(values: readonly (number | null)[]): number[][] {
+  const segments: number[][] = []
+  let current: number[] = []
+  values.forEach((value, index) => {
+    if (value === null) {
+      if (current.length > 0) segments.push(current)
+      current = []
+      return
+    }
+    current.push(index)
+  })
+  if (current.length > 0) segments.push(current)
+  return segments
+}
+
+/** The fewest decimals (up to three) that show value exactly. */
+function decimalsOf(value: number): number {
+  for (let decimals = 0; decimals < 3; decimals++) {
+    const scaled = value * 10 ** decimals
+    if (Math.abs(scaled - Math.round(scaled)) < 1e-9) return decimals
+  }
+  return 3
+}
+
+/**
+ * A tick of a duration scale, its precision from the scale's step: milliseconds under a second's
+ * step ("25 ms", "2.5 ms"), seconds with the step's decimals under a minute's ("0.25 s", "15 s"),
+ * then the clock of every duration (clock). Ticks of a fine scale never all read "0.0 s".
+ */
+export function durationTick(milliseconds: number, step: number, clock: (milliseconds: number) => string): string {
+  if (step < 1000) return `${milliseconds.toFixed(decimalsOf(step))} ms`
+  if (step < 60_000) return `${(milliseconds / 1000).toFixed(decimalsOf(step / 1000))} s`
+  return clock(milliseconds)
+}
