@@ -196,26 +196,31 @@ func TestAFetchThatDoesNotEndLeavesNoProcess(t *testing.T) {
 	})
 }
 
-// The store's size is a gauge per project, measured after each fetch (B92: it only grows until
-// W9b prunes it).
-func TestTheStoresSizeIsMeasured(t *testing.T) {
+// The store's size and its packs are gauges per project, measured after each fetch (B92: it gains
+// one pack per fetch and only grows until W9b prunes and compacts it).
+func TestTheStoresSizeAndPacksAreMeasured(t *testing.T) {
 	t.Parallel()
 	server := newServer(t, "sha1")
-	commit := server.commit(map[string]string{"a.txt": strings.Repeat("a", 10000)}, "")
+	first := server.commit(map[string]string{"a.txt": strings.Repeat("a", 10000)}, "")
+	second := server.commit(map[string]string{"b.txt": strings.Repeat("b", 10000)}, "")
 	registry := prometheus.NewRegistry()
 	store := server.storeWith(t, func(options *hostshare.Options) { options.Registerer = registry })
 
-	_, err := store.Fetch(t.Context(), server.project, "run", commit)
-
+	_, err := store.Fetch(t.Context(), server.project, "first", first)
 	require.NoError(t, err)
+	_, err = store.Fetch(t.Context(), server.project, "second", second)
+	require.NoError(t, err)
+
+	gauges := map[string]float64{}
 	families, err := registry.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 1)
-	require.Equal(t, "builder_agent_store_bytes", families[0].GetName())
-	require.Len(t, families[0].GetMetric(), 1)
-	gauge := families[0].GetMetric()[0]
-	require.Equal(t, server.project.String(), gauge.GetLabel()[0].GetValue())
-	require.Greater(t, gauge.GetGauge().GetValue(), 0.0)
+	for _, family := range families {
+		require.Len(t, family.GetMetric(), 1)
+		require.Equal(t, server.project.String(), family.GetMetric()[0].GetLabel()[0].GetValue())
+		gauges[family.GetName()] = family.GetMetric()[0].GetGauge().GetValue()
+	}
+	require.Greater(t, gauges["builder_agent_store_bytes"], 0.0)
+	require.InDelta(t, 2, gauges["builder_agent_store_packs"], 0, "one pack per fetch")
 }
 
 // server is a test's data directory with one project's bare repository, as the server keeps it.

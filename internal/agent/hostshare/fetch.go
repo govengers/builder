@@ -148,17 +148,18 @@ func killedByTimeout(command *exec.Cmd) bool {
 	return code == 124 || code == 137
 }
 
-// measure sets the store's gauge after a fetch and names the size on the caller's wide event: the
-// store only grows until W9b prunes it (B92).
+// measure sets the store's gauges after a fetch and names them on the caller's wide event: the
+// store gains one pack per fetch and only grows until W9b prunes and compacts it (B92).
 func (s *Store) measure(ctx context.Context, project uuid.UUID) {
-	size, err := s.size(project)
+	size, packs, err := s.size(project)
 	we := wideevent.FromContext(ctx)
 	if err != nil {
 		we.Err("store.size_error", err)
 		return
 	}
 	s.bytes.WithLabelValues(project.String()).Set(float64(size))
-	we.Int64("store.bytes", size)
+	s.packs.WithLabelValues(project.String()).Set(float64(packs))
+	we.Int64("store.bytes", size).Int("store.packs", packs)
 }
 
 // Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin. It takes the

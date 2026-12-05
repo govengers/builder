@@ -63,6 +63,7 @@ const defaultTimeout = 10 * time.Minute
 type Store struct {
 	options Options
 	bytes   *prometheus.GaugeVec
+	packs   *prometheus.GaugeVec
 	// creating guards each project's store while it is created, once.
 	creating sync.Map // uuid.UUID -> *sync.Mutex
 	// fetching admits one fetch per project's store at a time: git writes a shallow store's
@@ -94,8 +95,14 @@ func New(options *Options) (*Store, error) {
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
 		Help: "Bytes of the agent's object store per project, measured after each fetch; it only grows until W9b prunes unpinned objects (design B92).",
 	}, []string{"project"})
-	if err := resolved.Registerer.Register(store.bytes); err != nil {
-		return nil, fmt.Errorf("hostshare: register metrics: %w", err)
+	store.packs = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_packs",
+		Help: "Packs of the agent's object store per project, measured after each fetch: one more per fetch until W9b compacts the store, and each slows a preparation's lookups (design B92).",
+	}, []string{"project"})
+	for _, collector := range []prometheus.Collector{store.bytes, store.packs} {
+		if err := resolved.Registerer.Register(collector); err != nil {
+			return nil, fmt.Errorf("hostshare: register metrics: %w", err)
+		}
 	}
 	return store, nil
 }

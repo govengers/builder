@@ -118,23 +118,28 @@ func (s *Store) environment() []string {
 	}
 }
 
-// size is the bytes of the store's objects.
-func (s *Store) size(project uuid.UUID) (int64, error) {
+// size is the bytes of the store's objects and the number of its packs.
+func (s *Store) size(project uuid.UUID) (int64, int, error) {
 	var total int64
+	packs := 0
 	err := filepath.WalkDir(filepath.Join(s.GitDirectory(project), "objects"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if entry.Type().IsRegular() {
-			information, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			total += information.Size()
+		if !entry.Type().IsRegular() {
+			return nil
 		}
+		if strings.HasSuffix(path, ".pack") {
+			packs++
+		}
+		information, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		total += information.Size()
 		return nil
 	})
-	return total, err
+	return total, packs, err
 }
 
 // stderrLimit bounds what a git process's standard error keeps: enough to classify its failure.
