@@ -45,3 +45,15 @@ func TestTheAgentRefusesOtherArguments(t *testing.T) {
 	require.Equal(t, 2, runAgent([]string{"serve"}, &output))
 	require.Contains(t, output.String(), "usage: builder agent [probe]")
 }
+
+// `builder agent fetch-supervisor` is the agent's internal supervisor of a fetch (B117 (6)), named
+// nowhere in the usage; its work is internal/agent/hostshare's tests', which run it as a process
+// of its own with the server's lock as its descriptor 3.
+func TestTheAgentRunsItsFetchSupervisor(t *testing.T) {
+	var output strings.Builder
+	require.Equal(t, 126, runAgent([]string{"fetch-supervisor", "--deadline"}, &output), "a bad request reaches the supervisor")
+	require.Contains(t, output.String(), "usage: --deadline <seconds> -- <command...>")
+	output.Reset()
+	require.Equal(t, 2, runAgent([]string{"serve"}, &output))
+	require.NotContains(t, output.String(), "fetch-supervisor", "internal: not in the usage")
+}

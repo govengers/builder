@@ -109,7 +109,9 @@ func mirrorFetch(project uuid.UUID, url string, branches []string, seeds map[str
 func publish(t *testing.T, repositories *git.Repositories, project uuid.UUID, from *origin) map[string]string {
 	t.Helper()
 	path := repositories.Path(project)
-	runGit(t, path, "-c", "protocol.file.allow=always", "fetch", "--quiet", from.directory, "+refs/heads/*:refs/origin/heads/*")
+	// No background maintenance: its lock file would come and go under a walk of the objects.
+	runGit(t, path, "-c", "protocol.file.allow=always", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+		"fetch", "--quiet", from.directory, "+refs/heads/*:refs/origin/heads/*")
 	seeds := map[string]string{}
 	for line := range strings.Lines(runGit(t, path, "for-each-ref", "--format=%(refname:lstrip=3) %(objectname)", "refs/origin/heads/")) {
 		branch, id, _ := strings.Cut(strings.TrimSpace(line), " ")

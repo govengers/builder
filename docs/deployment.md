@@ -35,8 +35,8 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
 | `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. |
-| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
-| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that are older. |
+| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
+| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
@@ -105,7 +105,10 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   forwards SIGTERM and passes the server's exit status through. Whoever replaces the entry point
   (`--entrypoint`, a Kubernetes `command`) runs `/sbin/tini -- /server` or adds `--init`.
 - **The data directory** at the same absolute path on the host and in the container, owned by uid 1000 (the
-  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Its layout:
+  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Create it before the server and
+  the agent start, and make its creation durable (a volume compose or the operator made, on a file system that
+  survives a crash): the agent's kept outcomes and releases sync their path up to the data directory and rely on
+  it being there after a crash (design B80, B86). Its layout:
 
   ```
   git/<project id>.git         bare repository of a project's git remote

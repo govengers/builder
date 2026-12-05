@@ -294,3 +294,68 @@ func copyRuns(t *testing.T, pool *pgxpool.Pool, template uuid.UUID, count int, o
 		strings.Join(columns, ", "), strings.Join(values, ", "), count), template)
 	require.NoError(t, err)
 }
+
+// The Insights read (B118) is a live read, re-run for every viewer whenever the rollups change:
+// both its queries, of every project and of one, read run_rollups through an index, in a read
+// transaction of the server's transactor and after repeated executions. A year of rollups of 20
+// projects, analyzed. The SQL is the queries file's, so it cannot drift from what sqlc runs.
+func TestTheInsightsReadThroughTheirIndex(t *testing.T) {
+	t.Parallel()
+	_, pool := testapplication.NewRepositories(t, postgres)
+	_, err := pool.Exec(t.Context(), `
+		INSERT INTO run_rollups (day, project_id, project, runs, green, red, errored, replayed, saved_seconds, stages,
+			fix_loops, fix_loop_seconds, abandoned_loops)
+		SELECT current_date - d, CASE WHEN p = 0 THEN '00000000-0000-0000-0000-000000000000'::uuid ELSE gen_random_uuid() END,
+			CASE WHEN p = 0 THEN '' ELSE 'project-' || p END, 10, 8, 1, 1, 0, 0, '{}', 0, 0, 0
+		FROM generate_series(0, 364) d, generate_series(0, 20) p`)
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), "ANALYZE run_rollups")
+	require.NoError(t, err)
+	first, last := time.Now().AddDate(0, 0, -55), time.Now()
+	for name, statement := range map[string]struct {
+		sql       string
+		arguments []any
+	}{
+		"every project": {namedQuery(t, "rollups.sql", "ListRollupsOfEveryProject"), []any{first, last}},
+		"one project":   {namedQuery(t, "rollups.sql", "ListRollupsOfProject"), []any{"project-7", first, last}},
+	} {
+		var plan string
+		inLivewireRead(t, pool, func(read session) {
+			plan = explainAfterRepeats(t, read, statement.sql, statement.arguments)
+		})
+		require.Regexp(t, `(Index (Only )?Scan using|Bitmap Index Scan on) run_rollups_(pkey|project_day)`, plan, "%s:\n%s", name, plan)
+		require.NotContains(t, plan, "Seq Scan on run_rollups", "%s:\n%s", name, plan)
+	}
+}
+
+// namedQuery is the statement of the sqlc query name in queries/file, as sqlc sends it: each
+// @parameter, in the order it first appears, becomes $1, $2, ...
+func namedQuery(t *testing.T, file, name string) string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join("queries", file)) //nolint:gosec // G304: a queries file of this package, named by the test
+	require.NoError(t, err)
+	blocks := strings.Split(string(content), "-- name: ")
+	for _, block := range blocks {
+		if !strings.HasPrefix(block, name+" ") {
+			continue
+		}
+		var statement strings.Builder
+		for line := range strings.Lines(block) {
+			if !strings.HasPrefix(strings.TrimSpace(line), "--") && !strings.HasPrefix(line, name+" ") {
+				statement.WriteString(line)
+			}
+		}
+		numbers := map[string]string{}
+		return queryParameter.ReplaceAllStringFunc(strings.TrimSuffix(strings.TrimSpace(statement.String()), ";"), func(parameter string) string {
+			if numbers[parameter] == "" {
+				numbers[parameter] = fmt.Sprintf("$%d", len(numbers)+1)
+			}
+			return numbers[parameter]
+		})
+	}
+	t.Fatalf("no query %s in %s", name, file)
+	return ""
+}
+
+// queryParameter is an sqlc named parameter, @name.
+var queryParameter = regexp.MustCompile(`@[a-z_]+`)

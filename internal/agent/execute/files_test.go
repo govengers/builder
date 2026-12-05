@@ -1,0 +1,76 @@
+package execute_test
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/protocol"
+)
+
+// A run's outcome and release are kept whole in its directory and read back (B84, B86).
+func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	directory := execute.RunDirectory(t.TempDir(), run)
+	_, err := execute.ReadOutcome(directory)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	status := 0
+	outcome := protocol.Held{
+		Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &status}, Digest: "sha256:abc",
+		LogBytes: 11, Stages: json.RawMessage(`{}`),
+	}
+	require.NoError(t, execute.WriteOutcome(directory, outcome))
+	read, err := execute.ReadOutcome(directory)
+	require.NoError(t, err)
+	require.Equal(t, outcome, read)
+
+	released := protocol.Released{Type: protocol.TypeReleased, Run: run, Fence: 2, Sandbox: uuid.NewString(), Facts: json.RawMessage(`{}`)}
+	require.NoError(t, execute.WriteReleased(directory, released))
+	readReleased, err := execute.ReadReleased(directory)
+	require.NoError(t, err)
+	require.Equal(t, released, readReleased)
+	entries, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "no temporary file left")
+}
+
+// A run's file syncs its directory, then every ancestor up to the data directory, at every write;
+// a failed sync is the write's error, and the next write syncs the whole path again, also where
+// the directories existed already (B86). Not parallel: it replaces the package's sync.
+func TestARunsWholePathIsSyncedAtEveryWrite(t *testing.T) { //nolint:paralleltest // replaces a package variable
+	data := t.TempDir()
+	var synced []string
+	failOnce := ""
+	original := *execute.SyncDirectory
+	t.Cleanup(func() { *execute.SyncDirectory = original })
+	*execute.SyncDirectory = func(directory string) error {
+		synced = append(synced, directory)
+		if directory == failOnce {
+			failOnce = ""
+			return errors.New("the disk failed")
+		}
+		return original(directory)
+	}
+	agentDirectory := filepath.Join(data, "agent")
+	run := uuid.New()
+	directory := execute.RunDirectory(agentDirectory, run)
+	path := []string{directory, filepath.Join(agentDirectory, "runs"), agentDirectory, data}
+
+	failOnce = agentDirectory
+	require.ErrorContains(t, execute.WriteOutcome(directory, protocol.Held{Run: run, Fence: 1}), "the disk failed")
+	synced = nil
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Run: run, Fence: 1}), "the retry")
+	require.Equal(t, path, synced, "the retry syncs every ancestor again, not only the run's directory")
+
+	synced = nil
+	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Run: run, Fence: 1}))
+	require.Equal(t, path, synced, "and so does every later write")
+}

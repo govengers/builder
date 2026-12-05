@@ -59,6 +59,7 @@ type Application struct {
 	Audit    *postgresadapter.AuditStore
 	Figures  *service.FiguresService
 	Facts    *service.FactService
+	Insights *service.InsightsService
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
@@ -90,6 +91,7 @@ type Repositories struct {
 	Housekeeping *repository.HousekeepingRepository
 	Jobs         *jobspostgres.Store
 	Facts        *repository.FactRepository
+	Rollups      *repository.RollupRepository
 	Agents       *repository.AgentRepository
 	Audit        *postgresadapter.AuditStore
 }
@@ -113,13 +115,15 @@ func newRepositories(t *testing.T, pool *pgxpool.Pool) *Repositories {
 	require.NoError(t, err)
 	facts, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
 	require.NoError(t, err)
+	rollups, err := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
 	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
 	require.NoError(t, err)
 	housekeeping, err := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: audit, JobStore: jobStore})
 	require.NoError(t, err)
 	agents, err := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: audit})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Agents: agents, Audit: audit}
+	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Rollups: rollups, Agents: agents, Audit: audit}
 }
 
 // Option changes the router of a test application.
@@ -163,15 +167,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 		CountTimeout: options.CountTimeout, ServerVersion: "test",
 	})
 	require.NoError(t, err)
-	application.Facts, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: application.Events, RetentionDays: 30})
-	require.NoError(t, err)
-	_, err = application.Facts.Maintain(t.Context())
-	require.NoError(t, err)
-	application.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
-		RunRepository: repositories.Runs, Emitter: application.Events, TimeZone: time.UTC,
-		Slots: func() (int, int) { return application.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
-	})
-	require.NoError(t, err)
+	application.newRecords(t, repositories, prepared.registerer(options))
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{
 		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
@@ -203,13 +199,35 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	return application
 }
 
+// newRecords builds the services of the fact records (B41), their rollups (B118) and the live
+// figures (B43), in UTC days, with their metrics on metrics, and keeps the fact partitions of
+// today and the days ahead.
+func (a *Application) newRecords(t *testing.T, repositories *Repositories, metrics prometheus.Registerer) {
+	t.Helper()
+	var err error
+	a.Facts, err = service.NewFactService(&service.FactServiceOptions{
+		FactRepository: repositories.Facts, Emitter: a.Events, RetentionDays: 30, RollupRepository: repositories.Rollups, TimeZone: time.UTC,
+		Registerer: metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
+	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: time.UTC})
+	require.NoError(t, err)
+	_, err = a.Facts.Maintain(t.Context())
+	require.NoError(t, err)
+	a.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
+		RunRepository: repositories.Runs, Emitter: a.Events, TimeZone: time.UTC,
+		Slots: func() (int, int) { return a.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
+	})
+	require.NoError(t, err)
+}
+
 func newEngine(t *testing.T, application *Application, identities *authentication.Authentication) *livewire.Engine {
 	t.Helper()
 	pool := application.Pool
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, AgentHub: application.Agents,
+		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
 		HousekeepingService: application.Execution.Housekeeping,
 		Observer:            server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})

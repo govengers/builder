@@ -4,7 +4,7 @@ name: Docker
 # runtime reports them, cancel and the restart reconciliation of B66, and the runner as PID 1 of a sandbox (B87). The
 # CI service workflow has no Docker for its suites, so this job runs on a GitHub-hosted runner, which has one, on every
 # pull request that touches the code the suite compiles (builder's own sandbox has no Docker, so builder cannot run
-# this suite), on v* tags and nightly; a red scheduled or dispatched run opens an issue (TST-021). It pulls
+# this suite), on v* tags and nightly; a red scheduled run or one dispatched on main opens an issue (TST-021). It pulls
 # the small public image alpine; what it creates carries the label builder.test=1 and is removed by the suite.
 on:
   pull_request:
