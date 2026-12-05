@@ -64,3 +64,23 @@ func CheckPackIndex(path string) error {
 
 // GitSays exposes the test of git's own lines.
 func GitSays(text, phrase string) bool { return gitSays(text, phrase) }
+
+// RemoveLeftovers is the cleanup before and after a window's work, for a test that bounds it.
+func RemoveLeftovers(ctx context.Context, path string) error { return removeLeftovers(ctx, path) }
+
+// DirectoryReader is an open directory as the leftovers' removal reads it.
+type DirectoryReader = directoryReader
+
+// RemoveLeftoversOpening is RemoveLeftovers with each directory opened by open, a test's own
+// file system.
+func RemoveLeftoversOpening(ctx context.Context, path string, open func(path string) (DirectoryReader, error)) error {
+	return leftoverRemover{open: open}.remove(ctx, path)
+}
+
+// ClassifyStepFailure classifies a failed git process of a step as the step does.
+func ClassifyStepFailure(ctx context.Context, err error) error {
+	return stepProcess{subcommand: "fetch"}.failure(ctx, err)
+}
+
+// MirrorStderrBytes is the bound of a step's git's standard error.
+const MirrorStderrBytes = mirrorStderrBytes

@@ -126,14 +126,18 @@ func (r *originRequests) Request(project uuid.UUID) {
 }
 
 // newMirror builds the step fetcher and the publisher, which the project service takes for a
-// change of the origin (B110).
-func newMirror(values *originConfiguration, remote *git.Repositories, projects *repository.ProjectRepository) (*service.MirrorFetcher, *service.MirrorPublisher, error) {
+// change of the origin (B110): its fence is the projects' rows, an import asks the housekeeping
+// queue for a consolidation as an accept does (B75), and its lock is the projects' one.
+func newMirror(
+	values *originConfiguration, remote *git.Repositories, projects *repository.ProjectRepository, consolidations service.Consolidations, locks *service.ProjectLocks,
+) (*service.MirrorFetcher, *service.MirrorPublisher, error) {
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: remote, MaximumBranches: values.maximumBranches})
 	if err != nil {
 		return nil, nil, err
 	}
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
-		Repositories: remote, Fence: projects, RepositoryMaximumBytes: int64(values.repositoryMaximumMebibytes) * mebibyte,
+		Repositories: remote, Fence: projects, Locks: locks, Consolidations: consolidations,
+		RepositoryMaximumBytes: int64(values.repositoryMaximumMebibytes) * mebibyte,
 	})
 	return fetcher, publisher, err
 }

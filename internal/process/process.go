@@ -5,6 +5,7 @@ package process
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,13 @@ type Invocation struct {
 	// starts that keeps them: a lock the program's whole group holds (B75). Every other
 	// descriptor of the server is closed on exec.
 	ExtraFiles []*os.File
+	// Interrupt ends the program with SIGTERM when ctx ends, SIGKILL only after WaitDelay: a
+	// program in a transaction of files (git's ref transactions) removes its lock files on
+	// SIGTERM and leaves them on SIGKILL. Not with OwnGroup.
+	Interrupt bool
+	// StderrBound is how many bytes of a captured standard error are kept; 0 keeps the general
+	// bound (4 MiB). A mirror's git processes keep 64 KiB (B111): their text carries the origin's.
+	StderrBound int
 }
 
 // Result is what a program printed where the invocation did not name a writer.
@@ -50,7 +58,25 @@ type ExitError struct {
 }
 
 func (e *ExitError) Error() string {
-	return fmt.Sprintf("%s %s: exit status %d: %s", e.Program, e.Argument, e.Code, strings.TrimSpace(e.Stderr))
+	return fmt.Sprintf("%s %s: exit status %d: %s", e.Program, e.Argument, e.Code, stderrExcerpt(e.Stderr))
+}
+
+// errorExcerptBytes bounds the standard error an ExitError's text carries: its end, where a
+// program says why it failed. The whole capture stays in Stderr for whoever classifies it.
+const errorExcerptBytes = 1024
+
+// stderrExcerpt is the end of a program's standard error, at most errorExcerptBytes, cut at a
+// line's start when one is near.
+func stderrExcerpt(stderr string) string {
+	stderr = strings.TrimSpace(stderr)
+	if len(stderr) <= errorExcerptBytes {
+		return stderr
+	}
+	tail := stderr[len(stderr)-errorExcerptBytes:]
+	if line := strings.IndexByte(tail, '\n'); line >= 0 && line < errorExcerptBytes/2 {
+		tail = tail[line+1:]
+	}
+	return fmt.Sprintf("[%d bytes before] %s", len(stderr)-len(tail), strings.ToValidUTF8(tail, ""))
 }
 
 // Runner runs a program to its end. It answers an *ExitError for a non-zero exit status, ctx's
@@ -78,13 +104,16 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
 	command.ExtraFiles = invocation.ExtraFiles
+	if invocation.Interrupt {
+		command.Cancel = func() error { return interrupt(command.Process) }
+	}
 	var group *Group
 	if invocation.OwnGroup {
 		group = &Group{}
 		group.Starts(command)
 	}
 	stdout := &limitedBuffer{limit: maximumCaptured}
-	stderr := &limitedBuffer{limit: maximumCaptured}
+	stderr := &limitedBuffer{limit: cmp.Or(invocation.StderrBound, maximumCaptured), keepTail: true}
 	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)
 	err := run(command, group)
 	result := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
@@ -124,17 +153,51 @@ func first(arguments []string) string {
 	return arguments[0]
 }
 
-// limitedBuffer keeps the first limit bytes written to it and drops the rest.
+// limitedBuffer keeps at most limit bytes of what is written to it: the first ones, or with
+// keepTail the first and the last half each, with a line between them that says how much was cut
+// (a program's standard error: its own last words come after whatever it relayed, B111). The
+// buffer is a field, not embedded: an embedded bytes.Buffer's ReadFrom would be promoted, and
+// os/exec's io.Copy of a child's output would call it, never the bounded Write.
 type limitedBuffer struct {
-	bytes.Buffer
-	limit int
+	buffer   bytes.Buffer
+	limit    int
+	keepTail bool
+	tail     []byte // the last bytes past the head, at most twice the tail's half while written
+	past     int    // how many bytes came past the head
 }
 
 func (b *limitedBuffer) Write(data []byte) (int, error) {
-	if room := b.limit - b.Len(); room > 0 {
-		b.Buffer.Write(data[:min(room, len(data))])
+	written := len(data)
+	head := b.limit
+	if b.keepTail {
+		head = b.limit / 2
 	}
-	return len(data), nil
+	if room := head - b.buffer.Len(); room > 0 {
+		taken := min(room, len(data))
+		b.buffer.Write(data[:taken])
+		data = data[taken:]
+	}
+	if !b.keepTail || len(data) == 0 {
+		return written, nil
+	}
+	b.past += len(data)
+	half := b.limit - head
+	b.tail = append(b.tail, data...)
+	if len(b.tail) > 2*half {
+		b.tail = append(b.tail[:0], b.tail[len(b.tail)-half:]...)
+	}
+	return written, nil
+}
+
+// Bytes is what the buffer kept.
+func (b *limitedBuffer) Bytes() []byte {
+	half := b.limit - b.limit/2
+	if !b.keepTail || b.past <= half {
+		return append(b.buffer.Bytes(), b.tail...)
+	}
+	kept := bytes.Clone(b.buffer.Bytes())
+	kept = fmt.Appendf(kept, "\n[%d bytes cut]\n", b.past-half)
+	return append(kept, b.tail[len(b.tail)-half:]...)
 }
 
 // run runs command, in its group when it has one.

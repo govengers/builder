@@ -150,7 +150,7 @@ func (c *CLI) cancelCommand() *cli.Command {
 // followLog writes the run's log through the reporter and answers the end frame.
 func followLog(ctx context.Context, follower LogFollower, output reporter, runID string, offset int64) (follow.End, error) {
 	log := output.log(runID)
-	end, err := follower.Follow(ctx, runID, offset, log)
+	end, err := follower.Follow(ctx, runID, offset, log, func(offset int64, attempt int) { output.following(runID, offset, attempt) })
 	if closeError := log.Close(); closeError != nil && err == nil {
 		err = closeError
 	}

@@ -41,8 +41,17 @@ type heldTrees struct {
 	released chan struct{}
 }
 
+// began tells walking that a count began; a test that no longer reads it never blocks the count
+// beyond the count's own context.
+func (h *heldTrees) began(ctx context.Context) {
+	select {
+	case h.walking <- struct{}{}:
+	case <-ctx.Done():
+	}
+}
+
 func (h *heldTrees) Walk(ctx context.Context, project uuid.UUID, revision string, bounds model.TreeBounds) (model.TreeTotals, error) {
-	h.walking <- struct{}{}
+	h.began(ctx)
 	select {
 	case <-h.released:
 		return h.Repositories.Walk(ctx, project, revision, bounds)
@@ -52,7 +61,7 @@ func (h *heldTrees) Walk(ctx context.Context, project uuid.UUID, revision string
 }
 
 func (h *heldTrees) Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error) {
-	h.walking <- struct{}{}
+	h.began(ctx)
 	select {
 	case <-h.released:
 		return h.Repositories.Difference(ctx, project, base, tree, bounds)
@@ -407,12 +416,19 @@ func TestReconcileErrorsARunWhoseCountItsDeadlineEnds(t *testing.T) {
 }
 
 // The intake of a run whose push landed but was never taken (Reconcile, at its deadline or the
-// next start) keeps nothing for later, so its count may use its caller's whole window: with 2 s
-// left of it, less than the keep's reserve of a 30 s window, the run is still taken (review of
-// PR #30).
+// next start) keeps nothing for later, so its count may use its caller's whole window: the count's
+// context ends at the caller's own deadline, not the keep's reserve (3 s of the default window)
+// before it (review of PR #30). The count answers at once, so no wall-clock budget is at stake.
 func TestReconcileCountsWithinItsCallersWholeWindow(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	trees := &deadlineTrees{deadlines: make(chan time.Time, 1)}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: heldCountTimeout,
+		Trees: func(remote *git.Repositories) service.Trees {
+			trees.Repositories = remote
+			return trees
+		},
+	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
@@ -422,11 +438,13 @@ func TestReconcileCountsWithinItsCallersWholeWindow(t *testing.T) {
 	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
 	defer cancel()
 	taken, err := application.Execution.Intake.Reconcile(ctx, *waiting)
 	require.NoError(t, err)
 	require.True(t, taken)
+	require.Equal(t, deadline, <-trees.deadlines, "the count's context ends at the caller's deadline, no reserve kept")
 	queued, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
@@ -624,10 +642,10 @@ func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
 
 // keepingWindow and keepingReserve are the recovery window of the tests that keep a push for a
 // later count and the part of it kept for the keep: the wait for a free count gives up after 1 s,
-// and the keep's ref reads and transaction have 5 s on a busy test runner.
+// and the keep's ref reads and transaction have 29 s; 5 s ran out on a loaded runner.
 const (
-	keepingWindow  = 6 * time.Second
-	keepingReserve = 5 * time.Second
+	keepingWindow  = 30 * time.Second
+	keepingReserve = 29 * time.Second
 )
 
 // A push whose count finds no free count within its taking has landed all the same: it answers
@@ -672,10 +690,13 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 }
 
 // failingKeeps is a remote whose keep of a push without a base never succeeds; it hands over the
-// deadline of every read of a pushed snapshot (the taking's and the keep's).
+// deadline of every read of a pushed snapshot (the taking's and the keep's). Only the first read
+// runs git: the keep's answers the same snapshot at once, so the keep reaches its failing accept
+// within its reserve however slow git is on a busy runner.
 type failingKeeps struct {
 	*git.Repositories
 	deadlines chan time.Time
+	read      *sync.Map // run id to its snapshot as git read it first
 }
 
 func (f failingKeeps) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
@@ -684,7 +705,14 @@ func (f failingKeeps) Snapshot(ctx context.Context, project, run uuid.UUID) (mod
 	case f.deadlines <- deadline:
 	default: // the test reads the first two
 	}
-	return f.Repositories.Snapshot(ctx, project, run)
+	if snapshot, found := f.read.Load(run); found {
+		return snapshot.(model.Snapshot), nil //nolint:forcetypeassert // the map holds snapshots only
+	}
+	snapshot, err := f.Repositories.Snapshot(ctx, project, run)
+	if err == nil {
+		f.read.Store(run, snapshot)
+	}
+	return snapshot, err
 }
 
 func (f failingKeeps) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
@@ -703,9 +731,9 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		RecoveryTimeout: 2 * time.Second,
+		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second, CountTimeout: heldCountTimeout,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
-			return failingKeeps{Repositories: remote, deadlines: deadlines}
+			return failingKeeps{Repositories: remote, deadlines: deadlines, read: &sync.Map{}}
 		},
 	}))
 	projectID, _ := project(t, application)
@@ -721,7 +749,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, "receive-pack reported the ref: %s", output)
 	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
-	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended")
+	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended: %v", request)
 	taking, keeping := <-deadlines, <-deadlines
 	require.False(t, taking.IsZero())
 	require.Equal(t, taking, keeping, "the taking and the keep share one window, not one each")
@@ -809,6 +837,76 @@ func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, late.State)
 }
 
+// slowSnapshots is the git remote whose first snapshot read ends only after the count's part of
+// its window, its deadline less reserve, as a loaded host's git would: the read decides it by the
+// deadline, not by a delay a loaded runner may outlast.
+type slowSnapshots struct {
+	*git.Repositories
+	reserve time.Duration
+	slow    *atomic.Bool
+}
+
+func (s slowSnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if s.slow.CompareAndSwap(true, false) {
+		deadline, bounded := ctx.Deadline()
+		if !bounded {
+			return model.Snapshot{}, errors.New("the read of a push has no window")
+		}
+		time.Sleep(time.Until(deadline.Add(-s.reserve)) + 100*time.Millisecond) //nolint:forbidigo // past the count's part of the window
+	}
+	return s.Repositories.Snapshot(ctx, project, run)
+}
+
+// A push whose taking spent the count's part of its window before the count began (a slow read
+// of its snapshot on a loaded host) is kept for a later count like one that found no free count,
+// never failed: the window's end, not the push, cut its count (B92). Before, the count's first
+// read of the record ran on the spent window, failed, and the push was neither taken nor kept.
+func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
+	t.Parallel()
+	slow := &atomic.Bool{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return slowSnapshots{Repositories: remote, reserve: keepingReserve, slow: slow}
+		},
+	})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	slow.Store(true)
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+
+	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Equal(t, "waiting for a count", pushed["git"].(map[string]any)["push"], "kept, not failed: %v", pushed)
+	require.Contains(t, pushed["git"].(map[string]any)["count_error"], "context deadline exceeded", "the cut is on the push's event (LOG-002)")
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
+}
+
+// A count that fails within its part of the window for a reason of its own (here its walk of the
+// tree) still fails the push: only the window's end keeps a push for a later count (B92).
+func TestACountThatFailsWithinItsWindowFailsThePush(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{failing: 1}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
+	}))
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+
+	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Equal(t, "failure", pushed["outcome"], "failed, not kept: %v", pushed)
+	require.Contains(t, pushed["error"], "a moment's trouble")
+	require.Zero(t, application.Execution.Intake.WaitingCounts(), "not kept for a later count")
+}
+
 // A landed push kept for a later count is forgotten once its run leaves `waiting`, whichever way:
 // cancelled by its user while it waits, or queued by a retried push (review of W8c).
 func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
@@ -882,17 +980,225 @@ func TestAKeptPushIsForgottenOnceItsRunLeavesWaiting(t *testing.T) {
 	})
 }
 
-// flakySnapshots is the git remote whose next snapshot read fails, as a moment's trouble would.
-type flakySnapshots struct {
+// troubledRemote is the git remote whose snapshot reads and commit lookups fail while fail is set,
+// as a moment's trouble would: the next one only, unless lasting.
+type troubledRemote struct {
 	*git.Repositories
-	fail *atomic.Bool
+	fail    *atomic.Bool
+	lasting bool
 }
 
-func (f flakySnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
-	if f.fail.CompareAndSwap(true, false) {
+// failing answers whether this read fails, clearing fail unless the trouble lasts.
+func (r troubledRemote) failing() bool {
+	if r.lasting {
+		return r.fail.Load()
+	}
+	return r.fail.CompareAndSwap(true, false)
+}
+
+func (r troubledRemote) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if r.failing() {
 		return model.Snapshot{}, errors.New("git for-each-ref: a moment's trouble")
 	}
-	return f.Repositories.Snapshot(ctx, project, run)
+	return r.Repositories.Snapshot(ctx, project, run)
+}
+
+func (r troubledRemote) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	if r.failing() {
+		return "", errors.New("git rev-parse: a moment's trouble")
+	}
+	return r.Repositories.TreeOf(ctx, project, commit)
+}
+
+// A waiting run whose landed push the startup's intake fails to take (a transient failure) keeps
+// its deadline: its expiry takes the push (B66). Before, the failed intake armed nothing, a gap in
+// the reconciliation's invariant that every waiting run has its deadline: in production the
+// initial resync arms waiting runs anyway, but this test's silent feed suppresses it, as the
+// row-lock test's did, which then waited for good.
+func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
+	t.Parallel()
+	fail := &atomic.Bool{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle:         true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
+	fail.Store(true)                                           // the startup's intake fails once
+	timer := newClock(t)
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	defer func() {
+		stop()
+		require.NoError(t, <-stopped)
+	}()
+	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
+	require.Contains(t, fmt.Sprint(reconciled["reconcile"]), "a moment's trouble", "the intake failed")
+
+	select {
+	case <-timer.armed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the failed intake armed no deadline")
+	}
+	timer.fireAll()
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
+	queued, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, queued.State)
+}
+
+// A landed push whose takeover at the deadline fails for a moment (under load, a wait for the
+// repository's gate that ran out) leaves its run waiting and is taken by the next try: a pushed
+// run is never cancelled "no push received" while its push may have landed (B66, B92).
+func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	fail := &atomic.Bool{}
+	timer := newClock(t)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc:    timer.AfterFunc,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	<-timer.armed
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: no client's push
+	fail.Store(true)                                           // the deadline's takeover fails once
+
+	timer.fireAll()
+	tried := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String()})
+	require.Equal(t, "its intake failed for a moment; tried again", tried["run"].(map[string]any)["expire"])
+	require.Contains(t, fmt.Sprint(tried["run"].(map[string]any)["reconcile_error"]), "a moment's trouble")
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateWaiting, waiting.State, "the failure ended nothing")
+	select {
+	case delay := <-timer.armed:
+		require.Positive(t, delay, "the next try waits a backoff")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the failed takeover armed no next try")
+	}
+
+	timer.fireUnfired()
+	taken := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
+	require.EqualValues(t, 2, taken["run"].(map[string]any)["expire_attempt"])
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
+	require.Empty(t, application.Events.Matching("run.expire", model.SummaryNoPush), "never no push received")
+}
+
+// A takeover at the deadline that keeps failing is tried again, each try counted, until an hour
+// past the deadline, and then ends the run as not taken: a pushed run "the push could not be
+// taken", never "no push received"; a run with ref "its commit could not be taken" (B66, B92).
+func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) {
+	t.Parallel()
+	for name, summary := range map[string]string{"pushed": model.SummaryNotAccepted, "with ref": model.SummaryNotTaken} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fail := &atomic.Bool{}
+			timer := newClock(t)
+			var offset atomic.Int64
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+				AfterFunc:     timer.AfterFunc,
+				DispatcherNow: func() time.Time { return time.Now().Add(time.Duration(offset.Load())) },
+				IntakeRemote: func(remote *git.Repositories) service.Remote {
+					return troubledRemote{Repositories: remote, fail: fail, lasting: true}
+				},
+			})
+			projectID, commit := project(t, application)
+			request := api.RequestRunRequest{Project: "builder", Recipe: "check"}
+			if summary == model.SummaryNotTaken {
+				fail.Store(true) // its intake fails from the request on
+				request.Ref = &commit
+			}
+			requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), request, nil)
+			require.NoError(t, err)
+			<-timer.armed
+			if summary == model.SummaryNotAccepted {
+				pushDirectly(t, application, projectID, requested.RefName) // landed, never taken
+				fail.Store(true)
+			}
+
+			timer.fireAll()
+			application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its intake failed for a moment; tried again"})
+			require.InDelta(t, 1, counterValue(t, application, "builder_runs_expiry_retries_total"), 0)
+			select {
+			case <-timer.armed:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the failed takeover armed no next try")
+			}
+			offset.Store(int64(10*time.Minute + time.Hour + time.Second)) // past the deadline's hour
+
+			timer.fireUnfired()
+			ended := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": summary})
+			require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
+			require.EqualValues(t, 2, ended["run"].(map[string]any)["expire_attempt"])
+			cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
+			require.NoError(t, err)
+			require.Equal(t, model.RunStateCancelled, cancelled.State)
+			require.Equal(t, summary, cancelled.Summary)
+		})
+	}
+}
+
+// windowedSnapshots is the git remote whose snapshot reads a collection's window puts off until
+// until (B117).
+type windowedSnapshots struct {
+	*git.Repositories
+	until time.Time
+}
+
+func (w windowedSnapshots) Snapshot(context.Context, uuid.UUID, uuid.UUID) (model.Snapshot, error) {
+	return model.Snapshot{}, &model.MaintenanceError{Until: w.until}
+}
+
+// A collection's window that puts off the startup's intake of a landed push is no failure of the
+// reconciliation: the run's deadline is armed past the window's end, as its expiry would (B117).
+func TestAWindowAtTheStartMovesTheRunsDeadline(t *testing.T) {
+	t.Parallel()
+	until := time.Now().Add(2 * time.Hour)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return windowedSnapshots{Repositories: remote, until: until}
+		},
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
+	timer := newClock(t)
+	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
+		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
+		AnswerService: application.Execution.Answers,
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{}, Emitter: application.Events,
+		Slots: 1, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- restarted.Run(ctx) }()
+	defer func() {
+		stop()
+		require.NoError(t, <-stopped)
+	}()
+	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
+	require.NotContains(t, reconciled, "degraded", "no failure: %v", reconciled)
+	select {
+	case delay := <-timer.armed:
+		require.Greater(t, delay, time.Until(until), "armed past the window's end, not at the hour after the request")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the put-off intake armed no deadline")
+	}
 }
 
 // A transient failure of the later intake of a kept push keeps the push's start: the next try
@@ -904,7 +1210,7 @@ func TestATransientFailureKeepsAKeptPushsStart(t *testing.T) {
 	fail := &atomic.Bool{}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		Idle: true, Now: clock,
-		IntakeRemote: func(remote *git.Repositories) service.Remote { return flakySnapshots{Repositories: remote, fail: fail} },
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
 	})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -964,7 +1270,14 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- restarted.Run(ctx) }()
-	<-trees.walking // the reconciliation counts, runs into the count's timeout and refuses the run
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("the reconciliation: %v", application.Events.Matching("name", "startup.reconcile"))
+		}
+	})
+	// The reconciliation counts, runs into the count's timeout and refuses the run, whose write
+	// waits for the row lock. The count's timeout may end it before the walk begins (in the git
+	// read of the parent before it, on a busy runner), so the test waits for the lock waiter alone.
 	awaitLockWaiter(t, holder)
 
 	stop()
@@ -976,15 +1289,23 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 	}
 }
 
-// awaitLockWaiter waits until a session of the test's database waits for a row lock.
+// awaitLockWaiter waits until a session of the test's database waits for a row lock; after a
+// minute it fails with the sessions it saw, instead of waiting for go test's -timeout.
 func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
+	deadline := time.Now().Add(time.Minute)
 	for {
 		var waiting bool
 		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
 		if waiting {
 			return
+		}
+		if time.Now().After(deadline) {
+			var sessions string
+			_ = observer.QueryRow(t.Context(), `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
+				FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions)
+			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", sessions)
 		}
 		select {
 		case <-t.Context().Done():
@@ -1079,6 +1400,9 @@ func TestAWindowOfOneProjectHoldsUpNoOtherProjectsCount(t *testing.T) {
 			assert.NotNil(t, counted.Totals, "counted once the window ended")
 		})
 	}
+	require.Eventually(t, func() bool { return application.Runs.CountsWaitingForAWindow() == len(waitingTrees) }, 10*time.Second, time.Millisecond,
+		"every count of the first project reached its closed gate")
+	require.Zero(t, application.Runs.CountSlotsInUse(), "and none keeps a slot")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	counted, err := application.Runs.CountTree(ctx, second, other)
@@ -1146,4 +1470,61 @@ func TestARunCancelledAfterItsPinKeepsNoPin(t *testing.T) {
 	caller := testapplication.NewCheckout(t)
 	_, shown := caller.Run(nil, "-C", application.Execution.Remote.Path(projectID), "show-ref", "--verify", "--quiet", "refs/pins/"+run.ID.String())
 	require.Error(t, shown, "the cancelled run's pin went")
+}
+
+// collectedTrees count with the git remote, but find the gate closed again for the first closed
+// tries (TryHold), or fail every hold with failure.
+type collectedTrees struct {
+	*git.Repositories
+	closed  atomic.Int32
+	failure error
+}
+
+func (c *collectedTrees) TryHold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error) {
+	if c.failure != nil {
+		return nil, nil, c.failure
+	}
+	if c.closed.Add(-1) >= 0 {
+		return nil, nil, model.ErrObjectsCollected
+	}
+	return c.Repositories.TryHold(ctx, project, model.HoldIntake)
+}
+
+// A gate closed again by the time a count takes its slot back sends it round once more; it counts
+// once the gate stays open and gives every slot back (B117).
+func TestACountGoesRoundAGateClosedAgain(t *testing.T) {
+	t.Parallel()
+	trees := &collectedTrees{}
+	trees.closed.Store(3)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, Trees: func(remote *git.Repositories) service.Trees { trees.Repositories = remote; return trees },
+	})
+	projectID, commit := project(t, application)
+	tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, commit)
+	require.NoError(t, err)
+
+	counted, err := application.Runs.CountTree(t.Context(), projectID, tree)
+
+	require.NoError(t, err)
+	require.NotNil(t, counted.Totals)
+	require.Equal(t, int32(-1), trees.closed.Load(), "three closed gates, then the open one")
+	require.Zero(t, application.Runs.CountSlotsInUse(), "every slot given back")
+}
+
+// A hold that fails gives its slot back: the failed counts leave every slot free for the next
+// (B117).
+func TestAFailedHoldGivesItsSlotBack(t *testing.T) {
+	t.Parallel()
+	trees := &collectedTrees{failure: fs.ErrPermission}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, Trees: func(remote *git.Repositories) service.Trees { trees.Repositories = remote; return trees },
+	})
+	projectID, _ := project(t, application)
+	for index := range service.CountsAtOnce + 1 {
+		tree, err := application.Execution.Remote.TreeOf(t.Context(), projectID, newCommit(t, application, projectID, strconv.Itoa(index)))
+		require.NoError(t, err)
+		_, err = application.Runs.CountTree(t.Context(), projectID, tree)
+		require.ErrorIs(t, err, fs.ErrPermission, "more failed counts than slots, each failing at once")
+	}
+	require.Zero(t, application.Runs.CountSlotsInUse())
 }

@@ -3,9 +3,12 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,7 +289,7 @@ func TestOrphansAndLeftoversGoWithoutFollowingALink(t *testing.T) {
 	require.Positive(t, gathered(t, application, "builder_housekeeping_removed_bytes_total", "kind", string(model.RemovedOrphan)))
 }
 
-func TestAPassDeletesRefsButPrunesNoObject(t *testing.T) {
+func TestAPassDeletesRefsAndKeepsObjectsYoungerThanTheGrace(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
@@ -297,9 +300,46 @@ func TestAPassDeletesRefsButPrunesNoObject(t *testing.T) {
 
 	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()))
 	require.True(t, refExists(t, application, projectID, "refs/bases/"+old.String()), "a base is never removed (B68)")
-	require.True(t, objectExists(t, application, projectID, oldCommit), "unreachable objects stay until W17b")
+	require.True(t, objectExists(t, application, projectID, oldCommit), "unreachable, but younger than the grace (B117)")
 	again, _ := pushedRun(t, application, "package old\n")
 	require.NotEqual(t, old, again, "a push that leans on the kept base lands and runs")
+}
+
+// ageObjects moves the time of every object file of the project's repository a day back, past the
+// collection's grace.
+func ageObjects(t *testing.T, application *testapplication.Application, project uuid.UUID) {
+	t.Helper()
+	aged := time.Now().Add(-24 * time.Hour)
+	objects := filepath.Join(application.Execution.Remote.Path(project), "objects")
+	require.NoError(t, filepath.WalkDir(objects, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, aged, aged) //nolint:gosec // G122: the test's own repository, which nothing else writes
+	}))
+}
+
+// A pass collects the objects of a run its retention pruned once they are older than the grace,
+// and every open run's and every base's objects stay (B117).
+func TestAPassCollectsTheObjectsOfPrunedRuns(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, oldCommit := pushedRun(t, application, "package old\n")
+	kept, keptCommit := pushedRun(t, application, "package kept\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	ageObjects(t, application, projectID)
+
+	fields := pass(t, application)
+
+	require.False(t, objectExists(t, application, projectID, oldCommit), "unreachable and older than the grace")
+	require.True(t, objectExists(t, application, projectID, keptCommit), "its run's refs reach it")
+	require.True(t, refExists(t, application, projectID, "refs/accepted/"+kept.String()))
+	collections, _ := fields["housekeeping"].(map[string]any)["collections"].([]map[string]any)
+	require.Len(t, collections, 1, "one repository's window on the pass's wide event")
+	require.Equal(t, "collected", collections[0]["result"])
+	again, _ := pushedRun(t, application, "package old\n")
+	require.NotEqual(t, old, again, "a push on a kept base still lands and runs")
 }
 
 // Not parallel: git consolidates back to back for the whole test, which would starve the other
@@ -535,32 +575,63 @@ func blockAccept(t *testing.T, application *testapplication.Application, project
 	return func() { require.True(t, gitSucceeds(t, repository, "update-ref", "-d", blocker)) }
 }
 
+// watchedAccepts is a remote that says when an accept first failed.
+type watchedAccepts struct {
+	*git.Repositories
+	once   *sync.Once
+	failed chan struct{}
+}
+
+func (w watchedAccepts) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
+	err := w.Repositories.Accept(ctx, project, run, snapshot, base)
+	if err != nil {
+		w.once.Do(func() { close(w.failed) })
+	}
+	return err
+}
+
 func TestAnAcceptThatHealsQueuesTheRunWithinSeconds(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	failed := make(chan struct{})
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return watchedAccepts{Repositories: remote, once: &sync.Once{}, failed: failed}
+		},
+	})
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	unblock := blockAccept(t, application, projectID, requested.ID, seed)
-	healed := time.AfterFunc(1500*time.Millisecond, unblock)
-	defer healed.Stop()
+	go func() {
+		// The accept heals once it has failed at least once, however slow the runner.
+		select {
+		case <-failed:
+			unblock()
+		case <-t.Context().Done():
+		}
+	}()
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
-	began := time.Now()
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 
 	require.NoError(t, err, output)
+	// Within the push's own recovery, not at the run's deadline: the push's own request accepted
+	// it, after more than one attempt, and no deadline expired the run.
+	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "git.push": "accepted", "run.id": requested.ID.String()})
+	attempts, err := strconv.Atoi(fmt.Sprint(request["git"].(map[string]any)["accept_attempts"]))
+	require.NoError(t, err)
+	require.Greater(t, attempts, 1, "the accept was tried again (B66, B68)")
 	run := awaitExecution(t, application, requested.ID)
-	require.Equal(t, model.VerdictGreen, run.Verdict, "the accept was tried again within the push's own recovery (B66, B68)")
-	require.Less(t, time.Since(began), 20*time.Second, "within seconds, not at the run's deadline")
+	require.Equal(t, model.VerdictGreen, run.Verdict)
+	require.Empty(t, application.Events.Matching("name", "run.expire"), "no deadline took the run")
 	require.True(t, refExists(t, application, projectID, "refs/bases/"+requested.ID.String()))
 	require.False(t, refExists(t, application, projectID, requested.RefName), "the push left the advertisement")
 }
 
 func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second})
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -577,7 +648,7 @@ func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 
 	timer.fireAll()
 
-	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNotAccepted})
+	awaitExpiry(t, timer, application, requested.ID, model.SummaryNotAccepted)
 	cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State, "never left waiting")
@@ -679,6 +750,7 @@ func hookedHousekeepingWaiting(t *testing.T, application *testapplication.Applic
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: record, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: 30 * 24 * time.Hour,
+		Room:       service.NewRoomLedger(execution.DataDirectory),
 		Registerer: prometheus.NewRegistry(), Namespace: "builder", SettleLockTimeout: settleLockTimeout,
 	})
 	require.NoError(t, err)

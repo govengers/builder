@@ -5,12 +5,21 @@ VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @s
 RETURNING id;
 
 -- name: ListRunsByIDs :many
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
-FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.id = @id;
+
+-- name: GetRunAt :one
+-- A run as GetRun reads it, with the database's clock at the read: the time since its queue on
+-- one clock (design B99).
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at, clock_timestamp()::timestamptz AS read_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = @id;
 
@@ -20,7 +29,8 @@ WHERE runs.id = @id;
 -- terminal state never changes. The time of the state it enters is the database's clock at the
 -- statement, so two moves in one transaction keep their order (a refusal at intake, B92); the
 -- stages a run passed before it (B8) travel with the transition, never in a statement of their
--- own (B5).
+-- own (B5). A waiting deadline's end is guarded besides, when guard_maintenance says so, on the
+-- deadline it expired for: a collection's window that moved it meanwhile wins (B66, B117).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
     exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
@@ -31,9 +41,10 @@ UPDATE runs SET
     image_ready_at = @image_ready_at, network_created_at = @network_created_at, container_created_at = @container_created_at,
     sandbox_created_at = @sandbox_created_at,
     command_started_at = @command_started_at, command_ended_at = @command_ended_at, sandbox_removed_at = @sandbox_removed_at,
-    log_bytes = @log_bytes, server_version = @server_version,
+    log_bytes = @log_bytes, delivered_at = @delivered_at, reported_at = @reported_at, server_version = @server_version,
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
+    agent_id = @agent_id, agent_session = @agent_session, assignment_fence = @assignment_fence,
     queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
@@ -44,7 +55,9 @@ UPDATE runs SET
     -- key's lock (design B74)
     judged_order = CASE WHEN @judged::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN @state::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
-WHERE id = @id AND state = @expected_state;
+-- the fence too (B83): an agent's frame about an earlier assignment of the run changes nothing
+WHERE id = @id AND state = @expected_state AND assignment_fence = @expected_fence
+    AND (NOT @guard_maintenance::boolean OR maintenance_until IS NOT DISTINCT FROM sqlc.narg(expected_maintenance_until)::timestamptz);
 
 -- name: GetRunPushTokenHash :one
 SELECT push_token_hash FROM runs WHERE id = @id;
@@ -52,8 +65,9 @@ SELECT push_token_hash FROM runs WHERE id = @id;
 -- name: ListRunsInStates :many
 -- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
 -- oldest first, one page after the run (after_created_at, after_id).
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
-FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
@@ -71,6 +85,13 @@ WHERE runs.id > @after_id::uuid
        OR runs.slot_granted_at >= @slot_since::timestamptz)
 ORDER BY runs.id
 LIMIT @maximum;
+
+-- name: RecordRunMaintenance :execrows
+-- The end of the object collection's window that refused a push of a waiting run (B66, B117):
+-- only while the run waits, and only a later end than the one recorded, so its waiting deadline
+-- moves forward only and no state changes (B62).
+UPDATE runs SET maintenance_until = @maintenance_until
+WHERE id = @id AND state = 'waiting' AND (maintenance_until IS NULL OR maintenance_until < @maintenance_until);
 
 -- name: RecordCancelledRunStages :execrows
 -- The stages a cancelled run's execution passed before it stopped (B8): only the measurements,
@@ -186,3 +207,23 @@ SELECT (pruned_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = @id FO
 INSERT INTO run_files (run_id, ended_at)
 SELECT id, coalesce(finished_at, cancelled_at) FROM runs WHERE id = @id AND state IN ('finished', 'cancelled')
 ON CONFLICT (run_id) DO NOTHING;
+
+-- name: ListAgentRunsEndedSince :many
+-- The agents' runs that ended since a time (B89): their logs' copies may still take the last
+-- fence's bytes. A page at a time, the oldest ends first, after the run (after_ended_at, after_id)
+-- the previous page ended with.
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.agent_id IS NOT NULL AND runs.state IN ('finished', 'cancelled')
+  AND coalesce(runs.finished_at, runs.cancelled_at) >= @since::timestamptz
+  AND (coalesce(runs.finished_at, runs.cancelled_at), runs.id) > (@after_ended_at::timestamptz, @after_id::uuid)
+ORDER BY coalesce(runs.finished_at, runs.cancelled_at), runs.id
+LIMIT @maximum;
+
+-- name: ListRunningOfAgent :many
+-- The running runs of an agent, oldest first (B83, B86): what its welcome delivers again.
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.state = 'running' AND runs.agent_id = @agent_id
+ORDER BY runs.started_at, runs.id
+LIMIT 1000;

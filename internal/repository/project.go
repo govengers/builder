@@ -298,6 +298,18 @@ func orEmpty(values []string) []string {
 	return values
 }
 
+// SettledOriginGeneration is OriginGeneration read with a shared row lock: it waits for a
+// transaction that changes the row to end and answers what that left, where a plain read may
+// answer the row from before a commit still in flight (B110: settling a change whose answer was
+// lost).
+func (r *ProjectRepository) SettledOriginGeneration(ctx context.Context, project uuid.UUID) (int64, error) {
+	generation, err := sqlc.New(r.transactions.database(ctx)).GetProjectOriginGenerationSettled(ctx, project)
+	if err != nil {
+		return 0, fmt.Errorf("origin generation of %s: %w", project, mapError(err))
+	}
+	return generation, nil
+}
+
 // ByID reads a project with its recipes, or model.ErrNotFound.
 func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
 	database := r.transactions.database(ctx)

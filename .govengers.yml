@@ -37,3 +37,9 @@ exceptions:
       The leadership row (design B81) is written by the server for itself, on its lock session before any pool and
       any actor exists: its insert and the raise of its epoch carry no audit row. Each acquisition is the wide event
       leadership.acquire with the epoch, each loss and resume leadership.lost and leadership.resume.
+  - rule: JOB-001
+    reason: >-
+      A run's assignment to an agent and its delivery (design B83, B84) are the run's own state machine, not a job:
+      the guarded move queued to running with its fence, the ordered `assign` on the agent's socket and the verdict
+      the agent reports, driven by the agents' frames and the change feed in the leading process. govengers/jobs
+      polls its queues (docs/dependencies.md), which a run's path may not wait on (B1).

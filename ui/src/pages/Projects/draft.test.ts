@@ -1,0 +1,82 @@
+import { expect, test } from 'bun:test'
+import type { ProjectItem } from '@/api/types'
+import { createRequest, draftOf, lineOfEntry, recipesOf, updateRequest } from './draft'
+
+const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
+const project: ProjectItem = {
+  id: 'p', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: null, warmRecipes: null,
+  originCredential: { set: false, setAt: null, clearedAt: null, reason: null }, originWebhookSecretRotatedAt: null,
+  recipes: [{ name: 'check', command: awkward, timeoutSeconds: 600, kind: 'check' }, { name: 'none', command: null, timeoutSeconds: 60, kind: 'full' }],
+  createdBy: 'k', updatedBy: 'k', createdAt: '2026-12-03T10:00:00Z', updatedAt: '2026-12-03T10:00:00Z',
+}
+
+test('a round trip keeps every argument exactly: a newline, leading spaces, an empty one', () => {
+  const draft = draftOf(project)
+  expect(recipesOf(draft)[0]!.command).toEqual(awkward)
+  expect(updateRequest(project, draft)).toEqual({})
+})
+
+test('changing the image sends the image alone, never the recipes', () => {
+  const draft = draftOf(project)
+  draft.image = 'example.com/go:2'
+  expect(updateRequest(project, draft)).toEqual({ image: 'example.com/go:2' })
+})
+
+test('a changed argument sends the recipes, the others unchanged; an emptied origin is cleared', () => {
+  const draft = draftOf({ ...project, originUrl: 'https://example.com/shop.git' })
+  draft.recipes[0]!.arguments[4] = 'now filled'
+  draft.origin = ''
+  const request = updateRequest({ ...project, originUrl: 'https://example.com/shop.git' }, draft)
+  expect(request.clearOriginUrl).toBe(true)
+  expect(request.recipes?.[0]!.command).toEqual(['sh', '-c', 'echo first\necho second', '  leading spaces', 'now filled', 'trailing '])
+  expect(request.recipes?.[1]!.command).toEqual([])
+})
+
+test('a new project starts with one recipe and sends no empty origin', () => {
+  const draft = draftOf(undefined)
+  draft.name = ' shop '
+  draft.image = 'example.com/go:1'
+  expect(createRequest(draft)).toEqual({ name: 'shop', image: 'example.com/go:1', recipes: [{ name: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check' }] })
+})
+
+test('a new project with an https origin sends its default branch and its lists, one entry per line', () => {
+  const draft = draftOf(undefined)
+  Object.assign(draft, { name: 'shop', image: 'example.com/go:1', origin: ' https://example.com/shop.git ', defaultBranch: ' main ', protectedBranches: 'main\n  release/*  \n\n', warmRecipes: 'check' })
+  expect(createRequest(draft)).toMatchObject({ originUrl: 'https://example.com/shop.git', defaultBranch: 'main', protectedBranches: ['main', 'release/*'], warmRecipes: ['check'] })
+})
+
+test('a project without an origin sends none of its settings', () => {
+  const draft = draftOf(undefined)
+  Object.assign(draft, { name: 'shop', image: 'example.com/go:1', defaultBranch: 'main', protectedBranches: 'main' })
+  const request = createRequest(draft)
+  expect(request.defaultBranch).toBeUndefined()
+  expect(request.protectedBranches).toBeUndefined()
+})
+
+test('a changed origin sends its default branch even when the branch stays', () => {
+  const mirrored: ProjectItem = { ...project, originUrl: 'https://example.com/a.git', defaultBranch: 'main', protectedBranches: ['main'] }
+  const draft = draftOf(mirrored)
+  draft.origin = 'https://example.com/b.git'
+  expect(updateRequest(mirrored, draft)).toEqual({ originUrl: 'https://example.com/b.git', defaultBranch: 'main' })
+})
+
+test('an emptied list sends the empty list, an emptied origin clears it with its settings', () => {
+  const mirrored: ProjectItem = { ...project, originUrl: 'https://example.com/a.git', defaultBranch: 'main', protectedBranches: ['release/*'], warmRecipes: [] }
+  const draft = draftOf(mirrored)
+  draft.protectedBranches = ''
+  expect(updateRequest(mirrored, draft)).toEqual({ protectedBranches: [] })
+  draft.origin = ''
+  expect(updateRequest(mirrored, draft)).toEqual({ clearOriginUrl: true })
+})
+
+test('an entry is found on the line it was typed on, empty lines counted', () => {
+  expect(lineOfEntry('main\n\n  \nrelease/*\nrelease/*', 2)).toBe(5)
+  expect(lineOfEntry('main', 0)).toBe(1)
+})
+
+test('an emptied default branch is sent empty, which clears it', () => {
+  const mirrored: ProjectItem = { ...project, originUrl: 'ssh://example.com/a.git', defaultBranch: 'main' }
+  const draft = draftOf(mirrored)
+  draft.defaultBranch = ''
+  expect(updateRequest(mirrored, draft)).toEqual({ defaultBranch: '' })
+})

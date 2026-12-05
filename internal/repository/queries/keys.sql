@@ -1,6 +1,7 @@
 -- name: InsertAPIKey :one
-INSERT INTO api_keys (name, role, key_hash, created_by)
-VALUES (@name, @role, @key_hash, @created_by)
+-- The key's id is its creator's when it chose one (a client id, D18), else the database's.
+INSERT INTO api_keys (id, name, role, key_hash, created_by)
+VALUES (coalesce(sqlc.narg(id)::uuid, uuidv7()), @name, @role, @key_hash, @created_by)
 RETURNING *;
 
 -- name: InsertBootstrapAPIKey :execrows
@@ -16,13 +17,23 @@ SELECT count(*) FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL;
 
 -- name: LockActiveAdminKeys :one
 -- Locks every active admin key and counts them, so two revocations cannot both leave none.
+-- In id order, so two revocations lock them in the same order and never deadlock.
 SELECT count(*) FROM (
-    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL FOR UPDATE
+    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL ORDER BY id FOR UPDATE
 ) AS admins;
 
 -- name: GetActiveAPIKeyByHash :one
 SELECT *
 FROM api_keys WHERE key_hash = @key_hash AND revoked_at IS NULL;
+
+-- name: GetActiveAPIKeyByID :one
+SELECT *
+FROM api_keys WHERE id = @id AND revoked_at IS NULL;
+
+-- name: ShareActiveAPIKey :one
+-- Holds the acting key of a write against its revocation until the write commits: a revocation
+-- that committed first leaves no row, one that comes later waits for the write.
+SELECT id FROM api_keys WHERE id = @id AND revoked_at IS NULL FOR SHARE;
 
 -- name: LockAPIKey :one
 SELECT *
@@ -36,3 +47,13 @@ RETURNING *;
 -- name: ListAPIKeys :many
 SELECT *
 FROM api_keys ORDER BY created_at DESC, id DESC LIMIT 1000;
+
+-- name: SwapWriteKind :one
+-- The kind of the writes this transaction made so far ('' for none), set to kind from now on; a
+-- setting local to the transaction, so a batch's calls see each other's and nothing outlives it.
+WITH previous AS (SELECT coalesce(current_setting('builder.write_kind', true), '') AS kind)
+SELECT previous.kind::text AS previous, set_config('builder.write_kind', @kind::text, true) AS current FROM previous;
+
+-- name: GetAPIKey :one
+SELECT *
+FROM api_keys WHERE id = @id;

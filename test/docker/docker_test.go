@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,4 +297,90 @@ func runningRun(t *testing.T, application *testapplication.Application) uuid.UUI
 	require.NoError(t, err)
 	require.Equal(t, requested.ID, <-started)
 	return requested.ID
+}
+
+// countingRunner runs the command line and counts its image inspections.
+type countingRunner struct {
+	process.Exec
+	inspections atomic.Int32
+}
+
+func (c *countingRunner) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	if len(invocation.Arguments) >= 2 && invocation.Arguments[0] == "image" && invocation.Arguments[1] == "inspect" {
+		c.inspections.Add(1)
+	}
+	return c.Exec.Run(ctx, invocation)
+}
+
+// dockerCommand runs the command line for the test and answers its trimmed output.
+func dockerCommand(t *testing.T, arguments ...string) string {
+	t.Helper()
+	output, err := exec.CommandContext(t.Context(), "docker", arguments...).CombinedOutput()
+	require.NoError(t, err, "docker %v: %s", arguments, output)
+	return strings.TrimSpace(string(output))
+}
+
+// The Engine API names the image the command line names, and holds or lacks the same images
+// (B74): a multi-architecture image as pulled, an image without repository digests (committed
+// here), and a tag moved from one to the other. The engine's side never falls back to the
+// command line, so the API answered every time. The log line compares the time of both ways on
+// this daemon (B99).
+func TestTheEngineAPIAnswersTheDigestTheCommandLineDoes(t *testing.T) {
+	t.Parallel()
+	socket, err := docker.EngineSocket(os.Environ())
+	require.NoError(t, err)
+	commandLine := newSandboxes(t, 64<<20)
+	counted := &countingRunner{}
+	engine, err := docker.New(&docker.Options{
+		Runner: counted, Program: "docker", Socket: socket, Instance: "docker-suite-" + uuid.NewString(), CPUs: 1, MemoryBytes: 64 << 20, Processes: 128,
+	})
+	require.NoError(t, err)
+	held := job(t, time.Minute, "true")
+	t.Cleanup(func() { require.NoError(t, commandLine.Remove(context.WithoutCancel(t.Context()), held.Run)) })
+	_, err = commandLine.Create(t.Context(), held, &bytes.Buffer{}) // pulls the multi-architecture image
+	require.NoError(t, err)
+	tag := "builder-test/engine-" + uuid.NewString()[:8] + ":1"
+	container := dockerCommand(t, "create", "--label", "builder.test=1", image, "true")
+	committed := dockerCommand(t, "commit", container, tag+"-committed") // no repository digests
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		_ = exec.CommandContext(ctx, "docker", "rm", "--force", container).Run()
+		_ = exec.CommandContext(ctx, "docker", "image", "rm", "--force", tag, tag+"-committed").Run()
+	})
+
+	same := func(name string) string {
+		t.Helper()
+		byCommandLine, held, err := commandLine.LocalImageDigest(t.Context(), name)
+		require.NoError(t, err)
+		require.True(t, held, name)
+		byEngine, held, err := engine.LocalImageDigest(t.Context(), name)
+		require.NoError(t, err)
+		require.True(t, held, name)
+		require.Equal(t, byCommandLine, byEngine, "one image, either way: %s", name)
+		return byEngine
+	}
+	multiArchitecture := same(image)
+	require.Equal(t, committed, same(tag+"-committed"), "an image without repository digests")
+	dockerCommand(t, "tag", image, tag)
+	require.Equal(t, multiArchitecture, same(tag))
+	dockerCommand(t, "tag", tag+"-committed", tag) // the tag moves
+	require.Equal(t, committed, same(tag), "the moved tag names the other image, at once")
+
+	_, present, err := engine.LocalImageDigest(t.Context(), "ghcr.io/govengers/builder-test-image-that-does-not-exist:1")
+	require.NoError(t, err)
+	require.False(t, present, "never pulled")
+	require.Zero(t, counted.inspections.Load(), "the engine's side asked the Engine API every time, never the command line")
+
+	timed := func(sandboxes *docker.Sandboxes) time.Duration {
+		var spent []time.Duration
+		for range 20 {
+			began := time.Now()
+			_, _, err := sandboxes.LocalImageDigest(t.Context(), image)
+			spent = append(spent, time.Since(began))
+			require.NoError(t, err)
+		}
+		slices.Sort(spent)
+		return spent[len(spent)/2]
+	}
+	t.Logf("image digest, median of 20: command line %s, Engine API %s", timed(commandLine), timed(engine))
 }

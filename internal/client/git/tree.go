@@ -22,7 +22,8 @@ import (
 // the bounds, never with the tree. Each stops the moment its count passes the bounds
 // (model.TreeBounds.Passed), when the trees' objects list more entries than the bounds allow
 // (MaximumEntries), at a tree object larger than MaximumTreeObjectBytes (checked from its header,
-// before a byte of it is read) and at a name longer than model.MaximumNameBytes; git's process
+// before a byte of it is read), at a name longer than model.MaximumNameBytes and at a path longer
+// than model.MaximumPathBytes (tracked through each subtree's longest path below it); git's process
 // groups are killed and nothing more is read. So a small pack whose trees repeat a subtree into
 // billions of entries, or one flat tree of millions of entries, costs at most the bounds. The
 // caller's context bounds the time; its end kills git and ends every read.
@@ -67,7 +68,7 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.TreeTotals{}, err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
@@ -87,7 +88,7 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	totals, err := counting.count(root, true)
+	totals, err := counting.count(root, true, 0)
 	err = errors.Join(err, counting.close())
 	if refusal := counting.refusal(err); refusal != nil {
 		return model.TreeTotals{}, refusal
@@ -101,7 +102,7 @@ func (r *Repositories) walk(ctx context.Context, project uuid.UUID, revision str
 // ParentTree answers the tree of commit's first parent, or "" for a commit without one: a pushed
 // snapshot's parent is a base P(B) of a tree B (B67, B68).
 func (r *Repositories) ParentTree(ctx context.Context, project uuid.UUID, commit string) (string, error) {
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return "", err
 	}
@@ -148,7 +149,7 @@ func (r *Repositories) difference(ctx context.Context, project uuid.UUID, base, 
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.TreeTotals{}, err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
@@ -157,7 +158,7 @@ func (r *Repositories) difference(ctx context.Context, project uuid.UUID, base, 
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	difference, err := counting.compare(old, current)
+	difference, err := counting.compare(old, current, 0)
 	err = errors.Join(err, counting.close())
 	if refusal := counting.refusal(err); refusal != nil {
 		return model.TreeTotals{}, refusal
@@ -190,9 +191,23 @@ type counter struct {
 	// refused is the refusal of a count that stopped at a structural bound.
 	refused error
 	// subtrees are the totals of every subtree counted whole, sizes every blob's, by id: each
-	// object is read once, however often the trees name it.
+	// object is read once, however often the trees name it. heights are each counted subtree's
+	// longest path below it in bytes, so a subtree named again at another depth is checked against
+	// the path bound without being read again.
 	subtrees map[objectID]model.TreeTotals
+	heights  map[objectID]int
 	sizes    map[objectID]int64
+	// expanded are each counted subtree's entries, files and directories, every subtree below it
+	// counted as often as it is named: git stores a repeated subtree once, but a workspace holds
+	// each of its names, so every name of a subtree counted before charges them again against
+	// MaximumEntries.
+	expanded map[objectID]int64
+}
+
+// subtree is a tree entry left to read later: its id and the bytes its name adds to a path.
+type subtree struct {
+	id         objectID
+	nameLength int
 }
 
 // openCounter starts the readers of the project's repository, the old side's for a difference.
@@ -200,7 +215,7 @@ func (r *Repositories) openCounter(ctx context.Context, project uuid.UUID, limit
 	if err := r.Ensure(ctx, project); err != nil {
 		return nil, err
 	}
-	counting := &counter{limit: limit, subtrees: map[objectID]model.TreeTotals{}, sizes: map[objectID]int64{}}
+	counting := &counter{limit: limit, subtrees: map[objectID]model.TreeTotals{}, heights: map[objectID]int{}, sizes: map[objectID]int64{}, expanded: map[objectID]int64{}}
 	var err error
 	if counting.newTrees, err = r.openObjects(ctx, project); err != nil {
 		return nil, err
@@ -243,6 +258,14 @@ func (c *counter) refusal(err error) error {
 func (c *counter) refuse(refusal error) error {
 	c.refused = refusal
 	return errPassed
+}
+
+// checkPath refuses a new side's path of length bytes over model.MaximumPathBytes.
+func (c *counter) checkPath(length int, isNew bool) error {
+	if isNew && c.limit.cut && length > model.MaximumPathBytes {
+		return c.refuse(model.CutPath())
+	}
+	return nil
 }
 
 // add adds a new side's totals to the lower bound; passing the bounds ends the count.
@@ -301,72 +324,133 @@ func (c *counter) structural(err error, isNew bool) error {
 	return fmt.Errorf("%w: %v", errOldSide, err) //nolint:errorlint // the base's refusal is no refusal of the tree: its sentinel stays out of the chain
 }
 
-// count counts a whole tree of one side: every entry below it, each subtree once. A new side's
-// entries add to the lower bound as they are counted, so the count stops at the first entry that
-// passes the bounds.
-func (c *counter) count(id objectID, isNew bool) (model.TreeTotals, error) {
+// count counts a whole tree of one side, at prefix bytes of path above its entries (0 at the
+// root, a directory's path and its slash below it): every entry below it, each subtree once. A new
+// side's entries add to the lower bound as they are counted, so the count stops at the first entry
+// that passes the bounds, the path bound included.
+func (c *counter) count(id objectID, isNew bool, prefix int) (model.TreeTotals, error) {
 	if totals, counted := c.subtrees[id]; counted {
-		if isNew {
-			return totals, c.add(totals)
-		}
-		return totals, nil
+		return totals, c.countAgain(id, totals, isNew, prefix)
 	}
-	totals, below, err := c.leaves(id, isNew)
+	read, err := c.leaves(id, isNew, prefix)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	for _, subtree := range below {
-		counted, err := c.count(subtree, isNew)
+	totals, height, expanded := read.totals, read.height, read.entries
+	for _, entry := range read.below {
+		counted, err := c.count(entry.id, isNew, prefix+entry.nameLength+1)
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
 		totals = totals.Plus(counted)
+		height = max(height, entry.nameLength+pathBelow(c.heights[entry.id]))
+		expanded += c.expanded[entry.id]
 	}
-	c.subtrees[id] = totals
+	c.subtrees[id], c.heights[id], c.expanded[id] = totals, height, expanded
 	return totals, nil
 }
 
-// leaves reads one tree and counts its leaves; its subtrees it answers, to be read once this tree
-// is, its reader then being free.
-func (c *counter) leaves(id objectID, isNew bool) (model.TreeTotals, []objectID, error) {
+// countAgain counts a subtree counted before where it is named again: its longest path against
+// the bound at this depth (an empty subtree has none below it: its own name was checked where it
+// is named), and a new side's totals against the bounds.
+func (c *counter) countAgain(id objectID, totals model.TreeTotals, isNew bool, prefix int) error {
+	if err := c.charge(c.expanded[id], isNew); err != nil {
+		return err
+	}
+	if height := c.heights[id]; height > 0 {
+		if err := c.checkPath(prefix+height, isNew); err != nil {
+			return err
+		}
+	}
+	if isNew {
+		return c.add(totals)
+	}
+	return nil
+}
+
+// charge adds entries a side holds without reading them again (a subtree counted before) to the
+// side's entries; past MaximumEntries the side is refused as a tree read past it would be.
+func (c *counter) charge(entries int64, isNew bool) error {
+	side := &c.oldEntries
+	if isNew || c.oldTrees == nil {
+		side = &c.newEntries
+	}
+	*side += entries
+	if c.limit.tooManyEntries(*side) {
+		return c.structural(c.limit.bounds.CutEntries(), isNew)
+	}
+	return nil
+}
+
+// pathBelow is what a subtree whose longest path below it is height adds to its name: the slash and
+// that path, nothing for an empty subtree, below which no path goes on.
+func pathBelow(height int) int {
+	if height == 0 {
+		return 0
+	}
+	return 1 + height
+}
+
+// readTree is one tree read: its leaves' totals, its longest name, its entries and its subtrees.
+type readTree struct {
+	totals  model.TreeTotals
+	height  int
+	entries int64
+	below   []subtree
+}
+
+// leaves reads one tree and counts its leaves, and answers its longest name; its subtrees it
+// answers, to be read once this tree is, its reader then being free.
+func (c *counter) leaves(id objectID, isNew bool, prefix int) (readTree, error) {
 	stream, err := c.open(id, isNew)
 	if err != nil {
-		return model.TreeTotals{}, nil, err
+		return readTree{}, err
 	}
-	var totals model.TreeTotals
-	var below []objectID
+	var read readTree
 	for {
 		entry, more, err := stream.next()
 		if err != nil || !more {
-			return totals, below, err
+			return read, err
+		}
+		read.height = max(read.height, len(entry.name))
+		read.entries++
+		if err := c.checkPath(prefix+len(entry.name), isNew); err != nil {
+			return readTree{}, err
 		}
 		if entry.mode == treeMode {
-			below = append(below, entry.id)
+			read.below = append(read.below, subtree{id: entry.id, nameLength: len(entry.name)})
 			continue
 		}
 		counted, err := c.leaf(entry)
 		if err != nil {
-			return model.TreeTotals{}, nil, err
+			return readTree{}, err
 		}
-		totals = totals.Plus(counted)
+		read.totals = read.totals.Plus(counted)
 		if isNew {
 			if err := c.add(counted); err != nil {
-				return model.TreeTotals{}, nil, err
+				return readTree{}, err
 			}
 		}
 	}
 }
 
 // pending is what a comparison of two trees found to count once both are read: subtrees whose
-// ids differ, and subtrees on one side only.
+// ids differ, and subtrees on one side only, each with the length of its name.
 type pending struct {
-	pairs   [][2]objectID
-	removed []objectID
-	added   []objectID
+	pairs   []pair
+	removed []subtree
+	added   []subtree
 }
 
-// compare answers the difference of tree current to tree old, two trees whose ids differ.
-func (c *counter) compare(old, current objectID) (model.TreeTotals, error) {
+// pair is a name that is a tree on both sides, with other ids.
+type pair struct {
+	old, current objectID
+	nameLength   int
+}
+
+// compare answers the difference of tree current to tree old, two trees whose ids differ, at
+// prefix bytes of path above their entries.
+func (c *counter) compare(old, current objectID, prefix int) (model.TreeTotals, error) {
 	before, err := c.open(old, false)
 	if err != nil {
 		return model.TreeTotals{}, err
@@ -375,37 +459,37 @@ func (c *counter) compare(old, current objectID) (model.TreeTotals, error) {
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	difference, later, err := c.merge(before, after)
+	difference, later, err := c.merge(before, after, prefix)
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	for _, pair := range later.pairs {
-		below, err := c.compare(pair[0], pair[1])
+	for _, changed := range later.pairs {
+		below, err := c.compare(changed.old, changed.current, prefix+changed.nameLength+1)
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
 		difference = difference.Plus(below)
 	}
-	for _, subtree := range later.removed {
-		gone, err := c.count(subtree, false)
+	for _, gone := range later.removed {
+		counted, err := c.count(gone.id, false, prefix+gone.nameLength+1)
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
-		difference = difference.Minus(gone)
+		difference = difference.Minus(counted)
 	}
-	for _, subtree := range later.added {
-		added, err := c.count(subtree, true)
+	for _, added := range later.added {
+		counted, err := c.count(added.id, true, prefix+added.nameLength+1)
 		if err != nil {
 			return model.TreeTotals{}, err
 		}
-		difference = difference.Plus(added)
+		difference = difference.Plus(counted)
 	}
 	return difference, nil
 }
 
 // merge walks the entries of two trees in git's order and counts the leaves that differ; what
 // needs another tree read is left for later.
-func (c *counter) merge(before, after *treeStream) (model.TreeTotals, pending, error) {
+func (c *counter) merge(before, after *treeStream, prefix int) (model.TreeTotals, pending, error) {
 	var difference model.TreeTotals
 	var later pending
 	old, hasOld, err := before.next()
@@ -426,7 +510,7 @@ func (c *counter) merge(before, after *treeStream) (model.TreeTotals, pending, e
 		default:
 			order = compareNames(old, current)
 		}
-		change, err := c.step(order, old, current, &later)
+		change, err := c.step(order, old, current, &later, prefix)
 		if err != nil {
 			return model.TreeTotals{}, pending{}, err
 		}
@@ -446,8 +530,13 @@ func (c *counter) merge(before, after *treeStream) (model.TreeTotals, pending, e
 }
 
 // step counts one step of a merge: the old entry alone (order < 0), the new one alone (order > 0),
-// or both, of one name.
-func (c *counter) step(order int, old, current treeEntry, later *pending) (model.TreeTotals, error) {
+// or both, of one name, at prefix bytes of path. A new entry's path is checked against the bound.
+func (c *counter) step(order int, old, current treeEntry, later *pending, prefix int) (model.TreeTotals, error) {
+	if order >= 0 {
+		if err := c.checkPath(prefix+len(current.name), true); err != nil {
+			return model.TreeTotals{}, err
+		}
+	}
 	switch {
 	case order < 0:
 		return c.removeEntry(old, later)
@@ -456,7 +545,7 @@ func (c *counter) step(order int, old, current treeEntry, later *pending) (model
 	case old.mode == current.mode && old.id == current.id:
 		return model.TreeTotals{}, nil
 	case old.mode == treeMode && current.mode == treeMode:
-		later.pairs = append(later.pairs, [2]objectID{old.id, current.id})
+		later.pairs = append(later.pairs, pair{old: old.id, current: current.id, nameLength: len(current.name)})
 		return model.TreeTotals{}, nil
 	default:
 		return c.replaceEntry(old, current, later)
@@ -466,7 +555,7 @@ func (c *counter) step(order int, old, current treeEntry, later *pending) (model
 // removeEntry counts an old side that goes: a leaf at once, a subtree later.
 func (c *counter) removeEntry(entry treeEntry, later *pending) (model.TreeTotals, error) {
 	if entry.mode == treeMode {
-		later.removed = append(later.removed, entry.id)
+		later.removed = append(later.removed, subtree{id: entry.id, nameLength: len(entry.name)})
 		return model.TreeTotals{}, nil
 	}
 	gone, err := c.leaf(entry)
@@ -476,7 +565,7 @@ func (c *counter) removeEntry(entry treeEntry, later *pending) (model.TreeTotals
 // addEntry counts a new side: a leaf at once, against the bounds, a subtree later.
 func (c *counter) addEntry(entry treeEntry, later *pending) (model.TreeTotals, error) {
 	if entry.mode == treeMode {
-		later.added = append(later.added, entry.id)
+		later.added = append(later.added, subtree{id: entry.id, nameLength: len(entry.name)})
 		return model.TreeTotals{}, nil
 	}
 	added, err := c.leaf(entry)

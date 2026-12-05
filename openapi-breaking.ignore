@@ -1,0 +1,21 @@
+# Breaking changes of the OpenAPI document a pull request makes on purpose (just openapi-check): one line
+# per change as oasdiff states it, method, path and message. Remove a line once its change is on main.
+# W8d (design B82): the role agent widens the enum Role of the keys' answers; the generated clients
+# of this repository are regenerated with it.
+GET /api/v1/keys added the new `agent` enum value to the `items/items/role` response property for the response status `200`
+POST /api/v1/keys added the new `agent` enum value to the `role` response property for the response status `201`
+DELETE /api/v1/keys/{id} added the new `agent` enum value to the `role` response property for the response status `200`
+# W15a S3 (design B8, B99): the Stage enum names the agent's assign, deliver and report, which the server has
+# answered since W8d outside the enum; the generated clients of this repository are regenerated with it.
+GET /api/v1/runs added the new `assign` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `deliver` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `report` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `assign` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `deliver` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `report` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs added the new `assign` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `deliver` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `report` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs/{id}/cancel added the new `assign` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `deliver` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `report` enum value to the `stageDurations/items/stage` response property for the response status `200`

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 )
 
 // origin is a code host: a working tree served by git's own http-backend, protocol version 2
@@ -108,7 +110,9 @@ func mirrorFetch(project uuid.UUID, url string, branches []string, seeds map[str
 func publish(t *testing.T, repositories *git.Repositories, project uuid.UUID, from *origin) map[string]string {
 	t.Helper()
 	path := repositories.Path(project)
-	runGit(t, path, "-c", "protocol.file.allow=always", "fetch", "--quiet", from.directory, "+refs/heads/*:refs/origin/heads/*")
+	// No background maintenance: its lock file would come and go under a walk of the objects.
+	runGit(t, path, "-c", "protocol.file.allow=always", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+		"fetch", "--quiet", from.directory, "+refs/heads/*:refs/origin/heads/*")
 	seeds := map[string]string{}
 	for line := range strings.Lines(runGit(t, path, "for-each-ref", "--format=%(refname:lstrip=3) %(objectname)", "refs/origin/heads/")) {
 		branch, id, _ := strings.Cut(strings.TrimSpace(line), " ")
@@ -497,6 +501,17 @@ func TestAPausedStepIsNoBudgetOfItsOwn(t *testing.T) {
 	require.False(t, errors.Is(err, model.ErrFetchBounded), "a cancel by a pause or a shutdown is not the budget")
 }
 
+func TestAMirrorCheckWhoseLimitExecFailsSaysTheMirrorIsUnavailable(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20,
+		LimitExecutable: filepath.Join(t.TempDir(), "missing"),
+	})
+	require.NoError(t, err)
+
+	require.ErrorIs(t, repositories.CheckMirrorPrerequisite(t.Context()), model.ErrMirrorUnavailable)
+}
+
 func TestOnlyGitsOwnLinesTellALimitOrAGoneRef(t *testing.T) {
 	t.Parallel()
 	require.True(t, git.GitSays("error: index-pack died of signal 24\nfatal: fetch-pack: invalid index-pack output\n", "died of signal 24"))
@@ -505,8 +520,65 @@ func TestOnlyGitsOwnLinesTellALimitOrAGoneRef(t *testing.T) {
 		"remote: fatal: Out of memory, malloc failed\n",
 		"\rremote: error: pack-objects died of signal 24\n",
 		"remote: fatal: couldn't find remote ref refs/heads/x\n",
+		"fatal: remote error: Out of memory\n",
+		"fatal: remote error: died of signal 24\n",
+		"fatal: remote error: couldn't find remote ref refs/heads/x\n",
 	} {
 		require.False(t, git.GitSays(origin, "Out of memory") || git.GitSays(origin, "died of signal 24") || git.GitSays(origin, "couldn't find remote ref"),
 			"the origin's sideband says nothing of this server's processes: %q", origin)
 	}
+}
+
+// boundRecorder runs the programs and records their invocations, for their bounds.
+type boundRecorder struct {
+	mutex       sync.Mutex
+	invocations []process.Invocation
+}
+
+func (r *boundRecorder) Run(ctx context.Context, invocation process.Invocation) (process.Result, error) {
+	r.mutex.Lock()
+	r.invocations = append(r.invocations, invocation)
+	r.mutex.Unlock()
+	return process.Exec{}.Run(ctx, invocation)
+}
+
+func TestAStepsGitKeepsSixtyFourKibibytesOfItsStandardError(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	served.commitFile("README", "first\n")
+	runner := &boundRecorder{}
+	repositories, err := git.New(&git.Options{Runner: runner, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+
+	_, err = repositories.FetchMirror(t.Context(), mirrorFetch(project, served.url(), []string{"main"}, nil))
+	require.NoError(t, err)
+	_, err = repositories.MirrorHeads(t.Context(), project)
+	require.NoError(t, err)
+
+	bound := func(argument string) int {
+		for _, invocation := range runner.invocations {
+			if slices.Contains(invocation.Arguments, argument) {
+				return invocation.StderrBound
+			}
+		}
+		t.Fatalf("no git call with %s", argument)
+		return 0
+	}
+	require.Equal(t, 64<<10, bound("fetch"), "B111: the origin's text is read with a bound of 64 KiB")
+	require.Zero(t, bound("refs/origin/heads/"), "a call outside a step keeps the general bound")
+}
+
+func TestGitsLastLineIsClassifiedPastTheOriginsTextAtTheBound(t *testing.T) {
+	t.Parallel()
+	// 120 KiB of the origin's sideband, then git's own last words: the bound keeps both ends.
+	script := "i=0; while [ $i -lt 3000 ]; do echo 'remote: counting objects, a line of the origin'; i=$((i+1)); done >&2; " +
+		"echo 'fatal: Out of memory, malloc failed (tried to allocate 1 bytes)' >&2; exit 128"
+	_, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}, StderrBound: git.MirrorStderrBytes})
+	require.Error(t, err)
+
+	var bounded *model.FetchBoundedError
+	require.ErrorAs(t, git.ClassifyStepFailure(t.Context(), err), &bounded)
+	require.Equal(t, model.LimitMemory, bounded.Limit)
 }

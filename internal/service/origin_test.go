@@ -79,10 +79,6 @@ func (p *heldProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) { retur
 
 type cleaningRepositories struct{ cleaned atomic.Int64 }
 
-func (r *cleaningRepositories) MarkMirror(context.Context, uuid.UUID, int64) (bool, error) {
-	return false, nil
-}
-
 func (r *cleaningRepositories) MirrorHeads(context.Context, uuid.UUID) (map[string]string, error) {
 	return map[string]string{}, nil
 }
@@ -111,7 +107,7 @@ func newOriginHarness(t *testing.T, interval time.Duration, atOnce int, mirrored
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: &fetches{}})
 	require.NoError(t, err)
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
-		Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, RepositoryMaximumBytes: 1 << 30,
+		Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
 	})
 	require.NoError(t, err)
 	harness.service, err = service.NewOriginService(&service.OriginServiceOptions{
@@ -337,7 +333,9 @@ func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *proj
 	requested := make(chan uuid.UUID, 16)
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: &fetches{}})
 	require.NoError(t, err)
-	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, RepositoryMaximumBytes: 1 << 30})
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
+	})
 	require.NoError(t, err)
 	origins, err := service.NewOriginService(&service.OriginServiceOptions{
 		Projects: projects, Repositories: &cleaningRepositories{}, Fetcher: fetcher, Publisher: publisher,

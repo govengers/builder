@@ -86,12 +86,12 @@ func TestAPackOverTheFileLimitIsBounded(t *testing.T) {
 }
 
 // cpuLimit is a CPU limit no git process of a small fetch comes near, which indexing the zeros of
-// TestAPackOverTheCPULimitIsBounded passes: well above the second a busy runner may add.
-const cpuLimit = 3 * time.Second
+// TestAPackOverTheCPULimitIsBounded passes by more than twice (about 2.2 s of index-pack's CPU).
+const cpuLimit = time.Second
 
 func TestAPackOverTheCPULimitIsBounded(t *testing.T) {
 	t.Parallel()
-	served := zerosOrigin(t, 2<<30)
+	served := zerosOrigin(t, 1<<30)
 	repositories, project := newLimitedMirror(t)
 	fetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
 	fetch.Limits = model.NewFetchLimits(1024)
@@ -124,4 +124,13 @@ func TestAPackOverTheAddressSpaceLimitIsBounded(t *testing.T) {
 	var bounded *model.FetchBoundedError
 	require.ErrorAs(t, err, &bounded, "%v", err)
 	require.Equal(t, model.LimitMemory, bounded.Limit)
+}
+
+func TestTheMirrorCheckProvesThePathThroughLimitExec(t *testing.T) {
+	t.Parallel()
+	if err := newRepositories(t).CheckMirrorPrerequisite(t.Context()); err != nil {
+		t.Skipf("this host's git cannot mirror: %v", err)
+	}
+	repositories, _ := newLimitedMirror(t)
+	require.NoError(t, repositories.CheckMirrorPrerequisite(t.Context()), "limit-exec, sh and its ulimit -v work")
 }

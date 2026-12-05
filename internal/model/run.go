@@ -47,6 +47,9 @@ func (s RunState) CanBecome(next RunState) bool {
 	return slices.Contains(runTransitions[s], next)
 }
 
+// Ended says whether a run in this state ended: finished or cancelled.
+func (s RunState) Ended() bool { return s == RunStateFinished || s == RunStateCancelled }
+
 // Verdict is the answer of a finished run (B14): `red` is a statement about the tree, `errored`
 // one about the infrastructure, never a red.
 type Verdict string
@@ -88,12 +91,14 @@ type Run struct {
 	ExitCode    *int
 	Summary     string
 	RequestedBy uuid.UUID
-	CancelledBy *uuid.UUID
-	CreatedAt   time.Time
-	QueuedAt    *time.Time
-	StartedAt   *time.Time
-	FinishedAt  *time.Time
-	CancelledAt *time.Time
+	// RequestedByName is the name of the key that requested the run; a key's name never changes.
+	RequestedByName string
+	CancelledBy     *uuid.UUID
+	CreatedAt       time.Time
+	QueuedAt        *time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	CancelledAt     *time.Time
 	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
 	// version of the server that executed it or recorded its end.
 	Stages        Stages
@@ -119,6 +124,82 @@ type Run struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (B75); nil while
 	// they are kept.
 	FilesPrunedAt *time.Time
+	// MaintenanceUntil is the end of the object collection's window that refused a push of the
+	// run while it waited, its waiting deadline moved past it (B66, B117); nil for a run no window
+	// refused.
+	MaintenanceUntil *time.Time
+	// AgentID is the key of the agent the run is assigned to, AgentSession the session of the
+	// agent's process that took it, both nil for a run no agent took (B83); AssignmentFence counts
+	// the run's assignments, and every frame of an agent about the run carries it.
+	AgentID         *uuid.UUID
+	AgentSession    *uuid.UUID
+	AssignmentFence int64
+}
+
+// Assigned answers the queued run running on the agent of key and session (B83): one guarded move
+// with the fence raised.
+func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
+	if agent == uuid.Nil || session == uuid.Nil {
+		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
+	}
+	if r.State != RunStateQueued {
+		return Run{}, fmt.Errorf("assign run %s, which is %s: %w", r.ID, r.State, ErrConflict)
+	}
+	moved, err := r.moved(RunStateRunning)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.AgentID, moved.AgentSession, moved.AssignmentFence = &agent, &session, r.AssignmentFence+1
+	moved.Stages.SlotGranted = &taken // B99: the queue ends when the run's agent is taken
+	return moved, nil
+}
+
+// FinishedOn answers the run finished as agent reported it under fence (B83): a report of another
+// agent, of another assignment, or of a run that is not running, is model.ErrConflict. The fence
+// names one assignment and so its session; a restarted agent reports its earlier session's
+// outcome under that fence (B86). The digest is the image the agent ran (B91): an empty one
+// leaves the run's digest unknown, so the record answers nothing from it (B74).
+func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != verdict.Agent || r.AssignmentFence != verdict.Fence {
+		return Run{}, fmt.Errorf("finish run %s of fence %d for agent %s: it is %s with fence %d: %w",
+			r.ID, verdict.Fence, verdict.Agent, r.State, r.AssignmentFence, ErrConflict)
+	}
+	if verdict.Digest != "" && !imageDigestPattern.MatchString(verdict.Digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
+	}
+	moved, err := r.Finished(verdict.Outcome)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.ImageDigest = verdict.Digest
+	moved.Stages = moved.Stages.With(verdict.Stages)
+	moved.Stages.LogBytes = new(verdict.LogBytes) // the agent's log's length (B89)
+	return moved, nil
+}
+
+// GivenUpOn answers the run of agent's assignment of fence finished errored with summary, as the
+// leader ends it without its agent's verdict (B85, B86): a run that is not running under that agent
+// and fence any more is model.ErrConflict, so the end is never written twice (B83).
+func (r Run) GivenUpOn(agent uuid.UUID, fence int64, summary string) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != agent || r.AssignmentFence != fence {
+		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.AssignmentFence, ErrConflict)
+	}
+	return r.Finished(Outcome{Verdict: VerdictErrored, Summary: summary})
+}
+
+// AgentVerdict is an agent's report of a run's end: the agent, the fence of its assignment, the
+// outcome and the digest of the image it ran (B83).
+type AgentVerdict struct {
+	Agent   uuid.UUID
+	Fence   int64
+	Outcome Outcome
+	Digest  string
+	// Stages are the run's stages the leader saw beside it (B99): its delivery, its report.
+	Stages Stages
+	// LogBytes is the length of the agent's log of the run (B89); AgentStages the stages it
+	// reports, as it sent them (B99, read with W8e).
+	LogBytes    int64
+	AgentStages []byte
 }
 
 // The summaries of a run the server ended on its own (B66).
@@ -130,7 +211,18 @@ const (
 	// SummaryNotTaken is a run with ref whose intake did not queue it by its deadline (B66, B92).
 	SummaryNotTaken        = "its commit could not be taken"
 	SummaryServerRestarted = "the server restarted"
+	// The ends of an agent's run that the leader decides (B82, B85, B86).
+	SummaryLostAgent         = "lost the agent"
+	SummaryAgentRestarted    = "the agent restarted"
+	SummaryAgentRevoked      = "the agent's key was revoked"
+	SummaryAgentDidNotReport = "the agent did not report"
 )
+
+// SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved
+// and that got no push by it (B66, B117).
+func SummaryMaintenance(until time.Time) string {
+	return "the project's repository was under maintenance until " + until.UTC().Format(time.RFC3339) + " at the latest"
+}
 
 // RefName is the ref a run's snapshot is pushed to (B10).
 func (r Run) RefName() string { return "refs/runs/" + r.ID.String() }
@@ -224,6 +316,16 @@ func (r Run) Finished(outcome Outcome) (Run, error) {
 	moved, err := r.moved(RunStateFinished)
 	moved.Verdict, moved.ExitCode, moved.Summary = outcome.Verdict, outcome.ExitCode, outcome.Summary
 	return moved, err
+}
+
+// ExpiredUnderMaintenance answers a waiting run whose deadline a collection's window moved
+// finished errored, its summary naming the window's end (B66, B117): a pushed run finishes
+// without a commit.
+func (r Run) ExpiredUnderMaintenance() (Run, error) {
+	if r.State != RunStateWaiting || r.MaintenanceUntil == nil {
+		return Run{}, fmt.Errorf("run %s is %s, only a waiting run a window refused ends under maintenance: %w", r.ID, r.State, ErrConflict)
+	}
+	return r.Finished(Errored(SummaryMaintenance(*r.MaintenanceUntil)))
 }
 
 // Cancelled answers the run cancelled by caller, who must be its requester or an admin.

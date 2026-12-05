@@ -47,16 +47,29 @@ func (b *builder) openLog(t *testing.T, run string) *logStream {
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	t.Cleanup(func() { _ = connection.Close() })
-	require.NoError(t, connection.SetReadDeadline(time.Now().Add(30*time.Second)))
 	return &logStream{connection: connection}
+}
+
+// frameWait bounds the wait for each frame of a log stream, renewed with every frame: a stream may
+// stay silent while its run is cancelled and ends (the command's stop grace, the attachment's
+// grace, the sandbox's removal and the verdict's write), which a loaded host stretches; a stream
+// that never answers still fails the test.
+const frameWait = 2 * time.Minute
+
+// read reads the stream's next frame within frameWait.
+func (s *logStream) read(t *testing.T) (int, []byte) {
+	t.Helper()
+	require.NoError(t, s.connection.SetReadDeadline(time.Now().Add(frameWait)))
+	kind, data, err := s.connection.ReadMessage()
+	require.NoError(t, err)
+	return kind, data
 }
 
 // until reads log frames until the log so far contains text; an end frame first fails the test.
 func (s *logStream) until(t *testing.T, text string) {
 	t.Helper()
 	for !strings.Contains(s.log.String(), text) {
-		kind, data, err := s.connection.ReadMessage()
-		require.NoError(t, err)
+		kind, data := s.read(t)
 		require.Equal(t, websocket.BinaryMessage, kind, "the run ended before its log contained %q: %s", text, data)
 		s.log.Write(data)
 	}
@@ -66,8 +79,7 @@ func (s *logStream) until(t *testing.T, text string) {
 func (s *logStream) end(t *testing.T) (string, end) {
 	t.Helper()
 	for {
-		kind, data, err := s.connection.ReadMessage()
-		require.NoError(t, err)
+		kind, data := s.read(t)
 		if kind == websocket.BinaryMessage {
 			s.log.Write(data)
 			continue

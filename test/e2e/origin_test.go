@@ -31,6 +31,7 @@ import (
 
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
+	"github.com/govengers/livewire"
 )
 
 // privateAddress is an address of this machine that is not loopback: safehttp refuses loopback
@@ -101,22 +102,35 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	repository := filepath.Join(server.data, "git", project.ID.String()+".git")
 	require.Equal(t, head, runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main"))
 
-	// A signed push delivery is the one thing that moves the mirror to the origin's next commit.
+	// A batch whose later call fails rolls back a change of the protected patterns that the
+	// engine's transaction held (B110): the mirror's next publication is not refused for it.
 	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "second")
 	next := runCommand(t, work, "git", "rev-parse", "HEAD")
+	moving, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "mirrored"}, api.UpdateProjectRequest{ProtectedBranches: &[]string{"main", "release/*"}})
+	require.NoError(t, err)
+	failing, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "missing"}, api.UpdateProjectRequest{Image: new("sandbox:2")})
+	require.NoError(t, err)
+	_, err = admin.Batch(t.Context(), []livewire.BatchCall{moving, failing}, nil)
+	require.Error(t, err, "the batch's second call fails: the first one rolls back")
+	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main") == next
+	}, time.Minute, 200*time.Millisecond, "the rolled-back change refused no publication: the next fetch published the second commit")
+
+	// A signed push delivery is the one thing that moves the mirror to the origin's third commit.
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "third")
+	third := runCommand(t, work, "git", "rev-parse", "HEAD")
 	rotated, err := admin.RotateOriginWebhookSecret(t.Context(), apiclient.RotateOriginWebhookSecretParameters{Name: "mirrored"}, nil)
 	require.NoError(t, err)
-	delivery := `{"ref":"refs/heads/main","before":"` + head + `","after":"` + next + `","forced":false}`
+	delivery := `{"ref":"refs/heads/main","before":"` + next + `","after":"` + third + `","forced":false}`
 	require.Equal(t, http.StatusUnauthorized, deliver(t, server, "mirrored", "whsec_wrong", delivery))
 	require.Eventually(t, func() bool { // the leader takes the rotated secret from the change feed
 		return deliver(t, server, "mirrored", rotated.Secret, delivery) == http.StatusAccepted
 	}, time.Minute, 100*time.Millisecond)
 	require.Eventually(t, func() bool {
-		return runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main") == next
-	}, time.Minute, 100*time.Millisecond, "the delivery's fetch publishes the second commit")
-
-	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
-	require.NoError(t, err)
+		return runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main") == third
+	}, time.Minute, 100*time.Millisecond, "the delivery's fetch publishes the third commit")
 }
 
 // deliver posts a push delivery signed as GitHub signs it and answers the status.

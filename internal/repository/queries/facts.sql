@@ -7,14 +7,15 @@ INSERT INTO run_facts (
     slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
     container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
     remove_milliseconds, record_milliseconds, verdict_milliseconds, pack_bytes, pack_objects,
-    checkout_files, checkout_bytes, log_bytes
+    checkout_files, checkout_bytes, log_bytes, assign_milliseconds, deliver_milliseconds, report_milliseconds
 ) VALUES (
     @run_id, @finished_on, @finished_at, @project_id, @project, @recipe, @kind,
     @requested_by, @verdict, @replayed, @answered_from, @saved_seconds, @image_digest, @server_version, @request_milliseconds, @push_milliseconds,
     @intake_milliseconds, @queue_milliseconds, @slot_milliseconds, @checkout_milliseconds, @prepare_milliseconds,
     @image_milliseconds, @network_milliseconds, @container_milliseconds, @events_milliseconds, @start_milliseconds,
     @launch_milliseconds, @command_milliseconds, @remove_milliseconds, @record_milliseconds, @verdict_milliseconds,
-    @pack_bytes, @pack_objects, @checkout_files, @checkout_bytes, @log_bytes
+    @pack_bytes, @pack_objects, @checkout_files, @checkout_bytes, @log_bytes, @assign_milliseconds, @deliver_milliseconds,
+    @report_milliseconds
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING;
 
@@ -37,7 +38,7 @@ ORDER BY runs.finished_at, runs.id
 LIMIT @maximum;
 
 -- name: RunFactDaysDue :many
-SELECT day::date FROM builder_run_facts_days_due(@days_ahead::integer, @retention_days::integer) AS day LIMIT 4000;
+SELECT day::date FROM builder_run_facts_days_due(@days_ahead::integer, @first_day::date) AS day LIMIT 4000;
 
 -- name: StageRunFactDay :exec
 SELECT builder_run_facts_stage_day(@day::date);
@@ -58,10 +59,10 @@ SELECT builder_run_facts_drain_day(@day::date, @batch_size::integer)::integer;
 SELECT builder_run_facts_attach_day(@day::date);
 
 -- name: ExpiredRunFactPartitions :many
-SELECT name::text FROM builder_run_facts_expired(@retention_days::integer, @maximum_drops::integer) AS name LIMIT 100;
+SELECT name::text FROM builder_run_facts_expired(@first_day::date, @maximum_drops::integer) AS name LIMIT 100;
 
 -- name: DropRunFactPartition :exec
 SELECT builder_run_facts_drop(@partition::text);
 
 -- name: DeleteExpiredDefaultRunFacts :one
-SELECT builder_run_facts_delete_expired(@retention_days::integer, @batch_size::integer)::integer;
+SELECT builder_run_facts_delete_expired(@first_day::date, @batch_size::integer)::integer;

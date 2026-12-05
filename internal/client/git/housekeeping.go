@@ -121,7 +121,7 @@ func (r *Repositories) Pin(ctx context.Context, project, run uuid.UUID, commit s
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return err
 	}

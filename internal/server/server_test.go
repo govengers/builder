@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
@@ -108,4 +109,54 @@ func TestNewRouterNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := server.NewRouter(&server.Options{})
 	require.Error(t, err)
+}
+
+func TestTheUIAnswersEveryPathOutsideTheServersOwn(t *testing.T) {
+	t.Parallel()
+	ui := func(options *server.Options) {
+		options.UI = http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(writer, "the ui") })
+	}
+	application := testapplication.New(t, postgres, ui)
+	for path, want := range map[string]struct {
+		status int
+		body   string
+	}{
+		"/":                     {http.StatusOK, "the ui"},
+		"/runs/0192":            {http.StatusOK, "the ui"},
+		"/api/v1/unknown":       {http.StatusNotFound, `"not_found"`},
+		"/api/unknown":          {http.StatusNotFound, `"not_found"`},
+		"/auth/unknown":         {http.StatusNotFound, `"not_found"`},
+		"/git/project.git/HEAD": {http.StatusNotFound, `"not_found"`},
+		"/auth/me":              {http.StatusUnauthorized, `"unauthenticated"`},
+		"/api":                  {http.StatusNotFound, `"not_found"`},
+		"/auth":                 {http.StatusNotFound, `"not_found"`},
+		"/git":                  {http.StatusNotFound, `"not_found"`},
+		"/apis":                 {http.StatusOK, "the ui"},
+	} {
+		status, body := get(t, application, path, "")
+		require.Equal(t, want.status, status, path+" "+body)
+		require.Contains(t, body, want.body, path)
+	}
+}
+
+func TestAPausedServerServesTheUIsFilesAndRefusesTheSignIn(t *testing.T) {
+	t.Parallel()
+	paused := func(options *server.Options) {
+		options.UI = http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(writer, "the ui") })
+		options.Available = func() error { return leadership.ErrNotLeading }
+	}
+	application := testapplication.New(t, postgres, paused)
+	for path, want := range map[string]int{
+		"/":                http.StatusOK, // embedded, no record read: the page loads and shows its first request's 503
+		"/runs/0192":       http.StatusOK,
+		"/api/health":      http.StatusOK,
+		"/api/v1/projects": http.StatusServiceUnavailable,
+		"/auth/me":         http.StatusServiceUnavailable, // B81: the session reads the keys
+		"/api/unknown":     http.StatusServiceUnavailable,
+	} {
+		status, body := get(t, application, path, "")
+		require.Equal(t, want, status, path+" "+body)
+	}
+	login := send(t, application, browserRequest{method: http.MethodPost, path: "/auth/login", body: `{"key":"` + testapplication.AdminKey + `"}`, headers: map[string]string{"Content-Type": "application/json"}})
+	require.Equal(t, http.StatusServiceUnavailable, login, "a sign-in reads the keys, so a paused server refuses it")
 }

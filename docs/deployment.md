@@ -19,12 +19,14 @@ health check of the compose deployment.
 | `LISTEN_ADDRESS` | `:8080` | Address of the API and the WebSocket (`/api/v1/...`), and of the probes `/api/health` and `/api/ready`. Port 0 takes a free port; the wide event `startup.listen` names it. |
 | `METRICS_ADDRESS` | `:9090` | Internal listener of `/metrics` (Prometheus). Never expose it. |
 | `BOOTSTRAP_ADMIN_KEY` | empty, sensitive | The first admin API key, at least 32 bytes without surrounding spaces, e.g. `openssl rand -base64 32`. Stored as its SHA-256 only while no active admin key exists; never logged. A start without an active admin key and without this variable fails. |
-| `ALLOWED_ORIGINS` | empty | Comma-separated origins a browser's WebSocket may come from; empty allows only the server's own host. |
+| `ALLOWED_ORIGINS` | empty | Comma-separated origins besides the server's own that a browser may call it from: its WebSockets and its writes, which carry the UI's session cookie. Every origin listed here is trusted to act as whoever is signed in to the UI, with that key's rights; list only origins you control. Empty allows only the server's own origin. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
+| `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
+| `EXECUTION` | `server` | Who executes the runs (design B80): `server`, M1's executor in the server's process (until W8g), or `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84); `RUNS_AT_ONCE` counts only for `server`. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
@@ -32,8 +34,9 @@ health check of the compose deployment.
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
-| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43), e.g. `Europe/Berlin`. The image carries the zone database. |
-| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that are older. |
+| `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. |
+| `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
+| `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
@@ -44,6 +47,7 @@ health check of the compose deployment.
 | `ORIGIN_MAXIMUM_BRANCHES` | `10000` | Most branches of one step of a fetch (protected, other); more end the step `bounded`. |
 | `ORIGIN_FETCHES_AT_ONCE` | `2` | Fetches running at once over all projects; the others wait in the order they were asked for. Each reserves the scratch quota on the data volume before it starts. |
 | `ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES` | `8192` | Bound of a project's repository's present object bytes for an import (design B111); the unprotected branches' step leaves one pack limit free for the protected one. Raise it until collection (W17b) lowers a repository's size. |
+| `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |
 
 ## Endpoints
 
@@ -64,8 +68,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
-| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
-| `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `record`), and `verdict`: from its request to its verdict |
+| `runs_finished_total` | `kind`, `verdict` | runs executed to their end (`green`, `red`, `errored`, `cancelled`, `stopped`, and `ended_elsewhere` for an execution whose run another hand finished meanwhile: a run that ended before its start, or B81's stated limit of a forbidden copy, B66). Its label set grew by `kind` in W7 (it had `verdict` only): a query that summed it by `verdict` still works. Every label is a closed set (MET-004); a project's numbers come from the fact records and the live figures |
+| `runs_stage_duration_seconds` | `stage` | how long a finished run spent in each stage of design B8 (`request`, `push`, `intake`, `queue`, `slot`, `checkout`, `prepare`, `image`, `network`, `container`, `events`, `start`, `launch`, `command`, `remove`, `assign`, `deliver`, `report`, `record`), and `verdict`: from its request to its verdict |
 | `runs_execution_duration_seconds` | `verdict` | from a run's slot to its verdict |
 | `runs_log_bytes` | | a finished run's log size |
 | `runs_executing`, `runs_waiting_for_slot`, `runs_slots` | | slots in use, queued runs without a slot (the queue depth), and `RUNS_AT_ONCE` |
@@ -102,8 +106,17 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
 - **The Docker socket** (`/var/run/docker.sock`) mounted, and its group added to the server's user:
   `--group-add "$(stat -c %g /var/run/docker.sock)"`. Whoever holds the socket controls the host; only the
   server gets it, never a sandbox (design B70).
+- **`/bin/sh`** in the image (Alpine's busybox): every git process of a fetch gets its address-space limit from `sh`'s `ulimit -v`, so that no Go runtime runs under it (design B111). An image without it reports the mirror unavailable at the start (`startup.mirror`).
+- **The image's entry point as it is:** `tini` runs as PID 1 and starts the server as its child, so the orphans
+  of the git calls the server runs in a process group of their own (their descendants go to PID 1 when the
+  group's leader ends) are reaped; a server that ran as PID 1 itself kept them as zombies for its life. tini
+  forwards SIGTERM and passes the server's exit status through. Whoever replaces the entry point
+  (`--entrypoint`, a Kubernetes `command`) runs `/sbin/tini -- /server` or adds `--init`.
 - **The data directory** at the same absolute path on the host and in the container, owned by uid 1000 (the
-  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Its layout:
+  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Create it before the server and
+  the agent start, and make its creation durable (a volume compose or the operator made, on a file system that
+  survives a crash): the agent's kept outcomes and releases sync their path up to the data directory and rely on
+  it being there after a crash (design B80, B86). Its layout:
 
   ```
   git/<project id>.git         bare repository of a project's git remote
@@ -152,17 +165,19 @@ From W17b each pass also collects the git objects that no ref reaches any more a
 (design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
 about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
 fetch steps, checkouts and the agent's fetches wait, and its pushes are answered 503 after 20 s with the window's end.
-The refused run's deadline moves past that end, so the CLI's retry with backoff lands once the window ended, when that
-end is within the CLI's 30-minute push budget; when it is later (a repository over about 6.5 GiB of packs, or a window
+The refused run's deadline moves past that end, so the CLI's push again at that end lands once the window ended, when
+that end is within 30 minutes of the push's start; when it is later (a repository over about 6.5 GiB of packs, or a window
 that waits for work in flight), `builder run` stops at once with "the project's repository is under maintenance until
-<time>" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
+<time> at the latest" and exit code 5, and the run ends `errored` with that time. Windows longer than 10 minutes (packs over about
 1.8 GiB) run only after the daily pass at `HOUSEKEEPING_AT`; choose that hour for the least pushing. A window needs free space of twice the repository's pack bytes and about 1 KiB of memory per object (the
 container's memory limit counts); without them the repository is skipped (`no_room`). A repository with git work in
 flight for 30 s is skipped (`busy`) and taken first in the next pass; after 3 such passes its window runs in a job of
 its own and waits longer. A repository too large for a pass (over about 6.5 GiB of packs) always gets a job of its
 own after the pass. Between passes a repository grows by what its runs change, as a snapshot on a base is sent as the
 difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git_collection_freed_bytes_total`,
-`builder_git_collections_total` by result and `builder_git_collection_oldest_failing_seconds` (alert over 3 days).
+`builder_git_collections_total` by result, `builder_git_hold_wait_seconds` and
+`builder_git_hold_failures_total` by kind (a push's 503 counts as `push`) and `builder_git_collection_oldest_failing_seconds` (alert
+`BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
 cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
