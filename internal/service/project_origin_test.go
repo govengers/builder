@@ -466,3 +466,25 @@ func TestTheRowIsNotLockedAcrossTheReset(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, duringReset, "the change locks its row only after the reset")
 }
+
+func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{})}
+	published := make(chan error, 1)
+	go func() { // it reads the row before the change, then waits for its hold
+		_, err := newFencedPublisher(t, fixture, store).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
+		published <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+
+	_, err = fixture.projects.Update(livewire.WithTransaction(fixture.ctx, engine), "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.NoError(t, engine.Commit(t.Context()))
+	close(store.holdUntil)
+
+	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "its read came before the change: the note of unknown refuses it")
+	require.Empty(t, store.transactions)
+}
