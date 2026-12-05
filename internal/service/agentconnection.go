@@ -160,7 +160,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 			agent.delivered[run.ID] = true
 		}
 		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] {
-			assignments = append(assignments, assignFrame(run, 0))
+			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = true
 		}
 	}
@@ -270,6 +270,12 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.report(key, generation, finished)
+	case protocol.TypeLogEnd:
+		var end protocol.LogEnd
+		if err := protocol.Decode(frame, &end); err != nil {
+			return err
+		}
+		d.endLog(key, end)
 	}
 	return nil
 }
