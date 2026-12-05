@@ -189,3 +189,8 @@ func (s *RunService) CountSlotsInUse() int { return len(s.counts) }
 func (d *Dispatcher) ReadChange(ctx context.Context, id uuid.UUID) (model.Run, error) {
 	return d.read(ctx, id)
 }
+
+// RollUp runs the rollup pass the fact service's loop runs after a batch, for tests.
+func (s *FactService) RollUp(ctx context.Context, from time.Time) {
+	s.rollUp(ctx, from)
+}

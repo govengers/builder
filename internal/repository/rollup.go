@@ -1,0 +1,253 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+)
+
+// Bounds of the rollups' reads and deletes: the facts of one day a rollup reads at most (far
+// above a day's runs; past it the rollup fails rather than read without end), and the rows one
+// delete of the expired days removes.
+const (
+	maximumFactsPerDay = 200_000
+	rollupDeleteBatch  = 10_000
+)
+
+// RollupRepository keeps the Insights page's rollups (design B118): per day of the server's time
+// zone and per scope, what the fact records add up to, and the fix loops' state.
+type RollupRepository struct {
+	transactions transactions
+}
+
+// RollupRepositoryOptions are the dependencies of a RollupRepository.
+type RollupRepositoryOptions struct {
+	Pool *pgxpool.Pool // required
+}
+
+// NewRollupRepository fails without the pool.
+func NewRollupRepository(options *RollupRepositoryOptions) (*RollupRepository, error) {
+	if options == nil || options.Pool == nil {
+		return nil, errors.New("rollup repository: Pool is required")
+	}
+	return &RollupRepository{transactions: transactions{pool: options.Pool}}, nil
+}
+
+// FactsOfDay answers the facts of the runs that ended from starts until ends, per project and
+// recipe in order of their end: the UTC partitions the day spans, then its instants.
+func (r *RollupRepository) FactsOfDay(ctx context.Context, starts, ends time.Time) ([]model.RollupFact, error) {
+	rows, err := sqlc.New(r.transactions.pool).ListRollupFacts(ctx, sqlc.ListRollupFactsParams{
+		FirstUtcDay: dateOf(starts.UTC()), LastUtcDay: dateOf(ends.Add(-time.Nanosecond).UTC()),
+		DayStarts: starts, DayEnds: ends, Maximum: maximumFactsPerDay,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the facts from %s: %w", starts.Format(time.RFC3339), err)
+	}
+	if len(rows) == maximumFactsPerDay {
+		return nil, fmt.Errorf("the facts from %s: more than %d in one day", starts.Format(time.RFC3339), maximumFactsPerDay)
+	}
+	facts := make([]model.RollupFact, 0, len(rows))
+	for _, row := range rows {
+		facts = append(facts, toRollupFact(row))
+	}
+	return facts, nil
+}
+
+// LoopStatesBefore answers each project's recipe's fix loop at the end of the latest day before
+// day that changed it.
+func (r *RollupRepository) LoopStatesBefore(ctx context.Context, day time.Time) ([]model.LoopState, error) {
+	rows, err := sqlc.New(r.transactions.pool).ListLoopStatesBefore(ctx, dateOf(day))
+	if err != nil {
+		return nil, fmt.Errorf("the fix loops before %s: %w", day.Format(time.DateOnly), err)
+	}
+	states := make([]model.LoopState, 0, len(rows))
+	for _, row := range rows {
+		states = append(states, model.LoopState{
+			LoopKey: model.LoopKey{ProjectID: row.ProjectID, Recipe: row.Recipe}, Project: row.Project, OpenSince: row.OpenSince,
+		})
+	}
+	return states, nil
+}
+
+// ReplaceDay writes a day's rollups and loop states in place of those it had, in one transaction:
+// a live read of the rollups sees the day before or after, never half of it.
+func (r *RollupRepository) ReplaceDay(ctx context.Context, day time.Time, rollups []model.RunRollup, states []model.LoopState) error {
+	rows := make([]sqlc.InsertRollupParams, 0, len(rollups))
+	for _, rollup := range rollups {
+		row, err := toRollupRow(day, rollup)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, row)
+	}
+	stateRows := make([]sqlc.InsertLoopStateParams, 0, len(states))
+	for _, state := range states {
+		stateRows = append(stateRows, sqlc.InsertLoopStateParams{
+			Day: dateOf(day), ProjectID: state.ProjectID, Project: state.Project, Recipe: state.Recipe, OpenSince: state.OpenSince,
+		})
+	}
+	err := database.InTransaction(ctx, r.transactions.pool, func(transaction pgx.Tx) error {
+		queries := sqlc.New(transaction)
+		if err := queries.DeleteRollupsOfDay(ctx, dateOf(day)); err != nil {
+			return err
+		}
+		if err := queries.DeleteLoopStatesOfDay(ctx, dateOf(day)); err != nil {
+			return err
+		}
+		var failures []error
+		collect := func(_ int, err error) {
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}
+		queries.InsertRollup(ctx, rows).Exec(collect)
+		queries.InsertLoopState(ctx, stateRows).Exec(collect)
+		return errors.Join(failures...)
+	})
+	if err != nil {
+		return fmt.Errorf("write the rollups of %s: %w", day.Format(time.DateOnly), err)
+	}
+	return nil
+}
+
+// RollupsThrough is the last day whose rollups are final and the time zone they were computed in.
+type RollupsThrough struct {
+	Day      time.Time // the date, at midnight UTC
+	TimeZone string
+}
+
+// Through answers the last day whose rollups are final, nil before the first.
+func (r *RollupRepository) Through(ctx context.Context) (*RollupsThrough, error) {
+	row, err := sqlc.New(r.transactions.pool).GetRollupsThrough(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil //nolint:nilnil // none yet is no error
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the rollups' last final day: %w", err)
+	}
+	return &RollupsThrough{Day: row.Day.Time, TimeZone: row.TimeZone}, nil
+}
+
+// SetThrough records day as the last whose rollups are final, computed in timeZone.
+func (r *RollupRepository) SetThrough(ctx context.Context, day time.Time, timeZone string) error {
+	if err := sqlc.New(r.transactions.pool).SetRollupsThrough(ctx, sqlc.SetRollupsThroughParams{Day: dateOf(day), TimeZone: timeZone}); err != nil {
+		return fmt.Errorf("record the rollups' last final day: %w", err)
+	}
+	return nil
+}
+
+// Rollups answers one scope's rollups of the days from first to last, in order of the day: every
+// project's for project "", else that project's. A live read runs it in its own transaction.
+func (r *RollupRepository) Rollups(ctx context.Context, project string, first, last time.Time) ([]model.RunRollup, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	var rows []sqlc.RunRollup
+	var err error
+	if project == "" {
+		rows, err = queries.ListRollupsOfEveryProject(ctx, sqlc.ListRollupsOfEveryProjectParams{FirstDay: dateOf(first), LastDay: dateOf(last)})
+	} else {
+		rows, err = queries.ListRollupsOfProject(ctx, sqlc.ListRollupsOfProjectParams{Project: project, FirstDay: dateOf(first), LastDay: dateOf(last)})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the rollups from %s: %w", first.Format(time.DateOnly), err)
+	}
+	rollups := make([]model.RunRollup, 0, len(rows))
+	for _, row := range rows {
+		rollup, err := toRollup(row, first.Location())
+		if err != nil {
+			return nil, err
+		}
+		rollups = append(rollups, rollup)
+	}
+	return rollups, nil
+}
+
+// DeleteBefore deletes the rollups of the days before day and the loop states before it that a
+// later state replaced, a batch at a time; it answers how many rows went.
+func (r *RollupRepository) DeleteBefore(ctx context.Context, day time.Time) (int64, error) {
+	queries := sqlc.New(r.transactions.pool)
+	var deleted int64
+	for _, remove := range []func(context.Context, pgtype.Date) (int64, error){queries.DeleteRollupsBefore, queries.DeleteLoopStatesBefore} {
+		for {
+			count, err := remove(ctx, dateOf(day))
+			if err != nil {
+				return deleted, fmt.Errorf("delete the rollups before %s: %w", day.Format(time.DateOnly), err)
+			}
+			deleted += count
+			if count < rollupDeleteBatch {
+				break
+			}
+		}
+	}
+	return deleted, nil
+}
+
+// dateOf is the calendar day of t, as written to a date column: t's own date, whatever its zone.
+func dateOf(t time.Time) pgtype.Date {
+	return pgtype.Date{Time: time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), Valid: true}
+}
+
+func toRollupFact(row sqlc.ListRollupFactsRow) model.RollupFact {
+	stages := map[model.Stage]int64{}
+	for stage, milliseconds := range map[model.Stage]*int64{
+		model.StageRequest: row.RequestMilliseconds, model.StagePush: row.PushMilliseconds, model.StageIntake: row.IntakeMilliseconds,
+		model.StageQueue: row.QueueMilliseconds, model.StageSlot: row.SlotMilliseconds, model.StageCheckout: row.CheckoutMilliseconds,
+		model.StagePrepare: row.PrepareMilliseconds, model.StageImage: row.ImageMilliseconds, model.StageNetwork: row.NetworkMilliseconds,
+		model.StageContainer: row.ContainerMilliseconds, model.StageEvents: row.EventsMilliseconds, model.StageStart: row.StartMilliseconds,
+		model.StageLaunch: row.LaunchMilliseconds, model.StageCommand: row.CommandMilliseconds, model.StageRemove: row.RemoveMilliseconds,
+		model.StageAssign: row.AssignMilliseconds, model.StageDeliver: row.DeliverMilliseconds, model.StageReport: row.ReportMilliseconds,
+		model.StageRecord: row.RecordMilliseconds,
+	} {
+		if milliseconds != nil {
+			stages[stage] = *milliseconds
+		}
+	}
+	var saved int64
+	if row.SavedSeconds != nil {
+		saved = *row.SavedSeconds
+	}
+	return model.RollupFact{
+		RunID: row.RunID, FinishedAt: row.FinishedAt, ProjectID: row.ProjectID, Project: row.Project, Recipe: row.Recipe,
+		Verdict: model.Verdict(row.Verdict), Replayed: row.Replayed, SavedSeconds: saved, VerdictMilliseconds: row.VerdictMilliseconds,
+		Stages: stages,
+	}
+}
+
+func toRollupRow(day time.Time, rollup model.RunRollup) (sqlc.InsertRollupParams, error) {
+	stages, err := json.Marshal(rollup.Stages)
+	if err != nil {
+		return sqlc.InsertRollupParams{}, fmt.Errorf("the stages of the rollup of %s: %w", day.Format(time.DateOnly), err)
+	}
+	return sqlc.InsertRollupParams{
+		Day: dateOf(day), ProjectID: rollup.ProjectID, Project: rollup.Project, Runs: int64(rollup.Runs), Green: int64(rollup.Green),
+		Red: int64(rollup.Red), Errored: int64(rollup.Errored), Replayed: int64(rollup.Replayed), SavedSeconds: rollup.SavedSeconds,
+		TimeToVerdictMedianMs: rollup.TimeToVerdictMedianMs, TimeToVerdictP90Ms: rollup.TimeToVerdictP90Ms, Stages: stages,
+		FixLoops: int64(rollup.FixLoops), FixLoopSeconds: rollup.FixLoopSeconds, FixLoopMedianSeconds: rollup.FixLoopMedianSeconds,
+		AbandonedLoops: int64(rollup.AbandonedLoops),
+	}, nil
+}
+
+// toRollup reads a rollup row; its day is midnight of that date in location, the read's time zone.
+func toRollup(row sqlc.RunRollup, location *time.Location) (model.RunRollup, error) {
+	stages := map[model.Stage]model.StageTotal{}
+	if err := json.Unmarshal(row.Stages, &stages); err != nil {
+		return model.RunRollup{}, fmt.Errorf("the stages of the rollup of %s: %w", row.Day.Time.Format(time.DateOnly), err)
+	}
+	day := row.Day.Time
+	return model.RunRollup{
+		Day: time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, location), ProjectID: row.ProjectID, Project: row.Project,
+		Runs: int(row.Runs), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), Replayed: int(row.Replayed),
+		SavedSeconds: row.SavedSeconds, TimeToVerdictMedianMs: row.TimeToVerdictMedianMs, TimeToVerdictP90Ms: row.TimeToVerdictP90Ms,
+		Stages: stages, FixLoops: int(row.FixLoops), FixLoopSeconds: row.FixLoopSeconds, FixLoopMedianSeconds: row.FixLoopMedianSeconds,
+		AbandonedLoops: int(row.AbandonedLoops),
+	}, nil
+}

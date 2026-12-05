@@ -53,6 +53,9 @@ type FactService struct {
 	now              func() time.Time
 	queue            chan []model.Run
 	catchUp          chan struct{}
+	// rollups and timeZone keep the Insights rollups after each batch (B118); nil without them.
+	rollups  *repository.RollupRepository
+	timeZone *time.Location
 }
 
 // FactServiceOptions are the dependencies of a FactService. FactRepository and Emitter are
@@ -65,12 +68,19 @@ type FactServiceOptions struct {
 	Now            func() time.Time
 	// MaintenanceBatch is the most rows a step of the maintenance moves or deletes; 0 is 10 000.
 	MaintenanceBatch int
+	// RollupRepository, when set, keeps the Insights rollups (B118) in the days of TimeZone,
+	// which it then requires.
+	RollupRepository *repository.RollupRepository
+	TimeZone         *time.Location
 }
 
 // NewFactService fails without a dependency or a positive retention.
 func NewFactService(options *FactServiceOptions) (*FactService, error) {
 	if options == nil || options.FactRepository == nil || options.Emitter == nil || options.RetentionDays < 1 {
 		return nil, errors.New("fact service: FactRepository, Emitter and a positive RetentionDays are required")
+	}
+	if options.RollupRepository != nil && options.TimeZone == nil {
+		return nil, errors.New("fact service: a RollupRepository needs the TimeZone of its days")
 	}
 	now := options.Now
 	if now == nil {
@@ -80,6 +90,7 @@ func NewFactService(options *FactServiceOptions) (*FactService, error) {
 		facts: options.FactRepository, emitter: options.Emitter, retentionDays: options.RetentionDays, now: now,
 		maintenanceBatch: cmp.Or(options.MaintenanceBatch, factMaintenanceBatch),
 		queue:            make(chan []model.Run, factQueueLength), catchUp: make(chan struct{}, 1),
+		rollups: options.RollupRepository, timeZone: options.TimeZone,
 	}, nil
 }
 
@@ -116,11 +127,19 @@ func (s *FactService) Run(ctx context.Context) error {
 			retry.Stop()
 			return nil
 		case runs := <-s.queue:
-			s.write(ctx, runs)
+			if s.write(ctx, runs) {
+				if earliest, ended := earliestEnd(runs); ended {
+					s.rollUp(ctx, earliest)
+				}
+			}
 		case <-retry.C:
 			s.requestCatchUp()
 		case <-s.catchUp:
-			if err := s.CatchUp(ctx); err != nil && ctx.Err() == nil {
+			earliest, err := s.catchUpFrom(ctx)
+			// what was written is rolled up, also after a catch-up that failed part of the way; at
+			// the start this is the backfill (rollUp computes from the last final day on)
+			s.rollUp(ctx, earliest)
+			if err != nil && ctx.Err() == nil {
 				retry.Reset(backoff)
 				backoff = min(2*backoff, catchUpRetryCap)
 				continue
@@ -138,8 +157,8 @@ func (s *FactService) requestCatchUp() {
 }
 
 // write writes the facts of a batch, a unit of work of its own; what fails every attempt is left
-// to a catch-up.
-func (s *FactService) write(ctx context.Context, runs []model.Run) {
+// to a catch-up. It answers whether the batch was written.
+func (s *FactService) write(ctx context.Context, runs []model.Run) bool {
 	we := wideevent.Begin(s.emitter, "facts.record")
 	defer we.Emit()
 	recorded, attempts, err := s.record(wideevent.NewContext(ctx, we), runs)
@@ -147,9 +166,10 @@ func (s *FactService) write(ctx context.Context, runs []model.Run) {
 	if err != nil {
 		we.Failure(err)
 		s.requestCatchUp()
-		return
+		return false
 	}
 	we.Int("facts.recorded", recorded).Success()
+	return true
 }
 
 // record writes runs' facts, each attempt bounded, retrying with backoff until ctx ends.
@@ -178,6 +198,14 @@ func (s *FactService) record(ctx context.Context, runs []model.Run) (recorded, a
 // fails is written run by run: a run whose fact fails is skipped, so it cannot strand the pages
 // after it, and stays missing for the next catch-up; the answer is then the failure.
 func (s *FactService) CatchUp(ctx context.Context) error {
+	_, err := s.catchUpFrom(ctx)
+	return err
+}
+
+// catchUpFrom is CatchUp; it also answers when the earliest run it read ended (now when none),
+// from which the rollups are computed again.
+func (s *FactService) catchUpFrom(ctx context.Context) (time.Time, error) {
+	earliest := s.now()
 	we := wideevent.Begin(s.emitter, "facts.catch_up")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
@@ -188,10 +216,13 @@ func (s *FactService) CatchUp(ctx context.Context) error {
 		missing, err := s.missingPage(ctx, since, after)
 		if err != nil {
 			we.Int("facts.recorded", total).Failure(err)
-			return err
+			return earliest, err
 		}
 		if len(missing) == 0 {
 			break
+		}
+		if first, ended := earliestEnd(missing); ended && first.Before(earliest) {
+			earliest = first
 		}
 		recorded, failed, err := s.recordPage(ctx, missing)
 		total, skipped, after = total+recorded, skipped+failed, missing[len(missing)-1]
@@ -200,10 +231,10 @@ func (s *FactService) CatchUp(ctx context.Context) error {
 	we.Int("facts.recorded", total).Int("facts.skipped", skipped)
 	if failure != nil {
 		we.Failure(fmt.Errorf("%d runs without a fact, kept for the next catch-up: %w", skipped, failure))
-		return failure
+		return earliest, failure
 	}
 	we.Success()
-	return nil
+	return earliest, nil
 }
 
 // missingPage reads one page of the runs without a fact, bounded.
@@ -239,11 +270,15 @@ func (s *FactService) recordOnce(ctx context.Context, runs []model.Run) (int, er
 	return s.facts.Record(bounded, runs)
 }
 
-// Housekeep keeps the fact partitions (Maintain) and writes the facts still missing (CatchUp):
-// the daily housekeeping job's work (the interim exception to B1 in the design).
+// Housekeep keeps the fact partitions (Maintain), writes the facts still missing (CatchUp) and
+// deletes the rollups past the retention (B118): the daily housekeeping job's work (the interim
+// exception to B1 in the design). It also asks the loop (Run) for a catch-up, whose rollup pass
+// computes the days without runs since the last final one: a loop abandoned on a quiet day counts.
 func (s *FactService) Housekeep(ctx context.Context) error {
 	_, maintainError := s.Maintain(ctx)
-	return errors.Join(maintainError, s.CatchUp(ctx))
+	err := errors.Join(maintainError, s.CatchUp(ctx), s.expireRollups(ctx))
+	s.requestCatchUp()
+	return err
 }
 
 // Maintain creates the fact partitions of the next days and drops those past the retention, a

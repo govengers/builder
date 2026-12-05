@@ -27,6 +27,7 @@ const (
 	livewireSchemaVersion = 2
 	jobsSchemaVersion     = 3
 	agentsLiveVersion     = 17
+	rollupsLiveVersion    = 29
 )
 
 // migrationTimeouts bound a Go migration's waits for a lock and its statements, inside its own
@@ -34,7 +35,7 @@ const (
 const migrationTimeouts = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'"
 
 // LiveTables are the tables whose changes reach the live reads (livewire's change feed) since
-// migration 2; agents joined with migration 17.
+// migration 2; agents joined with migration 17, run_rollups with migration 29.
 var LiveTables = []string{"projects", "recipes", "runs", "api_keys"}
 
 // NewPool opens the pool with an explicit size (DAT-020); every query counts on the wide event
@@ -120,6 +121,8 @@ func newProvider(database *sql.DB, options ...goose.ProviderOption) (*goose.Prov
 		goose.NewGoMigration(jobsSchemaVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, jobspostgres.MigrationV1)}, nil),
 		// The agents' changes reach the live resource agents (B82); the table is 00015's.
 		goose.NewGoMigration(agentsLiveVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, livewirepostgres.TriggerSQL("agents"))}, nil),
+		// The rollups' changes reach the live read insights (B118); the table is 00028's.
+		goose.NewGoMigration(rollupsLiveVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, livewirepostgres.TriggerSQL("run_rollups"))}, nil),
 	))
 	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, options...)
 	if err != nil {

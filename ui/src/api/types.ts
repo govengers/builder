@@ -40,6 +40,32 @@ export interface HousekeepingItem {
   jobId: string
 }
 
+/** github.com/govengers/builder/pkg/api.InsightsItem */
+export interface InsightsItem {
+  id: string
+  timeZone: string
+  days: InsightsTotal[] | null
+  weeks: InsightsTotal[] | null
+}
+
+/** github.com/govengers/builder/pkg/api.InsightsTotal */
+export interface InsightsTotal {
+  day: string
+  runs: number
+  green: number
+  red: number
+  errored: number
+  replayed: number
+  savedSeconds: number
+  timeToVerdictMedianMs: number | null
+  timeToVerdictPercentile90Ms: number | null
+  stages: StageTotal[] | null
+  fixLoops: number
+  fixLoopSeconds: number
+  fixLoopMedianSeconds: number | null
+  abandonedLoops: number
+}
+
 /** github.com/govengers/builder/pkg/api.IssuedKeyItem */
 export interface IssuedKeyItem {
   id: string
@@ -193,6 +219,13 @@ export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout
 export interface StageDuration {
   stage: Stage
   milliseconds: number
+}
+
+/** github.com/govengers/builder/pkg/api.StageTotal */
+export interface StageTotal {
+  stage: Stage
+  milliseconds: number
+  runs: number
 }
 
 /** github.com/govengers/builder/pkg/api.UpdateProjectRequest */

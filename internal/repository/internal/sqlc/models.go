@@ -255,3 +255,36 @@ type RunFile struct {
 	EndedAt  time.Time
 	PrunedAt *time.Time
 }
+
+type RunRollup struct {
+	Day                   pgtype.Date
+	ProjectID             uuid.UUID
+	Project               string
+	Runs                  int64
+	Green                 int64
+	Red                   int64
+	Errored               int64
+	Replayed              int64
+	SavedSeconds          int64
+	TimeToVerdictMedianMs *int64
+	TimeToVerdictP90Ms    *int64
+	Stages                []byte
+	FixLoops              int64
+	FixLoopSeconds        int64
+	FixLoopMedianSeconds  *int64
+	AbandonedLoops        int64
+}
+
+type RunRollupState struct {
+	Day       pgtype.Date
+	ProjectID uuid.UUID
+	Project   string
+	Recipe    string
+	OpenSince *time.Time
+}
+
+type RunRollupsThrough struct {
+	ID       bool
+	Day      pgtype.Date
+	TimeZone string
+}
