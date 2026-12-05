@@ -230,8 +230,11 @@ func (s *session) writeLink(listed entry, size int64) error {
 	if err := s.root.Symlink(string(target), listed.path); err != nil {
 		return fmt.Errorf("workspace: create the link %s: %w", listed.path, err)
 	}
-	// The link's own time, never its target's: set without following it. Its parents are
-	// directories this session wrote, never links, so the path names the link itself.
+	// The link's own time, never its target's: set without following it, by its path outside
+	// root. Its parents are directories of the tree, written by this session or kept from the base
+	// by an apply, never links: a tree lists no path below one of its own links, an apply removes a
+	// link before a directory takes its name, and nothing else writes the workspace (B90). So the
+	// path names the link itself.
 	modified, err := timeOf(listed.id)
 	if err != nil {
 		return err
