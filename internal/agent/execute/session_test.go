@@ -171,5 +171,7 @@ func TestACloseDuringAcceptClosesTheConnection(t *testing.T) {
 	require.ErrorContains(t, err, "closed")
 	require.NoError(t, connection.SetReadDeadline(time.Now().Add(5*time.Second)))
 	_, err = connection.Read(make([]byte, 1))
-	require.ErrorIs(t, err, io.EOF, "the runner sees its connection end")
+	// an end or, on Linux with the hello still unread, a reset: never a wait to the deadline
+	require.Error(t, err, "the runner sees its connection end")
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the runner sees its connection end")
 }
