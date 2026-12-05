@@ -148,6 +148,10 @@ func (e *Events) await(t *testing.T, wanted string, matches func(fields map[stri
 	}
 }
 
+// Report lists every event kept, one per line, with its time relative to since: the failure
+// message of a test's own wait, as Await's is.
+func (e *Events) Report(since time.Time) string { return e.report(since) }
+
 // report lists every event kept, one per line, with its time relative to since.
 func (e *Events) report(since time.Time) string {
 	e.mutex.Lock()

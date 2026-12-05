@@ -114,12 +114,12 @@ const triedAgain = "its intake failed for a moment; tried again"
 // and the deadline is armed only once that retry ran, after the test fired what it had armed.
 func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
 	t.Helper()
+	started := time.Now()
 	seen := 0
-	for range 10 {
-		deadline, bounded := t.Deadline()
-		wait := expiryEventWait(deadline, bounded, time.Now()) // what is left of the test, at each event
-		var latest map[string]any
-		require.Eventually(t, func() bool {
+	// next fires every unfired timer and looks for an expiry of run after the seen ones, every
+	// 10 ms, until bound; nil when none came.
+	next := func(bound <-chan time.Time) map[string]any {
+		for {
 			timer.fireUnfired()
 			var expiries []map[string]any
 			for _, event := range application.Events.Matching("name", "run.expire") {
@@ -127,12 +127,26 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 					expiries = append(expiries, event)
 				}
 			}
-			if len(expiries) == seen {
-				return false
+			if len(expiries) > seen {
+				seen = len(expiries)
+				return expiries[len(expiries)-1]
 			}
-			seen, latest = len(expiries), expiries[len(expiries)-1]
-			return true
-		}, wait, 10*time.Millisecond, "no further expiry of the run")
+			select {
+			case <-bound:
+				return nil
+			case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the test's clock arms timers without an event of its own
+			}
+		}
+	}
+	for range 10 {
+		deadline, bounded := t.Deadline()
+		wait := expiryEventWait(deadline, bounded, time.Now()) // what is left of the test, at each event
+		latest := next(time.After(wait))
+		if latest == nil {
+			// Every event of the test, so a stuck expiry shows where it stopped: an expiry never
+			// armed, one that never ended, a pause, a read that failed for good.
+			t.Fatalf("no further expiry of run %s within %s; the events since the wait began:\n%s", run, wait, application.Events.Report(started))
+		}
 		if latest["run"].(map[string]any)["expire"] == summary {
 			return latest
 		}
@@ -323,18 +337,26 @@ func TestAwaitExpiryFiresADeadlineArmedAfterTheTestFired(t *testing.T) {
 	timer := newClock(t)
 	fired := make(chan struct{})
 	late := func(delay time.Duration, work func()) func() bool {
-		stopping := make(chan func() bool, 1)
+		// A timer stopped before it reached the clock never fires, as a real one stopped early.
+		var mutex sync.Mutex
+		var stop func() bool
+		stopped := false
 		go func() {
 			<-fired
-			stopping <- timer.AfterFunc(delay, work)
+			mutex.Lock()
+			defer mutex.Unlock()
+			if !stopped {
+				stop = timer.AfterFunc(delay, work)
+			}
 		}()
 		return func() bool {
-			select {
-			case stop := <-stopping:
+			mutex.Lock()
+			defer mutex.Unlock()
+			if stop != nil {
 				return stop()
-			default:
-				return false
 			}
+			stopped = true
+			return true
 		}
 	}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: late})
