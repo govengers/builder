@@ -58,3 +58,9 @@ func (f *failingLog) CloseDurably() error {
 	}
 	return err
 }
+
+// OnDiedTaken tells taken when the supervision takes a die event before `exited`.
+func OnDiedTaken(options Options, taken func()) Options {
+	options.diedTaken = taken
+	return options
+}

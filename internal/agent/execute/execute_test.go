@@ -46,6 +46,7 @@ type fakeRuntime struct {
 
 	image    string                                // the assignment's image reference, reference if empty
 	run      uuid.UUID                             // the assignment's run
+	sync     func(file *os.File) error             // the log's file sync, the file's own when nil
 	head     int                                   // the log's live head (B71), runlog's when 0
 	tail     int                                   // the log's kept tail (B71), runlog's when 0
 	lookups  []string                              // the references Digest was asked
@@ -281,13 +282,13 @@ func readLog(data string, run uuid.UUID) []byte {
 // logsOf is the agent's logs below the data directory, as cmd/builder makes them.
 func logsOf(t *testing.T, data string) *runlog.Logs {
 	t.Helper()
-	return boundedLogs(t, data, 0, 0)
+	return boundedLogs(t, data, 0, 0, nil)
 }
 
-// boundedLogs is logsOf with the bounds of B71 set, runlog's own where 0.
-func boundedLogs(t *testing.T, data string, head, tail int) *runlog.Logs {
+// boundedLogs is logsOf with the bounds of B71 set, runlog's own where 0, and the file's sync.
+func boundedLogs(t *testing.T, data string, head, tail int, sync func(file *os.File) error) *runlog.Logs {
 	t.Helper()
-	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent"), Head: head, Tail: tail})
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent"), Head: head, Tail: tail, Sync: sync})
 	require.NoError(t, err)
 	return logs
 }
@@ -307,7 +308,7 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	shape(runtime)
 	options := execute.Shortened(execute.Options{
 		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
-		Cgroups: runtime.cgroups, Logs: boundedLogs(t, data, runtime.head, runtime.tail), Checkout: runtime.checkout,
+		Cgroups: runtime.cgroups, Logs: boundedLogs(t, data, runtime.head, runtime.tail, runtime.sync), Checkout: runtime.checkout,
 	}, time.Second, time.Millisecond)
 	if runtime.options != nil {
 		options = runtime.options(options)
@@ -729,6 +730,41 @@ func TestALogThatFailsErrorsTheRun(t *testing.T) {
 	})
 	require.Equal(t, model.VerdictErrored, closed.Outcome.Verdict)
 	require.Equal(t, "the run's log could not be written: fsync failed", closed.Outcome.Summary)
+	require.Zero(t, closed.LogBytes, "no byte was made durable: the outcome names none (B89)")
+}
+
+// The log's file is synced once, whole, before Execute answers the length it names; a sync that
+// fails leaves the outcome naming no byte (B89).
+func TestTheLogIsSyncedBeforeItsLengthIsNamed(t *testing.T) {
+	t.Parallel()
+	var synced []int64
+	var mutex sync.Mutex
+	run := unreleased(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.head, runtime.tail = 5, 4
+		runtime.sync = func(file *os.File) error {
+			information, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			mutex.Lock()
+			defer mutex.Unlock()
+			synced = append(synced, information.Size())
+			return file.Sync()
+		}
+	})
+	mutex.Lock()
+	require.Equal(t, []int64{run.result.LogBytes}, synced, "one sync of the whole log, head, cut line and tail, before Execute answered")
+	mutex.Unlock()
+	require.Equal(t, int64(len(run.output())), run.result.LogBytes)
+	require.NoError(t, run.result.Release(t.Context()))
+
+	failed := unreleased(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.sync = func(*os.File) error { return errors.New("fsync failed") }
+	})
+	require.Equal(t, model.VerdictErrored, failed.result.Outcome.Verdict)
+	require.Contains(t, failed.result.Outcome.Summary, "fsync failed")
+	require.Zero(t, failed.result.LogBytes, "the unsynced bytes are not promised")
+	require.NoError(t, failed.result.Release(t.Context()))
 }
 
 // outputScript writes some output and exits 0 on the fast path.
@@ -767,13 +803,18 @@ func TestASummaryWithItsPrefixStaysWithinTheBound(t *testing.T) {
 func TestStartedAfterADieEventIsTold(t *testing.T) {
 	t.Parallel()
 	acknowledged := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	result, runtime, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
-		runner.runtime.executor().ContainerDied(runner.id) // nothing else is queued: the die is taken first
-		time.Sleep(50 * time.Millisecond)
+	taken := make(chan struct{})
+	result, runtime, _ := executesOn(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.runtime.executor().ContainerDied(runner.id)
+		<-taken // the supervision follows the die before `started` is sent
 		runner.send(protocol.Started{PID: 2, At: acknowledged})
 		runner.exited(0)
 		runner.echo()
 		runner.read(protocol.TypeStop)
+	}, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			return execute.OnDiedTaken(options, func() { close(taken) })
+		}
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 	told := runtime.started.Load()
@@ -795,4 +836,5 @@ func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:parall
 	result, _, _ := executes(t, time.Minute, outputScript)
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, "the run's log could not be written: the directory's sync failed", result.Outcome.Summary)
+	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
 }

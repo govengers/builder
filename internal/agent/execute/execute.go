@@ -97,6 +97,7 @@ type Options struct {
 	startTimeout   time.Duration
 	releaseBackoff time.Duration
 	openLog        func(run uuid.UUID) (logFile, error)
+	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
 }
 
 // Executor executes assignments in cold sandboxes (B86 to B90).
@@ -290,7 +291,8 @@ type Result struct {
 	Outcome model.Outcome
 	// Digest is the id of the image the sandbox ran, looked up from the assignment's reference
 	// (B74, B91), empty when the lookup failed; LogBytes the length of the run's log file, closed
-	// with B71's bound applied: `finished`'s logBytes (B89).
+	// with B71's bound applied and synced: `finished`'s logBytes (B89), 0 when the durable close
+	// failed, since an outcome names only a durable prefix.
 	Digest   string
 	LogBytes int64
 	Stages   Stages
@@ -342,16 +344,20 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		}
 	}
 	// The cut line and the last mebibyte go in now (B71), and the log is synced with its path
-	// before the caller keeps the outcome that names its length: the log is the original (B89).
-	logErr = errors.Join(logErr, writer.CloseDurably())
-	if logErr == nil {
-		logErr = syncUp(e.options.Logs.Directory(assignment.Run))
+	// before the caller keeps the outcome that names its length: the log is the original, and an
+	// outcome only ever names a durable prefix of it (B89). Nothing is synced along the way, so a
+	// close or a sync that fails leaves 0 durable.
+	closeErr := writer.CloseDurably()
+	if closeErr == nil {
+		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
 	}
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
-	result.LogBytes = writer.Size()
-	if logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
+	if closeErr == nil {
+		result.LogBytes = writer.Size()
+	}
+	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
 		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
 	}
 	return result
@@ -829,6 +835,9 @@ func (f *following) run(ctx context.Context) Evidence {
 			evidence.NoStart = true
 			return evidence
 		case <-f.box.died:
+			if f.executor.options.diedTaken != nil {
+				f.executor.options.diedTaken()
+			}
 			return f.executor.untilEnded(ctx, f)
 		case <-session.Ended():
 			return f.executor.drained(ctx, f)
