@@ -10,6 +10,8 @@ on:
   pull_request:
     paths:
       - internal/client/docker/**
+      - internal/agent/engine/**
+      - internal/agent/execute/**
       - internal/client/git/**
       - internal/process/**
       - internal/runner/**

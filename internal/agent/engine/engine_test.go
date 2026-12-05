@@ -41,6 +41,7 @@ type fakeEngine struct {
 	queries   []url.Values
 	received  []time.Time // when each event stream's request came
 	events    chan events.Message
+	sandboxes func(writer http.ResponseWriter, request *http.Request, path string) bool // the sandbox calls' answers, if set
 }
 
 func newFakeEngine(t *testing.T) *fakeEngine {
@@ -81,6 +82,7 @@ func (f *fakeEngine) serve(writer http.ResponseWriter, request *http.Request) {
 		_ = json.NewEncoder(writer).Encode(map[string]string{"Id": id})
 	case path == "/events":
 		f.stream(writer, request)
+	case f.sandboxes != nil && f.sandboxes(writer, request, path):
 	default:
 		http.NotFound(writer, request)
 	}
