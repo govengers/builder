@@ -203,8 +203,12 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 // command's start, if it did.
 type Result struct {
 	Outcome model.Outcome
-	Stages  Stages
-	release func(ctx context.Context) error
+	// Digest is the id of the image the sandbox ran, the assignment's (B74, B91); LogBytes the
+	// length of the command's output handed to Options.Output, `finished`'s logBytes (B89).
+	Digest   string
+	LogBytes int64
+	Stages   Stages
+	release  func(ctx context.Context) error
 }
 
 // Stages are the boundaries of an execution the agent saw (B99): its container started (claim,
@@ -235,7 +239,7 @@ func (r Result) Release(ctx context.Context) error {
 // caller saves the outcome, sends `finished`, then calls Result.Release.
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	box, err := e.prepare(ctx, assignment)
-	result := Result{}
+	result := Result{Digest: assignment.Image}
 	if box != nil {
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
 	}
@@ -248,6 +252,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	result.Outcome, result.Stages.Collected = Verdict(evidence), time.Now()
 	if follow != nil {
 		result.Stages.Started, result.Stages.Exited = follow.startedAt, follow.exitedAt
+		result.LogBytes = follow.logBytes
 	}
 	return result
 }
@@ -437,6 +442,13 @@ type following struct {
 	startedAt  time.Time
 	exitedAt   time.Time
 	timedOut   bool
+	logBytes   int64
+}
+
+// output hands the command's output on and counts it.
+func (f *following) output(data protocol.Output) {
+	f.logBytes += int64(len(data))
+	f.executor.options.Output(f.assignment.Run, data)
 }
 
 // run waits for the command's end: `failed`, `exited`, the runner's end, the timeout's stop and
@@ -461,7 +473,7 @@ func (f *following) run(ctx context.Context) Evidence {
 			case protocol.Failed:
 				return Evidence{Failed: &typed.Reason}
 			case protocol.Output:
-				f.executor.options.Output(f.assignment.Run, typed)
+				f.output(typed)
 			case protocol.Exited:
 				f.exitedAt = typed.At
 				evidence := f.executor.collect(ctx, f.box, typed)
@@ -513,7 +525,7 @@ func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 				return evidence
 			}
 			if output, isOutput := message.(protocol.Output); isOutput {
-				e.options.Output(follow.assignment.Run, output)
+				follow.output(output)
 			}
 		default:
 			return e.ended(ctx, follow.box)

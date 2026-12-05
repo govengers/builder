@@ -291,6 +291,8 @@ func TestAnExecutionThatExitsZeroIsGreen(t *testing.T) {
 	require.False(t, result.Stages.Exited.IsZero())
 	require.False(t, result.Stages.Claimed.After(result.Stages.Collected))
 	require.Equal(t, "hello world", string(output))
+	require.Equal(t, int64(len("hello world")), result.LogBytes)
+	require.Equal(t, "sha256:abc", result.Digest, "the image that ran")
 	spec := runtime.specs[0]
 	require.Equal(t, "sha256:abc", spec.Image, "the image's id, never its reference")
 	require.Equal(t, "1000:1000", spec.User)
@@ -534,4 +536,38 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	require.Equal(t, []string{"old"}, runtime.removed)
 	require.Equal(t, []string{"builder-sandbox-s1"}, runtime.removedNets)
 	require.NoDirExists(t, filepath.Join(data, "agent", "sandboxes", "s1"))
+}
+
+// A cancelled context ends the execution at once, "the agent stopped"; the release that follows
+// kills and removes the sandbox (B86).
+func TestACancelledExecutionEndsAtOnce(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	started := make(chan struct{})
+	runtime.script = func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		close(started)
+		runner.read(protocol.TypeStop) // the command runs on until the release closes the connection
+	}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		<-started
+		cancel()
+	}()
+	began := time.Now()
+	result := executor.Execute(ctx, execute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: "sha256:abc", Command: []string{"sleep", "300"},
+		Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+	})
+	require.Less(t, time.Since(began), 5*time.Second)
+	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
+	require.NoError(t, result.Release(ctx), "the release removes on its own context")
+	require.Len(t, runtime.removed, 1)
 }
