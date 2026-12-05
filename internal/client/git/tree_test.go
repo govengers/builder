@@ -463,7 +463,7 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	// process group. (A tee may forward a line first and be killed before it writes its file.)
 	script := "#!/bin/sh\nwhile IFS= read -r request; do\n    printf '%s\\n' \"$request\" >> " + requests + "\n" +
 		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
-	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	writeExecutable(t, program, script)
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())

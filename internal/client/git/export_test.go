@@ -28,10 +28,42 @@ func (r *Repositories) DifferenceUncut(ctx context.Context, project uuid.UUID, b
 	return r.difference(ctx, project, base, tree, countLimit{})
 }
 
+// IsolatedEnvironment exposes the environment of every git process.
+func IsolatedEnvironment(home string) []string {
+	return isolatedEnvironment(home)
+}
+
+// CreateScratch and ValidateScratch expose the two halves of FetchMirror around the fetch, so a
+// test can place what an origin would have sent.
+func (r *Repositories) CreateScratch(ctx context.Context, fetch MirrorFetch) (string, error) {
+	return r.createScratch(ctx, fetch)
+}
+
+func (r *Repositories) ValidateScratch(ctx context.Context, directory string, fetch MirrorFetch) (*MirrorFetched, error) {
+	return r.validate(ctx, directory, fetch)
+}
+
+// MirrorPrerequisite exposes the judgement of `git version --build-options`.
+func MirrorPrerequisite(output string) error {
+	return mirrorPrerequisite(output)
+}
+
 // CollectionFiles are the gate and the lock of the project's object collection (B117).
 func (r *Repositories) CollectionFiles(project uuid.UUID) (gate, lock string) {
 	return filepath.Join(r.Path(project), collectionGate), filepath.Join(r.Path(project), collectionLock)
 }
+
+// CheckPackIndex opens and closes a pack's index as the validation does.
+func CheckPackIndex(path string) error {
+	index, err := openPackIndex(path)
+	if err == nil {
+		index.close()
+	}
+	return err
+}
+
+// GitSays exposes the test of git's own lines.
+func GitSays(text, phrase string) bool { return gitSays(text, phrase) }
 
 // RemoveLeftovers is the cleanup before and after a window's work, for a test that bounds it.
 func RemoveLeftovers(ctx context.Context, path string) error { return removeLeftovers(ctx, path) }

@@ -44,14 +44,15 @@ RUN --mount=type=bind,target=/src,rw \
 # of distroless: a DEP-003 exception in .govengers.yml. Still not root: the user is numeric, uid 1000, the
 # sandbox's own user (design B70), so the workspaces and caches the server creates are the sandbox's. The
 # Docker socket's group is added at run time (docker run --group-add <gid>), see docs/deployment.md.
-FROM public.ecr.aws/docker/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM public.ecr.aws/docker/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 # Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
-# breaks the build at its next security fix; the base digest pins the rest.
+# breaks the build at its next security fix; the base digest pins the rest. git 2.50 or later is the mirror's
+# prerequisite (B111): it prints `SHA-1: SHA1_DC` in `git version --build-options`, which the start checks.
 # tini is PID 1 and starts the server as its child: it reaps the orphans of the git calls the server runs in a
 # process group of their own, whose descendants go to PID 1 when the group's leader ends; the server, run as
 # PID 1 itself, never reaped them, so they stayed zombies for its life. It forwards SIGTERM and passes the
 # server's exit status through, so the server's drain is unchanged.
-RUN apk add --no-cache git=~2.49 docker-cli=~28.3 tini=~0.19
+RUN apk add --no-cache git=~2.52 docker-cli=~29.5 tini=~0.19
 COPY --from=build /out/server /server
 # uid 1000 has no home in the image and the root file system may be read-only (deploy/compose): git and the
 # Docker client keep what they write under /tmp, a tmpfs there. git reads no global configuration anyway: the

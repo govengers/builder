@@ -47,6 +47,7 @@ import (
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -130,9 +131,14 @@ func (c *configuration) readinessDelay() time.Duration {
 }
 
 // usage is the server's command line: no argument serves, `probe` checks a running server.
+// `limit-exec`, the server's own wrapper of the git processes of a fetch (B111), is not for
+// people and reads its own arguments.
 const usage = "usage: server [probe]"
 
 func main() {
+	if status, handled := process.LimitExecMain(os.Args, os.Stderr); handled {
+		os.Exit(status)
+	}
 	probing, err := parseArguments(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
