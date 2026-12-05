@@ -102,6 +102,10 @@ func TestARunningRunSurvivesARestartOfTheDatabase(t *testing.T) {
 // running run's log; the database stays away for absence once the leader paused. The run keeps
 // its execution and gets its verdict after the resume, the log's reader keeps waiting for its end
 // and gets it, the deadline cancels its run only after the resume (B66, B72, B81).
+// restartDeadline is the waiting deadline of restartUnderARun's application: no backoff of a
+// retry comes near it.
+const restartDeadline = time.Hour
+
 func restartUnderARun(t *testing.T, absence time.Duration) {
 	t.Helper()
 	database := testdatabase.NewRestartable(t)
@@ -109,12 +113,15 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	deadlines := make(chan func(), 4)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait,
-		Execution: testapplication.ExecutionOptions{AfterFunc: func(delay time.Duration, work func()) func() bool {
-			if delay < time.Minute { // a retry's backoff (a failed read of a change), no deadline: it runs
-				return time.AfterFunc(delay, work).Stop
+		Execution: testapplication.ExecutionOptions{WaitingDeadline: restartDeadline, AfterFunc: func(delay time.Duration, work func()) func() bool {
+			// A waiting deadline is due within restartDeadline of its run's request, the outage and
+			// the test's steps before it taken off: the test fires it. Any other timer (a failed
+			// read's retry, a leftover's removal) runs as a real one.
+			if delay > restartDeadline-absence-time.Minute && delay <= restartDeadline {
+				deadlines <- work
+				return func() bool { return true }
 			}
-			deadlines <- work // a waiting deadline, ten minutes away: the test fires it
-			return func() bool { return true }
+			return time.AfterFunc(delay, work).Stop
 		}},
 	})
 	command := newHeldCommand()
