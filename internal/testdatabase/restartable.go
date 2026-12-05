@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +35,7 @@ import (
 type Restartable struct {
 	url       string
 	port      uint32
+	reserved  *portReservation // the port, held from the first start to the test's end
 	binaries  string
 	data      string
 	serverLog string        // the server's own log (pg_ctl start -l) from the helper's restart on
@@ -75,6 +75,12 @@ var unsynced = map[string]string{"fsync": "off"}
 // NewRestartable starts the server; it stops after the test.
 func NewRestartable(t *testing.T) *Restartable {
 	t.Helper()
+	return newRestartable(t, reservePort)
+}
+
+// newRestartable is NewRestartable whose first start reserves its port with pick.
+func newRestartable(t *testing.T, pick portPicker) *Restartable {
+	t.Helper()
 	directory := t.TempDir()
 	if err := tokenPath(directory); err != nil {
 		t.Fatalf("a restartable cluster needs a data directory: %v", err)
@@ -87,10 +93,12 @@ func NewRestartable(t *testing.T) *Restartable {
 		fastStop:  fastStop, immediateStop: immediateStop,
 		killGrace: killGrace, waitGrace: waitGrace,
 	}
+	// Registered first, so it runs last: the port stays reserved until the server is gone.
+	t.Cleanup(restartable.releasePort)
 	// Registered before the first start: a start that gives up while the server still comes up
 	// leaves no server behind.
 	t.Cleanup(restartable.stopForGood)
-	restartable.startFirst(t, directory)
+	require.NoError(t, restartable.startFirst(pick, filepath.Join(directory, "runtime")), "start PostgreSQL:\n%s", restartable.output.String())
 	// The first incarnation logs into embedded-postgres's own temporary file, and so does this
 	// stop of it; restarted at once, every incarnation the test sees logs into serverLog.
 	restartable.Stop(t)
@@ -98,35 +106,56 @@ func NewRestartable(t *testing.T) *Restartable {
 	return restartable
 }
 
-// portTries is how often the first start picks another free port when the one it picked was
-// taken meanwhile.
+// portTries is how often the first start takes another port when its port was taken by a
+// process outside the tests (the reservation keeps the tests' own clusters off it).
 const portTries = 5
 
 // startFirst starts the server for the first time, by embedded-postgres, which initialises its
-// data. The port is free when freePort picks it, but another listener (a parallel test's server or
-// client) may take it before embedded-postgres checks it, which it refuses before it writes
-// anything ("process already listening on port"): another port is picked then.
-func (r *Restartable) startFirst(t *testing.T, directory string) {
-	t.Helper()
+// data, on a port pick reserves. A port that something outside the tests took meanwhile, refused
+// by embedded-postgres before it writes anything or by the postmaster's bind, is given back and
+// another one taken; the data a refused bind leaves is reused by the next try.
+func (r *Restartable) startFirst(pick portPicker, runtime string) error {
 	var err error
 	for range portTries {
-		r.port = pickPort(t)
+		r.releasePort()
+		if r.reserved, err = pick(); err != nil {
+			return err
+		}
+		r.port = r.reserved.port
 		r.url = fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/builder?sslmode=disable", r.port)
+		before := len(r.output.String())
 		configuration := embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(r.port).Database("builder").
-			RuntimePath(filepath.Join(directory, "runtime")).BinariesPath(r.binaries).
-			DataPath(r.data).Logger(r.output).StartParameters(unsynced)
+			RuntimePath(runtime).BinariesPath(r.binaries).DataPath(r.data).Logger(r.output).StartParameters(unsynced)
 		err = embeddedpostgres.NewDatabase(configuration).Start()
-		if !portTaken(err) {
-			break
+		if err == nil || !portTaken(err, r.port) && !bindRefused(r.output.String()[before:]) {
+			return err
 		}
 	}
-	require.NoError(t, err, "start PostgreSQL:\n%s", r.output.String())
+	return fmt.Errorf("%d ports were taken: %w", portTries, err)
 }
 
-// portTaken says whether a start of embedded-postgres was refused because its port was taken:
-// embedded-postgres answers that with a plain error, so its text is matched.
-func portTaken(err error) bool {
-	return err != nil && strings.HasPrefix(err.Error(), "process already listening on port ")
+// releasePort gives the cluster's port back.
+func (r *Restartable) releasePort() {
+	if r.reserved != nil {
+		r.reserved.release()
+	}
+}
+
+// portTaken says whether embedded-postgres refused a start on port because something listened
+// on it. embedded-postgres (v1.34.0) answers that with a plain error, so its whole text is
+// matched, the port included; TestEmbeddedPostgresRefusesATakenPortSo fails if a bump rewords it.
+func portTaken(err error, port uint32) bool {
+	return err != nil && err.Error() == takenPortMessage(port)
+}
+
+// takenPortMessage is embedded-postgres's refusal of a start on a taken port.
+func takenPortMessage(port uint32) string {
+	return fmt.Sprintf("process already listening on port %d", port)
+}
+
+// bindRefused says whether a postmaster's log says it could not bind its port.
+func bindRefused(log string) bool {
+	return strings.Contains(log, "could not bind IPv4 address") || strings.Contains(log, "could not bind IPv6 address")
 }
 
 // URL is the database's connection URL.
@@ -287,18 +316,4 @@ func binaries(directory string) string {
 		}
 	}
 	return filepath.Join(directory, "binaries")
-}
-
-// pickPort picks the port of a first start; a test replaces it.
-var pickPort = freePort
-
-// freePort is a TCP port of the loopback interface nobody listens on now.
-func freePort(t *testing.T) uint32 {
-	t.Helper()
-	var configuration net.ListenConfig
-	listener, err := configuration.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := listener.Addr().(*net.TCPAddr).Port
-	require.NoError(t, listener.Close())
-	return uint32(port) //nolint:gosec // G115: a TCP port fits 32 bits
 }

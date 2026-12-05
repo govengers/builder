@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,25 +145,100 @@ func TestADataPathWithWhitespaceIsRefused(t *testing.T) {
 	}
 }
 
-// A port taken between its pick and the first start is no failure: the first start picks another
-// (a parallel test's listener took it on CI: "process already listening on port"). Not parallel:
-// it replaces how ports are picked.
-func TestAPortTakenBeforeTheFirstStartIsReplaced(t *testing.T) {
+// heldPort is a port the test listens on for its whole run, so a start on it is refused.
+func heldPort(t *testing.T) uint32 {
+	t.Helper()
 	var configuration net.ListenConfig
-	taken, err := configuration.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	listener, err := configuration.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = taken.Close() })
-	takenPort := uint32(taken.Addr().(*net.TCPAddr).Port) //nolint:gosec,forcetypeassert // G115: a TCP port fits 32 bits; a TCP listener
-	picks := 0
-	pickPort = func(t *testing.T) uint32 {
-		if picks++; picks == 1 {
-			return takenPort
-		}
-		return freePort(t)
-	}
-	t.Cleanup(func() { pickPort = freePort })
+	t.Cleanup(func() { _ = listener.Close() })
+	return uint32(listener.Addr().(*net.TCPAddr).Port) //nolint:gosec,forcetypeassert // G115: a TCP port fits 32 bits; a TCP listener
+}
 
-	restartable := NewRestartable(t)
-	require.Equal(t, 2, picks, "a second port was picked")
-	require.NotEqual(t, takenPort, restartable.port)
+// heldPicks is a picker whose first taken picks are held ports, then reservePort's; picks counts
+// them.
+func heldPicks(t *testing.T, taken int, picks *int) portPicker {
+	t.Helper()
+	return func() (*portReservation, error) {
+		if *picks++; *picks <= taken {
+			return &portReservation{port: heldPort(t)}, nil
+		}
+		return reservePort()
+	}
+}
+
+// embedded-postgres refuses a start on a taken port with exactly the message portTaken matches:
+// a bump of the dependency that rewords it fails here, not as a silent end of the retries.
+func TestEmbeddedPostgresRefusesATakenPortSo(t *testing.T) {
+	t.Parallel()
+	port := heldPort(t)
+	directory := t.TempDir()
+	configuration := embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(port).
+		RuntimePath(filepath.Join(directory, "runtime")).DataPath(filepath.Join(directory, "data"))
+	err := embeddedpostgres.NewDatabase(configuration).Start()
+	require.EqualError(t, err, takenPortMessage(port))
+	require.True(t, portTaken(err, port))
+	require.False(t, portTaken(err, port+1), "the port is part of the match")
+}
+
+// A first start whose port something outside the tests took is no failure: it takes another
+// port, as often as it has to within portTries.
+func TestAFirstStartTakesAnotherPortWhenItsPortIsTaken(t *testing.T) {
+	t.Parallel()
+	picks := 0
+	restartable := newRestartable(t, heldPicks(t, 2, &picks))
+	require.Equal(t, 3, picks, "both taken ports were replaced")
+	require.GreaterOrEqual(t, restartable.port, uint32(portLow))
+	require.Less(t, restartable.port, uint32(portHigh))
+}
+
+// A first start whose ports are all taken gives up after portTries, saying so.
+func TestAFirstStartGivesUpAfterItsTries(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	restartable := &Restartable{binaries: binaries(directory), data: filepath.Join(directory, "data"), output: &lockedBuffer{}}
+	picks := 0
+	err := restartable.startFirst(heldPicks(t, portTries+1, &picks), filepath.Join(directory, "runtime"))
+	require.ErrorContains(t, err, "ports were taken")
+	require.True(t, portTaken(errors.Unwrap(err), restartable.port))
+	require.Equal(t, portTries, picks)
+}
+
+// Clusters running at once never share a port: a cluster's port is reserved for every other one,
+// in this process and in any other test process.
+func TestTwoClustersNeverShareAPort(t *testing.T) {
+	t.Parallel()
+	first, second := NewRestartable(t), NewRestartable(t)
+	require.NotEqual(t, first.port, second.port)
+	for _, cluster := range []*Restartable{first, second} {
+		_, err := tryReservePort(cluster.port)
+		require.ErrorIs(t, err, errPortNotFree, "port %d is reserved while its cluster lives", cluster.port)
+	}
+}
+
+// A restart keeps its cluster's port, and no other cluster takes it while the server is down; the
+// port is given back at the test's end.
+func TestARestartKeepsItsPortAndTheEndGivesItBack(t *testing.T) {
+	t.Parallel()
+	var port uint32
+	t.Run("a cluster", func(t *testing.T) {
+		restartable := NewRestartable(t)
+		port = restartable.port
+		restartable.Stop(t)
+		_, err := tryReservePort(port)
+		require.ErrorIs(t, err, errPortNotFree, "the stopped cluster keeps its port")
+		restartable.Start(t)
+		require.Equal(t, port, restartable.port)
+	})
+	again, err := tryReservePort(port)
+	require.NoError(t, err, "the port is free again once its test ended")
+	again.release()
+}
+
+// A postmaster that could not bind its port is a taken port too: PostgreSQL's own words.
+func TestAPostmasterThatCouldNotBindIsATakenPort(t *testing.T) {
+	t.Parallel()
+	require.True(t, bindRefused(`2026-12-05 12:00:00 UTC [1] LOG:  could not bind IPv4 address "127.0.0.1": Address already in use`))
+	require.True(t, bindRefused(`LOG:  could not bind IPv6 address "::1": Address already in use`))
+	require.False(t, bindRefused(`LOG:  database system is ready to accept connections`))
 }
