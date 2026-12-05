@@ -83,7 +83,7 @@ func (w *Writer) close(durably bool) error {
 		err = w.append(w.tail.bytes())
 	}
 	if err == nil && durably {
-		err = w.file.Sync()
+		err = w.logs.sync(w.file)
 	}
 	err = errors.Join(err, w.file.Close())
 	w.logs.closed(w.run, w.written.Load())
