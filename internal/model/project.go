@@ -31,6 +31,9 @@ const (
 	maximumArguments       = 100
 	maximumArgumentLength  = 4096
 	maximumRecipeTimeout   = 24 * time.Hour
+	maximumSettingBranch   = 255 // the database's bound of a default branch and of a pattern
+	maximumProtected       = 20
+	maximumWarmRecipes     = 5
 )
 
 var (
@@ -59,10 +62,16 @@ type Project struct {
 	Image     string
 	OriginURL *string
 	Recipes   []Recipe
-	CreatedBy uuid.UUID
-	UpdatedBy uuid.UUID
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	OriginSettings
+	// OriginGeneration is raised by every change of the origin, its default branch, its protected
+	// branches or its credential; OriginURLGeneration only by a change of the origin's URL, which
+	// names the origin the mirror holds (B110, B111).
+	OriginGeneration    int64
+	OriginURLGeneration int64
+	CreatedBy           uuid.UUID
+	UpdatedBy           uuid.UUID
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 // Recipe answers the project's recipe of that name.
@@ -72,6 +81,37 @@ func (p Project) Recipe(name string) (Recipe, bool) {
 		return Recipe{}, false
 	}
 	return p.Recipes[index], true
+}
+
+// OriginSettings are the settings of B110 beside the origin's URL. DefaultBranch is required
+// with a mirrored origin; ProtectedBranches empty protects the default branch alone; WarmRecipes
+// are allowed only while the default branch is protected.
+type OriginSettings struct {
+	DefaultBranch     *string
+	ProtectedBranches []string
+	WarmRecipes       []string
+}
+
+// Mirrored says whether the project's origin is one the server mirrors: an https URL (B110).
+// The schemes http, ssh and git stay storable but are not mirrored.
+func (p Project) Mirrored() bool {
+	return p.OriginURL != nil && strings.HasPrefix(*p.OriginURL, "https://")
+}
+
+// Protected answers the patterns that protect branches: the default branch alone when none are
+// set (B110).
+func (p Project) Protected() []BranchPattern {
+	if len(p.ProtectedBranches) == 0 {
+		if p.DefaultBranch == nil {
+			return nil
+		}
+		return []BranchPattern{BranchPattern(*p.DefaultBranch)}
+	}
+	patterns := make([]BranchPattern, 0, len(p.ProtectedBranches))
+	for _, pattern := range p.ProtectedBranches {
+		patterns = append(patterns, BranchPattern(pattern))
+	}
+	return patterns
 }
 
 // SameSettings says whether two projects have the same image, origin and recipes.
@@ -99,7 +139,31 @@ func (p Project) Changes(before Project) []FieldChange {
 	if !slices.EqualFunc(p.Recipes, before.Recipes, sameRecipe) {
 		changes = append(changes, FieldChange{Field: "recipes", Before: before.Recipes, After: p.Recipes})
 	}
+	if !sameOrigin(p.DefaultBranch, before.DefaultBranch) {
+		changes = append(changes, FieldChange{Field: "defaultBranch", Before: before.DefaultBranch, After: p.DefaultBranch})
+	}
+	if !slices.Equal(p.ProtectedBranches, before.ProtectedBranches) {
+		changes = append(changes, FieldChange{Field: "protectedBranches", Before: before.ProtectedBranches, After: p.ProtectedBranches})
+	}
+	if !slices.Equal(p.WarmRecipes, before.WarmRecipes) {
+		changes = append(changes, FieldChange{Field: "warmRecipes", Before: before.WarmRecipes, After: p.WarmRecipes})
+	}
 	return changes
+}
+
+// WithGenerations answers p with the generations a change from before raises (B110): the origin
+// generation for a change of the URL, the default branch or the protected branches, the URL
+// generation for a change of the URL alone.
+func (p Project) WithGenerations(before Project) Project {
+	p.OriginGeneration, p.OriginURLGeneration = before.OriginGeneration, before.OriginURLGeneration
+	urlChanged := !sameOrigin(p.OriginURL, before.OriginURL)
+	if urlChanged || !sameOrigin(p.DefaultBranch, before.DefaultBranch) || !slices.Equal(p.ProtectedBranches, before.ProtectedBranches) {
+		p.OriginGeneration++
+	}
+	if urlChanged {
+		p.OriginURLGeneration++
+	}
+	return p
 }
 
 func sameOrigin(left, right *string) bool {
@@ -116,6 +180,7 @@ type NewProject struct {
 	Image     string
 	OriginURL *string
 	Recipes   []Recipe
+	OriginSettings
 }
 
 // Validate names the fields of the project that break a rule.
@@ -125,6 +190,7 @@ func (p NewProject) Validate() error {
 		broken.add("name", "a slug: lower-case letters, digits and '-', at most 63, starting with a letter or digit")
 	}
 	validateSettings(broken, p.Image, p.OriginURL, p.Recipes)
+	validateOriginSettings(broken, p.OriginURL, p.OriginSettings, p.Recipes, true)
 	return broken.err()
 }
 
@@ -133,8 +199,12 @@ func (p NewProject) Validate() error {
 type ProjectChange struct {
 	Image          *string
 	OriginURL      *string
-	ClearOriginURL bool
+	ClearOriginURL bool     // also clears the default branch, the protected branches and the warm recipes
 	Recipes        []Recipe // nil keeps the recipes
+	DefaultBranch  *string
+	// ProtectedBranches and WarmRecipes replace the lists when not nil; an empty list clears.
+	ProtectedBranches []string
+	WarmRecipes       []string
 }
 
 // Apply answers the project with the change applied, checked; the caller's project stays as it
@@ -147,18 +217,75 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	if c.OriginURL != nil {
 		changed.OriginURL = c.OriginURL
 	}
-	if c.ClearOriginURL {
-		changed.OriginURL = nil
-	}
 	if c.Recipes != nil {
 		changed.Recipes = slices.Clone(c.Recipes)
 	}
+	if c.DefaultBranch != nil {
+		changed.DefaultBranch = c.DefaultBranch
+	}
+	if c.ProtectedBranches != nil {
+		changed.ProtectedBranches = slices.Clone(c.ProtectedBranches)
+	}
+	if c.WarmRecipes != nil {
+		changed.WarmRecipes = slices.Clone(c.WarmRecipes)
+	}
+	if c.ClearOriginURL {
+		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
+	}
 	broken := violations{}
-	if c.OriginURL != nil && c.ClearOriginURL {
-		broken.add("clearOriginUrl", "not together with originUrl")
+	if c.ClearOriginURL && (c.OriginURL != nil || c.DefaultBranch != nil || c.ProtectedBranches != nil || c.WarmRecipes != nil) {
+		broken.add("clearOriginUrl", "not together with originUrl, defaultBranch, protectedBranches or warmRecipes")
 	}
 	validateSettings(broken, changed.Image, changed.OriginURL, changed.Recipes)
+	// A project of an older server keeps its https origin without a default branch until a change
+	// touches the origin: it is then not mirrored, and its status says why.
+	validateOriginSettings(broken, changed.OriginURL, changed.OriginSettings, changed.Recipes, c.OriginURL != nil || c.DefaultBranch != nil)
 	return changed, broken.err()
+}
+
+// validateOriginSettings checks B110's settings beside the URL.
+func validateOriginSettings(broken violations, originURL *string, settings OriginSettings, recipes []Recipe, requireDefault bool) {
+	mirrored := originURL != nil && strings.HasPrefix(*originURL, "https://")
+	switch {
+	case requireDefault && mirrored && settings.DefaultBranch == nil:
+		broken.add("defaultBranch", "required with an https origin")
+	case settings.DefaultBranch != nil && (len(*settings.DefaultBranch) > maximumSettingBranch || !ValidBranchName(*settings.DefaultBranch)):
+		broken.add("defaultBranch", "a branch name git accepts, at most 255 bytes")
+	case originURL == nil && settings.DefaultBranch != nil:
+		broken.add("defaultBranch", "only with an origin")
+	}
+	if len(settings.ProtectedBranches) > maximumProtected {
+		broken.add("protectedBranches", "at most 20")
+	}
+	for index, pattern := range settings.ProtectedBranches {
+		if len(pattern) > maximumSettingBranch || ValidateBranchPattern(pattern) != nil || slices.Index(settings.ProtectedBranches, pattern) != index {
+			broken.add("protectedBranches["+strconv.Itoa(index)+"]", "unique, a branch name with at most one *, at most 255 bytes")
+		}
+	}
+	validateWarmRecipes(broken, settings, recipes)
+}
+
+// validateWarmRecipes: at most 5 of the project's recipes, only while the default branch is
+// protected (B110: whoever may push there makes the server run them, B115).
+func validateWarmRecipes(broken violations, settings OriginSettings, recipes []Recipe) {
+	if len(settings.WarmRecipes) == 0 {
+		return
+	}
+	if len(settings.WarmRecipes) > maximumWarmRecipes {
+		broken.add("warmRecipes", "at most 5")
+	}
+	project := Project{OriginSettings: settings, Recipes: recipes}
+	protected := settings.DefaultBranch != nil && slices.ContainsFunc(project.Protected(), func(pattern BranchPattern) bool {
+		return pattern.Matches(*settings.DefaultBranch)
+	})
+	if !protected {
+		broken.add("warmRecipes", "only while the default branch matches a protected pattern")
+	}
+	for index, name := range settings.WarmRecipes {
+		if _, found := project.Recipe(name); !found || slices.Index(settings.WarmRecipes, name) != index {
+			broken.add("warmRecipes["+strconv.Itoa(index)+"]", "unique, a recipe of the project")
+		}
+	}
 }
 
 func validateSettings(broken violations, image string, originURL *string, recipes []Recipe) {

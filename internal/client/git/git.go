@@ -556,6 +556,9 @@ type gitCall struct {
 	limits *model.FetchLimits
 }
 
+// mirrorStderrBytes is the bound of a mirror's git process's standard error (B111).
+const mirrorStderrBytes = 64 << 10
+
 // git runs one git process in directory with an empty configuration (package comment), no
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
@@ -569,6 +572,9 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	invocation := process.Invocation{
 		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(r.home), call.environment...),
 		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
+	}
+	if call.limits != nil {
+		invocation.StderrBound = mirrorStderrBytes // a step's git: its text carries the origin's (B111)
 	}
 	if call.limits != nil && r.limitExecutable != "" {
 		// A group of its own, killed whole when ctx ends: killing limit-exec alone would leave git,

@@ -37,7 +37,7 @@ const commitHash = "0123456789abcdef0123456789abcdef01234567"
 
 func projectRequest(name string) api.CreateProjectRequest {
 	return api.CreateProjectRequest{
-		Name: name, Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/" + name + ".git"),
+		Name: name, Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/" + name + ".git"), DefaultBranch: new("main"),
 		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
 	}
 }

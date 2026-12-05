@@ -24,6 +24,7 @@ type publishingRepositories interface {
 	RepositoryBytes(project uuid.UUID) (int64, error)
 	PackCount(project uuid.UUID) (int, error)
 	FirstParentForward(ctx context.Context, directory, old, new string, limits model.FetchLimits) (bool, error)
+	ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error
 }
 
 // TrustWithdrawal is told which protected branches lose their trust before the refs move, the
@@ -99,6 +100,13 @@ type MirrorPublished struct {
 	// ConsolidationFailure is a failed request to merge the repository's packs after the import;
 	// the publication stands, the next import or accept asks again.
 	ConsolidationFailure error
+}
+
+// ResetMirror empties the project's mirror and marks it with the new URL generation; the caller
+// holds the project's lock (ProjectLocks). A reset deletes refs and writes a fresh blob: it needs
+// no hold of the objects (B117).
+func (p *MirrorPublisher) ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
+	return p.repositories.ResetMirror(ctx, project, urlGeneration)
 }
 
 // PublishDeletions publishes, before the step's fetch, the deletion of every mirror branch of the

@@ -1,0 +1,53 @@
+package repository_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+)
+
+func TestTheOriginSettingsAndGenerationsAreStored(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	projects := repositories.Projects
+	created, err := projects.Create(ctx, model.NewProject{
+		Name: "mirrored", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"), Recipes: []model.Recipe{checkRecipe()},
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main"), ProtectedBranches: []string{"release/*"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "main", *created.DefaultBranch)
+	require.Equal(t, []string{"release/*"}, created.ProtectedBranches)
+	require.Empty(t, created.WarmRecipes)
+	require.Zero(t, created.OriginGeneration)
+
+	patterns, err := projects.Update(ctx, "mirrored", func(current model.Project) (model.Project, error) {
+		current.ProtectedBranches = []string{"main", "release/*"}
+		return current, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), patterns.OriginGeneration)
+	require.Zero(t, patterns.OriginURLGeneration)
+
+	moved, err := projects.Update(ctx, "mirrored", func(current model.Project) (model.Project, error) {
+		current.OriginURL = new("https://example.com/b.git")
+		return current, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), moved.OriginGeneration)
+	require.Equal(t, int64(1), moved.OriginURLGeneration)
+
+	generation, err := projects.OriginGeneration(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), generation)
+	read, err := projects.ByName(ctx, "mirrored")
+	require.NoError(t, err)
+	require.Equal(t, moved.OriginSettings, read.OriginSettings)
+	var changes string
+	require.NoError(t, pool.QueryRow(t.Context(),
+		"SELECT parameters->'changes' FROM livewire_audit WHERE mutation = 'projectChanged' ORDER BY id LIMIT 1").Scan(&changes))
+	require.JSONEq(t, `[{"field": "protectedBranches", "before": ["release/*"], "after": ["main", "release/*"]}]`, changes)
+}
