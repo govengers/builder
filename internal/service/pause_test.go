@@ -54,6 +54,7 @@ func (g gate) wait(ctx context.Context, _ int) error {
 
 func awaitLeaderState(t *testing.T, leader *leadership.Leader, state leadership.State) {
 	t.Helper()
+	bound := time.After(time.Minute) // past a few resumes of up to 15 s each
 	for {
 		current, changed := leader.State()
 		if current == state {
@@ -61,7 +62,7 @@ func awaitLeaderState(t *testing.T, leader *leadership.Leader, state leadership.
 		}
 		select {
 		case <-changed:
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatalf("the leader stayed %s, never %s", current, state)
 		}
 	}
@@ -776,7 +777,7 @@ func awaitCancelled(ctx context.Context, t *testing.T) {
 	t.Helper()
 	select {
 	case <-ctx.Done():
-	case <-t.Context().Done():
+	case <-time.After(30 * time.Second):
 		t.Fatal("the commit never went out")
 	}
 }
@@ -891,6 +892,7 @@ func TestAFilteredSubscribeWhoseSocketClosesDuringItsCommitLeavesTheServerLeadin
 // test's database (pg_locks shows every database's locks).
 func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
+	bound := time.After(30 * time.Second)
 	for {
 		var waiting bool
 		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
@@ -899,7 +901,7 @@ func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
 			return
 		}
 		select {
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatal("no commit waits")
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
@@ -909,6 +911,7 @@ func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
 // awaitFilters waits until the record holds count stored filters.
 func awaitFilters(t *testing.T, observer *pgx.Conn, count int) {
 	t.Helper()
+	bound := time.After(30 * time.Second)
 	for {
 		var stored int
 		require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_filters").Scan(&stored))
@@ -916,7 +919,7 @@ func awaitFilters(t *testing.T, observer *pgx.Conn, count int) {
 			return
 		}
 		select {
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatalf("%d filters stored, not %d", stored, count)
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // a commit of another session has no event here
 		}

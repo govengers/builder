@@ -133,6 +133,7 @@ func lockSession(t *testing.T, connection *pgx.Conn, leader *candidate) int32 {
 // awaitState waits until the leader is in state.
 func awaitState(t *testing.T, leader *candidate, state leadership.State) {
 	t.Helper()
+	bound := time.After(time.Minute) // past a few resumes of up to 15 s each
 	for {
 		current, changed := leader.State()
 		if current == state {
@@ -140,7 +141,7 @@ func awaitState(t *testing.T, leader *candidate, state leadership.State) {
 		}
 		select {
 		case <-changed:
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatalf("the leader stayed %s, never %s", current, state)
 		}
 	}
@@ -778,6 +779,7 @@ func TestACommitOnCommitContextOutlivesItsCaller(t *testing.T) {
 // test's database (pg_locks shows every database's locks, and parallel tests take 4242 too).
 func awaitHeldCommit(t *testing.T, test *pgx.Conn) {
 	t.Helper()
+	bound := time.After(30 * time.Second)
 	for {
 		var waiting bool
 		require.NoError(t, test.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
@@ -786,7 +788,7 @@ func awaitHeldCommit(t *testing.T, test *pgx.Conn) {
 			return
 		}
 		select {
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatal("no commit waits")
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
