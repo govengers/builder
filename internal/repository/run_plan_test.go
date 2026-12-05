@@ -37,10 +37,13 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 	require.NoError(t, err)
 	template, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "planned", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	// copies of the waiting run, cancelled over the past year, about 80 a day
+	// copies of the waiting run, cancelled over the past year, about 80 a day, each day's between
+	// 11:00 and 12:00 UTC: placed from the test's midnight, not from now, so the runs of "today"
+	// and the plans are the same at any hour the test runs
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	copyRuns(t, application.Pool, template.ID, 30000, map[string]string{
 		"state":        "'cancelled'",
-		"cancelled_at": "now() - make_interval(days => g % 366, secs => g % 3600)",
+		"cancelled_at": fmt.Sprintf("'%s'::timestamptz + interval '12 hours' - make_interval(days => g %% 366, secs => g %% 3600)", midnight.Format(time.RFC3339)),
 	})
 	// as before the migration: the data analyzed, no index on when a run ended; then the migration
 	// itself, and no ANALYZE of the test's: the plans below are the ones right after a deployment
@@ -50,7 +53,6 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 	require.NoError(t, err)
 	applyMigration(t, application.Pool, "*_runs_ended_at_index.sql")
 
-	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	document, err := query.Parse(repository.RunFields(), []byte(fmt.Sprintf(`{"where":{"field":"endedAt","op":"gte","value":%q}}`, midnight.Format(time.RFC3339))))
 	require.NoError(t, err)
 	listQuery, err := query.Compile(repository.RunFields(), document, []query.SortTerm{{Field: "endedAt", Descending: true}}, query.Page{Limit: 100}, nil)
