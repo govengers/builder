@@ -177,6 +177,8 @@ export interface RunStages {
   commandEndedAt: string | null
   sandboxRemovedAt: string | null
   logBytes: number | null
+  deliveredAt: string | null
+  reportedAt: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunState */

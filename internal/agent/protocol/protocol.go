@@ -258,8 +258,9 @@ type RunEvent struct {
 }
 
 func (e *RunEvent) validate() error {
-	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Run == uuid.Nil || e.Fence <= 0 {
-		return errors.New("an accepted or started frame names a run and its fence")
+	// a zero at would record delivered_at 0001-01-01 and observe a launch of 0 s
+	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Run == uuid.Nil || e.Fence <= 0 || e.At.IsZero() {
+		return errors.New("an accepted or started frame names a run, its fence and when it happened")
 	}
 	return nil
 }

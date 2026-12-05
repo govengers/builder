@@ -138,7 +138,7 @@ type Run struct {
 
 // Assigned answers the queued run running on the agent of key and session (B83): one guarded move
 // with the fence raised.
-func (r Run) Assigned(agent, session uuid.UUID) (Run, error) {
+func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
 	if agent == uuid.Nil || session == uuid.Nil {
 		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
 	}
@@ -150,6 +150,7 @@ func (r Run) Assigned(agent, session uuid.UUID) (Run, error) {
 		return Run{}, err
 	}
 	moved.AgentID, moved.AgentSession, moved.AssignmentFence = &agent, &session, r.AssignmentFence+1
+	moved.Stages.SlotGranted = &taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
 
@@ -171,6 +172,7 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 		return Run{}, err
 	}
 	moved.ImageDigest = verdict.Digest
+	moved.Stages = moved.Stages.With(verdict.Stages)
 	moved.Stages.LogBytes = new(verdict.LogBytes) // the agent's log's length (B89)
 	return moved, nil
 }
@@ -192,6 +194,8 @@ type AgentVerdict struct {
 	Fence   int64
 	Outcome Outcome
 	Digest  string
+	// Stages are the run's stages the leader saw beside it (B99): its delivery, its report.
+	Stages Stages
 	// LogBytes is the length of the agent's log of the run (B89); AgentStages the stages it
 	// reports, as it sent them (B99, read with W8e).
 	LogBytes    int64

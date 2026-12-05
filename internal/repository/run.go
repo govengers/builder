@@ -493,7 +493,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes:        stages.LogBytes,
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported,
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
@@ -547,7 +547,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
 			SandboxCreated: row.SandboxCreatedAt,
 			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
-			LogBytes: row.LogBytes,
+			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
 		},
 	}
 	if row.WorkspaceCommit != nil {

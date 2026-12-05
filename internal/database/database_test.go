@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/govengers/postgrestest"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
@@ -144,4 +146,70 @@ func TestTheTreeTotalsChecksAreValidated(t *testing.T) {
 	require.Equal(t, map[string]bool{
 		"runs_tree_files_nonnegative": true, "runs_tree_bytes_nonnegative": true, "runs_tree_submodules_nonnegative": true,
 	}, validated)
+}
+
+// empty is a server whose test databases have no schema: the upgrade tests migrate them.
+var empty = postgres.WithTemplate(&postgrestest.Options{})
+
+// An upgrade over a day staged by interrupted fact maintenance gives its detached table the agent's
+// stage columns too: the day drains, seals and attaches, and run_facts_all reads the three new
+// measurements before and after the attach (00025).
+func TestAnUpgradeOverAStagedDayAddsTheStageColumnsToItsTable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := database.NewPool(ctx, empty.Database(t), 4)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	require.NoError(t, database.MigrateTo(ctx, pool, 24))
+	const day = "2026-01-02"
+	insert := `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict,
+		replayed, verdict_milliseconds) VALUES ($1, $2::date, $2::date, gen_random_uuid(), 'builder', 'check', 'check', gen_random_uuid(),
+		'green', false, 1)`
+	before := uuid.New()
+	_, err = pool.Exec(ctx, insert, before, day)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "SELECT builder_run_facts_stage_day($1::date)", day)
+	require.NoError(t, err)
+
+	require.NoError(t, database.Migrate(ctx, pool))
+	after := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict,
+		replayed, verdict_milliseconds, assign_milliseconds, deliver_milliseconds, report_milliseconds)
+		VALUES ($1, $2::date, $2::date, gen_random_uuid(), 'builder', 'check', 'check', gen_random_uuid(), 'green', false, 1, 5, 6, 7)`, after, day)
+	require.NoError(t, err)
+	readsTheStages := func(moment string) {
+		var assign, deliver, report int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT assign_milliseconds, deliver_milliseconds, report_milliseconds
+			FROM run_facts_all WHERE run_id = $1`, after).Scan(&assign, &deliver, &report), moment)
+		require.Equal(t, []int64{5, 6, 7}, []int64{assign, deliver, report}, moment)
+		var rows int
+		require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM run_facts_all WHERE finished_on = $1::date", day).Scan(&rows), moment)
+		require.Equal(t, 2, rows, moment)
+	}
+	readsTheStages("staged")
+	_, err = pool.Exec(ctx, "SELECT builder_run_facts_drain_day($1::date, 100)", day)
+	require.NoError(t, err)
+	var sealed bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT builder_run_facts_seal_day($1::date, 100)", day).Scan(&sealed))
+	require.True(t, sealed)
+	_, err = pool.Exec(ctx, "SELECT builder_run_facts_validate_day($1::date)", day)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "SELECT builder_run_facts_attach_day($1::date)", day)
+	require.NoError(t, err)
+	readsTheStages("attached")
+}
+
+// run_facts_all reads the agent's stage measurements on a fresh install too (00025).
+func TestTheReportingViewReadsTheAgentsStages(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	run := uuid.New()
+	_, err := pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict,
+		replayed, verdict_milliseconds, assign_milliseconds, deliver_milliseconds, report_milliseconds)
+		VALUES ($1, current_date, now(), gen_random_uuid(), 'builder', 'check', 'check', gen_random_uuid(), 'green', false, 1, 5, 6, 7)`, run)
+	require.NoError(t, err)
+	var assign, deliver, report int64
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT assign_milliseconds, deliver_milliseconds, report_milliseconds
+		FROM run_facts_all WHERE run_id = $1`, run).Scan(&assign, &deliver, &report))
+	require.Equal(t, []int64{5, 6, 7}, []int64{assign, deliver, report})
 }
