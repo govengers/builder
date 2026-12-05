@@ -1,7 +1,7 @@
 // The journeys' helpers: the admin's API calls (the key in a header of a request context of its
 // own, never the browser's) and a browser session signed in through POST /auth/login.
 import { expect, request as playwrightRequest, type APIRequestContext, type Page } from '@playwright/test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -82,4 +82,30 @@ export async function signIn(page: Page, key = adminKey()): Promise<void> {
  */
 export async function awaitState(client: APIRequestContext, id: string, state: string): Promise<void> {
   await expect.poll(async () => ((await (await client.get(`runs/${id}`)).json()) as { state: string }).state, { timeout: 30_000 }).toBe(state)
+}
+
+/**
+ * Connects an agent with the key (test/fakeagent, E2E_FAKEAGENT): it says hello with two slots and
+ * holds the connection until stopped, which ends it, so the server records the agent as gone.
+ */
+export async function connectAgent(key: string): Promise<{ stop: () => Promise<void> }> {
+  const agent = spawn(resolve(import.meta.dirname, '..', process.env['E2E_FAKEAGENT']!), [], {
+    env: { ...process.env, FAKEAGENT_URL: process.env['E2E_BASE_URL']!, FAKEAGENT_KEY: key }, stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  await new Promise<void>((connected, fail) => {
+    let output = ''
+    agent.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString()
+      if (output.includes('connected')) connected()
+    })
+    agent.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()))
+    agent.on('exit', (code) => fail(new Error(`the agent ended (${code}) before its welcome: ${output}`)))
+  })
+  return {
+    stop: async () => {
+      if (agent.exitCode !== null || agent.signalCode !== null) return
+      agent.kill('SIGTERM')
+      await new Promise((done) => agent.once('exit', done))
+    },
+  }
 }
