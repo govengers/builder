@@ -110,6 +110,12 @@ func newRestartable(t *testing.T, pick portPicker) *Restartable {
 // process outside the tests (the reservation keeps the tests' own clusters off it).
 const portTries = 5
 
+// healthWait is how long embedded-postgres waits for a new cluster to answer: two minutes, not its
+// 15 s. embedded-postgres v1.34.0 closes its health check's channel when that wait ends, and a
+// check still in flight that then succeeds sends on the closed channel and panics the whole test
+// binary (docs/dependencies.md); a longer wait makes that need a start slow for two minutes.
+const healthWait = 2 * time.Minute
+
 // clusterStarter starts a cluster as embedded-postgres does; startEmbedded in use, a test's own
 // in the package's tests.
 type clusterStarter func(configuration embeddedpostgres.Config) error
@@ -138,7 +144,8 @@ func (r *Restartable) startFirst(pick portPicker, start clusterStarter, runtime 
 		r.url = fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/builder?sslmode=disable", r.port)
 		before := len(r.output.String())
 		err = start(embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V18).Port(r.port).Database("builder").
-			RuntimePath(runtime).BinariesPath(r.binaries).DataPath(r.data).Logger(r.output).StartParameters(unsynced))
+			RuntimePath(runtime).BinariesPath(r.binaries).DataPath(r.data).Logger(r.output).StartParameters(unsynced).
+			StartTimeout(healthWait))
 		if err == nil || !portTaken(err, r.port) && !bindRefused(r.output.String()[before:]) {
 			return err
 		}
