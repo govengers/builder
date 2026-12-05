@@ -491,14 +491,16 @@ func greenScript(_ *testing.T, runner *fakeRunner) {
 	runner.echo()
 }
 
-// A release removes the container, the network and the sandbox's directory (B86, B90); a stopping
-// agent's ended context is covered by TestACancelledExecutionEndsAtOnce.
+// A release removes the container, the network and the sandbox's directory, also on a cancelled
+// caller's context: only the agent's shutdown ends a removal (B86, B90).
 func TestAReleaseRemovesTheWholeSandbox(t *testing.T) {
 	t.Parallel()
 	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
 	directory := filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String())
 	require.DirExists(t, directory)
-	require.NoError(t, run.result.Release(t.Context()))
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, run.result.Release(cancelled))
 	require.NoDirExists(t, directory)
 	require.Len(t, run.runtime.removed, 1)
 	require.Equal(t, run.runtime.networks, run.runtime.removedNets)
@@ -600,8 +602,8 @@ func TestLeftoversAreRemoved(t *testing.T) {
 }
 
 // A cancelled context ends the execution at once, "the agent stopped", its container killed before
-// the log's durable close (B85's fence, B86's stop); a release on an ended context returns at once
-// and leaves the sandbox recorded, a later one removes it (B86).
+// the log's durable close (B85's fence, B86's stop); the release that follows removes the sandbox
+// on the agent's shutdown context, whatever the caller's (B86).
 func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
@@ -638,11 +640,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	require.Less(t, time.Since(began), 5*time.Second)
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
 	require.True(t, killedBeforeSync, "the container was killed before the log's sync")
-	began = time.Now()
-	require.Error(t, result.Release(ctx), "a release on an ended context removes nothing")
-	require.Less(t, time.Since(began), time.Second)
-	require.Empty(t, runtime.removed)
-	require.NoError(t, result.Release(t.Context()))
+	require.NoError(t, result.Release(ctx), "the caller's end does not cut the removal")
 	require.Len(t, runtime.removed, 1)
 }
 
@@ -848,4 +846,35 @@ func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:parall
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, "the run's log could not be written: the directory's sync failed", result.Outcome.Summary)
 	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
+}
+
+// The agent's shutdown ends a release's removals within its bound and leaves what is left recorded
+// as a leftover, which the next start's RemoveLeftovers removes (B86, B91).
+func TestAShutdownEndsARemovalAndTheNextStartTakesTheLeftover(t *testing.T) {
+	t.Parallel()
+	shutdown, shut := context.WithCancel(t.Context())
+	run := unreleased(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Shutdown = shutdown
+			return options
+		}
+	})
+	shut()
+	began := time.Now()
+	require.Error(t, run.result.Release(t.Context()), "the shutdown ended the removal")
+	require.Less(t, time.Since(began), 5*time.Second)
+	require.Empty(t, run.runtime.removed, "the container is left")
+
+	container := "id-builder-sandbox-" + run.sandbox.String()
+	run.runtime.mutex.Lock()
+	run.runtime.leftovers = []engine.ContainerSummary{{ID: container, Labels: map[string]string{"builder.sandbox": run.sandbox.String()}}}
+	run.runtime.mutex.Unlock()
+	next, err := execute.New(execute.Options{
+		DataDirectory: run.data, Instance: "instance-1", RunnerBinary: "builder", Runtime: run.runtime, Cgroups: run.runtime.cgroups,
+		Logs: logsOf(t, run.data), Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	require.NoError(t, next.RemoveLeftovers(t.Context()))
+	require.Contains(t, run.runtime.removed, container, "the next start removed the leftover")
+	require.NoDirExists(t, filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String()))
 }

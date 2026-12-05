@@ -137,10 +137,10 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 		ServerURL: leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
 		Emitter: emitter, Registerer: telemetry.NewRegistry(), Namespace: "builder", StopBound: 5 * time.Second,
 		Store: agent.NewFileStore(filepath.Join(data, "agent"), emitter),
-		Executions: func(identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
+		Executions: func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 			executor, err := agentexecute.New(agentexecute.Options{
 				DataDirectory: data, Instance: identity.Instance.String(), RunnerBinary: binaries.builder, Runtime: runtime,
-				Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Labels: map[string]string{"builder.test": "1"},
+				Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Labels: map[string]string{"builder.test": "1"}, Shutdown: shutdown,
 				Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
 					return os.Chmod(workspace, 0o777) //nolint:gosec // G302: the sandbox's user writes it
 				},

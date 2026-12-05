@@ -93,6 +93,9 @@ type Options struct {
 	Logs          *runlog.Logs
 	Checkout      Checkout
 	Labels        map[string]string
+	// Shutdown, optional, ends with the agent's shutdown: a release's removals run on it, detached
+	// from the caller's cancel; nil detaches them from the caller only (B86).
+	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
 
 	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
 	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
@@ -303,11 +306,13 @@ type Result struct {
 
 // Release lets the runner go and removes the sandbox (B88): after the verdict was saved and
 // `finished` sent, never before; the verdict does not wait for the removal. It removes the
-// container, its network and its directory within ctx, each removal bounded and tried
-// releaseAttempts times: an agent that stops ends its removals with its stop's bound (B86). An
-// error leaves what was not removed recorded: the caller keeps the slot occupied and calls
-// Release again, or the next start's RemoveLeftovers takes it, and writes B84's release file only
-// after a Release that answered nil (B86, B90).
+// container, its network and its directory on the agent's shutdown context (Options.Shutdown),
+// detached from the caller's: a cancelled run or the self-fence never cuts a removal short, the
+// agent's shutdown does, within its stop's bound (B86). Each removal is bounded and tried
+// releaseAttempts times; ctx ends only the wait between attempts. An error leaves what was not
+// removed recorded: the caller keeps the slot occupied and calls Release again, or the next
+// start's RemoveLeftovers takes it, and writes B84's release file only after a Release that
+// answered nil (B86, B90).
 func (r Result) Release(ctx context.Context) error {
 	if r.release == nil {
 		return nil
@@ -552,6 +557,10 @@ func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
 func (e *Executor) release(ctx context.Context, box *sandbox) error {
 	box.releasing.Lock()
 	defer box.releasing.Unlock()
+	removing := context.WithoutCancel(ctx)
+	if e.options.Shutdown != nil {
+		removing = e.options.Shutdown
+	}
 	if box.session != nil {
 		_ = box.session.Send(protocol.Release{}, time.Now().Add(sendTimeout)) // the runner may be gone already
 		_ = box.session.Close()
@@ -565,9 +574,12 @@ func (e *Executor) release(ctx context.Context, box *sandbox) error {
 			case <-ctx.Done():
 				backoff.Stop()
 				return err // the caller retries later, or the next agent's RemoveLeftovers
+			case <-removing.Done():
+				backoff.Stop()
+				return err // the agent shuts down: the next start's RemoveLeftovers takes what is left
 			}
 		}
-		if err = e.remove(ctx, box); err == nil {
+		if err = e.remove(removing, box); err == nil {
 			return nil
 		}
 	}

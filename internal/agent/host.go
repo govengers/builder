@@ -25,7 +25,8 @@ import (
 // Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
 // DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
-// client (W8f's executor, ExecutionsOf), Store keeps their outcomes and releases (FileStore).
+// client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
+// stop is done (B86): the bound of every sandbox's removal, Store keeps their outcomes and releases (FileStore).
 // Relay, nil until W8f-2b, copies the runs' logs to the leader (B89).
 type HostOptions struct {
 	ServerURL    string
@@ -41,7 +42,7 @@ type HostOptions struct {
 	Rhythm socket.Rhythm
 	// StopBound bounds the agent's stop, zero for B86's 25 s.
 	StopBound  time.Duration
-	Executions func(identity Identity, runtime *engine.Engine) (Executions, error)
+	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
 	Relay      Relay
 }
@@ -132,7 +133,9 @@ func (h *Host) Checks() map[string]health.Check {
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
 // then the socket closes. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
-	side, err := h.executions(identity)
+	shutdown, shut := context.WithCancel(context.Background()) // ends once the stop is done, or at any failed start
+	defer shut()
+	side, err := h.executions(shutdown, identity)
 	if err != nil {
 		return err
 	}
@@ -155,6 +158,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	}
 	defer func() { // whatever ended the agent: nothing executes on and no worker of the machine outlives Start
 		machine.Fence()
+		shut() // the removals still running end; what they left is the next start's leftover (B86)
 		machine.Close()
 		machine.Wait()
 	}()
@@ -192,7 +196,7 @@ type runtimeSide struct {
 	opened     <-chan struct{}
 }
 
-func (h *Host) executions(identity Identity) (runtimeSide, error) {
+func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
 	var executions Executions // set before the event stream opens, behind socket.Greeted
 	opened := make(chan struct{})
 	var once sync.Once
@@ -211,7 +215,7 @@ func (h *Host) executions(identity Identity) (runtimeSide, error) {
 	if err != nil {
 		return runtimeSide{}, err
 	}
-	executions, err = h.options.Executions(identity, runtime)
+	executions, err = h.options.Executions(shutdown, identity, runtime)
 	if err != nil {
 		_ = runtime.Close()
 		return runtimeSide{}, err

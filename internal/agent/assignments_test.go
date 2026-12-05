@@ -56,8 +56,8 @@ func (fakeExecutions) ContainerOOM(string) {}
 func (fakeExecutions) Resync(context.Context) {}
 
 // fakeExecutionsOf is HostOptions.Executions answering fakeExecutions.
-func fakeExecutionsOf(executor runs.Executor, removeLeftovers func(ctx context.Context) error) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
-	return func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+func fakeExecutionsOf(executor runs.Executor, removeLeftovers func(ctx context.Context) error) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	return func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
 		return fakeExecutions{Executor: executor, removeLeftovers: removeLeftovers}, nil
 	}
 }
@@ -697,7 +697,7 @@ func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
-		Executions: func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+		Executions: func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
 			return fakeExecutions{Executor: greenRuns{}, proof: errors.New("the runtime runs the cgroupfs cgroup driver")}, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
