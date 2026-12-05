@@ -70,9 +70,9 @@ const (
 	// (B75). A live transaction holds it only from its prepare to its commit, which the server
 	// sends with every command in one write (update-ref --stdin), so for milliseconds of git's own
 	// work. An hour is beyond any such hold by far: a lock that old belongs to a git that was
-	// killed or stopped making progress. The pass takes no project lock for it: ProjectLocks
-	// (B114) serialises only the mirror's publication, not an accept, a pin or a discard, so it
-	// would not exclude a live transaction; the age does.
+	// killed or stopped making progress. The age alone protects a live transaction: receive-pack
+	// and the accepts take the lock outside ProjectLocks (B114), which serialises only the
+	// mirror's publication, so the pass takes no project lock for it.
 	StalePackedRefsLockAge = time.Hour
 )
 
