@@ -2,9 +2,11 @@ package database_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
@@ -253,4 +255,72 @@ func TestOnlyLivewireReadsPlanWithTheirValues(t *testing.T) {
 	for range 4 {
 		require.Equal(t, "auto", mode(pool))
 	}
+}
+
+// failingSet is a livewire transactor whose read transactions refuse the plan setting: their
+// handle fails every SET LOCAL, as a statement the database refused would.
+type failingSet struct{ livewire.Transactor }
+
+func (f failingSet) Begin(ctx context.Context, details livewire.TransactionDetails) (livewire.Transaction, error) {
+	transaction, err := f.Transactor.Begin(ctx, details)
+	if err != nil {
+		return nil, err
+	}
+	return refusingTransaction{Transaction: transaction}, nil
+}
+
+type refusingTransaction struct{ livewire.Transaction }
+
+func (r refusingTransaction) Handle() any {
+	return refusingHandle{DBTX: r.Transaction.Handle().(postgresadapter.DBTX)}
+}
+
+type refusingHandle struct{ postgresadapter.DBTX }
+
+func (refusingHandle) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("the database refused the setting")
+}
+
+// A read transaction that ends in any way gives its one connection back with the plan cache's
+// default: a refused setting (Begin rolls back), a rollback, a context cancelled during a read.
+// One connection, so the next session is the same one; none stays taken.
+func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
+	t.Parallel()
+	pool, err := database.NewPool(t.Context(), postgres.Database(t), 1)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	livewireTransactor, err := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	require.NoError(t, err)
+	transactor := database.NewTransactor(livewireTransactor)
+	asFound := func(after string) {
+		t.Helper()
+		// a connection a cancel broke goes back to the pool by its destruction, which pgxpool
+		// finishes in the background: bounded, never left taken
+		require.Eventually(t, func() bool { return pool.Stat().AcquiredConns() == 0 }, 5*time.Second, 10*time.Millisecond,
+			"%s: no connection stays taken", after)
+		var mode string
+		require.NoError(t, pool.QueryRow(t.Context(), "SHOW plan_cache_mode").Scan(&mode))
+		require.Equal(t, "auto", mode, "%s: the reused connection plans as by default", after)
+	}
+
+	_, err = database.NewTransactor(failingSet{Transactor: livewireTransactor}).Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	require.ErrorContains(t, err, "plan the read with its values")
+	asFound("a refused setting")
+
+	read, err := transactor.Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	require.NoError(t, err)
+	require.NoError(t, read.Rollback(t.Context()))
+	asFound("a rollback")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	read, err = transactor.Begin(ctx, livewire.TransactionDetails{ReadOnly: true})
+	require.NoError(t, err)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	_, err = read.Handle().(postgresadapter.DBTX).Exec(ctx, "SELECT pg_sleep(10)")
+	require.ErrorIs(t, err, context.Canceled)
+	_ = read.Rollback(t.Context()) // the cancelled statement may already have ended the connection
+	asFound("a context cancelled during a read")
 }
