@@ -145,7 +145,9 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	// The database restarts under the running run: every session ends, the leader pauses.
 	database.Stop(t)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	expire()               // the deadline falls into the absence: it writes nothing (B81)
+	expire() // the deadline falls into the absence: it writes nothing (B81)
+	// Joined before the resume: its event must not be counted as the resumed expiry's.
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "ended by a pause or the server's stop"})
 	close(command.release) // the command ends and its log becomes whole while the database is away
 	whole := int64(len("before the database went\nafter the database went\n"))
 	var size int64
