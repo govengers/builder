@@ -153,6 +153,28 @@ func TestTheTreeTotalsChecksAreValidated(t *testing.T) {
 	}, validated)
 }
 
+func TestTheOriginSettingsChecksAreValidated(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	rows, err := pool.Query(t.Context(), `SELECT conname, convalidated FROM pg_constraint
+		WHERE conrelid = 'projects'::regclass AND conname = ANY($1)`, []string{
+		"projects_default_branch_length", "projects_protected_branches_bound", "projects_warm_recipes_bound", "projects_origin_generations_nonnegative",
+	})
+	require.NoError(t, err)
+	validated := map[string]bool{}
+	for rows.Next() {
+		var name string
+		var valid bool
+		require.NoError(t, rows.Scan(&name, &valid))
+		validated[name] = valid
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, map[string]bool{
+		"projects_default_branch_length": true, "projects_protected_branches_bound": true,
+		"projects_warm_recipes_bound": true, "projects_origin_generations_nonnegative": true,
+	}, validated, "00030 adds them NOT VALID, 00031 validates them")
+}
+
 // empty is a server whose test databases have no schema: the upgrade tests migrate them.
 var empty = postgres.WithTemplate(&postgrestest.Options{})
 
