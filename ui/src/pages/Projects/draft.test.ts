@@ -4,7 +4,7 @@ import { createRequest, draftOf, recipesOf, updateRequest } from './draft'
 
 const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
 const project: ProjectItem = {
-  id: 'p', name: 'shop', image: 'example.com/go:1', originUrl: null,
+  id: 'p', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: null, warmRecipes: null,
   recipes: [{ name: 'check', command: awkward, timeoutSeconds: 600, kind: 'check' }, { name: 'none', command: null, timeoutSeconds: 60, kind: 'full' }],
   createdBy: 'k', updatedBy: 'k', createdAt: '2026-12-03T10:00:00Z', updatedAt: '2026-12-03T10:00:00Z',
 }
