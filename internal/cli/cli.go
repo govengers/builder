@@ -26,7 +26,7 @@ type Connection struct {
 
 // LogFollower follows a run's log stream to its end frame (B72).
 type LogFollower interface {
-	Follow(ctx context.Context, runID string, offset int64, output io.Writer) (follow.End, error)
+	Follow(ctx context.Context, runID string, offset int64, output io.Writer, connected follow.Connected) (follow.End, error)
 }
 
 // Options are the CLI's collaborators and the process it runs in. main fills them from the real

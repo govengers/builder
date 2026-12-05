@@ -677,22 +677,41 @@ func (r *reshufflingDirectory) ReadDir(count int) ([]os.DirEntry, error) {
 
 // The removal of a leftover reads its directory from the start for every batch: on a file system
 // that reorders a directory as its entries go, reading on would skip some, and the directory
-// would not be empty when it is removed (B117). Not parallel: it replaces how directories open.
+// would not be empty when it is removed (B117).
 func TestALeftoverIsRemovedWholeWhenItsDirectoryReorders(t *testing.T) {
+	t.Parallel()
 	repo := newCollection(t)
 	quarantine := filepath.Join(repo.path, "objects", "tmp_objdir-incoming-reordered")
 	require.NoError(t, os.MkdirAll(quarantine, 0o750))
 	for index := range 1000 { // four batches
 		require.NoError(t, os.WriteFile(filepath.Join(quarantine, fmt.Sprintf("%04d", index)), nil, 0o600))
 	}
-	git.SetDirectoryOpener(t, func(path string) (git.DirectoryReader, error) {
+	reshuffling := func(path string) (git.DirectoryReader, error) {
 		file, err := os.Open(path) //nolint:gosec // G304: the test's own repository
 		if err != nil {
 			return nil, err
 		}
 		return &reshufflingDirectory{File: file}, nil
-	})
+	}
+
+	require.NoError(t, git.RemoveLeftoversOpening(t.Context(), repo.path, reshuffling))
+	require.NoDirExists(t, quarantine, "every entry went, none skipped")
+}
+
+func TestAPackWithoutItsIndexPastTheGraceIsALeftover(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	packs := filepath.Join(repo.path, "objects", "pack")
+	old, young := filepath.Join(packs, "pack-old.pack"), filepath.Join(packs, "pack-young.pack")
+	for _, path := range []string{old, filepath.Join(packs, "pack-old.rev"), young} {
+		require.NoError(t, os.WriteFile(path, []byte("PACK"), 0o600))
+	}
+	past := time.Now().Add(-3 * time.Hour)
+	require.NoError(t, os.Chtimes(old, past, past))
 
 	require.NoError(t, git.RemoveLeftovers(t.Context(), repo.path))
-	require.NoDirExists(t, quarantine, "every entry went, none skipped")
+
+	require.NoFileExists(t, old, "an import that died between the pack's link and its index's (B111)")
+	require.NoFileExists(t, filepath.Join(packs, "pack-old.rev"))
+	require.FileExists(t, young, "within the grace: a pack whose index may still come")
 }

@@ -103,6 +103,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Check:       isAdmin, Handle: declarations.updateProject,
 		}),
 		declarations.runResource(),
+		declarations.agentRunResource(),
 		livewire.NewMutation("requestRun", http.MethodPost, "/runs", &livewire.MutationOptions[livewire.NoParameters, api.RequestRunRequest, api.RequestedRunItem]{
 			Description: "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
 			Check:       isMember, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.requestRun,
@@ -132,8 +133,8 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Tables:      []string{"api_keys"}, Read: isAdmin, Load: declarations.listKeys,
 		}),
 		livewire.NewMutation("createKey", http.MethodPost, "/keys", &livewire.MutationOptions[livewire.NoParameters, api.CreateKeyRequest, api.IssuedKeyItem]{
-			Description: "Issues an API key; the answer shows the key once.",
-			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.createKey,
+			Description: "Issues an API key; the answer shows the key once. The caller may choose the key's id (a UUIDv7), so it knows the key it made when the answer is lost.",
+			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, ClientID: livewire.UUIDv7, Handle: declarations.createKey,
 		}),
 		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
 			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
@@ -193,6 +194,30 @@ func (c *controllers) runResource() *livewire.Resource {
 				return nil, responseError(err)
 			}
 			return new(toRunItem(*run)), nil
+		},
+	})
+}
+
+// agentRunResource is the running runs that agents hold, oldest first (the Fleet page): the runs
+// narrowed by a scope of literals, so every plan reads runs_agent_running (B43: re-read on every
+// change of runs for every viewer).
+func (c *controllers) agentRunResource() *livewire.Resource {
+	return livewire.NewResource("agentRuns", "/agent-runs", &livewire.ResourceOptions[api.RunItem]{
+		Description:  "The running runs that agents hold (design B82, B83), oldest first; filter by agent.",
+		Tables:       []string{"runs"},
+		Read:         isAdmin,
+		Fields:       c.runs.Fields(),
+		DefaultSort:  []query.SortTerm{{Field: "createdAt"}, {Field: "id"}},
+		MaximumLimit: maximumPageSize,
+		CountCap:     CountCap,
+		Cursor:       true,
+		Scope:        c.runs.RunningOnAgents,
+		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.RunItem], error) {
+			page, err := c.runs.List(ctx, listQuery)
+			if err != nil {
+				return nil, responseError(err)
+			}
+			return &livewire.Page[api.RunItem]{Items: mapItems(page.Items, toRunItem), Total: page.Total, Next: page.Next}, nil
 		},
 	})
 }
@@ -276,7 +301,7 @@ func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([
 }
 
 func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, body *api.CreateKeyRequest) (*api.IssuedKeyItem, error) {
-	issued, err := c.keys.Create(ctx, model.NewAPIKey{Name: body.Name, Role: model.Role(body.Role)})
+	issued, err := c.keys.Create(ctx, model.NewAPIKey{ID: body.ID, Name: body.Name, Role: model.Role(body.Role)})
 	if err != nil {
 		return nil, responseError(err)
 	}

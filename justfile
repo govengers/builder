@@ -18,7 +18,7 @@ e2e_inputs := "test/e2e"
 # The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
 # harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
 browser_specs := "ui/e2e"
-browser_binaries := "./cmd/server ./cmd/builder ./test/scratchdb ./test/fakedocker github.com/govengers/postgrestest/cmd/postgrestest"
+browser_binaries := "./cmd/server ./cmd/builder ./test/scratchdb ./test/fakedocker ./test/fakeagent github.com/govengers/postgrestest/cmd/postgrestest"
 browser_workers := "2"
 browser_budget_ms := "180000"
 # Paths whose change needs no journey beyond @smoke. Only Go code and embedded files, which the binaries fingerprint,
@@ -344,7 +344,7 @@ ui-e2e *flags: ui-build
     if [ -n "${SHARD:-}" ]; then playwright+=(--shard="$SHARD"); fi
     echo "ui-e2e: playwright test ${playwright[*]} $*"
     binaries="$PWD/sandbox/ui-e2e"
-    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_BUILDER="$binaries/builder" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
+    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_FAKEAGENT="$binaries/fakeagent" E2E_BUILDER="$binaries/builder" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
     if [ "$#" -eq 0 ]; then mkdir -p sandbox/ui-e2e-passed && touch "$passed"; fi
 
 # Every browser journey, never skipped: the nightly run
@@ -368,3 +368,10 @@ check: lint generate-check db-check openapi-check script-test test test-e2e test
 # ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
 # the image and its packages come through the mounted /cache/bun.
 check-sandbox: lint generate-check db-check script-test test test-e2e test-typescript vulncheck
+
+# Proof 5 of B99 with W9a's apply: a test binary for the deployed host (GOARCH its architecture),
+# run there as internal/workspace/proof_test.go says
+proof-apply arch="amd64":
+    mkdir -p sandbox
+    GOOS=linux GOARCH={{arch}} CGO_ENABLED=0 go test -c -tags proof -trimpath -buildvcs=false -o sandbox/proof-apply.test ./internal/workspace
+    echo "built sandbox/proof-apply.test for linux/{{arch}}"

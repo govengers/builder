@@ -31,7 +31,7 @@ const (
 	maximumArguments       = 100
 	maximumArgumentLength  = 4096
 	maximumRecipeTimeout   = 24 * time.Hour
-	maximumBranchLength    = 255
+	maximumSettingBranch   = 255 // the database's bound of a default branch and of a pattern
 	maximumProtected       = 20
 	maximumWarmRecipes     = 5
 )
@@ -249,7 +249,7 @@ func validateOriginSettings(broken violations, originURL *string, settings Origi
 	switch {
 	case requireDefault && mirrored && settings.DefaultBranch == nil:
 		broken.add("defaultBranch", "required with an https origin")
-	case settings.DefaultBranch != nil && (len(*settings.DefaultBranch) > maximumBranchLength || !ValidBranchName(*settings.DefaultBranch)):
+	case settings.DefaultBranch != nil && (len(*settings.DefaultBranch) > maximumSettingBranch || !ValidBranchName(*settings.DefaultBranch)):
 		broken.add("defaultBranch", "a branch name git accepts, at most 255 bytes")
 	case originURL == nil && settings.DefaultBranch != nil:
 		broken.add("defaultBranch", "only with an origin")
@@ -258,7 +258,7 @@ func validateOriginSettings(broken violations, originURL *string, settings Origi
 		broken.add("protectedBranches", "at most 20")
 	}
 	for index, pattern := range settings.ProtectedBranches {
-		if len(pattern) > maximumBranchLength || ValidateBranchPattern(pattern) != nil || slices.Index(settings.ProtectedBranches, pattern) != index {
+		if len(pattern) > maximumSettingBranch || ValidateBranchPattern(pattern) != nil || slices.Index(settings.ProtectedBranches, pattern) != index {
 			broken.add("protectedBranches["+strconv.Itoa(index)+"]", "unique, a branch name with at most one *, at most 255 bytes")
 		}
 	}

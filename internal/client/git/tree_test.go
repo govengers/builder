@@ -398,6 +398,160 @@ func TestALongNameIsRefused(t *testing.T) {
 	require.EqualError(t, err, model.CutName().Error())
 }
 
+// A path no workspace can hold is refused at intake (B92): a chain of nested 255-byte names is a
+// few kilobytes of objects whose listing grows with the square of its depth (the workspace's own
+// test takes 1 500 levels). The walk and the difference stop at the first path over the bound; a subtree counted once is refused again where
+// it is named deeper.
+func TestALongPathIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	repository := repositories.Path(project)
+	blob, err := caller.runInput("x", "-C", repository, "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	nest := func(id, mode, name string) string {
+		return rawTree(t, caller, repository, func(add func(mode, name, id string)) { add(mode, name, id) })
+	}
+	name := strings.Repeat("d", model.MaximumNameBytes)
+	chain, mode := strings.TrimSpace(blob), "100644"
+	for range 20 {
+		chain = nest(chain, mode, name)
+		mode = "40000"
+	}
+	// 15 levels of 255 bytes and their slashes: 3 839 bytes, within the bound wherever it is the root.
+	within, mode := strings.TrimSpace(blob), "100644"
+	for range 15 {
+		within = nest(within, mode, name)
+		mode = "40000"
+	}
+	reused := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "a", within)
+		add("40000", "b", nest(nest(within, "40000", name), "40000", "c"))
+	})
+	empty := rawTree(t, caller, repository, func(func(mode, name, id string)) {})
+	bounds := model.TreeBounds{MaximumFiles: 10_000, MaximumBytes: 1 << 20}
+
+	for name, tree := range map[string]string{"a chain of 20 names": chain, "a subtree named again deeper": reused} {
+		_, err = repositories.Walk(t.Context(), project, tree, bounds)
+		require.EqualError(t, err, model.CutPath().Error(), "%s: the walk", name)
+		_, err = repositories.Difference(t.Context(), project, empty, tree, bounds)
+		require.EqualError(t, err, model.CutPath().Error(), "%s: the difference", name)
+	}
+	totals, err := repositories.Walk(t.Context(), project, within, bounds)
+	require.NoError(t, err)
+	require.Equal(t, model.TreeTotals{Files: 1, Bytes: 1}, totals, "a path within the bound is counted")
+
+	// A directory on both sides whose id changes: the difference descends into it with its name's
+	// bytes, so 16 levels (4 095 bytes, within the bound at the root) pass it below "shared/".
+	sixteen := nest(within, "40000", name)
+	_, err = repositories.Walk(t.Context(), project, sixteen, bounds)
+	require.NoError(t, err, "16 levels fit at the root")
+	before := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "shared", nest(strings.TrimSpace(blob), "100644", "x"))
+	})
+	after := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "shared", rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+			add("40000", name, within)
+			add("100644", "x", strings.TrimSpace(blob))
+		}))
+	})
+	_, err = repositories.Difference(t.Context(), project, before, after, bounds)
+	require.EqualError(t, err, model.CutPath().Error(), "a changed directory's name counts in the paths below it")
+}
+
+// A path of exactly 4096 bytes is within the bound wherever it is counted: ending in an empty
+// directory, it passes when its subtree is counted first and again where the counted subtree is
+// named at the same depth (review of W9a A1: the height of an empty directory counted a slash
+// below it).
+func TestAPathOfExactlyTheBoundIsCounted(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	repository := repositories.Path(project)
+	empty := rawTree(t, caller, repository, func(func(mode, name, id string)) {})
+	// p/ (2 bytes), 15 names of 255 bytes each with its slash (3 840), an empty directory of 254:
+	// 4 096 bytes.
+	chain := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", strings.Repeat("e", 254), empty) })
+	for range 15 {
+		inner := chain
+		chain = rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", strings.Repeat("d", 255), inner) })
+	}
+	tree := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "p", chain)
+		add("40000", "q", chain)
+	})
+	bounds := model.TreeBounds{MaximumFiles: 10_000, MaximumBytes: 1 << 20}
+
+	_, err := repositories.Walk(t.Context(), project, tree, bounds)
+	require.NoError(t, err, "the walk")
+	_, err = repositories.Difference(t.Context(), project, empty, tree, bounds)
+	require.NoError(t, err, "the difference")
+
+	// Two sibling empty directories at the boundary: the second names the empty tree counted for
+	// the first, and its own name was checked where it is named.
+	siblings := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", strings.Repeat("e", 253)+"1", empty)
+		add("40000", strings.Repeat("e", 253)+"2", empty)
+	})
+	for range 15 {
+		inner := siblings
+		siblings = rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", strings.Repeat("d", 255), inner) })
+	}
+	siblingTree := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", "p", siblings) })
+	_, err = repositories.Walk(t.Context(), project, siblingTree, bounds)
+	require.NoError(t, err, "the walk, sibling empty directories")
+	_, err = repositories.Difference(t.Context(), project, empty, siblingTree, bounds)
+	require.NoError(t, err, "the difference, sibling empty directories")
+
+	longer := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "p", chain)
+		add("40000", "qq", chain)
+	})
+	_, err = repositories.Walk(t.Context(), project, longer, bounds)
+	require.EqualError(t, err, model.CutPath().Error(), "one byte more, named again, is over")
+	_, err = repositories.Difference(t.Context(), project, empty, longer, bounds)
+	require.EqualError(t, err, model.CutPath().Error())
+}
+
+// Git stores a repeated subtree once, a workspace holds each of its names: a tree of 10 levels whose
+// every directory names one empty-ended subtree twice is 11 tree objects but 2 046 directories, and
+// is refused at MaximumEntries 200 by the walk and the difference (review of W9a A1).
+func TestRepeatedSubtreesCountEveryName(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	repository := repositories.Path(project)
+	empty := rawTree(t, caller, repository, func(func(mode, name, id string)) {})
+	doubled := func(levels int) string {
+		tree := empty
+		for range levels {
+			inner := tree
+			tree = rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+				add("40000", "a", inner)
+				add("40000", "b", inner)
+			})
+		}
+		return tree
+	}
+	bounds := model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20}
+
+	_, err := repositories.Walk(t.Context(), project, doubled(10), bounds)
+	require.EqualError(t, err, bounds.CutEntries().Error(), "the walk")
+	_, err = repositories.Difference(t.Context(), project, empty, doubled(10), bounds)
+	require.EqualError(t, err, bounds.CutEntries().Error(), "the difference")
+
+	_, err = repositories.Walk(t.Context(), project, doubled(6), bounds) // 126 directories
+	require.NoError(t, err, "within the bound")
+	_, err = repositories.Difference(t.Context(), project, empty, doubled(6), bounds)
+	require.NoError(t, err)
+}
+
 // A count whose context ends while git answers ends at once, with every git process and every
 // goroutine of it gone (review of W8c: the batch reader deadlocked on cancellation).
 func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests not running

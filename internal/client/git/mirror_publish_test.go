@@ -3,6 +3,7 @@ package git_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,9 +23,10 @@ func TestAFetchedStepIsImportedAndPublishedUnderTheMirrorsGeneration(t *testing.
 	fetched, err := repositories.FetchMirror(t.Context(), mirrorFetch(project, served.url(), []string{"main"}, nil))
 	require.NoError(t, err)
 
-	imported, err := repositories.ImportMirror(t.Context(), project, fetched)
+	needed, err := repositories.MirrorPackNeeded(t.Context(), project, fetched)
 	require.NoError(t, err)
-	require.True(t, imported)
+	require.True(t, needed)
+	require.NoError(t, repositories.ImportMirror(project, fetched))
 	require.NoError(t, repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", New: main}}))
 
 	heads, err := repositories.MirrorHeads(t.Context(), project)
@@ -45,12 +47,12 @@ func TestAPublicationOfAFormerOriginPublishesNothing(t *testing.T) {
 	require.NoError(t, err)
 	fetched, err := repositories.FetchMirror(t.Context(), mirrorFetch(project, served.url(), []string{"main"}, nil))
 	require.NoError(t, err)
-	_, err = repositories.ImportMirror(t.Context(), project, fetched)
-	require.NoError(t, err)
+	require.NoError(t, repositories.ImportMirror(project, fetched))
 	require.NoError(t, repositories.ResetMirror(t.Context(), project, 2), "a change of originUrl before its commit")
 
 	err = repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", New: main}})
 
+	// The transaction's own verify refuses it: nothing reads the marker before it.
 	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved)
 	heads, err := repositories.MirrorHeads(t.Context(), project)
 	require.NoError(t, err)
@@ -129,18 +131,82 @@ func TestARefetchsPackThatTheRepositoryHoldsIsNotImported(t *testing.T) {
 	refetch.Refetch = true
 	fetched, err := repositories.FetchMirror(t.Context(), refetch)
 	require.NoError(t, err)
-	packs := func() int {
-		matches, err := filepath.Glob(filepath.Join(repositories.Path(project), "objects", "pack", "*.pack"))
-		require.NoError(t, err)
-		return len(matches)
-	}
-	before := packs()
-
-	imported, err := repositories.ImportMirror(t.Context(), project, fetched)
+	needed, err := repositories.MirrorPackNeeded(t.Context(), project, fetched)
 
 	require.NoError(t, err)
-	require.False(t, imported, "a restored branch costs no duplicate pack")
-	require.Equal(t, before, packs())
+	require.False(t, needed, "a restored branch costs no duplicate pack")
+}
+
+func TestARefetchsPackWithAnObjectTheRepositoryLacksIsImported(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	first := served.commitFile("README", "first\n")
+	served.commitFile("README", "second\n")
+	repositories, project := newMirror(t)
+	runGit(t, repositories.Path(project), "-c", "protocol.file.allow=always", "fetch", "--quiet", served.directory, first+":refs/accepted/run")
+	refetch := mirrorFetch(project, served.url(), []string{"main"}, nil)
+	refetch.Refetch = true
+	fetched, err := repositories.FetchMirror(t.Context(), refetch)
+	require.NoError(t, err)
+
+	needed, err := repositories.MirrorPackNeeded(t.Context(), project, fetched)
+
+	require.NoError(t, err)
+	require.True(t, needed, "the second commit is only in the pack")
+}
+
+func TestAnImportThatFailsLeavesNoPackBehind(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	served.commitFile("README", "first\n")
+	repositories, project := newMirror(t)
+	fetched, err := repositories.FetchMirror(t.Context(), mirrorFetch(project, served.url(), []string{"main"}, nil))
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(strings.TrimSuffix(fetched.Pack, ".pack")+".idx"))
+
+	require.Error(t, repositories.ImportMirror(project, fetched))
+
+	linked, err := filepath.Glob(filepath.Join(repositories.Path(project), "objects", "pack", filepath.Base(fetched.Pack)))
+	require.NoError(t, err)
+	require.Empty(t, linked, "the pack linked before the failed index is unlinked")
+}
+
+func TestADeletionOfARefThatMovedFailsTheTransaction(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	first := served.commitFile("README", "first\n")
+	second := served.commitFile("README", "second\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	publish(t, repositories, project, served)
+
+	err = repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", Old: first}})
+
+	require.Error(t, err, "the deletion names the head its plan saw")
+	heads, err := repositories.MirrorHeads(t.Context(), project)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"main": second}, heads)
+}
+
+func TestTheMirrorIsInNoAdvertisement(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	served.commitFile("README", "first\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	publish(t, repositories, project, served)
+	_, err = repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err, "marking again writes no second configuration entry")
+	require.Equal(t, "refs/origin/", runGit(t, repositories.Path(project), "config", "--get-all", "transfer.hideRefs"))
+
+	var advertisement strings.Builder
+	require.NoError(t, repositories.Advertise(t.Context(), project, &advertisement))
+	listed := runGit(t, t.TempDir(), "-c", "protocol.file.allow=always", "ls-remote", repositories.Path(project))
+
+	require.NotContains(t, advertisement.String(), "refs/origin/", "a pusher's")
+	require.NotContains(t, listed, "refs/origin/", "a fetch by path's")
 }
 
 func TestRepositoryBytesReadsTheObjectFiles(t *testing.T) {
@@ -189,8 +255,24 @@ func TestFirstParentForwardTellsAForwardMoveFromARewrite(t *testing.T) {
 		{old: merged, new: merged, forward: true},
 	}
 	for _, test := range cases {
-		forward, err := repositories.FirstParentForward(t.Context(), fetched.Directory, test.old, test.new)
+		forward, err := repositories.FirstParentForward(t.Context(), fetched.Directory, test.old, test.new, model.NewFetchLimits(64))
 		require.NoError(t, err)
 		require.Equal(t, test.forward, forward, "%s -> %s", test.old, test.new)
 	}
+}
+
+func TestAFailedTransactionsTextIsBounded(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	main := served.commitFile("README", "first\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	long := strings.Repeat(strings.Repeat("x", 250)+"/", 3) + strings.Repeat("y", 200)
+
+	err = repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: long, Old: main}})
+
+	require.Error(t, err, "a deletion of a ref that does not exist")
+	require.NotContains(t, err.Error(), long, "the origin chose the name: its text is bounded (B111)")
+	require.Less(t, len(err.Error()), 700)
 }

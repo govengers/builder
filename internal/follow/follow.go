@@ -133,14 +133,23 @@ func applyDefaults(options *Options) {
 	}
 }
 
+// Connected hears of each connection to the log stream once its handshake succeeded: the offset
+// it reads from and its attempt, counting every connection tried for this Follow from 1.
+type Connected func(offset int64, attempt int)
+
 // Follow writes the log of the run to output, starting at offset, until the end frame, and
 // answers it. A connection that drops or stays silent is resumed at the offset reached, after a
 // backoff; MaximumAttempts connections in a row without progress give up with the last error.
-// A refused handshake answers ErrRefused at once, a cancelled ctx its error.
-func (f *Follower) Follow(ctx context.Context, runID string, offset int64, output io.Writer) (End, error) {
+// A refused handshake answers ErrRefused at once, a cancelled ctx its error. connected, when not
+// nil, hears of every connection that opened.
+func (f *Follower) Follow(ctx context.Context, runID string, offset int64, output io.Writer, connected Connected) (End, error) {
 	failures := 0
-	for {
-		reached, end, err := f.stream(ctx, runID, offset, output)
+	for attempt := 1; ; attempt++ {
+		reached, end, err := f.stream(ctx, runID, offset, output, func() {
+			if connected != nil {
+				connected(offset, attempt)
+			}
+		})
 		if err == nil && end.Offset == reached {
 			return end, nil
 		}
@@ -178,13 +187,14 @@ func resumable(err error) bool {
 	return errors.As(err, &resumableFailure)
 }
 
-// stream reads one connection: the bytes from offset until the end frame or a failure. It
-// answers the offset reached either way.
-func (f *Follower) stream(ctx context.Context, runID string, offset int64, output io.Writer) (int64, End, error) {
+// stream reads one connection: the bytes from offset until the end frame or a failure; opened
+// runs once the handshake succeeded. It answers the offset reached either way.
+func (f *Follower) stream(ctx context.Context, runID string, offset int64, output io.Writer, opened func()) (int64, End, error) {
 	connection, err := f.dial(ctx, runID, offset)
 	if err != nil {
 		return offset, End{}, err
 	}
+	opened()
 	defer func() { _ = connection.Close() }() // the stream is read-only; a close error says nothing
 	stopClosing := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stopClosing()

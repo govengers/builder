@@ -173,13 +173,21 @@ func (s *Socket) Connected() bool {
 // ErrNotConnected is a frame the agent cannot send: no connection delivers now.
 var ErrNotConnected = errors.New("no connection to the server")
 
-// Send writes frame on the connection that delivers.
-func (s *Socket) Send(frame any) error {
+// ErrOtherGeneration is a frame built for a generation other than the one the delivering
+// connection was welcomed with: it never reaches that connection (B84's seenSeq counts per
+// generation).
+var ErrOtherGeneration = errors.New("the frame belongs to another generation")
+
+// Send writes frame on the connection that delivers, only if its welcome named generation.
+func (s *Socket) Send(generation int64, frame any) error {
 	s.mutex.Lock()
 	current := s.current
 	s.mutex.Unlock()
 	if current == nil {
 		return ErrNotConnected
+	}
+	if current.generation != generation {
+		return ErrOtherGeneration
 	}
 	return current.write(frame)
 }
@@ -314,6 +322,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	// The agent sees the welcome before anything of its own goes out on the connection: no frame
 	// built for the old generation reaches the new one.
 	s.welcomed(*welcome)
+	current.generation = welcome.Generation
 	s.mutex.Lock()
 	s.current = current
 	s.mutex.Unlock()
@@ -466,6 +475,7 @@ type connection struct {
 	writing    sync.Mutex
 	delivering atomic.Bool
 	deadline   time.Time
+	generation int64 // the welcome's, set before the connection is published
 }
 
 // controlDeadline bounds a control frame's write: the dial's deadline before the welcome,

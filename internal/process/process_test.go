@@ -3,6 +3,8 @@ package process_test
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -44,4 +46,24 @@ func TestExecRunsAProgram(t *testing.T) {
 	cancel()
 	_, err = process.Exec{}.Run(cancelled, process.Invocation{Program: "sh", Arguments: []string{"-c", "sleep 5"}})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestTheCapturedOutputIsBoundedOnBothStreams(t *testing.T) {
+	t.Parallel()
+	past := process.MaximumCaptured + 1<<20
+	script := fmt.Sprintf("head -c %d /dev/zero; head -c %d /dev/zero >&2; exit 1", past, past)
+
+	result, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}})
+
+	var exitError *process.ExitError
+	require.ErrorAs(t, err, &exitError)
+	require.Len(t, result.Stdout, process.MaximumCaptured, "os/exec copies through Write, never a promoted ReadFrom")
+	require.Len(t, result.Stderr, process.MaximumCaptured)
+	require.Len(t, exitError.Stderr, process.MaximumCaptured)
+}
+
+func TestTheCapturingWriterHasNoReadFromThatWouldBypassItsBound(t *testing.T) {
+	t.Parallel()
+	_, readsFrom := process.CapturingWriter().(io.ReaderFrom)
+	require.False(t, readsFrom, "io.Copy would call ReadFrom and never the bounded Write")
 }

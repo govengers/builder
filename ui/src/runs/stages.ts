@@ -1,13 +1,27 @@
 // The stages of a run as the server measured them (design B8, docs/ui.md): stageDurations in the
 // order a run passes them, `verdict` last (request to verdict), and the sizes measured on the way.
 // The page computes none of them; it names them and formats the sizes.
-import type { RunItem, Stage } from '@/api/types'
+import type { RunItem, RunStages, Stage } from '@/api/types'
 import { formatBytes } from '@/ui/format'
 
 export const stageLabels: Record<Stage, string> = {
   request: 'Request', push: 'Push', intake: 'Intake', queue: 'Queue', slot: 'Slot', checkout: 'Checkout',
   prepare: 'Prepare', image: 'Image', network: 'Network', container: 'Container', events: 'Events', start: 'Start',
-  launch: 'Launch', command: 'Command', remove: 'Remove', record: 'Record', verdict: 'Request to verdict',
+  launch: 'Launch', command: 'Command', remove: 'Remove', assign: 'Assign', deliver: 'Deliver to its agent', report: 'Verdict reported',
+  record: 'Record', verdict: 'Request to verdict',
+}
+
+/**
+ * Every field of a run's stages and what the Run page does with it: a boundary is a time the
+ * server turns into stageDurations (shown as those), a size is shown as a fact (measuredSizes). A
+ * field the server adds fails the type check here and the stage test, so it cannot go unseen.
+ */
+export const stageFields: Record<keyof RunStages, 'boundary' | 'size'> = {
+  pushBeganAt: 'boundary', pushReceivedAt: 'boundary', packBytes: 'size', packObjects: 'size', slotGrantedAt: 'boundary',
+  checkoutBeganAt: 'boundary', checkoutEndedAt: 'boundary', checkoutFiles: 'size', checkoutBytes: 'size', sandboxPreparedAt: 'boundary',
+  imageReadyAt: 'boundary', networkCreatedAt: 'boundary', containerCreatedAt: 'boundary', sandboxCreatedAt: 'boundary',
+  commandStartedAt: 'boundary', commandEndedAt: 'boundary', sandboxRemovedAt: 'boundary', logBytes: 'size', deliveredAt: 'boundary',
+  reportedAt: 'boundary',
 }
 
 /** The stages the run passed, each with how long it took; the total (`verdict`) apart. */
