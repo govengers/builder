@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/engine"
@@ -54,6 +55,9 @@ type fakeRuntime struct {
 	checkErr error                                 // what the checkout answers
 	options  func(execute.Options) execute.Options // shapes the executor's options last, if set
 
+	failKills    int  // the next kills that fail
+	kills        int  // the kills asked for
+	runsUntil    bool // the container runs until a kill succeeds, as inspected
 	failRemovals int  // the next container removals that fail
 	loseCreate   bool // the container's create answers an error after it made the container
 	gone         bool // an inspection finds no container
@@ -158,6 +162,12 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 
 func (r *fakeRuntime) KillContainer(_ context.Context, id string) error {
 	r.mutex.Lock()
+	r.kills++
+	if r.failKills > 0 {
+		r.failKills--
+		r.mutex.Unlock()
+		return errors.New("the daemon does not answer")
+	}
 	r.killed = true
 	r.state.FinishedAt = time.Now()
 	lost := r.lost
@@ -188,7 +198,11 @@ func (r *fakeRuntime) InspectContainer(context.Context, string) (engine.Containe
 	if r.gone {
 		return engine.ContainerState{}, engine.ErrNotFound
 	}
-	return r.state, nil
+	state := r.state
+	if r.runsUntil {
+		state.Running = !r.killed
+	}
+	return state, nil
 }
 
 // fakeRunner is one scripted runner.
@@ -307,7 +321,7 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: play}
 	shape(runtime)
 	options := execute.Shortened(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
 		Cgroups: runtime.cgroups, Logs: boundedLogs(t, data, runtime.head, runtime.tail, runtime.sync), Checkout: runtime.checkout,
 	}, time.Second, time.Millisecond)
 	if runtime.options != nil {
@@ -491,8 +505,8 @@ func greenScript(_ *testing.T, runner *fakeRunner) {
 	runner.echo()
 }
 
-// A release removes the container, the network and the sandbox's directory, also on the stopping
-// agent's cancelled context (B86, B90).
+// A release removes the container, the network and the sandbox's directory, also on a cancelled
+// caller's context: only the agent's shutdown ends a removal (B86, B90).
 func TestAReleaseRemovesTheWholeSandbox(t *testing.T) {
 	t.Parallel()
 	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
@@ -591,7 +605,7 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
 	require.NoError(t, os.MkdirAll(left, 0o750))
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -601,8 +615,9 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(data, "agent", "sandboxes", "s1"))
 }
 
-// A cancelled context ends the execution at once, "the agent stopped"; the release that follows
-// kills and removes the sandbox (B86).
+// A cancelled context ends the execution at once, "the agent stopped", its container killed before
+// the log's durable close (B85's fence, B86's stop); the release that follows removes the sandbox
+// on the agent's shutdown context, whatever the caller's (B86).
 func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
@@ -613,9 +628,16 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		close(started)
 		runner.read(protocol.TypeStop) // the command runs on until the release closes the connection
 	}
+	killedBeforeSync := false
+	sync := func(file *os.File) error {
+		runtime.mutex.Lock()
+		killedBeforeSync = runtime.killed
+		runtime.mutex.Unlock()
+		return file.Sync()
+	}
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
-		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+		DataDirectory: data, Shutdown: context.Background(), Logs: boundedLogs(t, data, 0, 0, sync), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime,
+		Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
@@ -631,7 +653,8 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	})
 	require.Less(t, time.Since(began), 5*time.Second)
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
-	require.NoError(t, result.Release(ctx), "the release removes on its own context")
+	require.True(t, killedBeforeSync, "the container was killed before the log's sync")
+	require.NoError(t, result.Release(ctx), "the caller's end does not cut the removal")
 	require.Len(t, runtime.removed, 1)
 }
 
@@ -837,4 +860,117 @@ func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:parall
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, "the run's log could not be written: the directory's sync failed", result.Outcome.Summary)
 	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
+}
+
+// The agent's shutdown ends a release's removals within its bound and leaves what is left recorded
+// as a leftover, which the next start's RemoveLeftovers removes (B86, B91).
+func TestAShutdownEndsARemovalAndTheNextStartTakesTheLeftover(t *testing.T) {
+	t.Parallel()
+	shutdown, shut := context.WithCancel(t.Context())
+	run := unreleased(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Shutdown = shutdown
+			return options
+		}
+	})
+	shut()
+	began := time.Now()
+	require.Error(t, run.result.Release(t.Context()), "the shutdown ended the removal")
+	require.Less(t, time.Since(began), 5*time.Second)
+	require.Empty(t, run.runtime.removed, "the container is left")
+
+	container := "id-builder-sandbox-" + run.sandbox.String()
+	run.runtime.mutex.Lock()
+	run.runtime.leftovers = []engine.ContainerSummary{{ID: container, Labels: map[string]string{"builder.sandbox": run.sandbox.String()}}}
+	run.runtime.mutex.Unlock()
+	next, err := execute.New(execute.Options{
+		DataDirectory: run.data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: "builder", Runtime: run.runtime, Cgroups: run.runtime.cgroups,
+		Logs: logsOf(t, run.data), Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	require.NoError(t, next.RemoveLeftovers(t.Context()))
+	require.Contains(t, run.runtime.removed, container, "the next start removed the leftover")
+	require.NoDirExists(t, filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String()))
+}
+
+// An executor without the agent's shutdown context is refused: production cannot forget the bound
+// of its removals (B86).
+func TestAnExecutorNeedsTheShutdownContext(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	_, err := execute.New(execute.Options{
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: &fakeRuntime{t: t},
+		Cgroups: execute.Cgroups{Root: data}, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.ErrorContains(t, err, "Shutdown")
+}
+
+// A stopped execution's runner loses its connection at once, so a live runner ends the job even
+// while the runtime fails (B87); its container is killed again while a kill fails, until the
+// runtime confirms its end, each failure said on a wide event, before the log's sync, which may
+// stall (B85).
+func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true}
+	started, closed := make(chan struct{}), make(chan bool, 1)
+	runtime.script = func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		close(started)
+		runner.read(protocol.TypeRelease) // only the connection's end: the agent sends no release before the log's close
+		runtime.mutex.Lock()
+		closed <- runtime.killed // B87: a runner whose connection ends kills its sandbox's job
+		runtime.mutex.Unlock()
+	}
+	syncing, stalled := make(chan struct{}), make(chan struct{})
+	var killsAtSync int
+	var runningAtSync bool
+	sync := func(file *os.File) error {
+		runtime.mutex.Lock()
+		killsAtSync, runningAtSync = runtime.kills, !runtime.killed
+		runtime.mutex.Unlock()
+		close(syncing)
+		<-stalled // a log sync that hangs
+		return file.Sync()
+	}
+	var failures atomic.Int32
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: boundedLogs(t, data, 0, 0, sync), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+		Emitter: wideevent.EmitterFunc(func(event *wideevent.Event) {
+			if event.FieldsMap()["name"] == "execute.kill" {
+				failures.Add(1)
+			}
+		}),
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		<-started
+		cancel()
+	}()
+	done := make(chan execute.Result, 1)
+	go func() {
+		done <- executor.Execute(ctx, execute.Assignment{
+			Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
+			Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		})
+	}()
+	select {
+	case <-syncing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the log's sync never came")
+	}
+	require.Equal(t, 2, killsAtSync, "the failed kill was tried again")
+	require.False(t, runningAtSync, "the container stopped before the log's sync")
+	require.Equal(t, int32(1), failures.Load(), "the failed kill was said")
+	select {
+	case killed := <-closed:
+		require.False(t, killed, "the runner's connection closed before the kill was confirmed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner's connection stayed open while the kill was retried")
+	}
+	close(stalled)
+	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
 }

@@ -78,11 +78,14 @@ func or(value, fallback time.Duration) time.Duration {
 // them; an error, a malformed frame, closes the connection with 1007), Holding whether the agent
 // holds a running run, Fence that the self-fence's bound passed; none may block.
 type Options struct {
-	ServerURL  string
-	Key        string
-	Hello      func() protocol.Hello
-	Welcomed   func(welcome protocol.Welcome)
-	Frame      func(frameType string, data []byte) error
+	ServerURL string
+	Key       string
+	Hello     func() protocol.Hello
+	Welcomed  func(welcome protocol.Welcome)
+	Frame     func(frameType string, data []byte) error
+	// Delivering, optional, is told once a welcomed connection delivers, before its first frame
+	// is read: the agent sends what the leader must hear again (B84, B86).
+	Delivering func()
 	Holding    func() bool
 	Fence      func()
 	Emitter    wideevent.Emitter
@@ -93,15 +96,16 @@ type Options struct {
 
 // Socket is the agent's connection to the leading server, dialled again after every loss.
 type Socket struct {
-	url      string
-	header   http.Header
-	hello    func() protocol.Hello
-	welcomed func(welcome protocol.Welcome)
-	frame    func(frameType string, data []byte) error
-	holding  func() bool
-	emitter  wideevent.Emitter
-	rhythm   Rhythm
-	fence    *fenceClock
+	url        string
+	header     http.Header
+	hello      func() protocol.Hello
+	welcomed   func(welcome protocol.Welcome)
+	frame      func(frameType string, data []byte) error
+	delivering func()
+	holding    func() bool
+	emitter    wideevent.Emitter
+	rhythm     Rhythm
+	fence      *fenceClock
 
 	reconnects prometheus.Counter
 
@@ -133,7 +137,7 @@ func New(options *Options) (*Socket, error) {
 	header.Set("Authorization", "Bearer "+options.Key)
 	rhythm := options.Rhythm.withDefaults()
 	return &Socket{
-		url: url, header: header, hello: options.Hello, welcomed: options.Welcomed, frame: options.Frame, holding: options.Holding,
+		url: url, header: header, hello: options.Hello, welcomed: options.Welcomed, frame: options.Frame, delivering: options.Delivering, holding: options.Holding,
 		emitter: options.Emitter, rhythm: rhythm, fence: newFenceClock(rhythm.FenceAfter, options.Fence), reconnects: reconnects,
 		greeted: make(chan struct{}),
 	}, nil
@@ -326,6 +330,10 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	s.mutex.Lock()
 	s.current = current
 	s.mutex.Unlock()
+	current.delivering.Store(true)
+	if s.delivering != nil {
+		s.delivering()
+	}
 	err = s.serve(ctx, current)
 	s.mutex.Lock()
 	s.current = nil

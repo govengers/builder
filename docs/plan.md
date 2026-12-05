@@ -1,8 +1,9 @@
 # builder: plan and ledger
 
 Milestones are vertical slices (design B51). A work package is one pull request: implemented,
-reviewed twice (correctness, standards and specification by two independent reviewers), CI green,
-merged. `Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
+reviewed twice (correctness, standards and specification by two independent reviewers), builder's own
+`check` green on the head and on the merge result (AGENTS.md; GitHub CI gates a release), merged.
+`Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
 
 ## M1: walking skeleton (caller, snapshot, push, sandbox, log, verdict)
 
@@ -109,3 +110,9 @@ Done when, measured on the deployed host:
 | W15a | The admin pages for the merged server, three pull requests, merged. S1 Keys (#81): create with a role and a client-chosen id, the secret shown once, a lost answer named by its id and revoked behind a confirmation, revoke one key at a time. S2 Fleet (#84): the live agents (connected, gone, forgotten by the record's chronology), their running runs from one read (`agentRuns`, narrowed by literals so every plan reads a partial index), `forgetAgent` for a gone agent; `agentId` on runs; `test/fakeagent` for the journeys. S3 (#85): the Run page names a run's agent and adds Delivered and Reported to its times; housekeeping on demand on Fleet; the stage-name test against `openapi.yaml`. Along the way: the API's Stage enum gained the agent's stages (#86), and livewire's reads plan with their values (#89, #90). Left open: the Run page's agent and agent times have no browser journey (the journeys' server runs `EXECUTION=server`, so no run has an agent; unit tests cover them), and Live needed no change (its slots come from the agents in agent mode). | merged |
 | W15b | Insights (B118): the rollups of the fact records per day of `TIME_ZONE` and scope, kept by the fact service after its batches, the live read `insights`, and the Insights page (where the time goes by stage, the verdicts, the time to verdict, the fix loops, the time saved by replay). Two pull requests: the server's rollups and read, then the page. The other pages of the former W15 ship with their data: Tests with W11 and W13, Cache with W10a and W10b, the rest of Fleet with W9b. | in progress |
 | W16 | Agents on other hosts: registration, routing by architecture and capacity, remote cache access (B50). | open |
+
+## Open items
+
+- A commit status `builder/check` on the merged commit, set at the merge from the run that judged the merge result
+  (its id and URL), and required by branch protection on `main` in place of GitHub CI's check: until then the
+  merge rests on the reported run.

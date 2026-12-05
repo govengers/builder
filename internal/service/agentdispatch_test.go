@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,14 +359,25 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 }
 
 // A verdict whose writes keep failing is tried again for as long as its agent stays connected:
-// a row lock held across many attempts delays it, never drops it (B66). The backoff is a test's
-// 100 ms: the server's doubles to 16 s within a few attempts, and the next try after the lock's end
-// could then land past any bound a loaded runner keeps.
+// a row lock held across many attempts delays it, never drops it (B66). The lock goes once three
+// attempts failed on it: the backoff, asked after each failed attempt, counts them, so no wall
+// clock decides how many failed. The attempt bound of a second also bounds the welcome's reads
+// of the record, which a loaded runner must finish within it. The backoff is a test's 100 ms: the
+// server's doubles to 16 s within a few attempts, and the next try after the lock's end could
+// then land past any bound a loaded runner keeps.
 func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	t.Parallel()
+	const failedOnTheLock = 3
+	var failed atomic.Int64
+	thirdFailed := make(chan struct{})
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
-		AgentVerdictBackoff: func(int) time.Duration { return 100 * time.Millisecond },
+		OnAgents: true, RecordAttemptTimeout: time.Second,
+		AgentVerdictBackoff: func(int) time.Duration {
+			if failed.Add(1) == failedOnTheLock {
+				close(thirdFailed)
+			}
+			return 100 * time.Millisecond
+		},
 	})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
@@ -383,7 +395,11 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(3 * time.Second) //nolint:forbidigo // fifteen attempt bounds pass while the row is locked
+	select {
+	case <-thirdFailed:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%d attempts of the verdict failed on the lock, not %d", failed.Load(), failedOnTheLock)
+	}
 	require.NoError(t, locking.Rollback(t.Context()))
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
@@ -391,7 +407,7 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	written := application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String()})
 	attempts, err := strconv.Atoi(fmt.Sprint(written["run"].(map[string]any)["finish_attempts"]))
 	require.NoError(t, err)
-	require.Greater(t, attempts, 1, "tried again across the lock, not dropped")
+	require.Greater(t, attempts, failedOnTheLock, "tried again across the lock, not dropped")
 }
 
 // A welcome that cannot wait for the agent's assignments in flight within the agent's dial window

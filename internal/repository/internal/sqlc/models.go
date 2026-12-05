@@ -45,14 +45,19 @@ type Leadership struct {
 }
 
 type Project struct {
-	ID        uuid.UUID
-	Name      string
-	Image     string
-	OriginUrl *string
-	CreatedBy uuid.UUID
-	CreatedAt time.Time
-	UpdatedBy uuid.UUID
-	UpdatedAt time.Time
+	ID                  uuid.UUID
+	Name                string
+	Image               string
+	OriginUrl           *string
+	CreatedBy           uuid.UUID
+	CreatedAt           time.Time
+	UpdatedBy           uuid.UUID
+	UpdatedAt           time.Time
+	DefaultBranch       *string
+	ProtectedBranches   []string
+	WarmRecipes         []string
+	OriginGeneration    int64
+	OriginUrlGeneration int64
 }
 
 type Recipe struct {
