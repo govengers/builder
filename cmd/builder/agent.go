@@ -17,6 +17,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/probe"
 )
 
@@ -46,42 +47,76 @@ func runAgent(arguments []string, stderr io.Writer) int {
 
 // agentSettings are the agent's settings of W8e so far (B101).
 type agentSettings struct {
-	dataDirectory  string
-	metricsAddress string
+	dataDirectory          string
+	metricsAddress         string
+	serverURL              string
+	key                    string
+	dockerSocket           string
+	runsAtOnce             int
+	sandboxCPUs            int
+	sandboxMemoryMebibytes int
+	sandboxProcesses       int
 }
 
-// loadAgentSettings reads the agent's settings from the environment (CFG-006); options are
-// go-config's.
-func loadAgentSettings(options *config.LoadConfigOptions) (*agentSettings, error) {
+// metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
+func metricsAddressSetting(into *string) config.Value {
+	return config.String("METRICS_ADDRESS").Default(":9091").Into(into)
+}
+
+// loadAgentSettings reads the agent's settings from the environment (CFG-006).
+func loadAgentSettings() (*agentSettings, error) {
 	var values agentSettings
 	err := config.LoadConfigWithOptions([]config.Value{
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.dataDirectory), // the shared root of B80
-		config.String("METRICS_ADDRESS").Default(":9091").Into(&values.metricsAddress),          // the internal listener (MET-001)
-	}, options)
+		metricsAddressSetting(&values.metricsAddress),
+		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
+		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
+		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
+		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
+		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
+		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
+		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
+	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
+	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 {
+		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES and SANDBOX_PROCESSES must be at least 1")
+	}
 	return &values, nil
 }
+
+// mebibyte is the bytes of a MiB.
+const mebibyte = 1 << 20
 
 // serveAgent wires the agent and runs it until SIGTERM or an interrupt.
 func serveAgent() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	values, err := loadAgentSettings(nil)
+	values, err := loadAgentSettings()
 	if err != nil {
 		return err
 	}
 	config.Print()
+	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
+	registry := telemetry.NewRegistry()
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce,
+		Limits: protocol.Limits{
+			CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
+		},
+		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
+	})
+	if err != nil {
+		return err
+	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", values.metricsAddress)
 	if err != nil {
 		return fmt.Errorf("listen on METRICS_ADDRESS %s: %w", values.metricsAddress, err)
 	}
 	running, err := agent.New(&agent.Options{
-		DataDirectory: values.dataDirectory, MetricsListener: listener, Registry: telemetry.NewRegistry(),
-		Emitter: wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr}), Version: version,
-		// B101: ready once the socket is up; the socket comes with W8e's socket client.
-		Checks: map[string]health.Check{"server": func(context.Context) error { return errNotConnected }},
+		DataDirectory: values.dataDirectory, MetricsListener: listener, Registry: registry, Emitter: emitter, Version: version,
+		Checks: host.Checks(), Start: host.Start,
 	})
 	if err != nil {
 		_ = listener.Close() // the wiring is the error to report
@@ -90,16 +125,14 @@ func serveAgent() error {
 	return running.Run(ctx)
 }
 
-// errNotConnected is the readiness of an agent without a connection to the server.
-var errNotConnected = errors.New("no connection to the server")
-
 // probeAgent asks the agent in the same container for /api/ready and answers the exit code: 0 when it
-// answers 200 within timeout, 1 otherwise with the reason on stderr. It reads the agent's settings
+// answers 200 within timeout, 1 otherwise with the reason on stderr. It reads METRICS_ADDRESS alone
 // from the environment only, never a .env file: the probe judges the agent as it runs.
 func probeAgent(stderr io.Writer, timeout time.Duration) int {
-	values, err := loadAgentSettings(&config.LoadConfigOptions{DisableDotEnv: true})
+	var metricsAddress string
+	err := config.LoadConfigWithOptions([]config.Value{metricsAddressSetting(&metricsAddress)}, &config.LoadConfigOptions{DisableDotEnv: true})
 	if err == nil {
-		err = probe.Ready("METRICS_ADDRESS", values.metricsAddress, health.ReadinessRoute, timeout)
+		err = probe.Ready("METRICS_ADDRESS", metricsAddress, health.ReadinessRoute, timeout)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "builder agent probe:", err)

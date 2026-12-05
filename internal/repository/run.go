@@ -39,6 +39,8 @@ func RunFields() query.Fields {
 		{Name: "requestedBy", Type: query.TypeUUID, SQL: "runs.requested_by", Filter: true},
 		{Name: "createdAt", Type: query.TypeTime, SQL: "runs.created_at", Filter: true, Sort: true},
 		{Name: "finishedAt", Type: query.TypeTime, SQL: "runs.finished_at", Filter: true, Sort: true, Nullable: true},
+		// when the run ended, finished or cancelled: what the Live page's day is cut by (B43)
+		{Name: "endedAt", Type: query.TypeTime, SQL: "coalesce(runs.finished_at, runs.cancelled_at)", Filter: true, Sort: true, Nullable: true},
 		{Name: "filesPrunedAt", Type: query.TypeTime, SQL: "run_files.pruned_at", Filter: true, Nullable: true},
 	}
 }
@@ -363,7 +365,7 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
 		for _, row := range rows {
-			runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
+			runs = append(runs, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
 		}
 		if len(rows) < openRunsPage {
 			return runs, nil
@@ -399,6 +401,7 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 	if !row.WithinAge {
 		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
 	}
+	// the answering run serves its key and verdict only: its requester's name is not read here
 	return toRun(row.Run, row.Project, nil), nil
 }
 
@@ -475,7 +478,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	if err != nil {
 		return nil, err
 	}
-	return toRun(row.Run, row.Project, row.FilesPrunedAt), nil
+	return withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName), nil
 }
 
 func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
@@ -515,9 +518,16 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 	}
 	runs := make(map[uuid.UUID]model.Run, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *toRun(row.Run, row.Project, row.FilesPrunedAt)
+		runs[row.Run.ID] = *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
 	}
 	return runs, nil
+}
+
+// withRequester sets the name of the key that requested the run, which only the API's reads join
+// (the UI shows it); the server's own reads leave it empty.
+func withRequester(run *model.Run, requestedByName string) *model.Run {
+	run.RequestedByName = requestedByName
+	return run
 }
 
 func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {

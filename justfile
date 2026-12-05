@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# builder's recipes, from the govengers service template (govengers/standards templates/service) without the frontend
-# recipes and the browser_ variables: there is no UI in M1 (docs/plan.md W6 adds it).
+# builder's recipes, from the govengers service template (govengers/standards templates/service), with the UI's
+# recipes (docs/ui.md).
 # Tools are pinned in go.mod (TCH-002): go get -tool gotest.tools/gotestsum@v1.13.0 golang.org/x/vuln/cmd/govulncheck@v1.9.0
 # github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 github.com/govengers/postgrestest/cmd/postgrestest@v0.1.0 github.com/oasdiff/oasdiff@v1.38.0
 
@@ -15,13 +15,22 @@ coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testda
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
 e2e_inputs := "test/e2e"
+# The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
+# harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
+browser_specs := "ui/e2e"
+browser_binaries := "./cmd/server ./cmd/builder ./test/scratchdb ./test/fakedocker github.com/govengers/postgrestest/cmd/postgrestest"
+browser_workers := "2"
+browser_budget_ms := "180000"
+# Paths whose change needs no journey beyond @smoke. Only Go code and embedded files, which the binaries fingerprint,
+# and files no journey process reads: the record's key leaves them out, except a path a spec claims (TST-020)
+browser_unaffected := "cmd internal pkg test docs docker .github go.mod go.sum sqlc.yaml openapi.yaml README.md"
 # Generated files, committed; generate-check fails when they differ from what generate writes (TCH-003)
 generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api"
 
 default:
     @just --list
 
-# Regenerate the sqlc code and the API clients (pkg/apiclient, pkg/command, openapi.yaml) from the livewire registry
+# Regenerate the sqlc code and the API clients (pkg/apiclient, pkg/command, ui/src/api, openapi.yaml) from the livewire registry
 generate:
     go tool sqlc generate
     go run ./cmd/generate
@@ -195,6 +204,154 @@ build:
 docker-build:
     docker build -f docker/server.Dockerfile --build-arg VERSION={{version}} -t {{image}}:{{version}} .
 
+# ---- frontend (ui/) ----
+
+# Backend and frontend for development: open the frontend's dev server, which proxies the API and login routes to the Go server (DEP-001)
+dev: ui-install
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'kill 0' EXIT
+    go run ./cmd/server &
+    cd ui && bun run dev
+
+# The frontend's dependencies, as bun.lock pins them
+ui-install:
+    cd ui && bun install --frozen-lockfile
+
+# The frontend's production build, which the server embeds (DEP-001)
+ui-build: ui-install
+    cd ui && bun run build
+
+# The frontend's type checks and unit tests, without the build: the edit loop
+ui-check: ui-install
+    cd ui && bunx vue-tsc --noEmit -p tsconfig.json
+    cd ui && bun test src
+
+# The frontend's type checks, unit tests and build; CI's TypeScript job (bun-version in ci.yml)
+test-typescript: ui-check && ui-build
+
+# Changed paths: the arguments, one each, or else git's: with BASE_SHA (CI) its diff against the checkout, without it
+# the merge base with origin/${BASE_REF:-main} against the working tree plus untracked files. A spec selects itself and
+# is selected by a path at or below one it claims (a `// covers: <path> ...` line, the path must exist); a path below
+# browser_unaffected adds nothing; FULL=true, CI without BASE_SHA, a base that is not a commit of a full clone, or any
+# other path: all.
+# The browser journeys a change needs (TST-020): prints `all` or the --grep pattern `@smoke|<spec>\.spec\.ts|...`
+[positional-arguments]
+browser-select *paths:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -f # claims and paths are words, never globs
+    specs_directory="{{browser_specs}}"
+    every() { echo "browser-select: $1: every journey" >&2; echo all; exit 0; }
+    specs=$(cd "$specs_directory" && find . -type f -name '*.spec.ts' | sed 's#^\./##' | LC_ALL=C sort)
+    # one line per claim: the spec, a tab, the claimed path
+    claims=""
+    while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        spec_claims=$(sed -n 's#^[[:space:]]*// covers:##p' "$specs_directory/$spec" | tr -d '\r')
+        for claim in $spec_claims; do
+            claim="${claim%/}"
+            if [ ! -e "$claim" ]; then
+                echo "browser-select: $specs_directory/$spec claims $claim, which does not exist" >&2
+                exit 1
+            fi
+            claims+="$spec"$'\t'"$claim"$'\n'
+        done
+    done <<< "$specs"
+    if [ "${FULL:-false}" = true ]; then every "FULL=true"; fi
+    if [ "$#" -gt 0 ]; then
+        changed=$(printf '%s\n' "$@")
+    else
+        shallow=$(git rev-parse --is-shallow-repository)
+        [ "$shallow" = false ] || every "a shallow clone has no reliable base"
+        if [ -n "${BASE_SHA:-}" ]; then
+            git cat-file -e "$BASE_SHA^{commit}" 2> /dev/null || every "BASE_SHA $BASE_SHA is not a commit of this clone"
+            # a direct comparison also sees a push that moved the branch back; --no-renames lists old and new path
+            changed=$(git diff -z --name-only --no-renames "$BASE_SHA" | tr '\0' '\n')
+        elif [ -n "${CI:-}" ]; then
+            every "CI is set and BASE_SHA is empty"
+        else
+            base="origin/${BASE_REF:-main}"
+            fork=$(git merge-base "$base" HEAD 2> /dev/null) || every "no merge base of HEAD with $base"
+            changed=$(git diff -z --name-only --no-renames "$fork" | tr '\0' '\n')
+            untracked=$(git ls-files -z --others --exclude-standard | tr '\0' '\n')
+            changed+=$'\n'"$untracked"
+        fi
+    fi
+    selected=""
+    while IFS= read -r path; do
+        path="${path#./}"
+        [ -n "$path" ] || continue
+        found=""
+        spec="${path#"$specs_directory"/}"
+        if [ "$spec" != "$path" ] && grep -qxF -- "$spec" <<< "$specs"; then found+="$spec"$'\n'; fi
+        while IFS=$'\t' read -r spec claim; do
+            [ -n "$claim" ] || continue
+            case "$path" in "$claim" | "$claim"/*) found+="$spec"$'\n' ;; esac
+        done <<< "$claims"
+        if [ -n "$found" ]; then
+            selected+="$found"
+            continue
+        fi
+        for unaffected in {{browser_unaffected}}; do
+            case "$path" in "$unaffected" | "$unaffected"/*) continue 2 ;; esac
+        done
+        every "$path is no spec, not claimed and not below browser_unaffected"
+    done <<< "$changed"
+    pattern=$(printf '%s' "$selected" | sed '/^$/d' | LC_ALL=C sort -u | sed 's/[][\.*^$()+?{}|]/\\&/g' | paste -s -d '|' -)
+    echo "@smoke${pattern:+|$pattern}"
+
+# Skipped when the binaries the journeys execute, every file they may read (path, content, executable bit, a symlink's
+# target), Bun, the selection and SHARD equal a green run's (TST-015); FULL=true runs every journey and ignores the
+# records; flags go to playwright test, and a run with flags neither reads nor writes a record. CI sets SHARD (1/2) and
+# CI, which installs Chromium.
+# The browser journeys the change needs (browser-select), in parallel, against the server with the frontend (TST-020)
+[positional-arguments]
+ui-e2e *flags: ui-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # after the frontend, which the server embeds, and reproducibly: equal code gives equal bytes (TST-015)
+    rm -rf sandbox/ui-e2e && mkdir -p sandbox/ui-e2e
+    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_binaries}}
+    selection=$("{{just_executable()}}" browser-select)
+    # the inputs: every path git tracks or does not ignore, outside browser_unaffected, and every path a spec claims even
+    # below it (its change selects the spec; claims read as browser-select reads them, one trailing slash dropped)
+    pathspec=(.)
+    for path in {{browser_unaffected}}; do pathspec+=(":(exclude,literal)$path"); done
+    claimed=$(find {{browser_specs}} -type f -name '*.spec.ts' -exec sed -n 's#^[[:space:]]*// covers:##p' {} + | tr -d '\r' | tr -s '[:blank:]' '\n' | sed 's#/$##')
+    {
+        git ls-files -z --cached --others --exclude-standard -- "${pathspec[@]}"
+        if [ -n "$claimed" ]; then (set -f && git --literal-pathspecs ls-files -z --cached --others --exclude-standard -- $claimed); fi
+    } | LC_ALL=C sort -zu > sandbox/ui-e2e-inputs
+    # each part on its own, so a failing hash fails the recipe instead of shortening the key: the files by path and
+    # content (./ so no name reads as an option or as standard input), their executable bit, every symlink's target
+    binary_hashes=$(shasum -a 256 -- sandbox/ui-e2e/*)
+    file_hashes=$(while IFS= read -r -d '' input; do if [ -f "$input" ]; then printf './%s\0' "$input"; fi; done < sandbox/ui-e2e-inputs | xargs -0 shasum -a 256 --)
+    executables=$(while IFS= read -r -d '' input; do if [ -f "$input" ] && [ -x "$input" ]; then printf '%s\n' "$input"; fi; done < sandbox/ui-e2e-inputs)
+    links=$(while IFS= read -r -d '' input; do if [ -L "$input" ]; then printf '%s -> %s\n' "$input" "$(readlink "./$input")"; fi; done < sandbox/ui-e2e-inputs)
+    bun_version=$(bun --version)
+    key=$(printf '%s\n' "$binary_hashes" "$file_hashes" "executable:" "$executables" "links:" "$links" "bun $bun_version" "selection $selection" "shard ${SHARD:-}" | shasum -a 256 | cut -c1-32)
+    passed="sandbox/ui-e2e-passed/$key"
+    if [ "$#" -eq 0 ] && [ "${FULL:-false}" != true ] && [ -f "$passed" ]; then
+        echo "ui-e2e skipped: binaries, files, Bun, selection $selection and shard ${SHARD:-none} equal the green run $key"
+        exit 0
+    fi
+    if [ -n "${CI:-}" ]; then (cd ui && bunx playwright install --with-deps --only-shell chromium); fi
+    timeout={{browser_budget_ms}}
+    if [ "${FULL:-false}" = true ]; then timeout=600000; fi
+    playwright=(--fully-parallel --workers={{browser_workers}} --global-timeout="$timeout")
+    if [ "$selection" != all ]; then playwright+=(--grep "$selection"); fi
+    if [ -n "${SHARD:-}" ]; then playwright+=(--shard="$SHARD"); fi
+    echo "ui-e2e: playwright test ${playwright[*]} $*"
+    binaries="$PWD/sandbox/ui-e2e"
+    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_BUILDER="$binaries/builder" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
+    if [ "$#" -eq 0 ]; then mkdir -p sandbox/ui-e2e-passed && touch "$passed"; fi
+
+# Every browser journey, never skipped: the nightly run
+[positional-arguments]
+ui-e2e-all *flags:
+    FULL=true "{{just_executable()}}" ui-e2e "$@"
+
 # Each check is short, runs queue for the self-hosted runner pool, and every job takes a runner and a cache restore
 # generate-check, db-check, openapi-check and script-test in one job, CI's recipe job (ci.yml `recipes`)
 ci-checks: generate-check db-check openapi-check script-test
@@ -204,8 +361,10 @@ script-test:
     hack/fetch-postgres_test.sh
 
 # Everything CI runs on a change, in one go
-check: lint generate-check db-check openapi-check script-test test test-e2e vulncheck
+check: lint generate-check db-check openapi-check script-test test test-e2e test-typescript ui-e2e vulncheck
 
 # What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
-# branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69)
-check-sandbox: lint generate-check db-check script-test test test-e2e vulncheck
+# branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69), and without
+# ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
+# the image and its packages come through the mounted /cache/bun.
+check-sandbox: lint generate-check db-check script-test test test-e2e test-typescript vulncheck

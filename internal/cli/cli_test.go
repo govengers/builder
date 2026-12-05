@@ -78,6 +78,7 @@ func TestRunExitsWithTheVerdict(t *testing.T) {
 func TestRunWritesJSONEvents(t *testing.T) {
 	harness := newHarness(t)
 	harness.follower.log = "first line\nsecond line\nno line break"
+	harness.follower.reconnectAt = 11
 
 	exit := harness.run("run", "check", "--json")
 
@@ -87,15 +88,28 @@ func TestRunWritesJSONEvents(t *testing.T) {
 	for _, event := range events {
 		kinds = append(kinds, event["event"].(string))
 	}
-	require.Equal(t, []string{"snapshot", "requested", "pushed", "log", "log", "log", "end"}, kinds)
+	require.Equal(t, []string{"snapshot", "requested", "pushed", "following", "following", "log", "log", "log", "end"}, kinds)
 	require.Equal(t, commit, events[0]["commit"])
 	require.Equal(t, "refs/runs/"+runID, events[2]["ref"])
-	require.Equal(t, "no line break", events[5]["text"])
-	end := events[6]
+	require.Equal(t, map[string]any{"event": "following", "run": runID, "offset": 0.0, "attempt": 1.0}, events[3], "the log stream connected")
+	require.Equal(t, map[string]any{"event": "following", "run": runID, "offset": 11.0, "attempt": 2.0}, events[4], "and again after a drop, from the offset reached")
+	require.Equal(t, "no line break", events[7]["text"])
+	end := events[8]
 	require.Equal(t, "green", end["verdict"])
 	require.InDelta(t, 0, end["exit"], 0)
 	require.InDelta(t, 2000, end["durationsMs"].(map[string]any)["queue"], 0)
 	require.Empty(t, harness.stderr.String())
+}
+
+func TestRunSaysOnStandardErrorWhenTheLogStreamConnects(t *testing.T) {
+	harness := newHarness(t)
+	harness.follower.log = "the log\n"
+	harness.follower.reconnectAt = 8
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
+	require.Equal(t, "the log\n", harness.stdout.String(), "standard output holds the log alone")
+	require.Contains(t, harness.stderr.String(), "following run "+runID+"\n")
+	require.Contains(t, harness.stderr.String(), "following run "+runID+" again from byte 8 (attempt 2)\n")
 }
 
 func TestRunWithARefPushesNothing(t *testing.T) {
@@ -766,14 +780,20 @@ type fakeFollower struct {
 	called        bool
 	offset        int64
 	followed      string
+	// reconnectAt, when not 0, is a second connection the fake reports at that offset.
+	reconnectAt int64
 }
 
 func (f *fakeFollower) reset() {
 	f.called, f.offset = false, 0
 }
 
-func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, output io.Writer) (follow.End, error) {
+func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, output io.Writer, connected follow.Connected) (follow.End, error) {
 	f.called, f.offset, f.followed = true, offset, id
+	connected(offset, 1)
+	if f.reconnectAt > 0 {
+		connected(f.reconnectAt, 2)
+	}
 	if _, err := io.WriteString(output, f.log); err != nil {
 		return follow.End{}, err
 	}
