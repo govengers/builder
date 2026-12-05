@@ -44,7 +44,7 @@ that changes state live on the Live page) run on every change.
 
 Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
 `dd.MM.yyyy`, a clock time `HH:mm`, in the browser's time zone (the copy of govengers/ui's
-`format.ts` keeps its number and size helpers only); durations through `formatClock` (`ui/src/runs/time.ts`).
+`format.ts` keeps its number and size helpers only); durations through `formatClock` (`ui/src/runs/time.ts`), except a chart's scale ticks, which take their precision from the scale's step (`durationTick` in `ui/src/charts/chart.ts`: "25 ms", "0.25 s", "10 min", "2 h").
 No page formats a date with `toLocaleString` or `Intl` defaults.
 
 Surfaces, ink and lines are the library's tokens in both themes; the data palette (status tones,

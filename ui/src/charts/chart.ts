@@ -28,12 +28,13 @@ const minute = 60_000
 const hour = 60 * minute
 
 /**
- * Ticks of a duration in milliseconds: ticks' decimal steps under a minute's step, whole minutes
+ * Ticks of a duration in milliseconds: ticks' decimal steps while the step they select is under a minute, whole minutes
  * (1, 2, 5, 10, 15, 30) from it, whole hours (1, 2, 3, 6, 12, 24) from an hour's; never "3 min 20 s".
  */
 export function durationTicks(max: number): number[] {
+  const decimal = ticks(max)
+  if ((decimal[1] ?? 0) - (decimal[0] ?? 0) < minute) return decimal // the step the decimal scale selected, not the rough one
   const rough = max / 4
-  if (rough < minute) return ticks(max)
   const steps = [...[1, 2, 5, 10, 15, 30].map((count) => count * minute), ...[1, 2, 3, 6, 12, 24].map((count) => count * hour)]
   const step = steps.find((candidate) => candidate >= rough) ?? Math.ceil(rough / (24 * hour)) * 24 * hour
   return Array.from({ length: Math.ceil(max / step) + 1 }, (_, index) => index * step)

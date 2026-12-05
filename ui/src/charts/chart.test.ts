@@ -51,4 +51,8 @@ test('a duration scale from a minute\'s step on has whole minutes or hours, neve
   expect(saved.map((tick) => durationTick(tick, saved[1]!, String))).toEqual(['0 min', '5 min', '10 min'])
   expect(durationTicks(3 * 60 * minute)).toEqual([0, 1, 2, 3].map((count) => count * 60 * minute))
   expect(durationTicks(80)).toEqual(ticks(80)) // under a minute's step, the decimal ticks
+  // a rough step under a minute whose decimal step is 100 s: whole minutes, not 1 min 40 s and 3 min 20 s
+  const boundary = durationTicks(220_000)
+  expect(boundary).toEqual([0, 1, 2, 3, 4].map((count) => count * minute))
+  expect(boundary.map((tick) => durationTick(tick, boundary[1]!, String))).toEqual(['0 min', '1 min', '2 min', '3 min', '4 min'])
 })
