@@ -208,16 +208,13 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(ste
 	}
 	// A pushed snapshot's workspace commit is P(T), a function of its tree: its id is computed,
 	// no git process on the way to the slot (B99).
-	commit := run.Commit
+	commit, err := run.Commit, error(nil)
 	if run.Pushed {
-		var err error
 		commit, err = s.remote.SnapshotCommitID(tree)
-		timed("commit")
-		if err != nil {
-			return model.AnswerKey{}, err
-		}
-	} else {
-		timed("commit")
+	}
+	timed("commit")
+	if err != nil {
+		return model.AnswerKey{}, err
 	}
 	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
 	timed("digest")
