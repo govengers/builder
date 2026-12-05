@@ -697,3 +697,21 @@ func TestALeftoverIsRemovedWholeWhenItsDirectoryReorders(t *testing.T) {
 	require.NoError(t, git.RemoveLeftoversOpening(t.Context(), repo.path, reshuffling))
 	require.NoDirExists(t, quarantine, "every entry went, none skipped")
 }
+
+func TestAPackWithoutItsIndexPastTheGraceIsALeftover(t *testing.T) {
+	t.Parallel()
+	repo := newCollection(t)
+	packs := filepath.Join(repo.path, "objects", "pack")
+	old, young := filepath.Join(packs, "pack-old.pack"), filepath.Join(packs, "pack-young.pack")
+	for _, path := range []string{old, filepath.Join(packs, "pack-old.rev"), young} {
+		require.NoError(t, os.WriteFile(path, []byte("PACK"), 0o600))
+	}
+	past := time.Now().Add(-3 * time.Hour)
+	require.NoError(t, os.Chtimes(old, past, past))
+
+	require.NoError(t, git.RemoveLeftovers(t.Context(), repo.path))
+
+	require.NoFileExists(t, old, "an import that died between the pack's link and its index's (B111)")
+	require.NoFileExists(t, filepath.Join(packs, "pack-old.rev"))
+	require.FileExists(t, young, "within the grace: a pack whose index may still come")
+}

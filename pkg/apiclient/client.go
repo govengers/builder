@@ -325,6 +325,44 @@ func (c *Client) SubscribeRunFigures(ctx context.Context, parameters RunFiguresP
 	return client.Subscribe[api.RunFiguresItem](ctx, c.runtime, "runFigures", wire)
 }
 
+// InsightsParameters are the parameters of GetInsights and SubscribeInsights.
+type InsightsParameters struct {
+	// Project: query parameter.
+	Project *string
+	// Weeks: query parameter.
+	Weeks *int64
+}
+
+func (parameters InsightsParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.Set("project", parameters.Project)
+	wire.Set("weeks", parameters.Weeks)
+	return wire, nil
+}
+
+// GetInsights reads GET /api/v1/insights, the socket target "insights".
+func (c *Client) GetInsights(ctx context.Context, parameters InsightsParameters) (*api.InsightsItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.InsightsItem
+	if err := c.runtime.Read(ctx, "/insights", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeInsights subscribes to the socket target "insights" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeInsights(ctx context.Context, parameters InsightsParameters) (<-chan client.Push[api.InsightsItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[api.InsightsItem](ctx, c.runtime, "insights", wire)
+}
+
 // GetAgents reads GET /api/v1/agents, the socket target "agents".
 func (c *Client) GetAgents(ctx context.Context) (*livewire.ListResponse[api.AgentItem], error) {
 	var wire client.Parameters

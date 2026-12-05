@@ -19,6 +19,144 @@ var (
 	ErrBatchAlreadyClosed = errors.New("batch already closed")
 )
 
+const insertLoopState = `-- name: InsertLoopState :batchexec
+INSERT INTO run_rollup_states (day, project_id, project, recipe, open_since) VALUES ($1, $2, $3, $4, $5)
+`
+
+type InsertLoopStateBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type InsertLoopStateParams struct {
+	Day       pgtype.Date
+	ProjectID uuid.UUID
+	Project   string
+	Recipe    string
+	OpenSince *time.Time
+}
+
+func (q *Queries) InsertLoopState(ctx context.Context, arg []InsertLoopStateParams) *InsertLoopStateBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.Day,
+			a.ProjectID,
+			a.Project,
+			a.Recipe,
+			a.OpenSince,
+		}
+		batch.Queue(insertLoopState, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &InsertLoopStateBatchResults{br, len(arg), false}
+}
+
+func (b *InsertLoopStateBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *InsertLoopStateBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
+const insertRollup = `-- name: InsertRollup :batchexec
+INSERT INTO run_rollups (
+    day, project_id, project, runs, green, red, errored, replayed, saved_seconds, time_to_verdict_median_ms,
+    time_to_verdict_p90_ms, stages, fix_loops, fix_loop_seconds, fix_loop_median_seconds, abandoned_loops
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+    $11, $12, $13, $14, $15, $16
+)
+`
+
+type InsertRollupBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type InsertRollupParams struct {
+	Day                   pgtype.Date
+	ProjectID             uuid.UUID
+	Project               string
+	Runs                  int64
+	Green                 int64
+	Red                   int64
+	Errored               int64
+	Replayed              int64
+	SavedSeconds          int64
+	TimeToVerdictMedianMs *int64
+	TimeToVerdictP90Ms    *int64
+	Stages                []byte
+	FixLoops              int64
+	FixLoopSeconds        int64
+	FixLoopMedianSeconds  *int64
+	AbandonedLoops        int64
+}
+
+func (q *Queries) InsertRollup(ctx context.Context, arg []InsertRollupParams) *InsertRollupBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.Day,
+			a.ProjectID,
+			a.Project,
+			a.Runs,
+			a.Green,
+			a.Red,
+			a.Errored,
+			a.Replayed,
+			a.SavedSeconds,
+			a.TimeToVerdictMedianMs,
+			a.TimeToVerdictP90Ms,
+			a.Stages,
+			a.FixLoops,
+			a.FixLoopSeconds,
+			a.FixLoopMedianSeconds,
+			a.AbandonedLoops,
+		}
+		batch.Queue(insertRollup, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &InsertRollupBatchResults{br, len(arg), false}
+}
+
+func (b *InsertRollupBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *InsertRollupBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
 const insertRunFact = `-- name: InsertRunFact :batchexec
 INSERT INTO run_facts (
     run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, answered_from, saved_seconds,
