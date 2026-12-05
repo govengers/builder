@@ -614,9 +614,9 @@ func (m *Machine) Fence() {
 // Stop is the agent's stop (B86): it reports no free slot, starts nothing more, stops every
 // executing pair, which reports `finished` errored "the agent stopped", removes and releases its
 // sandbox, and returns once every execution ended and the leader settled every verdict (one it had
-// not written would be dropped with the connection), or ctx ended. Its frames are queued with
-// its transitions; its return, at ctx's end too, queues none, so a Flush on the same deadline
-// loses nothing to it.
+// not written would be dropped with the connection), or ctx ended. Frames may still be queued
+// after it returns (a late removal, a fenced execution's end, a reconnect's Deliver): each one is
+// backed by the store, so the next start sends it again.
 func (m *Machine) Stop(ctx context.Context) {
 	m.mutex.Lock()
 	m.stopped = true
@@ -659,8 +659,8 @@ func (m *Machine) Cleaned() {
 }
 
 // Flush waits until every queued frame was written or dropped with its connection, or ctx ended:
-// after a stop, the last `finished`, `released` and `capacity` reach the leader before the socket
-// closes (B84, B86).
+// after a stop, the last `finished`, `released` and `capacity` go out before the socket closes as
+// far as the deadline allows; what does not is kept in the store for the next start (B84, B86).
 func (m *Machine) Flush(ctx context.Context) {
 	for {
 		m.mutex.Lock()

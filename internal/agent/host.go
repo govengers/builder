@@ -172,9 +172,10 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		case <-running.Done():
 			return nil // another task ended the agent
 		}
-		// One deadline for both: the machine queues the stop's frames with its transitions and its
-		// sender writes them while Stop waits; Stop's return, at its bound too, queues nothing, so
-		// Flush needs no time of its own after it.
+		// One deadline for both, and Flush is best effort: the sender writes the stop's frames while
+		// Stop waits, and whatever is not written by the deadline (a late removal's released, a
+		// verdict queued again) is held durably, an outcome or a release in the store, and sent by
+		// the next start's hello, with its capacity counted anew (B86).
 		bounded, cancel := context.WithTimeout(context.Background(), cmp.Or(h.options.StopBound, stopBound))
 		defer cancel()
 		machine.Stop(bounded)

@@ -942,31 +942,126 @@ func TestManyRemovalsLeaveNothingBehind(t *testing.T) {
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).Free == 100 }, 10*time.Second, 5*time.Millisecond)
 }
 
-// A stop that reaches its bound with a verdict the leader never settles queues no frame on its
-// return: the frames it caused were queued while it waited, so a Flush on the same deadline
-// writes everything (B86).
-func TestAStopAtItsBoundQueuesNothingOnItsReturn(t *testing.T) {
+// lateRemovals executes until its context ends; its sandbox's removal waits until let goes.
+type lateRemovals struct {
+	started chan uuid.UUID
+	letGo   chan struct{}
+}
+
+func newLateRemovals() *lateRemovals {
+	return &lateRemovals{started: make(chan uuid.UUID, 4), letGo: make(chan struct{})}
+}
+
+func (l *lateRemovals) Execute(ctx context.Context, assign protocol.Assign, started func(time.Time)) runs.Execution {
+	started(time.Now())
+	l.started <- assign.Run
+	<-ctx.Done()
+	return runs.Execution{Outcome: protocol.Outcome{Verdict: "errored"}, Release: func(context.Context) (runs.Release, error) {
+		<-l.letGo
+		return runs.Release{Sandbox: "sandbox-" + assign.Run.String()}, nil
+	}}
+}
+
+// restarted is a machine on kept after a restart: what it holds in its hello, its last capacity
+// once delivered, and the releases it sent.
+func restarted(t *testing.T, kept *store) (protocol.Hello, *machine) {
+	t.Helper()
+	again := newMachine(t, 1, kept)
+	require.NoError(t, again.Restore())
+	hello := again.Hello(uuid.New(), "test", limits())
+	again.welcome(9)
+	again.Deliver()
+	require.Eventually(t, func() bool { return lastCapacity(again.wire.sent()).Runs == 1 }, 5*time.Second, 5*time.Millisecond)
+	return hello, again
+}
+
+// Frames may be queued after the stop returned; each one is backed by the store, so the next
+// start's hello and its first frames tell the leader what the last connection did not (B86).
+func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 	t.Parallel()
-	agent := newMachine(t, 1, nil)
-	run := uuid.New()
-	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.wire.await(t, startedOf(run, 1))
-	bounded, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		agent.Stop(bounded) // the leader never settles: it returns at its bound
-	}()
-	agent.wire.await(t, func(frame any) bool { // the stop's last capacity, while it still waits
-		capacity, ok := frame.(protocol.CapacityReport)
-		return ok && capacity.Free == 0 && len(capacity.Occupied) == 0
+	t.Run("a removal that ends after the stop", func(t *testing.T) {
+		t.Parallel()
+		kept, late := newStore(), newLateRemovals()
+		first := newMachineWith(t, 1, kept, func(options *runs.Options) { options.Executor = late })
+		run := uuid.New()
+		require.NoError(t, first.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+		<-late.started
+		bounded, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		first.Stop(bounded) // its removal goes on past the stop's bound
+		first.wire.connect(false)
+		close(late.letGo) // released and capacity are queued now, with no connection to take them
+		require.Eventually(t, func() bool { return kept.hasReleased(run) }, 5*time.Second, 5*time.Millisecond)
+		first.Close()
+		first.Wait()
+
+		hello, again := restarted(t, kept)
+		require.Len(t, hello.HeldRuns(), 1, "the verdict the stop gave is held")
+		require.Equal(t, runs.SummaryAgentStopped, hello.HeldRuns()[0].Outcome.Summary)
+		again.wire.await(t, releasedOf(run))
+		require.Empty(t, lastCapacity(again.wire.sent()).Occupied, "the leader's view of the slot ends right")
 	})
-	require.Positive(t, count(agent.wire.sent(), finishedOf(run)))
-	require.Positive(t, count(agent.wire.sent(), releasedOf(run)))
-	before := len(agent.wire.sent())
-	<-stopped
-	require.Error(t, bounded.Err(), "the stop waited to its bound")
-	agent.Flush(context.Background())
-	require.Len(t, agent.wire.sent(), before, "the stop's return queued a frame")
+	t.Run("an execution the fence abandoned", func(t *testing.T) {
+		t.Parallel()
+		kept, late := newStore(), newLateRemovals()
+		first := newMachineWith(t, 1, kept, func(options *runs.Options) { options.Executor = late })
+		run := uuid.New()
+		require.NoError(t, first.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+		<-late.started
+		first.wire.connect(false)
+		first.Fence()
+		bounded, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		first.Stop(bounded)
+		close(late.letGo)
+		require.Eventually(t, func() bool { return kept.hasReleased(run) }, 5*time.Second, 5*time.Millisecond)
+		first.Close()
+		first.Wait()
+
+		hello, again := restarted(t, kept)
+		require.Empty(t, hello.HeldRuns(), "an abandoned run has no verdict: the leader errs it as restarted")
+		again.wire.await(t, releasedOf(run))
+		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
+	})
+	t.Run("a removal that succeeds as the machine closes", func(t *testing.T) {
+		t.Parallel()
+		kept, late := newStore(), newLateRemovals()
+		first := newMachineWith(t, 1, kept, func(options *runs.Options) { options.Executor = late })
+		run := uuid.New()
+		require.NoError(t, first.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+		<-late.started
+		bounded, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		first.Stop(bounded)
+		first.Close()
+		close(late.letGo) // the removal succeeds after Close
+		first.Wait()
+		require.True(t, kept.hasReleased(run), "the release was kept before the machine ended")
+
+		hello, again := restarted(t, kept)
+		require.Len(t, hello.HeldRuns(), 1)
+		again.wire.await(t, releasedOf(run))
+		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
+	})
+	t.Run("a reconnect after the stop", func(t *testing.T) {
+		t.Parallel()
+		kept := newStore()
+		first := newMachine(t, 1, kept)
+		run := uuid.New()
+		require.NoError(t, first.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+		first.wire.await(t, startedOf(run, 1))
+		bounded, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		first.Stop(bounded) // never settled
+		first.wire.connect(false)
+		first.welcome(2)
+		first.Deliver() // finished and capacity again, with no connection to take them
+		first.Close()
+		first.Wait()
+
+		hello, again := restarted(t, kept)
+		require.Len(t, hello.HeldRuns(), 1, "the verdict is held")
+		again.wire.await(t, finishedOf(run))
+		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
+	})
 }
