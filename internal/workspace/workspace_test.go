@@ -379,3 +379,8 @@ func requireTimesFromIDs(t *testing.T, source *source, tree, directory string) {
 	require.NoError(t, err)
 	require.True(t, expected.Equal(information.ModTime()), "the workspace itself has its tree's time")
 }
+
+func (s *source) treeOf(commit string) string {
+	s.t.Helper()
+	return s.git("rev-parse", commit+"^{tree}")
+}
