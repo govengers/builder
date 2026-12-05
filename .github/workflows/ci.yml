@@ -57,10 +57,11 @@ jobs:
       attestations: write # store the attestation
       actions: read # check reads the run's job times
 
-  # A red scheduled or dispatched run opens an issue, every further red run comments, the next green one closes it
+  # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
+  # closes it; a run dispatched on a branch alerts nobody
   alert:
     needs: service
-    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
     uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
     with:
       result: ${{ needs.service.result }}

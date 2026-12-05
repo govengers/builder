@@ -298,11 +298,11 @@ jobs:
         working-directory: deploy/compose
         run: docker compose -p builder down -v
 
-  # A red scheduled or dispatched run opens an issue, every further red run comments, the next green one closes it
-  # (TST-021)
+  # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
+  # closes it; a run dispatched on a branch alerts nobody (TST-021)
   alert:
     needs: [sandbox, compose]
-    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
     uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
     with:
       result: ${{ contains(needs.*.result, 'failure') && 'failure' || (contains(needs.*.result, 'cancelled') && 'cancelled' || 'success') }}
