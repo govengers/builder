@@ -65,7 +65,7 @@ func TestADayAddsUpItsRunsPerScope(t *testing.T) {
 
 	every := scopeOf(t, rollups, model.EveryProject)
 	require.Empty(t, every.Project)
-	require.Equal(t, starts, every.Day)
+	require.Equal(t, time.Date(starts.Year(), starts.Month(), starts.Day(), 0, 0, 0, 0, time.UTC), every.Day, "the date, at midnight UTC")
 	require.Equal(t, []int{4, 2, 1, 1, 1}, []int{every.Runs, every.Green, every.Red, every.Errored, every.Replayed})
 	require.Equal(t, int64(90), every.SavedSeconds)
 	// 50, 1000, 1000, 9000 by the nearest rank, as Live's figures

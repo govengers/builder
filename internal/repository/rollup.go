@@ -217,7 +217,7 @@ func (r *RollupRepository) Rollups(ctx context.Context, project string, first, l
 	}
 	rollups := make([]model.RunRollup, 0, len(rows))
 	for _, row := range rows {
-		rollup, err := toRollup(row, first.Location())
+		rollup, err := toRollup(row)
 		if err != nil {
 			return nil, err
 		}
@@ -291,15 +291,15 @@ func toRollupRow(day time.Time, rollup model.RunRollup) (sqlc.InsertRollupParams
 	}, nil
 }
 
-// toRollup reads a rollup row; its day is midnight of that date in location, the read's time zone.
-func toRollup(row sqlc.RunRollup, location *time.Location) (model.RunRollup, error) {
+// toRollup reads a rollup row; its day is the date, at midnight UTC (model.DateOf).
+func toRollup(row sqlc.RunRollup) (model.RunRollup, error) {
 	stages := map[model.Stage]model.StageTotal{}
 	if err := json.Unmarshal(row.Stages, &stages); err != nil {
 		return model.RunRollup{}, fmt.Errorf("the stages of the rollup of %s: %w", row.Day.Time.Format(time.DateOnly), err)
 	}
 	day := row.Day.Time
 	return model.RunRollup{
-		Day: time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, location), ProjectID: row.ProjectID, Project: row.Project,
+		Day: time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC), ProjectID: row.ProjectID, Project: row.Project,
 		Runs: int(row.Runs), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), Replayed: int(row.Replayed),
 		SavedSeconds: row.SavedSeconds, TimeToVerdictMedianMs: row.TimeToVerdictMedianMs, TimeToVerdictP90Ms: row.TimeToVerdictP90Ms,
 		Stages: stages, FixLoops: int(row.FixLoops), FixLoopSeconds: row.FixLoopSeconds, FixLoopMedianSeconds: row.FixLoopMedianSeconds,

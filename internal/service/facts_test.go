@@ -670,9 +670,9 @@ func TestTheFactRetentionKeepsTheOldestLocalDayWhole(t *testing.T) {
 			})
 			require.NoError(t, err)
 			retained := model.RetainedAt(time.Now(), location, 7)
-			kept := retained.FirstDay.Add(30 * time.Minute)      // the first half hour of the oldest local day
+			kept := retained.FirstStart.Add(30 * time.Minute)    // the first half hour of the oldest local day
 			dropped := retained.FirstPartition.Add(-time.Minute) // in the partition before
-			require.True(t, dropped.Before(retained.FirstDay), "a minute of a day past the retention")
+			require.True(t, dropped.Before(retained.FirstStart), "a minute of a day past the retention")
 			_, err = fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
 				SELECT uuidv7(), (at AT TIME ZONE 'UTC')::date, at, uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1
 				FROM unnest($1::timestamptz[]) AS at`, []time.Time{kept, dropped})

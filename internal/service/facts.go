@@ -101,8 +101,8 @@ func NewFactService(options *FactServiceOptions) (*FactService, error) {
 	if options.Registerer != nil {
 		stuck := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: options.Namespace, Subsystem: "rollup", Name: "stuck_day_seconds",
-			Help: "Age of the oldest mark of a day due for its Insights rollups while the passes stop before today; 0 when the last pass reached today.",
-		}, created.rollupLag.seconds)
+			Help: "Seconds since the first Insights rollup pass that stopped before today, while none since reached today; 0 when the last pass reached today.",
+		}, func() float64 { return created.rollupLag.seconds(created.now()) })
 		if err := options.Registerer.Register(stuck); err != nil {
 			return nil, fmt.Errorf("fact service: register metrics: %w", err)
 		}
@@ -216,7 +216,7 @@ func (s *FactService) CatchUp(ctx context.Context) error {
 	we := wideevent.Begin(s.emitter, "facts.catch_up")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	since := s.retained(s.now()).FirstDay
+	since := s.retained(s.now()).FirstStart
 	total, skipped, after := 0, 0, model.Run{}
 	var failure error
 	for {

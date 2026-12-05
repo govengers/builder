@@ -30,13 +30,19 @@ type rollupFixture struct {
 
 func newRollupFixture(t *testing.T, now time.Time, retentionDays int) *rollupFixture {
 	t.Helper()
+	return newRollupFixtureIn(t, now, retentionDays, berlin)
+}
+
+// newRollupFixtureIn is a rollup fixture keeping the days of location.
+func newRollupFixtureIn(t *testing.T, now time.Time, retentionDays int, location *time.Location) *rollupFixture {
+	t.Helper()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
 	fixture := &rollupFixture{
 		repositories: repositories, pool: pool, events: &testapplication.Events{}, metrics: prometheus.NewRegistry(), now: now, project: uuid.New(),
 	}
 	facts, err := service.NewFactService(&service.FactServiceOptions{
 		FactRepository: repositories.Facts, Emitter: fixture.events, RetentionDays: retentionDays,
-		RollupRepository: repositories.Rollups, TimeZone: berlin, Now: func() time.Time { return fixture.now },
+		RollupRepository: repositories.Rollups, TimeZone: location, Now: func() time.Time { return fixture.now },
 		Registerer: fixture.metrics, Namespace: "builder",
 	})
 	require.NoError(t, err)
@@ -314,7 +320,8 @@ func TestAPassCutOffAfterADayComputesTheDaysAfterItOnTheNextStart(t *testing.T) 
 	require.Equal(t, "failure", failed["outcome"])
 	require.Equal(t, "2026-12-08", failed["rollups"].(map[string]any)["stuck_day"])
 	require.Equal(t, 1, fixture.day(t, "", december(7, 0)).FixLoops, "the late green's day is committed")
-	require.Positive(t, fixture.stuckSeconds(t), "the stuck day shows")
+	fixture.now = fixture.now.Add(time.Minute)
+	require.Equal(t, 60.0, fixture.stuckSeconds(t), "the stuck day shows")
 	dirty, err := fixture.repositories.Rollups.DirtyDays(t.Context())
 	require.NoError(t, err)
 	require.Len(t, dirty, 1, "the late fact's mark waits for the chain to reach today")
@@ -334,8 +341,9 @@ func TestAPassCutOffAfterADayComputesTheDaysAfterItOnTheNextStart(t *testing.T) 
 	require.Empty(t, dirty)
 }
 
-// A day that keeps failing stops every pass there, and the gauge counts from its oldest mark until a
-// pass reaches today: later days depend on its loop states, so none is published past it (B118).
+// A day that keeps failing stops every pass there, and the gauge counts from the first pass that
+// failed until a pass reaches today: later days depend on its loop states, so none is published
+// past it (B118). The mark's age does not start it: one transient failure starts at 0.
 func TestADayThatKeepsFailingHoldsThePassesAndShows(t *testing.T) {
 	t.Parallel()
 	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
@@ -343,12 +351,15 @@ func TestADayThatKeepsFailingHoldsThePassesAndShows(t *testing.T) {
 	fixture.facts.RollUp(t.Context())
 	fixture.record(t, "check", today.AddDate(0, 0, -3).Add(10*time.Hour), model.VerdictGreen)
 	allow := fixture.refuseRollupsOf(t, today.AddDate(0, 0, -3))
+	fixture.now = fixture.now.Add(time.Hour) // the mark is an hour old at the first failure
 	fixture.facts.RollUp(t.Context())
-	first := fixture.stuckSeconds(t)
-	require.Positive(t, first)
-	fixture.record(t, "check", today.Add(11*time.Hour), model.VerdictGreen)
+	require.Zero(t, fixture.stuckSeconds(t), "counted from the failed pass, not from the mark")
+	fixture.now = fixture.now.Add(10 * time.Minute)
+	require.Equal(t, 600.0, fixture.stuckSeconds(t))
+	fixture.record(t, "check", today.Add(13*time.Hour), model.VerdictGreen)
 	fixture.facts.RollUp(t.Context())
-	require.GreaterOrEqual(t, fixture.stuckSeconds(t), first, "still counted from the oldest mark")
+	fixture.now = fixture.now.Add(5 * time.Minute)
+	require.Equal(t, 900.0, fixture.stuckSeconds(t), "still from the first failed pass")
 	require.Zero(t, fixture.day(t, "", today).Runs, "today waits behind the failing day")
 
 	allow()
@@ -375,4 +386,55 @@ func TestADayOfMoreFactsThanAPageReadsThemAll(t *testing.T) {
 		runs[fact.RunID] = true
 	}
 	require.Len(t, runs, 10, "each once")
+}
+
+// A pass across a day whose midnight DST skips computes every day through today, today included,
+// and clears its marks: Cairo's 24 April 2026 begins at 01:00 (B118).
+func TestAPassAcrossASkippedMidnightReachesToday(t *testing.T) {
+	t.Parallel()
+	cairo, err := time.LoadLocation("Africa/Cairo")
+	require.NoError(t, err)
+	fixture := newRollupFixtureIn(t, time.Date(2026, 4, 26, 12, 0, 0, 0, cairo), 7, cairo)
+	fixture.record(t, "check", time.Date(2026, 4, 23, 10, 0, 0, 0, cairo), model.VerdictRed)
+	fixture.record(t, "check", time.Date(2026, 4, 24, 1, 30, 0, 0, cairo), model.VerdictRed) // the skipped day's first hour
+	fixture.record(t, "check", time.Date(2026, 4, 26, 9, 0, 0, 0, cairo), model.VerdictGreen)
+
+	fixture.facts.RollUp(t.Context())
+	require.EqualValues(t, 8, lastRollUp(t, fixture.events)["days"], "19 to 26 April, each once")
+	for day, runs := range map[int]int{23: 1, 24: 1, 25: 0, 26: 1} {
+		require.Equal(t, runs, fixture.dayOf(t, time.Date(2026, 4, day, 0, 0, 0, 0, time.UTC)).Runs, "%d April", day)
+	}
+	require.Equal(t, 1, fixture.dayOf(t, time.Date(2026, 4, 26, 0, 0, 0, 0, time.UTC)).FixLoops)
+	dirty, err := fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, dirty, "today's transaction cleared the marks")
+	require.Zero(t, fixture.stuckSeconds(t))
+
+	fixture.facts.RollUp(t.Context())
+	require.EqualValues(t, 1, lastRollUp(t, fixture.events)["days"], "today only")
+}
+
+// A day after which DST falls back at midnight lasts 25 hours and holds the runs of both of its
+// last hours: Santiago's 4 April 2026 ends at 24:00 -03, which is 23:00 -04 (B118).
+func TestADayOfTwentyFiveHoursHoldsItsRepeatedHour(t *testing.T) {
+	t.Parallel()
+	santiago, err := time.LoadLocation("America/Santiago")
+	require.NoError(t, err)
+	fixture := newRollupFixtureIn(t, time.Date(2026, 4, 5, 12, 0, 0, 0, santiago), 7, santiago)
+	fixture.record(t, "check", time.Date(2026, 4, 5, 2, 30, 0, 0, time.UTC), model.VerdictGreen) // 23:30 -03, the first 23:30
+	fixture.record(t, "check", time.Date(2026, 4, 5, 3, 30, 0, 0, time.UTC), model.VerdictGreen) // 23:30 -04, the second
+	fixture.record(t, "check", time.Date(2026, 4, 5, 4, 30, 0, 0, time.UTC), model.VerdictGreen) // 00:30 -04 on 5 April
+
+	fixture.facts.RollUp(t.Context())
+	require.Equal(t, 2, fixture.dayOf(t, time.Date(2026, 4, 4, 0, 0, 0, 0, time.UTC)).Runs)
+	require.Equal(t, 1, fixture.dayOf(t, time.Date(2026, 4, 5, 0, 0, 0, 0, time.UTC)).Runs)
+	dirty, err := fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, dirty)
+}
+
+// dayOf is the rollup of every project of a date.
+func (f *rollupFixture) dayOf(t *testing.T, date time.Time) model.RunRollup {
+	t.Helper()
+	return f.day(t, "", date)
 }

@@ -54,7 +54,7 @@ type StageTotal struct {
 // RunRollup is what one day's fact records of one scope add up to (B118). ProjectID is
 // EveryProject (and Project "") for the rollup of every project.
 type RunRollup struct {
-	Day                   time.Time // the day's midnight in the server's TIME_ZONE
+	Day                   time.Time // the date of the server's TIME_ZONE, at midnight UTC (DateOf)
 	ProjectID             uuid.UUID
 	Project               string
 	Runs                  int
@@ -238,13 +238,13 @@ func (s *scope) count(runs []RollupFact, loops []time.Duration, abandoned int) {
 	s.abandoned += abandoned
 }
 
-func (s *scope) rollup(day time.Time, projectID uuid.UUID) RunRollup {
+func (s *scope) rollup(starts time.Time, projectID uuid.UUID) RunRollup {
 	var loopSeconds int64
 	for _, length := range s.loops {
 		loopSeconds += int64(length / time.Second)
 	}
 	return RunRollup{
-		Day: day, ProjectID: projectID, Project: s.project, Runs: s.runs, Green: s.green, Red: s.red, Errored: s.errored,
+		Day: DateOf(starts, starts.Location()), ProjectID: projectID, Project: s.project, Runs: s.runs, Green: s.green, Red: s.red, Errored: s.errored,
 		Replayed: s.replayed, SavedSeconds: s.saved, TimeToVerdictMedianMs: in(Percentile(s.toVerdict, 0.5), time.Millisecond),
 		TimeToVerdictP90Ms: in(Percentile(s.toVerdict, 0.9), time.Millisecond), Stages: s.stages, FixLoops: len(s.loops),
 		FixLoopSeconds: loopSeconds, FixLoopMedianSeconds: in(Percentile(s.loops, 0.5), time.Second), AbandonedLoops: s.abandoned,
