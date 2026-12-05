@@ -3,8 +3,8 @@ package service_test
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -14,23 +14,20 @@ import (
 	"github.com/govengers/builder/internal/testapplication"
 )
 
-// mirrorResets records the resets of a project's mirror and whether the boundary was held.
+// mirrorResets records the resets of a project's mirror and checks that the project's lock is held.
 type mirrorResets struct {
-	mutex  sync.Mutex
-	held   bool
+	locks  *service.ProjectLocks
 	resets []int64
 	fail   error
 }
 
-func (m *mirrorResets) Hold(uuid.UUID) func() {
-	m.mutex.Lock()
-	m.held = true
-	return func() { m.held = false; m.mutex.Unlock() }
-}
-
-func (m *mirrorResets) ResetMirror(_ context.Context, _ uuid.UUID, urlGeneration int64) error {
-	if !m.held {
-		return errors.New("reset outside the project's boundary")
+func (m *mirrorResets) ResetMirror(_ context.Context, project uuid.UUID, urlGeneration int64) error {
+	free := make(chan struct{})
+	go func() { m.locks.Lock(project)(); close(free) }()
+	select {
+	case <-free:
+		return errors.New("reset outside the project's lock")
+	case <-time.After(20 * time.Millisecond):
 	}
 	if m.fail != nil {
 		return m.fail
@@ -42,8 +39,8 @@ func (m *mirrorResets) ResetMirror(_ context.Context, _ uuid.UUID, urlGeneration
 func TestAChangeOfTheOriginResetsTheMirrorBeforeItCommits(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
-	mirror := &mirrorResets{}
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror})
+	mirror := &mirrorResets{locks: service.NewProjectLocks()}
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)

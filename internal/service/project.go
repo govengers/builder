@@ -20,12 +20,12 @@ import (
 type ProjectService struct {
 	projects *repository.ProjectRepository
 	mirror   originChanges
+	locks    *ProjectLocks
 }
 
-// originChanges remove the former origin's mirror when a project's origin changes (B110): under
-// the project's admission boundary, before the change commits (MirrorPublisher).
+// originChanges remove the former origin's mirror when a project's origin changes (B110), before
+// the change commits (MirrorPublisher).
 type originChanges interface {
-	Hold(project uuid.UUID) (release func())
 	ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error
 }
 
@@ -35,14 +35,17 @@ type ProjectServiceOptions struct {
 	// Mirror is the origin mirror's publisher; without it a change of the origin leaves the mirror
 	// to the next fetch's mark (B111).
 	Mirror originChanges
+	// Locks are the projects' admission boundaries (B114), required with Mirror: the reset runs
+	// under the project's.
+	Locks *ProjectLocks
 }
 
-// NewProjectService fails without the ProjectRepository.
+// NewProjectService fails without the ProjectRepository, and with a Mirror but no Locks.
 func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) {
-	if options == nil || options.ProjectRepository == nil {
-		return nil, errors.New("project service: ProjectRepository is required")
+	if options == nil || options.ProjectRepository == nil || options.Mirror != nil && options.Locks == nil {
+		return nil, errors.New("project service: ProjectRepository is required, and Locks with a Mirror")
 	}
-	return &ProjectService{projects: options.ProjectRepository, mirror: options.Mirror}, nil
+	return &ProjectService{projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks}, nil
 }
 
 // Fields are the fields a project read filters, sorts and searches by.
@@ -86,8 +89,8 @@ func (s *ProjectService) Update(ctx context.Context, name string, change model.P
 	if err != nil {
 		return nil, err
 	}
-	release := s.mirror.Hold(current.ID)
-	defer release()
+	unlock := s.locks.Lock(current.ID)
+	defer unlock()
 	return s.projects.Update(ctx, name, func(locked model.Project) (model.Project, error) {
 		changed, err := change.Apply(locked)
 		if err != nil {

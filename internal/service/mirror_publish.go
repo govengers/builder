@@ -102,14 +102,9 @@ type MirrorPublished struct {
 	ConsolidationFailure error
 }
 
-// Hold takes the project's admission boundary for a change of its origin (B110); release gives
-// it back.
-func (p *MirrorPublisher) Hold(project uuid.UUID) (release func()) {
-	return p.locks.Lock(project)
-}
-
 // ResetMirror empties the project's mirror and marks it with the new URL generation; the caller
-// holds the project's boundary (Hold).
+// holds the project's lock (ProjectLocks). A reset deletes refs and writes a fresh blob: it needs
+// no hold of the objects (B117).
 func (p *MirrorPublisher) ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
 	return p.repositories.ResetMirror(ctx, project, urlGeneration)
 }
