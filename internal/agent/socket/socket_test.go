@@ -497,3 +497,26 @@ func TestARejectedGreetingDoesNotFeedTheFence(t *testing.T) {
 	_, dials := fake.largestGap()
 	require.GreaterOrEqual(t, dials, 2)
 }
+
+// Greeted closes once the first hello went out, not before: the agent's gate for its cleanup
+// (B86).
+func TestGreetedClosesWithTheFirstHello(t *testing.T) {
+	t.Parallel()
+	refused := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(refused.Close)
+	never := run(t, refused.URL, "bld_key", quick)
+	fake := newFrameServer(t, welcome)
+	greeted := run(t, fake.server.URL, "bld_key", quick)
+	select {
+	case <-greeted.socket.Greeted():
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no gate after a hello")
+	}
+	select {
+	case <-never.socket.Greeted():
+		require.FailNow(t, "a gate without a hello")
+	case <-time.After(300 * time.Millisecond):
+	}
+}

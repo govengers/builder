@@ -191,12 +191,17 @@ to start as any other pid and on any system but Linux.
 
 Not for people: the agent of a host (design B80), a service of its own beside the server. It keeps
 `<data>/agent` (`DATA_DIRECTORY`, default `/var/lib/builder`), whose lock admits one agent per data
-directory: a second one waits as a standby until the first ends. Its instance id is written once
-into `<data>/agent/instance-id`, its session is new at every start (B82). `METRICS_ADDRESS`
-(default `:9091`) serves `/metrics`, `/api/health` and `/api/ready`; `builder agent probe` asks
-`/api/ready` and exits 0 when the agent is ready, 1 otherwise, for a container's healthcheck
-(B101). An unready agent says why on the wide event `agent.unready`. A standby stopped while it
-waits ends without an error. Until W8e's socket client the agent never reports ready.
+directory: a second one waits as a standby until the first ends, and a standby stopped while it
+waits ends without an error. Its instance id is written once into `<data>/agent/instance-id`, its
+session is new at every start (B82). It dials the server's agents' socket at `BUILDER_URL` with
+its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with its slots
+(`RUNS_AT_ONCE`, default 4) and its sandboxes' limits (`SANDBOX_CPUS` 4, `SANDBOX_MEMORY_MEBIBYTES`
+8192, `SANDBOX_PROCESSES` 4096), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
+(default `/var/run/docker.sock`). `METRICS_ADDRESS` (default `:9091`) serves `/metrics`,
+`/api/health` and `/api/ready`: ready once its socket is up and its runtime answers (B101); an
+unready agent says why on the wide event `health.check`. `builder agent probe` asks `/api/ready`
+and exits 0 when the agent is ready, 1 otherwise, for a container's healthcheck. Until W8e's state
+machine and W8f it executes nothing.
 
 ## JSON events
 

@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,6 +107,9 @@ type Socket struct {
 
 	mutex   sync.Mutex
 	current *connection // the connection that delivers, nil without one
+
+	greeted     chan struct{} // closed once the first hello was written
+	greetedOnce sync.Once
 }
 
 // New checks the options.
@@ -114,7 +118,7 @@ func New(options *Options) (*Socket, error) {
 		options.Fence == nil || options.Emitter == nil || options.Registerer == nil {
 		return nil, errors.New("socket: the ServerURL, the Key, Hello, Welcomed, Fence, the Emitter and the Registerer are required")
 	}
-	url, err := socketURL(options.ServerURL)
+	url, err := URL(options.ServerURL)
 	if err != nil {
 		return nil, err
 	}
@@ -131,21 +135,33 @@ func New(options *Options) (*Socket, error) {
 	return &Socket{
 		url: url, header: header, hello: options.Hello, welcomed: options.Welcomed, frame: options.Frame, holding: options.Holding,
 		emitter: options.Emitter, rhythm: rhythm, fence: newFenceClock(rhythm.FenceAfter, options.Fence), reconnects: reconnects,
+		greeted: make(chan struct{}),
 	}, nil
 }
 
-// socketURL is the socket's URL behind the server's base URL: ws for http, wss for https.
-func socketURL(serverURL string) (string, error) {
-	base := strings.TrimSuffix(serverURL, "/")
-	switch {
-	case strings.HasPrefix(base, "https://"):
-		return "wss://" + strings.TrimPrefix(base, "https://") + protocol.Route, nil
-	case strings.HasPrefix(base, "http://"):
-		return "ws://" + strings.TrimPrefix(base, "http://") + protocol.Route, nil
-	default:
-		return "", fmt.Errorf("socket: BUILDER_URL %q is no http or https URL", serverURL)
+// URL is the socket's URL behind the server's base URL (BUILDER_URL): ws for http, wss for https;
+// an error for anything but an absolute http or https URL with a host, without credentials, a
+// query or a fragment.
+func URL(serverURL string) (string, error) {
+	parsed, err := url.Parse(serverURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("socket: BUILDER_URL %q is no absolute http or https URL with a host", serverURL)
 	}
+	parsed.Scheme = map[string]string{"http": "ws", "https": "wss"}[parsed.Scheme]
+	// The escaped path, so an escaped base (/team%2Fbuild) keeps its encoding.
+	escaped := strings.TrimSuffix(parsed.EscapedPath(), "/") + protocol.Route
+	unescaped, err := url.PathUnescape(escaped)
+	if err != nil {
+		return "", fmt.Errorf("socket: BUILDER_URL %q: %w", serverURL, err)
+	}
+	parsed.Path, parsed.RawPath = unescaped, escaped
+	return parsed.String(), nil
 }
+
+// Greeted is closed once the agent's first hello went out on a connection: the gate behind which
+// the agent may clean up what it holds (B86: hello before any cleanup).
+func (s *Socket) Greeted() <-chan struct{} { return s.greeted }
 
 // Connected says whether a connection delivers: the agent's readiness of its socket (B101).
 func (s *Socket) Connected() bool {
@@ -338,6 +354,7 @@ func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welco
 	if err := current.writeBy(s.hello(), deadline); err != nil {
 		return nil, s.closeCause(current, deadline, noWelcomeIfLate(fmt.Errorf("hello: %w", err)))
 	}
+	s.greetedOnce.Do(func() { close(s.greeted) })
 	if err := current.conn.SetReadDeadline(deadline); err != nil {
 		return nil, err
 	}
