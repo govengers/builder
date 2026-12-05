@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	livewireclient "github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -554,4 +555,33 @@ func TestARunNamesTheKeyThatRequestedIt(t *testing.T) {
 		}
 	}
 	require.True(t, found, "the run is in the list")
+}
+
+// A caller chooses its key's id (D18), so an answer lost after the create still names the key: the
+// repeat of the request is 409 not_replayable without the secret (D91), and the caller revokes
+// exactly the key of that id. An id already taken is a conflict, one of another version invalid.
+func TestACreatedKeyIsTheOneOfTheCallersID(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	id := livewireclient.NewUUIDv7()
+	options := &livewireclient.CallOptions{IdempotencyKey: livewireclient.NewIdempotencyKey()}
+	issued, err := admin.CreateKey(t.Context(), api.CreateKeyRequest{ID: &id, Name: "ci", Role: api.RoleMember}, options)
+	require.NoError(t, err)
+	require.Equal(t, id, issued.ID)
+
+	_, err = admin.CreateKey(t.Context(), api.CreateKeyRequest{ID: &id, Name: "ci", Role: api.RoleMember}, options)
+	require.True(t, livewireclient.IsNotReplayable(err), "the repeat answers no secret: %v", err)
+	revoked, err := admin.RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: id}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, revoked.RevokedAt)
+
+	_, err = admin.CreateKey(t.Context(), api.CreateKeyRequest{ID: &id, Name: "ci", Role: api.RoleMember}, nil)
+	var refused *livewireclient.Error
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, http.StatusConflict, refused.Status, "the id is taken")
+	other := uuid.New() // a version 4
+	_, err = admin.CreateKey(t.Context(), api.CreateKeyRequest{ID: &other, Name: "ci", Role: api.RoleMember}, nil)
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, http.StatusBadRequest, refused.Status, "a create takes a UUIDv7")
 }

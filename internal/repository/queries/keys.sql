@@ -1,6 +1,7 @@
 -- name: InsertAPIKey :one
-INSERT INTO api_keys (name, role, key_hash, created_by)
-VALUES (@name, @role, @key_hash, @created_by)
+-- The key's id is its creator's when it chose one (a client id, D18), else the database's.
+INSERT INTO api_keys (id, name, role, key_hash, created_by)
+VALUES (coalesce(sqlc.narg(id)::uuid, uuidv7()), @name, @role, @key_hash, @created_by)
 RETURNING *;
 
 -- name: InsertBootstrapAPIKey :execrows

@@ -40,7 +40,7 @@ that changes state live on the Live page) run on every change.
 | `ui/src/charts/` | builder's own chart pieces in the library's style: `StatTile` (a figure with a sparkline), `Sparkline`, `StatusBadge` (the status cell), `StageBar`, `VerdictBar`, the one tooltip (`tip.ts`, `ChartTip.vue`), and `palette.css`, the data colours of `docs/mockups/live.html`. |
 | `ui/src/shell/AppHeader.vue` | the mockup's top bar with tabs; the library's `AppShell` navigates by sidebar. |
 | `ui/src/log/` | the log stream client (`stream.ts`), the ANSI parser (`ansi.ts`), the line buffer and the virtualised view. |
-| `ui/src/runs/` | pure functions of runs: status, times and durations, the server's stages named and sized (`stages.ts`), the series of the Live page's sparklines. |
+| `ui/src/runs/` | pure functions of runs: status, times and durations, the server's stages named and sized (`stages.ts`), the series of the Live page's sparklines; and `RunRow.vue`, one run as the Live and Fleet pages list it. |
 
 Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
 `dd.MM.yyyy`, a clock time `HH:mm`, in the browser's time zone (the copy of govengers/ui's
@@ -94,8 +94,10 @@ change ends the live pair before the request that changes the cookie and builds 
 |-------|------|-------|
 | `/login` | sign in with a key | `POST /auth/login` |
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
-| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
+| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times (an agent's run also when its agent received it and when its verdict reached the leader), the agent (its name for an admin, its id otherwise), the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72); for an admin the live list of agents |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
+| `/keys` | API keys (an admin's, in the navigation for admins only): create with a role, the secret shown once, revoke behind a confirmation | the live list of keys, `createKey`, `revokeKey` |
+| `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list `agentRuns` (the running runs agents hold), `forgetAgent`, `runHousekeeping` |
 
 No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
 that clock at the local midnight (a timer set for midnight would fire late after the machine slept
@@ -130,6 +132,56 @@ Flakiness, Cache, Fleet and Insights appear in the navigation with their package
 
 For those pages: `StatTile`, `Sparkline`, `StatusBadge`, `VerdictBar` (any share by category), the
 tooltip and the palette are generic; `runs/status.ts` is the one place a run's status is named.
+
+## Keys (W15a)
+
+An admin creates a key with a name and a role: `member` (requests and cancels runs), `admin` (also
+projects, keys and agents) or `agent` (only the agents' socket, B82; it signs no browser in). The
+page chooses the key's id (a UUIDv7, livewire D18) and the Idempotency-Key once per create (D16),
+so a create without an answer is sent again as the same request and makes one key; its fields
+stay as sent until an answer comes, and a dialog closed meanwhile names the key and id that may
+exist, to revoke from the list. The answer
+carries the secret once (D91): the dialog shows it with a copy button and stays open until the
+admin confirms the copy; nothing stores it, and the page drops it as the dialog closes. While a
+create is on its way the dialog cannot be closed; an answer that comes after the page was left is
+not shown, a toast names the key to revoke. A create whose answer is gone (409 `not_replayable`)
+made a key nobody can read: the dialog offers to revoke exactly the key of the id it chose, behind
+a confirmation that shows the name, role and id; nothing is picked from the list. "New key" waits
+for the list's first snapshot. Revoking is one key at a time behind a confirmation: a batch with
+`revokeKey` may only revoke, and a key rotation is two requests, create, then revoke. The last
+active admin key cannot be revoked (409, said as such). Revoking the key this browser signed in
+with ends this session too, which the confirmation says; the key's other sessions, sockets and log
+streams end at once (B1).
+
+## Fleet (W15a)
+
+The Fleet page lists every agent the record knows (design B82), the most recently connected first:
+connected (its connection is current), gone (it ended, `disconnectedAt`) or forgotten
+(`forgottenAt`), with its version, the limits of one sandbox, its slots and its connection's
+generation. Under each agent are its running runs: the page reads all of them in one subscription
+of `agentRuns` (the runs the server narrows to the running runs agents hold, oldest first, at most
+100) and groups them, so the number of agents never adds subscriptions; past 100 the page says so,
+and each agent's line counts the runs shown. The server writes that narrowing as literals, so every
+plan of the statement, the generic plan of a re-run included, reads a partial index of open runs.
+A gone agent can be forgotten behind a confirmation (B85: its runs are not waited for any longer, and a later hello of
+its session is told to stop every run it holds); the server refuses a connected one, and the page
+offers it only for a gone one. An admin also requests a housekeeping pass there (`runHousekeeping`,
+B75); a worker starts it within a minute. The journeys connect agents with `test/fakeagent`, which dials, says
+hello and holds the connection until it is stopped; it takes no run (the journeys' server executes
+runs itself), so the runs under an agent are covered by the API test of the dispatch to agents and the
+grouping's unit test.
+
+## Stages
+
+The Run page names every stage the server names (`ui/src/runs/stages.ts`, `stageLabels`) and knows
+every field of a run's stages as a boundary (shown through `stageDurations`) or a size (a fact):
+both maps are typed over the generated client, and `stages.test.ts` compares them with
+`openapi.yaml`, so a stage or a stage field the server adds fails the UI's checks until it is named.
+An agent's run adds two marks to the Run page's times: Delivered is the time the agent's own
+`accepted` frame reports, by the agent's clock, and Reported is when the server received its
+verdict, by the server's; on another host the agent's clock may be off, so the span between them
+is only as exact as the two clocks agree. On the server, `TestTheAPINamesEveryStageOfTheModel` keeps the API's Stage enum equal to the
+model's stages: the agent's `assign`, `deliver` and `report` had reached clients outside the enum.
 
 ## A paused server (W8b, design B81)
 

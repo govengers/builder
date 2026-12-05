@@ -56,6 +56,8 @@ func (k APIKey) Active() bool { return k.RevokedAt == nil }
 
 // NewAPIKey is a key to issue.
 type NewAPIKey struct {
+	// ID is the key's id when its creator chose it, nil for one the database picks.
+	ID   *uuid.UUID
 	Name string
 	Role Role
 }

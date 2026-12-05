@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	livewireclient "github.com/govengers/livewire/client"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // The dispatch of runs to agents (EXECUTION=agent, B83, B84) is driven by a fake agent over a
@@ -57,6 +59,21 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	require.Equal(t, commit, assign.Commit)
 	assigned := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateRunning })
 	require.Equal(t, keyID, *assigned.AgentID, "assigned to the agent in one guarded move")
+	// the API names the agent, and the runs list finds the agent's running runs (the Fleet page)
+	admin := application.Client(t, testapplication.AdminKey)
+	item, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
+	require.NoError(t, err)
+	require.Equal(t, &keyID, item.AgentID)
+	running, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{Filter: &apiclient.RunsFilter{Where: new(livewireclient.And(
+		apiclient.RunsAgentIDEqual(keyID), apiclient.RunsStateEqual(apiclient.RunsStateRunning),
+	))}})
+	require.NoError(t, err)
+	require.Len(t, running.Items, 1)
+	require.Equal(t, run, running.Items[0].ID)
+	held, err := admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, held.Items, 1, "the agents' running runs, the Fleet page's read")
+	require.Equal(t, run, held.Items[0].ID)
 
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
@@ -66,6 +83,9 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	})
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the report of its own fence, not the other")
+	held, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Empty(t, held.Items, "a finished run leaves the agents' running runs")
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
@@ -137,12 +157,19 @@ func TestACancelledRunIsSettledOnItsAgent(t *testing.T) {
 	run := requestRef(t, application, commit)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
+	admin := application.Client(t, testapplication.AdminKey)
+	held, err := admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, held.Items, 1, "the assigned run is the agent's running run")
 
-	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	_, err = application.Runs.Cancel(asAdmin(t, application), run)
 	require.NoError(t, err)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, settled)
+	held, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Empty(t, held.Items, "a cancelled run leaves the agents' running runs")
 }
 
 // An assignment whose commit lands while its agent reconnects is in the new connection's welcome:
