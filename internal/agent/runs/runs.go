@@ -93,7 +93,8 @@ type Store interface {
 // if that connection's welcome named generation, failing otherwise. LogBytes, optional, answers
 // how much of an executing pair's log the agent has (B86's hello); it is called under the
 // machine's lock and must not call back into it. Backoff is the first wait before a durable write
-// or a removal is tried again, 0.5 s when zero; it doubles to 30 s.
+// or a removal is tried again, 0.5 s when zero; it doubles to 30 s. Cleaning says the agent first
+// removes what an earlier process left (B86): no free slot and no start until Cleaned.
 type Options struct {
 	Runs     int
 	Executor Executor
@@ -103,6 +104,7 @@ type Options struct {
 	Now      func() time.Time
 	LogBytes func(pair Pair) int64
 	Backoff  time.Duration
+	Cleaning bool
 }
 
 // SummaryAgentStopped is the verdict of a run the agent's stop ended (B86).
@@ -132,6 +134,8 @@ type Machine struct {
 	fenced bool
 	// stopped is the agent's stop (B86): no free slot, nothing starts.
 	stopped bool
+	// cleaning is the removal of an earlier process's leftovers (B86): no free slot, nothing starts.
+	cleaning bool
 	// releases are the kept releases not yet reflected by a delivered capacity (B84).
 	releases map[Pair]protocol.Released
 	// removals are the store's removals, done in order outside the lock and retried until they
@@ -187,7 +191,7 @@ func New(options Options) (*Machine, error) {
 		options.Backoff = backoffFirst
 	}
 	machine := &Machine{
-		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{},
+		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{}, cleaning: options.Cleaning,
 		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), removalsWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
 	}
 	machine.wait.Go(machine.deliverQueue)
@@ -407,7 +411,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 // startWaiting starts received pairs, lowest sequence first, while fewer than Runs execute and the
 // agent is neither fenced nor stopped; the lock is held.
 func (m *Machine) startWaiting() {
-	if m.fenced || m.stopped {
+	if m.fenced || m.stopped || m.cleaning {
 		return
 	}
 	var waiting []*pair
@@ -625,6 +629,19 @@ func (m *Machine) Stop(ctx context.Context) {
 	}
 }
 
+// Cleaned ends the removal of an earlier process's leftovers (B86): the agent's slots are free to
+// count, its waiting pairs start, and its capacity says so.
+func (m *Machine) Cleaned() {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if !m.cleaning {
+		return
+	}
+	m.cleaning = false
+	m.startWaiting()
+	m.enqueueCapacity()
+}
+
 // Holding says whether the agent holds a running run: it then dials at least every second (B82).
 func (m *Machine) Holding() bool {
 	m.mutex.Lock()
@@ -669,7 +686,7 @@ func (m *Machine) enqueueCapacity() {
 	occupied := m.occupied()
 	// occupied reports the truth and may exceed Runs when the leader over-assigns; free clamps at 0
 	free := max(0, m.options.Runs-len(occupied))
-	if m.stopped {
+	if m.stopped || m.cleaning {
 		free = 0
 	}
 	reflected := slices.Collect(maps.Keys(m.releases))

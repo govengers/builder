@@ -117,7 +117,7 @@ func (h *Host) Checks() map[string]health.Check {
 func (h *Host) Start(ctx context.Context, identity Identity) error {
 	var connection *socket.Socket
 	machine, err := runs.New(runs.Options{
-		Runs: h.options.Runs, Executor: h.options.Executor, Store: h.options.Store, Emitter: h.options.Emitter,
+		Runs: h.options.Runs, Executor: h.options.Executor, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
 		Send: func(generation int64, frame any) error { return connection.Send(generation, frame) },
 	})
 	if err != nil {
@@ -160,7 +160,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	})
 	defer stopping()
 	return runBoth(delivering, connection.Run, connection.Greeted(), func(running context.Context) error {
-		go h.removeLeftovers(running)
+		go h.removeLeftovers(running, machine)
 		return runtime.Watch(running)
 	})
 }
@@ -170,17 +170,22 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 const stopBound = 25 * time.Second
 
 // removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
-// with backoff while something is left; the agent is not ready until it is done.
-func (h *Host) removeLeftovers(ctx context.Context) {
-	if h.options.RemoveLeftovers == nil {
+// with backoff while something is left; until it is done the agent is not ready and reports no
+// free slot, so no assignment prepares beside the removal.
+func (h *Host) removeLeftovers(ctx context.Context, machine *runs.Machine) {
+	cleaned := func() {
 		h.cleaned.Store(true)
+		machine.Cleaned()
+	}
+	if h.options.RemoveLeftovers == nil {
+		cleaned()
 		return
 	}
 	wait := 500 * time.Millisecond
 	for {
 		err := h.options.RemoveLeftovers(ctx)
 		if err == nil {
-			h.cleaned.Store(true)
+			cleaned()
 			return
 		}
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")

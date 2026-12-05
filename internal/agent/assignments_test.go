@@ -3,7 +3,9 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,17 +160,32 @@ func awaitRun(t *testing.T, application *testapplication.Application, id uuid.UU
 // hosted runs a Host as session until the test ends, with greenRuns and store.
 func hosted(t *testing.T, application *testapplication.Application, key string, session uuid.UUID, store runs.Store) {
 	t.Helper()
+	hostedAs(t, application, key, hosting{session: session, store: store})
+}
+
+// hosting is how a test's Host runs: its session, its store and its removal of an earlier
+// process's leftovers (none when nil).
+type hosting struct {
+	session         uuid.UUID
+	store           runs.Store
+	removeLeftovers func(context.Context) error
+}
+
+// hostedAs runs a Host as hosts says until the test ends, with greenRuns.
+func hostedAs(t *testing.T, application *testapplication.Application, key string, hosts hosting) {
+	t.Helper()
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: greenRuns{}, Store: store,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: greenRuns{}, Store: hosts.store,
+		RemoveLeftovers: hosts.removeLeftovers,
+		Rhythm:          socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	ended := make(chan error, 1)
-	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: session}) }()
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: hosts.session}) }()
 	t.Cleanup(func() {
 		cancel()
 		require.NoError(t, <-ended)
@@ -291,4 +308,38 @@ func TestTheAgentsStopFinishesItsRunsErrored(t *testing.T) {
 	stopped := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictErrored, stopped.Verdict)
 	require.Equal(t, runs.SummaryAgentStopped, stopped.Summary)
+}
+
+// No assignment reaches the agent before its removal of an earlier process's leftovers ended: it
+// reports no free slot meanwhile, also while a removal fails and is tried again (B86).
+func TestNoAssignmentPreparesBeforeTheLeftoversAreGone(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	commit := project(t, application)
+	removing, done := make(chan struct{}, 16), make(chan struct{})
+	var calls atomic.Int32
+	hostedAs(t, application, key, hosting{session: uuid.New(), store: newMemoryStore(), removeLeftovers: func(ctx context.Context) error {
+		removing <- struct{}{}
+		if calls.Add(1) == 1 {
+			return errors.New("the network is still in use")
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}})
+	<-removing
+	<-removing // the second try, after the first failed
+	run := requestRef(t, application, commit)
+	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	current, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, current.State, "no free slot while the leftovers go")
+
+	close(done)
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
 }
