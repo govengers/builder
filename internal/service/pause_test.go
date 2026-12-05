@@ -155,8 +155,13 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	whileAway, cancelWhileAway := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancelWhileAway()
 	for size < whole { // each wait ends with more bytes of the log, an event of the log
-		size, _, err = reader.Wait(whileAway, size)
+		// A wait answers at once once the log is complete, whatever its context: the loop checks
+		// the bound itself, and a log complete short of whole fails at once.
+		require.NoError(t, whileAway.Err(), "the log never became whole while the database was away")
+		var complete bool
+		size, complete, err = reader.Wait(whileAway, size)
 		require.NoError(t, err, "the log never became whole while the database was away")
+		require.False(t, complete && size < whole, "the log completed at %d bytes, short of %d", size, whole)
 	}
 	time.Sleep(absence) //nolint:forbidigo // the outage itself, not a synchronisation: nothing of the pause may count time
 	database.Start(t)
@@ -178,7 +183,8 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	ending, cancelEnding := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancelEnding()
 	for complete := false; !complete; { // the log ends with the verdict in the record
-		_, complete, err = reader.Wait(ending, size)
+		require.NoError(t, ending.Err(), "the log never ended with the verdict")
+		size, complete, err = reader.Wait(ending, size)
 		require.NoError(t, err, "the log never ended with the verdict")
 	}
 	ended, err := reader.Ended(ending)

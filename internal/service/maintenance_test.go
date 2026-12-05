@@ -164,7 +164,9 @@ func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		run, err := application.Runs.ByID(t.Context(), requested.ID)
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.MaintenanceUntil != nil && run.MaintenanceUntil.Equal(end)
 	}, 10*time.Second, 20*time.Millisecond, "the intake moved the deadline")
 	run, err := application.Runs.ByID(t.Context(), requested.ID)

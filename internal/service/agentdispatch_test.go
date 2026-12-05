@@ -34,9 +34,14 @@ func awaitRun(t *testing.T, application *testapplication.Application, id uuid.UU
 	t.Helper()
 	var current *model.Run
 	require.Eventually(t, func() bool {
-		var err error
-		current, err = application.Runs.ByID(t.Context(), id)
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
+		defer cancel()
+		read, err := application.Runs.ByID(look, id)
+		if look.Err() != nil {
+			return false // a slow look is looked at again
+		}
 		require.NoError(t, err)
+		current = read
 		return done(*current)
 	}, 20*time.Second, 10*time.Millisecond)
 	return *current

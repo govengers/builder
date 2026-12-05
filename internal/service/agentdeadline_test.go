@@ -256,7 +256,12 @@ func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
 	agent, assign := assigned(t, application, key, hello)
 	require.NoError(t, agent.Connection.Close())
 	require.Eventually(t, func() bool { // the record shows the disconnect after the hub ended the connection
-		listed, err := application.Agents.List(t.Context())
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
+		defer cancel()
+		listed, err := application.Agents.List(look)
+		if look.Err() != nil {
+			return false
+		}
 		require.NoError(t, err)
 		return listed[0].DisconnectedAt != nil
 	}, 5*time.Second, 10*time.Millisecond)
