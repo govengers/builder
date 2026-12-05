@@ -13,12 +13,11 @@ func ProveEqual(ctx context.Context, workspaces *Workspaces, directory, tree str
 // GoRun is goRun for the tests.
 var GoRun = goRun
 
-// PanicBeforeWriting makes every later write of an entry at path panic until the test ends.
-func PanicBeforeWriting(test interface{ Cleanup(func()) }, path string) {
-	beforeWrite = func(listed entry) {
+// PanicBeforeWriting makes every write of an entry at path by workspaces panic.
+func PanicBeforeWriting(workspaces *Workspaces, path string) {
+	workspaces.beforeWrite = func(listed entry) {
 		if listed.path == path {
 			panic("an injected panic before writing " + path)
 		}
 	}
-	test.Cleanup(func() { beforeWrite = func(entry) {} })
 }

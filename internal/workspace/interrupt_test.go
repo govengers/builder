@@ -33,7 +33,7 @@ func TestAWorkspaceLeftHalfAppliedIsNeverAppliedAgain(t *testing.T) {
 			base := source.commit(map[string]string{"changed.txt": "before\n", "deleted.txt": "deleted\n", "kept.txt": "kept\n"}, "")
 			commit := source.commit(map[string]string{"changed.txt": "after\n", "kept.txt": "kept\n"}, base)
 			directory := prepared(t, source, base)
-			interrupted, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: failing})
+			interrupted, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: failing, MaximumEntries: testMaximumEntries})
 			require.NoError(t, err)
 
 			_, err = interrupted.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})

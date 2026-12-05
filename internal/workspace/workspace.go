@@ -44,14 +44,11 @@ type Options struct {
 	Home   string
 	Runner process.Runner
 	Git    string
-	// MaximumEntries bounds the files and directories one preparation writes (default
-	// DefaultMaximumEntries): a guard behind intake's own bound (B92), which charges every name of
-	// a repeated subtree.
+	// MaximumEntries, required, bounds the files and directories one preparation or apply writes:
+	// the bound intake counts against (model.TreeBounds.MaximumEntries of the configured bounds),
+	// enforced again where intake's difference counts only the new side (B92).
 	MaximumEntries int64
 }
-
-// DefaultMaximumEntries is twice the default bound of a workspace's files (B71).
-const DefaultMaximumEntries = 400_000
 
 // Workspaces prepares workspaces from a git object store.
 type Workspaces struct {
@@ -59,17 +56,16 @@ type Workspaces struct {
 	runner         process.Runner
 	git            string
 	maximumEntries int64
+	// beforeWrite is a test's seam (export_test.go): it runs before each entry is written.
+	beforeWrite func(entry)
 }
 
 // New checks the options.
 func New(options *Options) (*Workspaces, error) {
-	if options == nil || !filepath.IsAbs(options.Home) {
-		return nil, errors.New("workspace: Options needs an absolute Home")
+	if options == nil || !filepath.IsAbs(options.Home) || options.MaximumEntries <= 0 {
+		return nil, errors.New("workspace: Options needs an absolute Home and MaximumEntries")
 	}
-	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, maximumEntries: options.MaximumEntries}
-	if created.maximumEntries <= 0 {
-		created.maximumEntries = DefaultMaximumEntries
-	}
+	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, maximumEntries: options.MaximumEntries, beforeWrite: func(entry) {}}
 	if created.runner == nil {
 		created.runner = process.Exec{}
 	}

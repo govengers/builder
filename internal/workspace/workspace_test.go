@@ -204,9 +204,12 @@ func TestAWorkspaceThatDiffersFromItsIndexIsAMismatch(t *testing.T) {
 	require.ErrorIs(t, err, workspace.ErrMismatch)
 }
 
+// testMaximumEntries is the tests' bound of a workspace's entries: twice B71's default files.
+const testMaximumEntries = 400_000
+
 func newWorkspaces(t *testing.T) *workspace.Workspaces {
 	t.Helper()
-	created, err := workspace.New(&workspace.Options{Home: t.TempDir()})
+	created, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: testMaximumEntries})
 	require.NoError(t, err)
 	return created
 }
