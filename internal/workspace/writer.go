@@ -99,8 +99,12 @@ func (w *Workspaces) openSession(ctx context.Context, root *os.Root, writing tar
 	return opened, nil
 }
 
+// beforeWrite is a test's seam: it runs before each entry is written.
+var beforeWrite = func(entry) {}
+
 // write writes one entry of a listing.
 func (s *session) write(listed entry) error {
+	beforeWrite(listed)
 	if s.timeDirectories {
 		if err := s.leaveDirectoriesBefore(listed.path); err != nil {
 			return err

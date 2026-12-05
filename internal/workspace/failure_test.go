@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/workspace"
@@ -44,13 +45,15 @@ func TestAPreparationCancelledDuringABlobEndsAtOnce(t *testing.T) {
 	}
 }
 
-// A cat-file that ends before it answers ends the preparation with an error, not a hang.
-func TestACatFileThatEndsEarlyFailsThePreparation(t *testing.T) {
+// A cat-file cut off in the middle of a blob ends the preparation with an error, not a hang
+// (review of W9a A1: with os/exec's copy of the session's pipes this hung).
+func TestACatFileCutOffInABlobFailsThePreparation(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, "sha1")
-	commit := source.commit(map[string]string{"a.txt": "a\n", "b.txt": "b\n"}, "")
+	commit := source.commit(map[string]string{"big.bin": strings.Repeat("0123456789abcdef", 1<<20)}, "") // 16 MiB
 	wrapper := filepath.Join(t.TempDir(), "git")
-	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) exit 3;; esac\nexec git \"$@\"\n"), 0o700)) //nolint:gosec // G306: a test's executable
+	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) git \"$@\" | head -c 200000; exit 0;; esac\nexec git \"$@\"\n"
+	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
 	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Git: wrapper})
 	require.NoError(t, err)
 
@@ -64,8 +67,25 @@ func TestACatFileThatEndsEarlyFailsThePreparation(t *testing.T) {
 		require.Error(t, err)
 		require.NotErrorIs(t, err, workspace.ErrTree)
 	case <-time.After(10 * time.Second):
-		t.Fatal("the preparation hung on a cat-file that ended")
+		t.Fatal("the preparation hung on a cat-file cut off in a blob")
 	}
+}
+
+// A panic while the tree is written stops and waits for git before it goes on: nothing of the
+// preparation is left running.
+func TestAPanicWhileWritingLeavesNoGitRunning(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests paused
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	source := newSource(t, "sha1")
+	commit := source.commit(map[string]string{"a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n"}, "")
+	workspace.PanicBeforeWriting(t, "b.txt")
+
+	panicked := func() (recovered any) {
+		defer func() { recovered = recover() }()
+		_ = newWorkspaces(t).Prepare(t.Context(), workspace.Preparation{Source: source.gitDirectory(), Directory: filepath.Join(t.TempDir(), "workspace"), Tree: source.treeOf(commit), Commit: commit})
+		return nil
+	}()
+
+	require.NotNil(t, panicked, "the panic goes on to the caller")
 }
 
 // A panic in any of a preparation's goroutines is an error of the preparation, never a crash
