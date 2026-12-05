@@ -21,11 +21,16 @@ import (
 // BasePath is the prefix of every route of the API.
 const BasePath = "/api/v1"
 
-// The bounds of a filterable read.
-const (
-	maximumPageSize = 100
-	countCap        = 10000
-)
+// MutationRevokeKey is the name of the mutation that revokes a key, whose commit the
+// authentication learns of (server.NewObserver).
+const MutationRevokeKey = "revokeKey"
+
+// maximumPageSize bounds a filterable read's page.
+const maximumPageSize = 100
+
+// CountCap bounds a filterable read's count (livewire D14): a total above it reads "more than".
+// Exported for the tests that plan the reads as the engine runs them.
+const CountCap = 10000
 
 // The static role gates (AUTH-005): an admin manages projects and keys, a member (or an admin)
 // requests and cancels runs, and every active key reads.
@@ -118,6 +123,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "The agents that connected (design B82), the most recently connected first, at most 1000: each key's session, version, limits, slots and the generation of its current connection.",
 			Tables:      []string{"agents"}, Read: isAdmin, Load: declarations.listAgents,
 		}),
+		livewire.NewMutation("forgetAgent", http.MethodPost, "/agents/{id}/forget", &livewire.MutationOptions[api.AgentParameters, livewire.NoBody, api.AgentItem]{
+			Description: "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",
+			Check:       isAdmin, Handle: declarations.forgetAgent,
+		}),
 		livewire.NewList("keys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
 			Description: "The newest API keys, revoked ones included, at most 1000.",
 			Tables:      []string{"api_keys"}, Read: isAdmin, Load: declarations.listKeys,
@@ -126,8 +135,8 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Issues an API key; the answer shows the key once.",
 			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.createKey,
 		}),
-		livewire.NewMutation("revokeKey", http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
-			Description: "Revokes an API key; the last active admin key cannot be revoked.",
+		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
+			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
 			Check:       isAdmin, Handle: declarations.revokeKey,
 		}),
 	)
@@ -141,7 +150,7 @@ func (c *controllers) projectResource() *livewire.Resource {
 		Fields:       c.projects.Fields(),
 		DefaultSort:  []query.SortTerm{{Field: "name"}},
 		MaximumLimit: maximumPageSize,
-		CountCap:     countCap,
+		CountCap:     CountCap,
 		Item:         &livewire.ItemKey{Parameter: "name", Field: "name"},
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.ProjectItem], error) {
 			page, err := c.projects.List(ctx, listQuery)
@@ -168,7 +177,7 @@ func (c *controllers) runResource() *livewire.Resource {
 		Fields:       c.runs.Fields(),
 		DefaultSort:  []query.SortTerm{{Field: "createdAt", Descending: true}, {Field: "id", Descending: true}},
 		MaximumLimit: maximumPageSize,
-		CountCap:     countCap,
+		CountCap:     CountCap,
 		Cursor:       true,
 		Item:         &livewire.ItemKey{Parameter: "id", Field: "id"},
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.RunItem], error) {
@@ -274,6 +283,14 @@ func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, b
 	return &api.IssuedKeyItem{ID: issued.ID, Name: issued.Name, Role: api.Role(issued.Role), Key: issued.Secret, CreatedAt: issued.CreatedAt}, nil
 }
 
+func (c *controllers) forgetAgent(ctx context.Context, parameters *api.AgentParameters, _ *livewire.NoBody) (*api.AgentItem, error) {
+	agent, err := c.agents.Forget(ctx, parameters.ID)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toAgentItem(*agent)), nil
+}
+
 func (c *controllers) revokeKey(ctx context.Context, parameters *api.KeyParameters, _ *livewire.NoBody) (*api.KeyItem, error) {
 	key, err := c.keys.Revoke(ctx, parameters.ID)
 	if err != nil {
@@ -297,6 +314,10 @@ func responseError(err error) error {
 		return livewire.Conflict()
 	case errors.Is(err, model.ErrPermissionDenied):
 		return auth.ErrForbidden
+	case errors.Is(err, model.ErrKeyRevoked):
+		return auth.ErrUnauthenticated
+	case errors.Is(err, model.ErrMixedBatch):
+		return livewire.Invalid(map[string]string{"calls": model.ErrMixedBatch.Error() + "; send the other calls in a request of their own"})
 	default:
 		return err
 	}

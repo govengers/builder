@@ -12,16 +12,18 @@ import (
 )
 
 type Agent struct {
-	KeyID          uuid.UUID
-	Session        uuid.UUID
-	Version        string
-	Cpus           float64
-	MemoryBytes    int64
-	Processes      int64
-	Capacity       int64
-	Generation     int64
-	ConnectedAt    time.Time
-	DisconnectedAt *time.Time
+	KeyID            uuid.UUID
+	Session          uuid.UUID
+	Version          string
+	Cpus             float64
+	MemoryBytes      int64
+	Processes        int64
+	Capacity         int64
+	Generation       int64
+	ConnectedAt      time.Time
+	DisconnectedAt   *time.Time
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
 }
 
 type ApiKey struct {
@@ -122,6 +124,8 @@ type Run struct {
 	AgentSession       *uuid.UUID
 	AssignmentFence    int64
 	MaintenanceUntil   *time.Time
+	DeliveredAt        *time.Time
+	ReportedAt         *time.Time
 }
 
 type RunFact struct {
@@ -161,6 +165,9 @@ type RunFact struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsAll struct {
@@ -200,6 +207,9 @@ type RunFactsAll struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsDefault struct {

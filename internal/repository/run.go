@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -38,6 +39,8 @@ func RunFields() query.Fields {
 		{Name: "requestedBy", Type: query.TypeUUID, SQL: "runs.requested_by", Filter: true},
 		{Name: "createdAt", Type: query.TypeTime, SQL: "runs.created_at", Filter: true, Sort: true},
 		{Name: "finishedAt", Type: query.TypeTime, SQL: "runs.finished_at", Filter: true, Sort: true, Nullable: true},
+		// when the run ended, finished or cancelled: what the Live page's day is cut by (B43)
+		{Name: "endedAt", Type: query.TypeTime, SQL: "coalesce(runs.finished_at, runs.cancelled_at)", Filter: true, Sort: true, Nullable: true},
 		{Name: "filesPrunedAt", Type: query.TypeTime, SQL: "run_files.pruned_at", Filter: true, Nullable: true},
 	}
 }
@@ -327,6 +330,15 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 	return run, nil
 }
 
+// ByIDAt reads one run as ByID does, and the database's clock at the read.
+func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetRunAt(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
+	}
+	return toRun(row.Run, row.Project, row.FilesPrunedAt), row.ReadAt, nil
+}
+
 // openRunsPage is how many open runs one query reads.
 const openRunsPage = 500
 
@@ -353,7 +365,7 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
 		for _, row := range rows {
-			runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
+			runs = append(runs, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
 		}
 		if len(rows) < openRunsPage {
 			return runs, nil
@@ -389,6 +401,7 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 	if !row.WithinAge {
 		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
 	}
+	// the answering run serves its key and verdict only: its requester's name is not read here
 	return toRun(row.Run, row.Project, nil), nil
 }
 
@@ -465,7 +478,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	if err != nil {
 		return nil, err
 	}
-	return toRun(row.Run, row.Project, row.FilesPrunedAt), nil
+	return withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName), nil
 }
 
 func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
@@ -480,7 +493,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes:        stages.LogBytes,
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported,
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
@@ -505,9 +518,16 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 	}
 	runs := make(map[uuid.UUID]model.Run, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *toRun(row.Run, row.Project, row.FilesPrunedAt)
+		runs[row.Run.ID] = *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
 	}
 	return runs, nil
+}
+
+// withRequester sets the name of the key that requested the run, which only the API's reads join
+// (the UI shows it); the server's own reads leave it empty.
+func withRequester(run *model.Run, requestedByName string) *model.Run {
+	run.RequestedByName = requestedByName
+	return run
 }
 
 func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
@@ -527,7 +547,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
 			SandboxCreated: row.SandboxCreatedAt,
 			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
-			LogBytes: row.LogBytes,
+			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
 		},
 	}
 	if row.WorkspaceCommit != nil {
@@ -671,6 +691,29 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
 	}
 	return written, nil
+}
+
+// EndedOnAgentsSince answers every agent's run that ended since a time, the oldest ends first
+// (B89), read perPage at a time.
+func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time, perPage int) ([]model.Run, error) {
+	var runs []model.Run
+	after, afterID := since, uuid.Nil
+	for {
+		rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, sqlc.ListAgentRunsEndedSinceParams{
+			Since: since, AfterEndedAt: after, AfterID: afterID, Maximum: int32(perPage), //nolint:gosec // G115: a page's size
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
+		}
+		for _, row := range rows {
+			run := toRun(row.Run, row.Project, row.FilesPrunedAt)
+			runs = append(runs, *run)
+			after, afterID = *cmp.Or(run.FinishedAt, run.CancelledAt), run.ID
+		}
+		if len(rows) < perPage {
+			return runs, nil
+		}
+	}
 }
 
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).

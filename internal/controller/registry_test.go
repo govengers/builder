@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/require"
@@ -158,6 +160,34 @@ func TestRequestAndCancelRuns(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, page.Total)
 	require.Equal(t, withRef.ID, page.Items[0].ID, "newest first")
+}
+
+func TestRunsFilterAndSortByTheirEnd(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx := t.Context()
+	_, err := admin.CreateProject(ctx, api.CreateProjectRequest{Name: "ends", Image: "sandbox:1", Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}}}, nil)
+	require.NoError(t, err)
+	before := time.Now().Add(-time.Second)
+	first, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "ends", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	second, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "ends", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	_, err = admin.RequestRun(ctx, api.RequestRunRequest{Project: "ends", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	// cancelled in the other order than requested: the end decides, not the request
+	_, err = admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: second.ID}, nil)
+	require.NoError(t, err)
+	_, err = admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: first.ID}, nil)
+	require.NoError(t, err)
+	ended, err := admin.GetRuns(ctx, apiclient.RunsListQuery{
+		Filter: &apiclient.RunsFilter{Where: new(apiclient.RunsEndedAtGreaterOrEqual(client.At(before)))},
+		Sort:   []apiclient.RunsSortTerm{apiclient.RunsSortEndedAtDescending},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, ended.Total, "the open run has not ended")
+	require.Equal(t, []uuid.UUID{first.ID, second.ID}, []uuid.UUID{ended.Items[0].ID, ended.Items[1].ID})
 }
 
 func TestRunsAreLive(t *testing.T) {

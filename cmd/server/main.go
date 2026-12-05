@@ -51,6 +51,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/web"
 )
 
 // version is set at build time with -ldflags "-X main.version=<version>" (DEP-005).
@@ -82,6 +83,7 @@ type configuration struct {
 	allowedOrigins        []string
 	developmentLogs       bool
 	readinessDelaySeconds int
+	insecureSessionCookie bool
 	// agentGraceSeconds is B85's grace, at least minimumAgentGraceSeconds.
 	agentGraceSeconds int
 	execution         executionConfiguration
@@ -107,7 +109,10 @@ const maximumFactRetentionDays = 3650
 type executionConfiguration struct {
 	dataDirectory string
 	dockerProgram string
-	runsAtOnce    int
+	// dockerEngineAPI asks the runtime's Engine API, on the socket the command line's environment
+	// names, for an answer lookup's image digest (B74).
+	dockerEngineAPI bool
+	runsAtOnce      int
 	// executionMode is EXECUTION: server (M1's executor) or agent (the agents' hub, B80).
 	executionMode             string
 	sandboxCPUs               int
@@ -200,11 +205,14 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
 		config.String("METRICS_ADDRESS").Default(":9090").Into(&values.metricsAddress), // the internal listener (MET-001)
 		config.String("BOOTSTRAP_ADMIN_KEY").Default("").Sensitive().Into(&values.bootstrapAdminKey),
-		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
+		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // sockets and cookie writes from these origins too; empty: the own origin only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
+		// plain HTTP on a host other than localhost only: a browser drops a Secure cookie there
+		config.Bool("SESSION_INSECURE_COOKIE").Default(false).Into(&values.insecureSessionCookie),
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.execution.dataDirectory),
 		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
+		config.Bool("DOCKER_ENGINE_API").Default(false).Into(&values.execution.dockerEngineAPI),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
 		config.String("EXECUTION").Default("server").Into(&values.execution.executionMode), // B80: server until W8g, or agent
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
@@ -329,8 +337,10 @@ type applicationOptions struct {
 	AllowedOrigins []string
 	Version        string
 	Execution      executionConfiguration
-	Figures        figuresConfiguration
-	Housekeeping   housekeepingConfiguration
+	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
+	InsecureSessionCookie bool
+	Figures               figuresConfiguration
+	Housekeeping          housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
 }
@@ -425,7 +435,9 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	identities, err := authentication.New(&authentication.Options{KeyService: businessServices.keys, Observer: authginadapter.Observe})
+	identities, err := authentication.New(&authentication.Options{
+		KeyService: businessServices.keys, Observer: authginadapter.Observe, InsecureCookie: options.InsecureSessionCookie,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -434,11 +446,12 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	executing, err := newExecution(options, businessServices, reached, feedErrors)
+	executing, err := newExecution(options, businessServices, reached, feedErrors, identities) // a revoked key or a signed-out session ends its log streams
 	if err != nil {
 		return nil, err
 	}
 	engine, err := newEngine(options, livewireStores, identities, businessServices, executing.housekeeping)
+	identities.AttachSockets(engine) // a revocation and a sign-out close their sockets at once
 	if err != nil {
 		return nil, err
 	}
@@ -446,9 +459,14 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	ui, err := web.Handler()
+	if err != nil {
+		return nil, err
+	}
 	router, err := server.NewRouter(&server.Options{
 		Engine: engine, Public: executing.git.Register, Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
+		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
 	if err != nil {
 		return nil, err
@@ -526,7 +544,7 @@ func newEngine(
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		FiguresService: businessServices.figures, AgentHub: businessServices.agents,
-		Observer: server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
+		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
 	})
 	if err != nil {
 		return nil, err

@@ -133,6 +133,15 @@ export function runHousekeeping(client: runtime.Client, options?: runtime.CallOp
   return client.call(calls.runHousekeeping, {}, undefined, options)
 }
 
+export interface ForgetAgentParameters {
+  id: string
+}
+
+/** POST /api/v1/agents/{id}/forget, answering 200. */
+export function forgetAgent(client: runtime.Client, parameters: ForgetAgentParameters, options?: runtime.CallOptions): Promise<types.AgentItem> {
+  return client.call(calls.forgetAgent, parameters, undefined, options)
+}
+
 export type CreateKeyParameters = runtime.NoParameters
 
 /** POST /api/v1/keys, answering 201. */
@@ -156,6 +165,7 @@ export const calls = {
   requestRun: runtime.mutation<RequestRunParameters, types.RequestRunRequest, types.RequestedRunItem>({ name: 'requestRun', method: 'POST', path: '/runs', pathParameters: [], body: true, content: true }),
   cancelRun: runtime.mutation<CancelRunParameters, undefined, types.RunItem>({ name: 'cancelRun', method: 'POST', path: '/runs/{id}/cancel', pathParameters: ['id'], body: false, content: true }),
   runHousekeeping: runtime.mutation<RunHousekeepingParameters, undefined, types.HousekeepingItem>({ name: 'runHousekeeping', method: 'POST', path: '/housekeeping', pathParameters: [], body: false, content: true }),
+  forgetAgent: runtime.mutation<ForgetAgentParameters, undefined, types.AgentItem>({ name: 'forgetAgent', method: 'POST', path: '/agents/{id}/forget', pathParameters: ['id'], body: false, content: true }),
   createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true }),
   revokeKey: runtime.mutation<RevokeKeyParameters, undefined, types.KeyItem>({ name: 'revokeKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: true }),
 } as const

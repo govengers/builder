@@ -20,7 +20,8 @@ type pendingVerdict struct {
 	key        uuid.UUID
 	generation int64
 	finished   protocol.Finished
-	reports    int // raised with every report, so an attempt knows it wrote the newest
+	reported   time.Time // the leader's receipt of the first report (B99)
+	reports    int       // raised with every report, so an attempt knows it wrote the newest
 	wake       chan struct{}
 	stop       chan struct{}
 }
@@ -41,6 +42,9 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	if d.ctx == nil {
 		return // not dispatching yet: the agent reports again after its next reconnect
 	}
+	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Run] {
+		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
+	}
 	registered := verdictKey{run: finished.Run, agent: key}
 	if current := d.verdicts[registered]; current != nil {
 		switch {
@@ -54,7 +58,9 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		}
 		d.dropVerdict(registered)
 	}
-	verdict := &pendingVerdict{key: key, generation: generation, finished: finished, wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	verdict := &pendingVerdict{
+		key: key, generation: generation, finished: finished, reported: time.Now(), wake: make(chan struct{}, 1), stop: make(chan struct{}),
+	}
 	d.verdicts[registered] = verdict
 	go d.finish(d.ctx, registered, verdict)
 }
@@ -95,7 +101,16 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			we.Failure(errAgentGone) // the agent reports again after its reconnect (B86)
 			return
 		}
-		err := d.writeVerdict(ctx, verdict.key, finished)
+		if copied, needed := d.copySize(run), d.logNeeded(verdict.key, finished); copied < needed {
+			// B89: the verdict is written once the copy has the log it reports.
+			d.askResend(verdict.key, run, copied)
+			we.Int64("run.log_copied", copied)
+			if !d.awaitVerdict(ctx, verdict, attempt) {
+				return
+			}
+			continue
+		}
+		err := d.writeVerdict(ctx, verdict, finished)
 		if err != nil && d.reportedAgain(verdict, reports) {
 			continue // a newer report came meanwhile: it is written next, at once
 		}
@@ -115,21 +130,29 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			return
 		}
 		we.Err("run.finish_error", err)
-		backoff := time.NewTimer(retryBackoff(attempt))
-		select {
-		case <-ctx.Done():
-			backoff.Stop()
-			we.Failure(ctx.Err())
+		if !d.awaitVerdict(ctx, verdict, attempt) {
 			return
-		case <-verdict.stop:
-			backoff.Stop()
-			we.Success() // ended elsewhere: the run ended, or the connection went
-			return
-		case <-verdict.wake:
-			backoff.Stop()
-		case <-backoff.C:
 		}
 	}
+}
+
+// awaitVerdict waits before a verdict's next attempt: its backoff, or a wake (a resume, a newer
+// report, more of the copy); false when the verdict ends meanwhile: the server stops, or it ended
+// elsewhere (the run ended, the connection went).
+func (d *AgentDispatch) awaitVerdict(ctx context.Context, verdict *pendingVerdict, attempt int) bool {
+	backoff := time.NewTimer(d.verdictBackoff(attempt))
+	defer backoff.Stop()
+	select {
+	case <-ctx.Done():
+		wideevent.FromContext(ctx).Failure(ctx.Err())
+		return false
+	case <-verdict.stop:
+		wideevent.FromContext(ctx).Success()
+		return false
+	case <-verdict.wake:
+	case <-backoff.C:
+	}
+	return true
 }
 
 // reportedAgain says whether the verdict was reported again since reports.
@@ -140,15 +163,19 @@ func (d *AgentDispatch) reportedAgain(verdict *pendingVerdict, reports int) bool
 }
 
 // writeVerdict is one attempt of a verdict's write, fenced and bounded.
-func (d *AgentDispatch) writeVerdict(ctx context.Context, key uuid.UUID, finished protocol.Finished) error {
+func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished) error {
 	writing, release := d.hub.fence(ctx)
 	defer release()
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	_, err := d.runs.FinishOnAgent(attempt, finished.Run, model.AgentVerdict{
-		Agent: key, Fence: finished.Fence, Digest: finished.Digest,
+	written, err := d.runs.FinishOnAgent(attempt, finished.Run, model.AgentVerdict{
+		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
 		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
+		Stages:  model.Stages{Delivered: d.delivered(finished.Run), Reported: new(verdict.reported)},
 	})
+	if err == nil {
+		d.stages.ObserveStages(wideevent.FromContext(ctx), written) // B99: with the stages the leader saw
+	}
 	return err
 }
 

@@ -30,7 +30,7 @@ func toRunItem(run model.Run) api.RunItem {
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
 		State: api.RunState(run.State), ExitCode: run.ExitCode, ServerVersion: optionalText(run.ServerVersion),
 		Stages: toRunStages(run.Stages), StageDurations: toStageDurations(run.StageDurations()),
-		Summary: run.Summary, RequestedBy: run.RequestedBy, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
+		Summary: run.Summary, RequestedBy: run.RequestedBy, RequestedByName: run.RequestedByName, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
 		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil,
@@ -54,7 +54,7 @@ func toAgentItem(agent model.Agent) api.AgentItem {
 	return api.AgentItem{
 		ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, CPUs: agent.Limits.CPUs,
 		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
-		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt,
+		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt, ForgottenAt: agent.ForgottenAt,
 	}
 }
 
@@ -70,7 +70,7 @@ func toRunStages(stages model.Stages) api.RunStages {
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated,
 		CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes: stages.LogBytes,
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported,
 	}
 }
 

@@ -1,0 +1,522 @@
+package socket_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testdatabase"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// The socket is tested against the real server of a test application wherever its hub suffices,
+// and against a frame-level server only for what the real one cannot do: stall.
+
+var postgres = testdatabase.NewServer()
+
+func TestMain(m *testing.M) {
+	gin.SetMode(gin.ReleaseMode)
+	goleak.VerifyTestMain(postgres.Main(m))
+}
+
+// quick is a rhythm short enough for the tests.
+var quick = socket.Rhythm{
+	PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, WelcomeTimeout: 500 * time.Millisecond,
+	BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond, HoldingCap: 100 * time.Millisecond, FenceAfter: time.Hour,
+}
+
+// agentSide is an agent's socket and what it was told.
+type agentSide struct {
+	socket   *socket.Socket
+	registry *prometheus.Registry
+	welcomes chan protocol.Welcome
+	fences   atomic.Int32
+	holding  atomic.Bool
+	// connectedAtWelcome is whether the socket delivered when it was told a welcome.
+	connectedAtWelcome atomic.Bool
+	stop               func()
+}
+
+// run runs a socket to serverURL with key and rhythm until the test ends or stop.
+func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
+	t.Helper()
+	side := &agentSide{registry: prometheus.NewRegistry(), welcomes: make(chan protocol.Welcome, 32)}
+	hello := testapplication.NewHello()
+	var created *socket.Socket
+	created, err := socket.New(&socket.Options{
+		ServerURL: serverURL, Key: key, Hello: func() protocol.Hello { return hello },
+		Welcomed: func(welcome protocol.Welcome) {
+			if created.Connected() {
+				side.connectedAtWelcome.Store(true)
+			}
+			side.welcomes <- welcome
+		},
+		Frame: func(frameType string, data []byte) error {
+			if frameType != protocol.TypeAssign {
+				return nil
+			}
+			var assign protocol.Assign
+			return protocol.Decode(data, &assign)
+		},
+		Holding: side.holding.Load, Fence: func() { side.fences.Add(1) },
+		Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
+	})
+	require.NoError(t, err)
+	side.socket = created
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- created.Run(ctx) }()
+	side.stop = sync.OnceFunc(func() {
+		cancel()
+		require.ErrorIs(t, <-ended, context.Canceled)
+	})
+	t.Cleanup(side.stop)
+	return side
+}
+
+// agentApplication is a test application with a quick rhythm on the server's side of the socket.
+func agentApplication(t *testing.T) *testapplication.Application {
+	t.Helper()
+	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 2 * time.Second, IdleTimeout: 2 * time.Second, PingInterval: 200 * time.Millisecond},
+	})
+}
+
+func (s *agentSide) reconnects() float64 {
+	families, err := s.registry.Gather()
+	if err != nil {
+		return -1
+	}
+	for _, family := range families {
+		if family.GetName() == "builder_agent_socket_reconnects_total" {
+			return family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	return -1
+}
+
+// The agent dials with its key and the version's subprotocol, says hello and is welcomed with a
+// generation; the connection then delivers its frames (B82).
+func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	side := run(t, application.Server.URL, key, quick)
+	welcome := <-side.welcomes
+	require.Positive(t, welcome.Generation)
+	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
+	require.Eventually(t, side.socket.Connected, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, side.socket.Send(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2, Occupied: nil}))
+	time.Sleep(3 * quick.IdleTimeout) // pings keep it: neither side ends an answered connection
+	require.True(t, side.socket.Connected())
+	require.Len(t, side.welcomes, 0, "one connection all along")
+}
+
+// A newer connection of the agent's key replaces the agent's with 4000; the agent dials again and
+// is welcomed with a later generation (B82).
+func TestAReplacedConnectionIsDialledAgainWithALaterGeneration(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	side := run(t, application.Server.URL, key, quick)
+	first := <-side.welcomes
+	intruder := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	intruder.Hello(testapplication.NewHello())
+	second := <-side.welcomes
+	require.Greater(t, second.Generation, first.Generation)
+	require.Positive(t, side.reconnects())
+	require.Equal(t, protocol.CloseReplaced, intruder.AwaitClose(), "the agent's new connection replaced the intruder's in turn")
+}
+
+// A revoked key's dials are refused with 4401: the agent keeps dialling with backoff, never in a
+// tight loop (B82).
+func TestARefusedAgentDialsWithBackoff(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+	side := run(t, application.Server.URL, key, quick)
+	time.Sleep(2 * time.Second)
+	dials := side.reconnects() + 1
+	require.GreaterOrEqual(t, dials, 3.0, "it keeps dialling")
+	require.LessOrEqual(t, dials, 15.0, "with backoff: at most one dial per 0.4 s once it grew, not a tight loop")
+	require.False(t, side.socket.Connected())
+	require.ErrorIs(t, side.socket.Send(protocol.CapacityReport{Type: protocol.TypeCapacity}), socket.ErrNotConnected)
+}
+
+// stallingServer upgrades every dial and then says nothing: no welcome, no ping.
+func stallingServer(t *testing.T, dials *atomic.Int32) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{Subprotocols: []string{protocol.Subprotocol}}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		dials.Add(1)
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// A server that stalls before its welcome has each dial abandoned after the welcome's bound and
+// the next one started at once (B82); with no frame from a leader for the self-fence's bound the
+// agent fences once, and again only after a frame came since (B85).
+func TestAStallingServerIsDialledAgainAndTheAgentFences(t *testing.T) {
+	t.Parallel()
+	var dials atomic.Int32
+	server := stallingServer(t, &dials)
+	rhythm := quick
+	rhythm.FenceAfter = 1500 * time.Millisecond
+	side := run(t, server.URL, "bld_key", rhythm)
+	require.Eventually(t, func() bool { return dials.Load() >= 3 }, 5*time.Second, 10*time.Millisecond,
+		"each dial abandoned after 0.5 s, the next at once")
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 5*time.Second, 10*time.Millisecond, "fenced")
+	time.Sleep(2 * rhythm.FenceAfter)
+	require.Equal(t, int32(1), side.fences.Load(), "once per silence")
+}
+
+// The self-fence's clock runs on every frame from the leader, its pings among them: an agent
+// connected to a leader never fences (B85).
+func TestAConnectedAgentNeverFences(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	rhythm := quick
+	rhythm.FenceAfter = 800 * time.Millisecond
+	side := run(t, application.Server.URL, key, rhythm)
+	<-side.welcomes
+	time.Sleep(4 * rhythm.FenceAfter)
+	require.Zero(t, side.fences.Load(), "the server's pings and pongs keep the clock")
+}
+
+// While the agent holds a running run it dials at least every HoldingCap, whatever its backoff
+// grew to (B82: a leader back within B85's bound finds it in time).
+func TestAnAgentHoldingARunDialsAtLeastEverySecond(t *testing.T) {
+	t.Parallel()
+	refused := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(refused.Close)
+	rhythm := quick
+	rhythm.BackoffCap = 10 * time.Second
+	idle := run(t, refused.URL, "bld_key", rhythm)
+	holding := run(t, refused.URL, "bld_key", rhythm)
+	holding.holding.Store(true)
+	time.Sleep(2 * time.Second)
+	require.GreaterOrEqual(t, holding.reconnects(), 12.0, "about every 0.1 s while it holds a run")
+	require.LessOrEqual(t, idle.reconnects(), 7.0, "the backoff doubles without one")
+	require.Equal(t, 1, testutil.CollectAndCount(holding.registry, "builder_agent_socket_reconnects_total"))
+}
+
+// A malformed welcome closes the connection with 1007 (B82), and the agent dials again.
+func TestAMalformedWelcomeClosesWith1007(t *testing.T) {
+	t.Parallel()
+	codes := make(chan int, 8)
+	upgrader := websocket.Upgrader{Subprotocols: []string{protocol.Subprotocol}}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, _, err := conn.ReadMessage(); err != nil { // the hello
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":`))
+		_, _, err = conn.ReadMessage()
+		var closed *websocket.CloseError
+		if errors.As(err, &closed) {
+			codes <- closed.Code
+		}
+	}))
+	t.Cleanup(server.Close)
+	run(t, server.URL, "bld_key", quick)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-codes)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-codes, "dialled again")
+}
+
+// frameServer is a frame-level agents' socket for the faults the real server cannot produce: it
+// notes each dial's time and, after the upgrade and the hello, does what behave says; it answers
+// no ping unless behave does.
+type frameServer struct {
+	server *httptest.Server
+	mutex  sync.Mutex
+	dials  []time.Time
+	codes  chan int // the close codes the agent sent
+}
+
+func newFrameServer(t *testing.T, behave func(conn *websocket.Conn)) *frameServer {
+	t.Helper()
+	fake := &frameServer{codes: make(chan int, 64)}
+	upgrader := websocket.Upgrader{Subprotocols: []string{protocol.Subprotocol}}
+	fake.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		fake.mutex.Lock()
+		fake.dials = append(fake.dials, time.Now())
+		fake.mutex.Unlock()
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		conn.SetPingHandler(func(string) error { return nil }) // silent: no pong
+		if _, _, err := conn.ReadMessage(); err != nil {       // the hello
+			return
+		}
+		behave(conn)
+		for {
+			_, _, err := conn.ReadMessage()
+			var closed *websocket.CloseError
+			if errors.As(err, &closed) {
+				fake.codes <- closed.Code
+			}
+			if err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(fake.server.Close)
+	return fake
+}
+
+// largestGap is the largest time between two dials' starts.
+func (f *frameServer) largestGap() (time.Duration, int) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	var largest time.Duration
+	for index := 1; index < len(f.dials); index++ {
+		largest = max(largest, f.dials[index].Sub(f.dials[index-1]))
+	}
+	return largest, len(f.dials)
+}
+
+func welcome(conn *websocket.Conn) {
+	_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
+}
+
+func closeWith(code int) func(conn *websocket.Conn) {
+	return func(conn *websocket.Conn) {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+	}
+}
+
+// A server that accepts the connection but never answers the upgrade holds a dial no longer than
+// the dial's one deadline, the welcome's 2 s from its start (B82); the next starts at once, and a
+// stop ends a dial in the handshake at once.
+func TestAStalledHandshakeIsAbandonedWithinTheDialsDeadline(t *testing.T) {
+	t.Parallel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			defer func() { _ = conn.Close() }() // held open and silent until the test ends
+		}
+	}()
+	t.Cleanup(func() { _ = listener.Close() })
+	side := run(t, "http://"+listener.Addr().String(), "bld_key", quick)
+	time.Sleep(1800 * time.Millisecond)
+	require.GreaterOrEqual(t, accepted.Load(), int32(3), "each dial abandoned at 0.5 s, the next at once")
+	stopping := time.Now()
+	side.stop()
+	require.Less(t, time.Since(stopping), 500*time.Millisecond, "a stop ends the handshake at once")
+}
+
+// A welcomed connection that then carries no frame for the idle bound is ended by the agent, which
+// dials again; at its stop the agent closes with 1001 (B82, RT-005).
+func TestASilentConnectionIsEndedAndTheStopClosesWith1001(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, welcome)
+	side := run(t, fake.server.URL, "bld_key", quick)
+	<-side.welcomes
+	<-side.welcomes // the first connection ended after 1 s of silence, the second was welcomed
+	require.False(t, side.connectedAtWelcome.Load(), "told the welcome before it delivers")
+	side.stop()
+	require.Eventually(t, func() bool {
+		for {
+			select {
+			case code := <-fake.codes:
+				if code == websocket.CloseGoingAway {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}, 5*time.Second, 10*time.Millisecond, "1001 at the stop")
+}
+
+// A dial refused with a close code after the upgrade is a loss like any other: a standby's 4503
+// is dialled again at least every HoldingCap while the agent holds a run; a refused key's 4401
+// waits for an admin and backs off to the cap whatever the agent holds (B82).
+func TestRefusalsAfterTheUpgradeBackOffAsTheirCodeSays(t *testing.T) {
+	t.Parallel()
+	rhythm := quick
+	rhythm.BackoffCap = 2 * time.Second
+	standby := newFrameServer(t, closeWith(protocol.CloseNotLeader))
+	holding := run(t, standby.server.URL, "bld_key", rhythm)
+	holding.holding.Store(true)
+	revoked := newFrameServer(t, closeWith(protocol.CloseUnauthorized))
+	refused := run(t, revoked.server.URL, "bld_key", rhythm)
+	refused.holding.Store(true)
+	time.Sleep(3 * time.Second)
+	gap, dials := standby.largestGap()
+	require.LessOrEqual(t, gap, rhythm.HoldingCap+150*time.Millisecond, "at most the holding cap between dials while holding: %d dials", dials)
+	gap, _ = revoked.largestGap()
+	require.Greater(t, gap, 500*time.Millisecond, "a refused key backs off past the holding cap")
+	require.LessOrEqual(t, gap, rhythm.BackoffCap+150*time.Millisecond, "never past the cap, jitter included")
+}
+
+// Two agents on one key replace each other: a connection that ends with 4000 does not reset the
+// backoff, so the conflict settles at the cap instead of a replacement at once (B82).
+func TestAReplacedConnectionKeepsItsBackoff(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		welcome(conn)
+		closeWith(protocol.CloseReplaced)(conn)
+	})
+	run(t, fake.server.URL, "bld_key", quick)
+	time.Sleep(2 * time.Second)
+	_, dials := fake.largestGap()
+	require.LessOrEqual(t, dials, 9, "waits of 0.05, 0.1, 0.2, then 0.4 s: no replacement at once")
+}
+
+// A known frame whose fields break its rules closes the connection with 1007 (B82).
+func TestAMalformedKnownFrameClosesWith1007(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		welcome(conn)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"assign","run":"not a uuid"}`))
+	})
+	run(t, fake.server.URL, "bld_key", quick)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-fake.codes)
+}
+
+// Pings before the welcome do not feed the self-fence's clock (the server has not shown that it
+// leads, B85), and do not extend the dial's deadline.
+func TestPingsBeforeTheWelcomeDoNotFeedTheFence(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		for range 40 { // pings, no welcome
+			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	rhythm := quick
+	rhythm.WelcomeTimeout = 2 * time.Second
+	rhythm.FenceAfter = 600 * time.Millisecond
+	side := run(t, fake.server.URL, "bld_key", rhythm)
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 2*time.Second, 10*time.Millisecond,
+		"fenced while a server that never welcomed it pings")
+	_, dials := fake.largestGap()
+	require.Equal(t, 1, dials, "within the dial's 2 s")
+}
+
+// A stop right after the connection's accept ends the dial at once, its handshake included.
+func TestAStopEndsAHandshakeAtOnce(t *testing.T) {
+	t.Parallel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() { _ = listener.Close() })
+	rhythm := quick
+	rhythm.WelcomeTimeout = 5 * time.Second
+	side := run(t, "http://"+listener.Addr().String(), "bld_key", rhythm)
+	conn := <-accepted
+	defer func() { _ = conn.Close() }()
+	stopping := time.Now()
+	side.stop()
+	require.Less(t, time.Since(stopping), 300*time.Millisecond, "not the dial's 5 s")
+}
+
+// A connection another of the key replaced (4000) backs off past the holding cap even while the
+// agent holds a run: two holding agents on one key do not swap every second (B82).
+func TestAReplacedConnectionBacksOffPastTheHoldingCap(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		welcome(conn)
+		closeWith(protocol.CloseReplaced)(conn)
+	})
+	side := run(t, fake.server.URL, "bld_key", quick)
+	side.holding.Store(true)
+	time.Sleep(2 * time.Second)
+	gap, _ := fake.largestGap()
+	require.Greater(t, gap, 250*time.Millisecond, "past the 0.1 s holding cap")
+}
+
+// A greeting the agent rejects shows no leader: malformed welcomes, dial after dial, do not hold
+// off the self-fence (B85).
+func TestARejectedGreetingDoesNotFeedTheFence(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"welcome"}`)) // generation 0: malformed
+	})
+	rhythm := quick
+	rhythm.FenceAfter = 600 * time.Millisecond
+	side := run(t, fake.server.URL, "bld_key", rhythm)
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 3*time.Second, 10*time.Millisecond,
+		"fenced while every greeting was rejected")
+	_, dials := fake.largestGap()
+	require.GreaterOrEqual(t, dials, 2)
+}
+
+// Greeted closes once the first hello went out, not before: the agent's gate for its cleanup
+// (B86).
+func TestGreetedClosesWithTheFirstHello(t *testing.T) {
+	t.Parallel()
+	refused := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(refused.Close)
+	never := run(t, refused.URL, "bld_key", quick)
+	fake := newFrameServer(t, welcome)
+	greeted := run(t, fake.server.URL, "bld_key", quick)
+	select {
+	case <-greeted.socket.Greeted():
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no gate after a hello")
+	}
+	select {
+	case <-never.socket.Greeted():
+		require.FailNow(t, "a gate without a hello")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
