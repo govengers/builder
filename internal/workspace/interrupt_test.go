@@ -25,11 +25,12 @@ func TestAWorkspaceLeftHalfAppliedIsNeverAppliedAgain(t *testing.T) {
 	for name, failing := range map[string]*failingRunner{
 		"the third diff-tree, after a changed file was removed": {matches: []string{"diff-tree"}, failOn: 3},
 		"update-index before it takes index.lock":               {matches: []string{"update-index", "--add"}, failOn: 1},
+		"update-index --force-remove after a file was deleted":  {matches: []string{"update-index", "--force-remove"}, failOn: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			source := newSource(t, "sha1")
-			base := source.commit(map[string]string{"changed.txt": "before\n", "kept.txt": "kept\n"}, "")
+			base := source.commit(map[string]string{"changed.txt": "before\n", "deleted.txt": "deleted\n", "kept.txt": "kept\n"}, "")
 			commit := source.commit(map[string]string{"changed.txt": "after\n", "kept.txt": "kept\n"}, base)
 			directory := prepared(t, source, base)
 			interrupted, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: failing})

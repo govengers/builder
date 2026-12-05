@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -140,12 +141,16 @@ func (w *Workspaces) checkNewSides(ctx context.Context, application Application)
 	objects := newObjectList(application.Commit, application.Tree)
 	links := newObjectList()
 	files := 0
+	written := int64(0)
 	err := w.eachChange(ctx, application, func(listed change) error {
 		if listed.removesBlob() || listed.writes() && !listed.isDirectory() {
 			files++
 		}
 		if !listed.writes() {
 			return nil
+		}
+		if written++; written > w.maximumEntries {
+			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.maximumEntries)
 		}
 		if err := checkEntry(listed.entry()); err != nil {
 			return err
@@ -164,8 +169,16 @@ func (w *Workspaces) checkNewSides(ctx context.Context, application Application)
 
 // applyingMarker names the file in the workspace's `.git` an apply writes before it changes the
 // workspace and removes once the workspace equals its tree: a workspace that still has it was left
-// half applied (a failure, a stop, a crash), its index may still name the base while files are
+// half applied (a failed or interrupted apply), its index may still name the base while files are
 // gone, and it is never applied to again; it is prepared cold.
+//
+// The mark is not made durable (no fsync), and need not be: a workspace never outlives the agent
+// process that applied to it. Every workspace lives in its sandbox's directory below
+// `<data>/agent/sandboxes`, which the agent removes whole at its start, every leftover sandbox
+// with it (B86, B92), so after a crash of the agent or its host no workspace is applied to again;
+// a crash is handled by discarding the workspace, not by durability. Should a workspace ever be
+// kept across an agent's start (a ready pool that survives restarts), the mark and `.git` must be
+// synced before the first change.
 const applyingMarker = "builder-applying"
 
 // ErrHalfApplied is a workspace an earlier apply left unfinished: the pool's failure, prepared cold.
@@ -175,8 +188,12 @@ var ErrHalfApplied = errors.New("an earlier apply of the workspace did not finis
 // its index names the base (cheap through the index's cached trees). Either failure is the
 // pool's, never ErrMismatch: the workspace is not the one the apply was given.
 func (w *Workspaces) requireBase(ctx context.Context, application Application) error {
-	if _, err := os.Lstat(filepath.Join(application.Directory, ".git", applyingMarker)); err == nil {
+	_, err := os.Lstat(filepath.Join(application.Directory, ".git", applyingMarker))
+	switch {
+	case err == nil:
 		return fmt.Errorf("workspace: %w", ErrHalfApplied)
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("workspace: look for an earlier apply's mark: %w", err)
 	}
 	if err := w.requireIndexTree(ctx, application.Directory, application.Base); err != nil {
 		return fmt.Errorf("workspace: the workspace is not at the base %s: %v", application.Base, err) //nolint:errorlint // a wrong base is no mismatch of the run's tree
@@ -384,6 +401,14 @@ func (w *Workspaces) removeOldSides(ctx context.Context, application Application
 	running, stop := context.WithCancel(ctx)
 	defer stop()
 	dropped := w.start(running, gitCall{directory: application.Directory, arguments: []string{"update-index", "--force-remove", "-z", "--stdin"}, stdin: indexInput.reader}, indexInput.reader)
+	finished := false
+	defer func() {
+		if !finished { // a panic below: git is stopped and waited for before it goes on
+			stop()
+			_ = indexInput.writer.Close()
+			<-dropped //nolint:errcheck // the panic goes on; git's end says nothing more
+		}
+	}()
 	removing := &remover{root: root, index: indexInput.writer}
 	removed := w.eachChange(ctx, application, removing.remove)
 	if removed == nil {
@@ -392,15 +417,13 @@ func (w *Workspaces) removeOldSides(ctx context.Context, application Application
 	if removed != nil {
 		stop()
 	}
+	finished = true
 	_ = indexInput.writer.Close() // update-index reads its input's end and finishes
 	droppedError := <-dropped
-	if removed != nil {
-		return removed
-	}
 	if droppedError != nil {
-		return fmt.Errorf("workspace: drop the removed paths: %w", droppedError)
+		droppedError = fmt.Errorf("workspace: drop the removed paths: %w", droppedError)
 	}
-	return nil
+	return errors.Join(removed, droppedError) // update-index's own end is often the cause
 }
 
 // remover removes the old sides of an apply as the difference streams.
@@ -457,6 +480,12 @@ func (w *Workspaces) writeNewSides(ctx context.Context, application Application)
 	if err != nil {
 		return err
 	}
+	closed := false
+	defer func() {
+		if !closed { // a panic below: git is stopped and waited for before it goes on
+			_ = writing.close(errPanicked)
+		}
+	}()
 	var touched []entry // added or changed directories, outermost first
 	leave := func(path string) error {
 		for len(touched) > 0 && !strings.HasPrefix(path, touched[len(touched)-1].path+"/") {
@@ -486,5 +515,6 @@ func (w *Workspaces) writeNewSides(ctx context.Context, application Application)
 	if written == nil {
 		written = leave("")
 	}
+	closed = true
 	return writing.close(written)
 }
