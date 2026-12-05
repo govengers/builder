@@ -133,7 +133,7 @@ func lockSession(t *testing.T, connection *pgx.Conn, leader *candidate) int32 {
 // awaitState waits until the leader is in state.
 func awaitState(t *testing.T, leader *candidate, state leadership.State) {
 	t.Helper()
-	bound := time.After(time.Minute) // past a few resumes of up to 15 s each
+	bound := time.After(time.Minute) // past a few resumes: each backs off up to 18 s with jitter, plus up to 10 s of lock wait
 	for {
 		current, changed := leader.State()
 		if current == state {
@@ -779,16 +779,17 @@ func TestACommitOnCommitContextOutlivesItsCaller(t *testing.T) {
 // test's database (pg_locks shows every database's locks, and parallel tests take 4242 too).
 func awaitHeldCommit(t *testing.T, test *pgx.Conn) {
 	t.Helper()
-	bound := time.After(30 * time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) // the look's queries too
+	defer cancel()
 	for {
 		var waiting bool
-		require.NoError(t, test.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
-			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting))
+		require.NoError(t, test.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting), "no commit waits within 30 s")
 		if waiting {
 			return
 		}
 		select {
-		case <-bound:
+		case <-ctx.Done():
 			t.Fatal("no commit waits")
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}

@@ -1288,26 +1288,43 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 // minute it fails with the sessions it saw, instead of waiting for go test's -timeout.
 func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
-	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute) // the look's queries too
+	defer cancel()
 	for {
 		var waiting bool
-		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
-		if waiting {
+		err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+		if err == nil && waiting {
 			return
 		}
-		if time.Now().After(deadline) {
-			var sessions string
-			_ = observer.QueryRow(t.Context(), `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
-				FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions)
-			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", sessions)
+		if ctx.Err() != nil {
+			// A query cut by the minute closes the connection: the sessions come through a new one.
+			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", lockSessions(t, observer.Config().ConnString()))
 		}
+		require.NoError(t, err)
 		select {
-		case <-t.Context().Done():
-			t.Fatal("nothing waits for the lock")
+		case <-ctx.Done():
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
 	}
+}
+
+// lockSessions lists the sessions of the test's database for a failure, within 10 s.
+func lockSessions(t *testing.T, address string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	connection, err := pgx.Connect(ctx, address)
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+	defer func() { _ = connection.Close(ctx) }()
+	var sessions string
+	if err := connection.QueryRow(ctx, `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
+		FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions); err != nil {
+		return "unreadable: " + err.Error()
+	}
+	return sessions
 }
 
 // The request of a run with ref writes no ref and never waits; its intake pins the commit (B75,

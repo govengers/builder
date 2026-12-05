@@ -347,7 +347,9 @@ func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool {
 		var running int
-		err := observer.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND state = 'active'").Scan(&running)
+		look, cancelLook := context.WithTimeout(t.Context(), time.Second) // a stalled look leaves no query behind the bound
+		defer cancelLook()
+		err := observer.QueryRow(look, "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND state = 'active'").Scan(&running)
 		return err == nil && running == 1
 	}, 10*time.Second, 10*time.Millisecond, "the statement runs")
 	cancel()
