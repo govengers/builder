@@ -686,3 +686,25 @@ func TestTheFactRetentionKeepsTheOldestLocalDayWhole(t *testing.T) {
 		})
 	}
 }
+
+// East of UTC the oldest retained day begins in the UTC day before its date: the catch-up writes
+// the facts of its first hours too, from the day's start, not from its date (B118).
+func TestTheCatchUpWritesTheFirstHoursOfTheOldestDayEastOfUTC(t *testing.T) {
+	t.Parallel()
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	require.NoError(t, err)
+	fixture := newFactFixture(t)
+	facts, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 7, TimeZone: tokyo,
+	})
+	require.NoError(t, err)
+	retained := model.RetainedAt(time.Now(), tokyo, 7)
+	early := fixture.finished(t)
+	finished := retained.FirstStart.Add(30 * time.Minute) // 00:30 in Tokyo, 15:30 UTC on the day before the date
+	require.True(t, finished.Before(retained.FirstDay), "before the date's UTC midnight")
+	_, err = fixture.pool.Exec(t.Context(), "UPDATE runs SET finished_at = $2, created_at = $2::timestamptz - interval '1 minute' WHERE id = $1", early.ID, finished)
+	require.NoError(t, err)
+
+	require.NoError(t, facts.CatchUp(t.Context()))
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts_all WHERE run_id = $1", early.ID))
+}

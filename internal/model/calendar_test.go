@@ -9,31 +9,52 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// Each day of a year in zones whose midnight DST moves begins where the day before ends, on its
-// own date, 23, 24 or 25 hours apart: no day is skipped or counted twice (B118). In 2026 Cairo
-// (24 April) and Beirut (29 March) skip midnight forward, Santiago (6 September) skips it and
-// time.Date resolves it into the day before, and Santiago (4 April), Cairo (29 October) and Beirut
-// (24 October) fall back at midnight, so the day before it lasts 25 hours.
-func TestEveryDayBeginsOnItsOwnDateWhereDSTMovesMidnight(t *testing.T) {
+// Each day of a year in zones whose midnight DST moves begins at its first instant, where the day
+// before ends, 23, 24 or 25 hours apart: no day is skipped, counted twice or cut short (B118). In
+// 2026 Cairo (24 April) and Beirut (29 March) skip midnight forward, Santiago (6 September) skips
+// it and time.Date resolves it into the day before, and Santiago (4 April), Cairo (29 October)
+// and Beirut (24 October) fall back at midnight, so the day before lasts 25 hours. Amman (29
+// October 2021), Gaza (24 October 2020) and Vostok (18 December 2023, two hours) repeat a
+// midnight: the day begins at its first occurrence.
+func TestEveryDayBeginsAtItsFirstInstantWhereDSTMovesMidnight(t *testing.T) {
 	t.Parallel()
-	for _, zone := range []string{"Africa/Cairo", "America/Santiago", "Asia/Beirut", "Europe/Berlin", "UTC"} {
-		t.Run(zone, func(t *testing.T) {
+	for _, zone := range []struct {
+		name string
+		year int
+	}{
+		{"Africa/Cairo", 2026},
+		{"America/Santiago", 2026},
+		{"Asia/Beirut", 2026},
+		{"Europe/Berlin", 2026},
+		{"UTC", 2026},
+		{"Asia/Amman", 2021},
+		{"Asia/Gaza", 2020},
+		{"Antarctica/Vostok", 2023},
+	} {
+		t.Run(zone.name, func(t *testing.T) {
 			t.Parallel()
-			location, err := time.LoadLocation(zone)
+			location, err := time.LoadLocation(zone.name)
 			require.NoError(t, err)
-			lengths := map[time.Duration]int{}
-			for day := date(2026, 1, 1); day.Year() == 2026; day = day.AddDate(0, 0, 1) {
+			for day := date(zone.year, 1, 1); day.Year() == zone.year; day = day.AddDate(0, 0, 1) {
 				starts, ends := model.DayStart(day, location), model.DayStart(day.AddDate(0, 0, 1), location)
 				require.Equal(t, day, model.DateOf(starts, location), "%s begins on its date", day.Format(time.DateOnly))
 				require.Equal(t, day, model.DateOf(ends.Add(-time.Nanosecond), location), "%s ends on its date", day.Format(time.DateOnly))
 				require.NotEqual(t, day, model.DateOf(starts.Add(-time.Nanosecond), location), "%s begins at its first instant", day.Format(time.DateOnly))
-				lengths[ends.Sub(starts)]++
-			}
-			for length := range lengths {
-				require.Contains(t, []time.Duration{23 * time.Hour, 24 * time.Hour, 25 * time.Hour}, length)
+				require.Contains(t, []time.Duration{22 * time.Hour, 23 * time.Hour, 24 * time.Hour, 25 * time.Hour, 26 * time.Hour}, ends.Sub(starts))
 			}
 		})
 	}
+}
+
+// A repeated midnight begins its day at the first occurrence: Amman fell back from 01:00 +03 to
+// 00:00 +02 on 29 October 2021, so the day began at 00:00 +03, 21:00 UTC the day before.
+func TestARepeatedMidnightBeginsAtItsFirstOccurrence(t *testing.T) {
+	t.Parallel()
+	amman, err := time.LoadLocation("Asia/Amman")
+	require.NoError(t, err)
+	starts := model.DayStart(date(2021, 10, 29), amman)
+	require.Equal(t, time.Date(2021, 10, 28, 21, 0, 0, 0, time.UTC), starts.UTC())
+	require.Equal(t, time.Date(2021, 10, 29, 22, 0, 0, 0, time.UTC), model.DayStart(date(2021, 10, 30), amman).UTC(), "a day of 25 hours")
 }
 
 // A date steps by the calendar: from a day whose midnight was skipped the next date is the next

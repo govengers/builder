@@ -397,11 +397,12 @@ func TestAPassAcrossASkippedMidnightReachesToday(t *testing.T) {
 	fixture := newRollupFixtureIn(t, time.Date(2026, 4, 26, 12, 0, 0, 0, cairo), 7, cairo)
 	fixture.record(t, "check", time.Date(2026, 4, 23, 10, 0, 0, 0, cairo), model.VerdictRed)
 	fixture.record(t, "check", time.Date(2026, 4, 24, 1, 30, 0, 0, cairo), model.VerdictRed) // the skipped day's first hour
+	fixture.record(t, "check", time.Date(2026, 4, 25, 0, 30, 0, 0, cairo), model.VerdictRed) // the next day's first hour: the skipped day ends at its midnight
 	fixture.record(t, "check", time.Date(2026, 4, 26, 9, 0, 0, 0, cairo), model.VerdictGreen)
 
 	fixture.facts.RollUp(t.Context())
 	require.EqualValues(t, 8, lastRollUp(t, fixture.events)["days"], "19 to 26 April, each once")
-	for day, runs := range map[int]int{23: 1, 24: 1, 25: 0, 26: 1} {
+	for day, runs := range map[int]int{23: 1, 24: 1, 25: 1, 26: 1} {
 		require.Equal(t, runs, fixture.dayOf(t, time.Date(2026, 4, day, 0, 0, 0, 0, time.UTC)).Runs, "%d April", day)
 	}
 	require.Equal(t, 1, fixture.dayOf(t, time.Date(2026, 4, 26, 0, 0, 0, 0, time.UTC)).FixLoops)

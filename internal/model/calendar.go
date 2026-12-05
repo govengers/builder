@@ -13,15 +13,25 @@ func DateOf(t time.Time, location *time.Location) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
 }
 
-// DayStart answers when date (a DateOf) begins in location: its midnight, or the first instant of
-// the date where DST skips that midnight. time.Date resolves a skipped midnight either way, into
-// the date (Africa/Cairo) or into the day before (America/Santiago); the day before's end is the
-// transition, the date's first instant.
+// DayStart answers when date (a DateOf) begins in location: the earliest instant of the date. Where
+// DST skips the midnight, that is the transition: time.Date resolves a skipped midnight either way,
+// into the date (Africa/Cairo) or into the day before (America/Santiago), and the day before's zone
+// interval ends at the transition. Where a fall back repeats the midnight (Asia/Amman, 29 October
+// 2021), it is the first occurrence, in the zone interval before the one time.Date chose.
 func DayStart(date time.Time, location *time.Location) time.Time {
 	start := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, location)
 	if DateOf(start, location).Before(date) {
 		_, end := start.ZoneBounds()
 		return end
+	}
+	begins, _ := start.ZoneBounds()
+	if begins.IsZero() {
+		return start
+	}
+	_, offset := begins.Add(-time.Nanosecond).In(location).Zone()
+	earlier := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.FixedZone("", offset))
+	if earlier.Before(begins) && earlier.Before(start) {
+		return earlier.In(location) // the midnight in the interval before, under that interval's offset
 	}
 	return start
 }
