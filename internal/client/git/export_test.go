@@ -97,3 +97,11 @@ func (r *Repositories) GitCall(ctx context.Context, call TestCall, arguments ...
 
 // ErrUnfencedRefWriter is the refusal of a ref writer without its refs lock.
 var ErrUnfencedRefWriter = errUnfencedRefWriter
+
+// ClassifyStepFailure classifies a failed git process of a step as the step does.
+func ClassifyStepFailure(ctx context.Context, err error) error {
+	return stepProcess{subcommand: "fetch"}.failure(ctx, err)
+}
+
+// MirrorStderrBytes is the bound of a step's git's standard error.
+const MirrorStderrBytes = mirrorStderrBytes

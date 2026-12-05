@@ -21,7 +21,7 @@ func (q *Queries) DeleteRecipes(ctx context.Context, projectID uuid.UUID) error 
 }
 
 const getProjectByName = `-- name: GetProjectByName :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at FROM projects WHERE name = $1
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1
 `
 
 func (q *Queries) GetProjectByName(ctx context.Context, name string) (Project, error) {
@@ -36,21 +36,51 @@ func (q *Queries) GetProjectByName(ctx context.Context, name string) (Project, e
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
 
+const getProjectOriginGeneration = `-- name: GetProjectOriginGeneration :one
+SELECT origin_generation FROM projects WHERE id = $1
+`
+
+func (q *Queries) GetProjectOriginGeneration(ctx context.Context, id uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getProjectOriginGeneration, id)
+	var origin_generation int64
+	err := row.Scan(&origin_generation)
+	return origin_generation, err
+}
+
+const getProjectOriginGenerationSettled = `-- name: GetProjectOriginGenerationSettled :one
+SELECT origin_generation FROM projects WHERE id = $1 FOR SHARE
+`
+
+func (q *Queries) GetProjectOriginGenerationSettled(ctx context.Context, id uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getProjectOriginGenerationSettled, id)
+	var origin_generation int64
+	err := row.Scan(&origin_generation)
+	return origin_generation, err
+}
+
 const insertProject = `-- name: InsertProject :one
-INSERT INTO projects (name, image, origin_url, created_by, updated_by)
-VALUES ($1, $2, $3, $4, $4)
-RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at
+INSERT INTO projects (name, image, origin_url, default_branch, protected_branches, warm_recipes, created_by, updated_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation
 `
 
 type InsertProjectParams struct {
-	Name      string
-	Image     string
-	OriginUrl *string
-	Actor     uuid.UUID
+	Name              string
+	Image             string
+	OriginUrl         *string
+	DefaultBranch     *string
+	ProtectedBranches []string
+	WarmRecipes       []string
+	Actor             uuid.UUID
 }
 
 func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (Project, error) {
@@ -58,6 +88,9 @@ func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (P
 		arg.Name,
 		arg.Image,
 		arg.OriginUrl,
+		arg.DefaultBranch,
+		arg.ProtectedBranches,
+		arg.WarmRecipes,
 		arg.Actor,
 	)
 	var i Project
@@ -70,6 +103,11 @@ func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (P
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
@@ -84,7 +122,7 @@ type InsertRecipesParams struct {
 }
 
 const listProjectsByIDs = `-- name: ListProjectsByIDs :many
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at FROM projects WHERE id = ANY($1::uuid[])
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE id = ANY($1::uuid[])
 `
 
 func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Project, error) {
@@ -105,6 +143,11 @@ func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Pro
 			&i.CreatedAt,
 			&i.UpdatedBy,
 			&i.UpdatedAt,
+			&i.DefaultBranch,
+			&i.ProtectedBranches,
+			&i.WarmRecipes,
+			&i.OriginGeneration,
+			&i.OriginUrlGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -148,7 +191,7 @@ func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid
 }
 
 const lockProjectByName = `-- name: LockProjectByName :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at FROM projects WHERE name = $1 FOR UPDATE
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1 FOR UPDATE
 `
 
 func (q *Queries) LockProjectByName(ctx context.Context, name string) (Project, error) {
@@ -163,12 +206,17 @@ func (q *Queries) LockProjectByName(ctx context.Context, name string) (Project, 
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
 
 const shareProjectByName = `-- name: ShareProjectByName :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at FROM projects WHERE name = $1 FOR SHARE
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1 FOR SHARE
 `
 
 // Holds the project against an update until the transaction ends, so a run copies an image and
@@ -185,27 +233,45 @@ func (q *Queries) ShareProjectByName(ctx context.Context, name string) (Project,
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
 
 const updateProject = `-- name: UpdateProject :one
-UPDATE projects SET image = $1, origin_url = $2, updated_by = $3, updated_at = now()
-WHERE id = $4
-RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at
+UPDATE projects SET image = $1, origin_url = $2, default_branch = $3,
+    protected_branches = $4, warm_recipes = $5,
+    origin_generation = $6, origin_url_generation = $7,
+    updated_by = $8, updated_at = now()
+WHERE id = $9
+RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation
 `
 
 type UpdateProjectParams struct {
-	Image     string
-	OriginUrl *string
-	Actor     uuid.UUID
-	ID        uuid.UUID
+	Image               string
+	OriginUrl           *string
+	DefaultBranch       *string
+	ProtectedBranches   []string
+	WarmRecipes         []string
+	OriginGeneration    int64
+	OriginUrlGeneration int64
+	Actor               uuid.UUID
+	ID                  uuid.UUID
 }
 
 func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error) {
 	row := q.db.QueryRow(ctx, updateProject,
 		arg.Image,
 		arg.OriginUrl,
+		arg.DefaultBranch,
+		arg.ProtectedBranches,
+		arg.WarmRecipes,
+		arg.OriginGeneration,
+		arg.OriginUrlGeneration,
 		arg.Actor,
 		arg.ID,
 	)
@@ -219,6 +285,11 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (P
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }

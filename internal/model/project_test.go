@@ -21,7 +21,10 @@ func sortedKeys(fields map[string]string) []string { return slices.Sorted(maps.K
 
 func TestNewProjectValidate(t *testing.T) {
 	t.Parallel()
-	valid := model.NewProject{Name: "builder", Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/builder.git"), Recipes: []model.Recipe{checkRecipe()}}
+	valid := model.NewProject{
+		Name: "builder", Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/builder.git"), Recipes: []model.Recipe{checkRecipe()},
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	}
 	testCases := []struct {
 		name   string
 		change func(project *model.NewProject)
@@ -74,7 +77,10 @@ func TestNewProjectValidate(t *testing.T) {
 
 func TestProjectChangeApply(t *testing.T) {
 	t.Parallel()
-	current := model.Project{ID: uuid.New(), Name: "builder", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"), Recipes: []model.Recipe{checkRecipe()}}
+	current := model.Project{
+		ID: uuid.New(), Name: "builder", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"), Recipes: []model.Recipe{checkRecipe()},
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	}
 
 	unchanged, err := model.ProjectChange{Image: new("sandbox:1")}.Apply(current)
 	require.NoError(t, err)

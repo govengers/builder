@@ -70,7 +70,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	})
 	require.NoError(t, err)
 	executor, err = agentexecute.New(agentexecute.Options{
-		DataDirectory: side.data, Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
+		DataDirectory: side.data, Shutdown: context.Background(), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
 		Cgroups: readsThen{Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, side: side}, Labels: map[string]string{"builder.test": "1"},
 		Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
 			if err := os.Chmod(workspace, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it
