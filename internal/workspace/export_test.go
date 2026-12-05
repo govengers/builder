@@ -1,0 +1,11 @@
+package workspace
+
+import "context"
+
+// TimeOf is timeOf for the tests.
+var TimeOf = timeOf
+
+// ProveEqual is the equality proof alone, for a test that changes a workspace behind it.
+func ProveEqual(ctx context.Context, workspaces *Workspaces, directory, tree string, paths []string) error {
+	return workspaces.proveEqual(ctx, directory, tree, paths)
+}
