@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -407,10 +408,16 @@ func TestAWelcomeThatCannotWaitForTheAssignmentsClosesWith1013(t *testing.T) {
 // pausedLeading is a leading application with agents whose pause a test starts and ends.
 func pausedLeading(t *testing.T) (*testapplication.Application, *pgx.Conn, gate) {
 	t.Helper()
+	return pausedLeadingWith(t, testapplication.ExecutionOptions{OnAgents: true})
+}
+
+// pausedLeadingWith is pausedLeading with the execution's options.
+func pausedLeadingWith(t *testing.T, execution testapplication.ExecutionOptions) (*testapplication.Application, *pgx.Conn, gate) {
+	t.Helper()
 	url := postgres.Database(t)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: execution,
 	})
 	return application, connect(t, url), resumes
 }
@@ -441,10 +448,16 @@ func TestARunCancelledDuringAPauseIsSettledAtTheResume(t *testing.T) {
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "cancelled"}, settled)
 }
 
-// A verdict waiting in its backoff is tried at once at the resume (B81).
+// A verdict waiting in its backoff is tried at once at the resume (B81). Its backoff is an hour:
+// only the resume's wake can write it within the test.
 func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 	t.Parallel()
-	application, observer, resumes := pausedLeading(t)
+	backingOff := make(chan struct{})
+	var once sync.Once
+	application, observer, resumes := pausedLeadingWith(t, testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration {
+		once.Do(func() { close(backingOff) }) // an attempt failed on the pause; the verdict waits
+		return time.Hour
+	}})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(testapplication.NewHello())
@@ -458,13 +471,15 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(3500 * time.Millisecond) //nolint:forbidigo // three attempts fail on the pause; the next waits about 4 s
+	select {
+	case <-backingOff:
+	case <-t.Context().Done():
+		t.Fatal("no attempt of the verdict failed on the pause")
+	}
 	resumes <- struct{}{}
-	resumed := time.Now()
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 
 	awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
-	require.Less(t, time.Since(resumed), 2*time.Second, "not after the backoff")
 }
 
 // Another agent's report of a run never stops its owner's pending verdict: the owner's write,
