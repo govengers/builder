@@ -158,8 +158,10 @@ func TestAFakeAgentAnswersPingsBetweenItsTestsReads(t *testing.T) {
 		case <-t.Context().Done():
 		}
 	}
-	agent.Capacity(2, 2, 0) // the connection still carries frames
-	require.Nil(t, agents(t, application)[0].DisconnectedAt)
+	// The server still reads the connection: a malformed frame closes it 1007, not an idle end.
+	agent.SendRaw(`[1, 2]`)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())
+	require.Zero(t, testutil.ToFloat64(application.Agents.Disconnects().WithLabelValues("idle")), "no idle disconnect")
 }
 
 func TestARevokedKeyClosesItsAgentsConnection(t *testing.T) {
