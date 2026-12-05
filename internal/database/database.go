@@ -57,6 +57,12 @@ type Watcher interface {
 	Unsettled(connection *pgx.Conn, err error)
 }
 
+// The session setting that plans every execution of a prepared statement with its values.
+const (
+	planCacheModeParameter = "plan_cache_mode"
+	forceCustomPlan        = "force_custom_plan"
+)
+
 // PoolConfig is the configuration of a pool of maximumConnections whose queries count on the wide
 // event of their context (CountQueries). watcher, when not nil, hears of every statement the
 // Watcher names.
@@ -67,6 +73,12 @@ func PoolConfig(url string, maximumConnections int32, watcher Watcher) (*pgxpool
 	}
 	configuration.MaxConns = maximumConnections
 	configuration.ConnConfig.Tracer = queryTracer{watcher: watcher}
+	// Every statement is planned with its values. pgx prepares and reuses each statement, and after
+	// five executions PostgreSQL may switch to a generic plan, which knows no value: livewire binds
+	// every filter value and the count's cap, so a generic plan of "ended since midnight" assumes a
+	// third of the table and scans it, and one of a state cannot match a partial index. Planning
+	// costs fractions of a millisecond; a scan per change of runs per viewer costs far more (B43).
+	configuration.ConnConfig.RuntimeParams[planCacheModeParameter] = forceCustomPlan
 	return configuration, nil
 }
 

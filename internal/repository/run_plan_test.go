@@ -65,8 +65,11 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
 		require.Contains(t, plan, "runs_ended_at", "%s:\n%s\n%s", name, statement.sql, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
-		// as livewire re-runs it, past the five custom plans (explainAfterRepeats)
-		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, 10)
+		// as livewire re-runs it: one statement executed again and again on a session of the
+		// server's pool, which plans every execution with its values (database.PoolConfig);
+		// without that, the generic plan's unknown cutoff and cap made the count scan
+		// (explainAfterRepeats)
+		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, "")
 		require.Contains(t, plan, "runs_ended_at", "%s, repeated:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s, repeated:\n%s", name, plan)
 	}
@@ -102,10 +105,10 @@ func applyMigration(t *testing.T, pool *pgxpool.Pool, pattern string) {
 // The Fleet page's running runs of the agents (the agentRuns resource, scoped by RunningOnAgents,
 // oldest first, a page of 100 and its capped count; the page groups them by agent) are read again on
 // every change of runs for every viewer (B43). The plans come from runs_agent_running (00020),
-// exactly those runs, with real statistics and every plan allowed; also as livewire re-runs the
-// statement, prepared on one connection past the five custom plans. The scope writes the state as a
-// literal, so the generic plan matches the partial index too: at 6000 runs, where a bound state's
-// count went generic and scanned, it holds.
+// exactly those runs, with real statistics and every plan allowed. The scope writes the state as a
+// literal, so even a generic plan matches the partial index: the repeated statement is planned
+// generic on purpose here (the server's sessions plan with values, database.PoolConfig, but the
+// read does not depend on it). With a bound state, at 6000 runs, the generic count scanned.
 // partialOpenIndex names the partial indexes that hold only open runs: the agents' running runs
 // (runs_agent_running, 00020) or the open runs by state (runs_open_state); either reads only them.
 var partialOpenIndex = regexp.MustCompile(`using (runs_agent_running|runs_open_state) on runs`)
@@ -146,22 +149,30 @@ func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
 		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
 		require.Regexp(t, partialOpenIndex, plan, "%s:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
-		// as livewire re-runs it: one prepared statement executed again and again on one
-		// connection, past the five custom plans after which PostgreSQL may switch to its generic
-		// plan; the plan it then uses still reads the index
-		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, 10)
+		// re-run, and planned generic: without its values the plan still reads the index
+		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, "force_generic_plan")
 		require.Regexp(t, partialOpenIndex, plan, "%s, repeated:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s, repeated:\n%s", name, plan)
 	}
 }
 
-// explainAfterRepeats prepares statement on one connection, executes it times with the arguments
-// and answers the plan its next execution uses (EXPLAIN EXECUTE): the plan cache's choice.
-func explainAfterRepeats(t *testing.T, pool *pgxpool.Pool, statement string, arguments []any, times int) string {
+// repeats is how often explainAfterRepeats executes a statement: past the five custom plans after
+// which PostgreSQL may switch to its generic plan.
+const repeats = 10
+
+// explainAfterRepeats prepares statement on one connection, executes it repeats times with the arguments
+// and answers the plan its next execution uses (EXPLAIN EXECUTE): the plan cache's choice. A
+// planCacheMode other than "" sets the session's plan_cache_mode for it, else the pool's stands.
+func explainAfterRepeats(t *testing.T, pool *pgxpool.Pool, statement string, arguments []any, planCacheMode string) string {
 	t.Helper()
 	connection, err := pool.Acquire(t.Context())
 	require.NoError(t, err)
 	defer connection.Release()
+	if planCacheMode != "" {
+		_, err = connection.Exec(t.Context(), "SET plan_cache_mode = "+planCacheMode)
+		require.NoError(t, err)
+		defer func() { _, _ = connection.Exec(context.WithoutCancel(t.Context()), "RESET plan_cache_mode") }()
+	}
 	_, err = connection.Exec(t.Context(), "PREPARE repeated AS "+statement)
 	require.NoError(t, err)
 	defer func() { _, _ = connection.Exec(context.WithoutCancel(t.Context()), "DEALLOCATE repeated") }()
@@ -173,7 +184,7 @@ func explainAfterRepeats(t *testing.T, pool *pgxpool.Pool, statement string, arg
 	if len(literals) == 0 {
 		execute = "EXECUTE repeated"
 	}
-	for range times {
+	for range repeats {
 		_, err = connection.Exec(t.Context(), execute)
 		require.NoError(t, err)
 	}

@@ -213,3 +213,13 @@ func TestTheReportingViewReadsTheAgentsStages(t *testing.T) {
 		FROM run_facts_all WHERE run_id = $1`, run).Scan(&assign, &deliver, &report))
 	require.Equal(t, []int64{5, 6, 7}, []int64{assign, deliver, report})
 }
+
+// The server's sessions plan every execution with its values: a reused statement never switches
+// to a generic plan, which would scan where the values select a few rows (database.PoolConfig).
+func TestEverySessionPlansWithItsValues(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	var mode string
+	require.NoError(t, pool.QueryRow(t.Context(), "SHOW plan_cache_mode").Scan(&mode))
+	require.Equal(t, "force_custom_plan", mode)
+}
