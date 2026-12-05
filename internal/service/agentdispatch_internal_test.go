@@ -12,6 +12,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // A run the record ends while its assignment is being written is marked, and the write that ends
@@ -54,7 +55,7 @@ func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	t.Parallel()
 	connection := &brokenConnection{}
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
-	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}}
+	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, logs: newLogs(t)}
 
 	dispatch.mutex.Lock()
 	seq := dispatch.sendAssign(agent, model.Run{ID: uuid.New(), AssignmentFence: 1})
@@ -70,12 +71,14 @@ func (c *recordingConnection) Send(frame any) error { c.frames = append(c.frames
 func (*recordingConnection) Close(int, string)      {}
 
 // newDispatchOf is a dispatch with one connected agent whose welcome went out.
-func newDispatchOf(connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
+func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
+	t.Helper()
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{},
+		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
 
@@ -84,7 +87,7 @@ func newDispatchOf(connection AgentConnection) (*AgentDispatch, *dispatchedAgent
 func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	dispatch, agent := newDispatchOf(connection)
+	dispatch, agent := newDispatchOf(t, connection)
 	run := model.Run{ID: uuid.New(), AssignmentFence: 1}
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = agent.key, 1, 1
 	dispatch.running[run.ID] = assignment{agent: agent.key, fence: 1} // the resume's read of the record
@@ -117,7 +120,7 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 // one (B82, B86).
 func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 	t.Parallel()
-	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.ctx = context.Background()
 	run := uuid.New()
 	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
@@ -138,7 +141,7 @@ func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	dispatch, agent := newDispatchOf(connection)
+	dispatch, agent := newDispatchOf(t, connection)
 	dispatch.attemptTimeout = time.Second
 	run := uuid.New()
 	dispatch.settling[run] = assignment{agent: agent.key, fence: 1}
@@ -162,7 +165,7 @@ func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 // Failed settlements arm one retry, however many resumes failed, and none once the server stops.
 func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
 	t.Parallel()
-	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.attemptTimeout = time.Second
 	dispatch.settling[uuid.New()] = assignment{agent: agent.key, fence: 1}
 	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return nil, errors.New("the database is away") }
@@ -185,11 +188,19 @@ func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
 	require.Len(t, armed, 2, "nothing after the stop")
 }
 
+// newLogs are the logs of a test's own data directory.
+func newLogs(t *testing.T) *runlog.Logs {
+	t.Helper()
+	logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir()})
+	require.NoError(t, err)
+	return logs
+}
+
 // A revocation a check finds before the dispatch serves is kept until it does, and ends the
 // agent's running runs once Run begins (B82).
 func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T) {
 	t.Parallel()
-	dispatch, agent := newDispatchOf(&recordingConnection{})
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.hub, dispatch.attemptTimeout = &AgentHub{}, time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
 	dispatch.revoking = map[uuid.UUID]bool{}
@@ -218,4 +229,85 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the kept revocation ended nothing")
 	}
+}
+
+// A forgotten hello's reconciliation that a newer one superseded never ends the forget's
+// treatment, and an ordinary hello of the agent drops a reconciliation that is pending (B85).
+func TestASupersededReconciliationClearsNothing(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	cleared := 0
+	dispatch.reconciled = func(context.Context, uuid.UUID, uuid.UUID, time.Time) error { cleared++; return nil }
+	older, newer := &forgottenHello{runs: map[uuid.UUID]bool{}}, &forgottenHello{runs: map[uuid.UUID]bool{}}
+	dispatch.forgetting = map[uuid.UUID]*forgottenHello{agent.key: newer}
+	forgottenAt := time.Now()
+
+	dispatch.reconcileForgotten(context.Background(), agent.key, helloActions{session: uuid.New(), forgotten: &forgottenAt}, older)
+	require.Zero(t, cleared, "the superseded one stops before its clear")
+	require.Same(t, newer, dispatch.forgetting[agent.key])
+
+	dispatch.act(agent.key, 1, helloActions{excluded: map[uuid.UUID]bool{}})
+	require.Empty(t, dispatch.forgetting, "an ordinary hello keeps no earlier session's reconciliation")
+}
+
+// At the start, the copies of agents' runs that ended less than the completion's bound ago are
+// taken up with their original bound; an older one is complete already (B89).
+func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	recent, old := uuid.New(), uuid.New()
+	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
+	reported := uuid.New() // its verdict reported an empty log, which its copy holds
+	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
+		return []model.Run{
+			{ID: recent, AgentID: &agent.key, AssignmentFence: 3, CancelledAt: &endedRecently},
+			{ID: old, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedLongAgo},
+			{ID: reported, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
+		}, nil
+	}
+
+	require.Empty(t, dispatch.recoverCopies(context.Background()))
+
+	require.Contains(t, dispatch.copies, recent)
+	require.NotContains(t, dispatch.copies, old)
+	require.NotContains(t, dispatch.copies, reported, "its copy holds what its verdict reported")
+	require.True(t, dispatch.copies[recent].ending)
+	require.Equal(t, int64(3), dispatch.copies[recent].fence)
+	require.Len(t, delays, 1)
+	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1, "its original bound: 60 s after its end")
+}
+
+// A run found ended at a resume has its copy's bound counted from its recorded end: one that ended
+// longer ago than the bound arms nothing, a recent one the rest of its bound (B89).
+func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.attemptTimeout = time.Second
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	old, recent := uuid.New(), uuid.New()
+	longAgo, lately := time.Now().Add(-2*time.Minute), time.Now().Add(-10*time.Second)
+	dispatch.settling[old] = assignment{agent: agent.key, fence: 1}
+	dispatch.settling[recent] = assignment{agent: agent.key, fence: 1}
+	dispatch.readRun = func(_ context.Context, id uuid.UUID) (*model.Run, error) {
+		if id == old {
+			return &model.Run{ID: id, State: model.RunStateCancelled, CancelledAt: &longAgo}, nil
+		}
+		return &model.Run{ID: id, State: model.RunStateCancelled, CancelledAt: &lately}, nil
+	}
+
+	require.Empty(t, dispatch.settleEnded(context.Background()))
+
+	require.NotContains(t, dispatch.copies, old, "its bound passed: complete at once")
+	require.Contains(t, dispatch.copies, recent)
+	require.Len(t, delays, 1)
+	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1)
 }

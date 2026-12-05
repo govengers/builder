@@ -421,7 +421,7 @@ func welcomedAfterRefusals(t *testing.T, application *testapplication.Applicatio
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
 		agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 		agent.Send(hello)
-		_, data, err := agent.Connection.ReadMessage()
+		data, err := agent.Next(20 * time.Second)
 		if err == nil {
 			if frameType, _ := protocol.TypeOf(data); frameType == protocol.TypeWelcome {
 				return agent

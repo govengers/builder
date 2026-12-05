@@ -3,6 +3,8 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -314,11 +316,14 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 }
 
 // A verdict whose writes keep failing is tried again for as long as its agent stays connected:
-// a row lock held across many attempts delays it, never drops it (B66).
+// a row lock held across many attempts delays it, never drops it (B66). The backoff is a test's
+// 100 ms: the server's doubles to 16 s within a few attempts, and the next try after the lock's end
+// could then land past any bound a loaded runner keeps.
 func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
+		AgentVerdictBackoff: func(int) time.Duration { return 100 * time.Millisecond },
 	})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
@@ -341,6 +346,10 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	written := application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String()})
+	attempts, err := strconv.Atoi(fmt.Sprint(written["run"].(map[string]any)["finish_attempts"]))
+	require.NoError(t, err)
+	require.Greater(t, attempts, 1, "tried again across the lock, not dropped")
 }
 
 // A welcome that cannot wait for the agent's assignments in flight within the agent's dial window

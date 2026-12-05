@@ -367,9 +367,47 @@ func removeTree(ctx context.Context, path string) error {
 		return err
 	}
 	if info.IsDir() {
-		entries, err := os.ReadDir(path)
+		if err := removeEntries(ctx, path); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// removeBatch is how many entries of a directory removeEntries reads at a time: a whole listing
+// of a large quarantine is a read no context can cut (tens of milliseconds for 30 000 files, many
+// times that on a loaded host).
+const removeBatch = 256
+
+// directoryReader is an open directory as removeEntries reads it.
+type directoryReader interface {
+	ReadDir(count int) ([]os.DirEntry, error)
+	Close() error
+}
+
+// openDirectory opens a directory for removeEntries; a test replaces it.
+var openDirectory = func(path string) (directoryReader, error) {
+	return os.Open(path) //nolint:gosec // G304: a leftover of the repository's own object directory
+}
+
+// removeEntries removes everything below the directory path, its entries read a batch at a time.
+// The directory is opened again for every batch, as os.RemoveAll does: a file system may reorder
+// a directory whose entries are removed, so reading on with the same descriptor can skip some,
+// and the directory's own removal would then fail as not empty (golang/go#20841).
+func removeEntries(ctx context.Context, path string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := readBatch(path)
 		if err != nil {
 			return err
+		}
+		if len(entries) == 0 {
+			return nil
 		}
 		for _, entry := range entries {
 			if err := removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
@@ -377,10 +415,20 @@ func removeTree(ctx context.Context, path string) error {
 			}
 		}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+}
+
+// readBatch reads up to removeBatch entries of the directory path from its start, none at its end.
+func readBatch(path string) ([]os.DirEntry, error) {
+	directory, err := openDirectory(path)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	entries, err := directory.ReadDir(removeBatch)
+	closeError := directory.Close()
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return entries, errors.Join(err, closeError)
 }
 
 // writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose
