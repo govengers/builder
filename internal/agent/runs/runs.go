@@ -490,7 +490,7 @@ func (m *Machine) ended(kept *pair, execution Execution) {
 }
 
 // decide keeps a pair's outcome durably, again with backoff while the write fails, and only then
-// queues finished (B86). A pair settled, retired or fenced meanwhile reports nothing and its kept
+// queues finished (B86). A pair settled or retired meanwhile reports nothing and its kept
 // outcome goes. It answers false when the agent closed first.
 func (m *Machine) decide(kept *pair, execution Execution) bool {
 	assign := kept.assign
@@ -574,8 +574,8 @@ func (m *Machine) Leftovers() int {
 }
 
 // Fence is the self-fence (B85): every pair that executes or waits to stops at once and is
-// abandoned, as is one whose outcome is being kept (its outcome is never reported), and nothing
-// starts until a welcome restores the leader's authority.
+// abandoned, and nothing starts until a welcome restores the leader's authority. A pair whose
+// execution ended keeps its outcome: the leader's guarded write takes it or answers settled.
 func (m *Machine) Fence() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -588,9 +588,6 @@ func (m *Machine) Fence() {
 		case kept.state.executes():
 			kept.state = Abandoned
 			kept.stop()
-			m.abandoned[key] = true
-		case kept.state == Deciding:
-			kept.state = Abandoned // its outcome, once kept, is removed and never reported
 			m.abandoned[key] = true
 		}
 	}
