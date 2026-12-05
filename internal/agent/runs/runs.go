@@ -94,14 +94,17 @@ type Store interface {
 // how much of an executing pair's log the agent has (B86's hello); it is called under the
 // machine's lock and must not call back into it. Backoff is the first wait before a durable write
 // or a removal is tried again, 0.5 s when zero; it doubles to 30 s. Cleaning says the agent first
-// removes what an earlier process left (B86): no free slot and no start until Cleaned. Follow and
-// Settled, optional, are the log relay's (B89): Follow learns a pair whose log it copies, at the
-// pair's start (restored false: the log appears after it and grows) and at Restore for each kept
-// outcome (restored true: the log is final on disk, though a file on disk alone proves nothing); Settled learns that the leader wants no more of a pair's log, and why. Both
-// are called in the order of the machine's transitions, from the worker of the store's removals,
-// outside the machine's lock, at most once per pair each: Follow(p) before Settled(p, _), and a
-// retired pair's Settled before the Follow of its run's next pair. A panic of either is said on a
-// wide event and not tried again.
+// removes what an earlier process left (B86): no free slot and no start until Cleaned.
+//
+// Follow and Settled, optional, are the log relay's (B89). Follow learns a pair whose log it
+// copies: at the pair's start (restored false: the log appears after it and grows) and at Restore
+// for each kept outcome (restored true: the log is final on disk; a file on disk alone proves
+// nothing). Settled learns that the leader wants no more of a pair's log, and why. Both are
+// called on a queue of their own, in the order of the machine's transitions, outside its lock, at
+// most once per pair each, never tried again (a panic is said on a wide event): Follow(p) comes
+// before Settled(p, _), and a pair that never started gets Settled alone. A run's next pair
+// starts only once the Settled of its earlier pair has returned, so Settled may remove the run's
+// log (its path is the run's, not the fence's) and must stay short. No hook runs after Close.
 type Options struct {
 	Runs     int
 	Executor Executor
@@ -165,6 +168,11 @@ type Machine struct {
 	// succeed; removalsWake wakes their worker.
 	removals     []removal
 	removalsWake chan struct{}
+	// hooks are the relay's calls, in order, on their own worker: never behind a store removal
+	// that keeps failing, never tried again; hooking is one that runs now.
+	hooks     []hook
+	hooksWake chan struct{}
+	hooking   bool
 	// outbox is the ordered queue of frames; generation is the last welcome's: what an older
 	// connection queued is dropped, and Send refuses a frame of another generation (B84).
 	outbox     []outgoing
@@ -194,6 +202,7 @@ type pair struct {
 	executing bool // from its start until its sandbox's release
 	held      *protocol.Held
 	told      bool // Settled learned the pair: once, whatever its state then
+	settling  bool // its Settled is queued or running: the run's next pair waits for its return
 }
 
 // removal is a durable removal of the store, done outside the machine's lock.
@@ -223,13 +232,14 @@ func New(options Options) (*Machine, error) {
 	}
 	machine := &Machine{
 		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{}, cleaning: options.Cleaning,
-		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), removalsWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
+		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), removalsWake: make(chan struct{}, 1), hooksWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
 	}
 	closed, endClose := context.WithCancel(context.Background())
 	machine.afterClose = func(f func()) func() bool { return context.AfterFunc(closed, f) }
 	machine.endClose = endClose
 	machine.wait.Go(machine.deliverQueue)
 	machine.wait.Go(machine.removeQueue)
+	machine.wait.Go(machine.hookQueue)
 	return machine, nil
 }
 
@@ -428,6 +438,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 		if key.Run != settled.Run || (settled.Fence != 0 && key.Fence != settled.Fence) {
 			continue
 		}
+		m.tellSettled(key, kept, EndSettled) // before its outcome's removal: told, then forgotten
 		switch kept.state {
 		case Received:
 			kept.state, kept.occupies = Settled, false
@@ -441,9 +452,8 @@ func (m *Machine) settle(settled protocol.Settled) {
 			kept.state = Settled
 			m.removeOutcome(key)
 		case Settled, Stopping, Abandoned:
-			// already ended: Settled learns it all the same, if it has not yet
+			// already ended: Settled learned it above, if it had not yet
 		}
-		m.tellSettled(key, kept, EndSettled)
 	}
 	m.signalChanged()
 }
@@ -451,7 +461,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 // tellFollow queues Follow's call for a pair whose log the relay copies; the lock is held.
 func (m *Machine) tellFollow(key Pair, restored bool) {
 	if follow := m.options.Follow; follow != nil {
-		m.tell("runs.follow", key, func() { follow(key, restored) })
+		m.tell("runs.follow", key, func() { follow(key, restored) }, nil)
 	}
 }
 
@@ -463,22 +473,79 @@ func (m *Machine) tellSettled(key Pair, kept *pair, why Ending) {
 	if settled == nil || kept.told {
 		return
 	}
-	kept.told = true
-	m.tell("runs.settled", key, func() { settled(key, why) })
+	kept.told, kept.settling = true, true // the run's next pair waits for its return
+	m.tell("runs.settled", key, func() { settled(key, why) }, func() {
+		kept.settling = false
+		m.startWaiting()
+	})
 }
 
-// tell queues hook on the worker of the store's removals, in order with them; a panic of hook is
-// said on a wide event and not tried again. The lock is held.
-func (m *Machine) tell(name string, key Pair, hook func()) {
-	m.enqueueRemoval(removal{name: name, key: key, remove: func(key Pair) error {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				m.report(name, key, fmt.Errorf("panicked: %v", recovered))
+// hook is one call of the relay's hooks: call runs outside the machine's lock, then done, if
+// any, under it.
+type hook struct {
+	name string
+	key  Pair
+	call func()
+	done func()
+}
+
+// tell queues a hook on the hooks' worker; the lock is held.
+func (m *Machine) tell(name string, key Pair, call func(), done func()) {
+	m.hooks = append(m.hooks, hook{name: name, key: key, call: call, done: done})
+	select {
+	case m.hooksWake <- struct{}{}:
+	default:
+	}
+}
+
+// hookQueue calls the queued hooks in order until Close; a hook queued then is never called. A
+// panic of one is said on a wide event and not tried again.
+func (m *Machine) hookQueue() {
+	for {
+		select {
+		case <-m.hooksWake:
+		case <-m.closing:
+			return
+		}
+		for {
+			m.mutex.Lock()
+			if len(m.hooks) == 0 {
+				m.mutex.Unlock()
+				break
 			}
-		}()
-		hook()
-		return nil
-	}})
+			next := m.hooks[0]
+			m.hooks = m.hooks[1:]
+			m.hooking = true
+			m.mutex.Unlock()
+			select {
+			case <-m.closing:
+				m.mutex.Lock()
+				m.hooking = false
+				m.signalChanged()
+				m.mutex.Unlock()
+				return
+			default:
+			}
+			m.call(next)
+			m.mutex.Lock()
+			m.hooking = false
+			if next.done != nil {
+				next.done()
+			}
+			m.signalChanged()
+			m.mutex.Unlock()
+		}
+	}
+}
+
+// call runs a hook, its panic said on a wide event.
+func (m *Machine) call(next hook) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			m.report(next.name, next.key, fmt.Errorf("panicked: %v", recovered))
+		}
+	}()
+	next.call()
 }
 
 // startWaiting starts received pairs, lowest sequence first, while fewer than Runs execute and the
@@ -498,6 +565,9 @@ func (m *Machine) startWaiting() {
 		if kept.executing {
 			busy[kept.assign.Run] = true
 			executing++
+		}
+		if kept.settling {
+			busy[kept.assign.Run] = true // the relay may still be removing the run's log (B89)
 		}
 	}
 	sort.Slice(waiting, func(left, right int) bool { return waiting[left].assign.Seq < waiting[right].assign.Seq })
@@ -730,13 +800,15 @@ func (m *Machine) Cleaned() {
 	m.enqueueCapacity()
 }
 
-// Flush waits until every queued frame was written or dropped with its connection, or ctx ended:
-// after a stop, the last `finished`, `released` and `capacity` go out before the socket closes as
-// far as the deadline allows; what does not is kept in the store for the next start (B84, B86).
+// Flush waits until every queued frame was written or dropped with its connection and every queued
+// hook of the relay has run, or ctx ended: after a stop, the last `finished`, `released` and
+// `capacity` go out before the socket closes as far as the deadline allows, and the relay has
+// learned all the stop changed before it is flushed; what does not go out is kept in the store
+// for the next start (B84, B86, B89).
 func (m *Machine) Flush(ctx context.Context) {
 	for {
 		m.mutex.Lock()
-		pending := len(m.outbox) > 0 || m.sending
+		pending := len(m.outbox) > 0 || m.sending || len(m.hooks) > 0 || m.hooking
 		changed := m.changed
 		m.mutex.Unlock()
 		if !pending {

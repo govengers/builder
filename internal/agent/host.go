@@ -48,14 +48,24 @@ type HostOptions struct {
 	Relay      func(sender *socket.Socket) Relay
 }
 
-// Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
-// reads the log lengths a welcome names, sends once a connection delivers, and learns from the
-// state machine which pairs' logs to follow and when the leader wants no more of one (runs.Options
-// Follow and Settled). Nothing is sent while the agent is fenced: no connection delivers then.
+// Relay copies the runs' logs to the leader (B89, W8f-2b). It is safe for concurrent use: its
+// methods are called from the socket's reader, the state machine's hooks, the stop's task and
+// Start's return at once.
+//
+// Resend answers the leader's `resend`. Welcomed reads the log lengths a welcome names and sends
+// nothing: the connection does not deliver yet. Deliver starts the sends once a connection
+// delivers. Nothing is sent while the agent is fenced: no connection delivers then.
+//
+// Follow and Settled come from the state machine (runs.Options): Follow names a pair whose log the
+// relay copies (restored: the log is final on disk, the relay ends it itself); Settled says the
+// leader wants no more of a pair's log, and why. Settled must stay short, stop the pair's copy and
+// remove what the reason allows at once: the run's next pair starts only once it returned, and its
+// log has the same path.
+//
 // Flush, at the agent's stop, waits until the copies sent what their logs hold, and logEnd where a
 // log is complete, on the delivering connection, or until ctx ends: nil at once without one; what
-// it could not send the next start sends (B86, B89). Close ends its copies; the Host calls it once
-// its tasks ended, before the state machine ends.
+// it could not send the next start sends (B86, B89). Close ends its copies; the Host calls it
+// last, once the state machine ended: no method is called after it.
 type Relay interface {
 	Resend(data []byte) error
 	Welcomed(welcome protocol.Welcome)
@@ -169,6 +179,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		shut() // the removals still running end; what they left is the next start's leftover (B86)
 		machine.Close()
 		machine.Wait()
+		relay.close() // last: no hook of the machine runs after its end
 	}()
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
@@ -181,8 +192,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		return err
 	}
 	if h.options.Relay != nil {
-		relay.relay = h.options.Relay(connection)
-		defer relay.relay.Close() // before the machine's end: deferred after it
+		relay.relay = h.options.Relay(connection) // a factory that answers nil leaves the agent without one
 	}
 	if err := machine.Restore(); err != nil { // the socket starts only below: still before the hello (B86)
 		return err
@@ -317,6 +327,13 @@ func (r *relayed) follow(pair runs.Pair, restored bool) {
 func (r *relayed) flush(ctx context.Context) {
 	if r.relay != nil {
 		_ = r.relay.Flush(ctx) // best effort within the stop's bound (B86)
+	}
+}
+
+// close closes the relay, nothing without one.
+func (r *relayed) close() {
+	if r.relay != nil {
+		r.relay.Close()
 	}
 }
 

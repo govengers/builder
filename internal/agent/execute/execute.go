@@ -230,7 +230,8 @@ func (e *Executor) Resync(ctx context.Context) {
 // safeguard only, a sandbox is held from the start of its prepare, before it creates anything,
 // and the held set is read after the listings. Each leftover sandbox
 // goes in the release's order, its container, then its network, then its directory, and a step
-// that fails keeps the ones after it for the next call.
+// that fails keeps the ones after it for the next call. Then every run's log that no kept outcome
+// names goes (B89).
 func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	containers, err := e.options.Runtime.ListOwnContainers(ctx)
 	if err != nil {
@@ -269,6 +270,37 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	var errs []error
 	for _, left := range leftovers {
 		errs = append(errs, e.removeLeftover(ctx, left))
+	}
+	errs = append(errs, e.removeOrphanLogs())
+	return errors.Join(errs...)
+}
+
+// removeOrphanLogs removes every run's log that no kept outcome names and no execution writes: an
+// agent that ended between a pair's end and its relay's removal left it, and no hook names it again
+// (B89). A run's release file stays (B84).
+func (e *Executor) removeOrphanLogs() error {
+	root := filepath.Join(e.options.DataDirectory, "agent", "runs")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("list the runs' directories: %w", err)
+	}
+	var errs []error
+	for _, entry := range entries {
+		run, parseErr := uuid.Parse(entry.Name())
+		if !entry.IsDir() || parseErr != nil {
+			continue
+		}
+		e.mutex.Lock()
+		_, writing := e.writers[run]
+		e.mutex.Unlock()
+		directory := filepath.Join(root, entry.Name())
+		if _, err := os.Stat(filepath.Join(directory, outcomeFile)); writing || !errors.Is(err, os.ErrNotExist) {
+			continue // executing, or its outcome names it (or cannot be read: kept)
+		}
+		errs = append(errs, removeDurably(directory, "log"))
 	}
 	return errors.Join(errs...)
 }

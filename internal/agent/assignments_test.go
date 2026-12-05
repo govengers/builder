@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/telemetry"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
@@ -518,6 +519,10 @@ func (f *leaderFake) received(t *testing.T) []any {
 			var capacity protocol.CapacityReport
 			require.NoError(t, json.Unmarshal(data, &capacity))
 			frames = append(frames, capacity)
+		case protocol.TypeFinished:
+			var finished protocol.Finished
+			require.NoError(t, json.Unmarshal(data, &finished))
+			frames = append(frames, finished)
 		}
 	}
 	return frames
@@ -630,6 +635,7 @@ type relayFake struct {
 	order    []string
 	settled  []runs.Pair
 	endings  []runs.Ending
+	atFlush  func() // called in Flush, if set
 }
 
 func (r *relayFake) Resend(data []byte) error {
@@ -660,12 +666,17 @@ func (r *relayFake) Follow(pair runs.Pair, restored bool) {
 	defer r.mutex.Unlock()
 	r.followed = append(r.followed, pair)
 	r.restored = append(r.restored, restored)
+	r.order = append(r.order, "follow")
 }
 
 func (r *relayFake) Flush(context.Context) error {
 	r.mutex.Lock()
-	defer r.mutex.Unlock()
 	r.order = append(r.order, "flush")
+	atFlush := r.atFlush
+	r.mutex.Unlock()
+	if atFlush != nil {
+		atFlush()
+	}
 	return nil
 }
 
@@ -681,6 +692,7 @@ func (r *relayFake) Settled(pair runs.Pair, why runs.Ending) {
 	defer r.mutex.Unlock()
 	r.settled = append(r.settled, pair)
 	r.endings = append(r.endings, why)
+	r.order = append(r.order, "settled")
 }
 
 // The host hands the log relay the leader's resend, each welcome, each delivering connection and
@@ -717,7 +729,7 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, relay.followed)
 	require.Equal(t, []bool{false}, relay.restored, "a starting pair's log is not final")
 	require.Equal(t, 1, relay.closed, "closed once the agent ended")
-	require.Equal(t, []string{"flush", "close"}, relay.order, "the stop flushed it before it closed")
+	require.Equal(t, []string{"follow", "settled", "flush", "close"}, relay.order, "flushed after its hooks, closed last: no call after Close")
 	require.Equal(t, 1, relay.welcomes)
 	require.Equal(t, 1, relay.delivers)
 }
@@ -806,4 +818,83 @@ func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the stop waited for the probe's removal past its bound")
 	}
+}
+
+// relayHost runs a Host with relay against leader, its store kept, until the test ends; cancel
+// stops it, ended answers its Start.
+func relayHost(t *testing.T, leader *leaderFake, relay *relayFake, kept runs.Store, executor runs.Executor) (cancel func(), ended <-chan error) {
+	t.Helper()
+	return relayHostBuilt(t, leader, func(*socket.Socket) agent.Relay { return relay }, kept, executor)
+}
+
+// relayHostBuilt is relayHost with the relay's factory.
+func relayHostBuilt(
+	t *testing.T, leader *leaderFake, factory func(*socket.Socket) agent.Relay, kept runs.Store, executor runs.Executor,
+) (cancel func(), ended <-chan error) {
+	t.Helper()
+	runtimeSocket, _ := runtimeAnswering(t)
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: kept,
+		Relay: factory, StopBound: 5 * time.Second,
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
+	result := make(chan error, 1)
+	go func() { result <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	return stop, result
+}
+
+// A kept outcome's log reaches the relay as restored: the relay exists before the state machine's
+// restore (B86, B89).
+func TestTheRelayFollowsAKeptOutcomeRestored(t *testing.T) {
+	t.Parallel()
+	kept := newMemoryStore()
+	decided := uuid.New()
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: decided, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	relay := &relayFake{}
+	slowFactory := func(*socket.Socket) agent.Relay { // a hook before the relay exists would be lost
+		time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a relay that takes its time to be built
+		return relay
+	}
+	cancel, ended := relayHostBuilt(t, newLeaderFake(t, uuid.New(), true), slowFactory, kept, greenRuns{})
+	require.Eventually(t, func() bool {
+		relay.mutex.Lock()
+		defer relay.mutex.Unlock()
+		return slices.Contains(relay.followed, runs.Pair{Run: decided, Fence: 1})
+	}, liveness, 10*time.Millisecond, "the relay learned the kept outcome's log")
+	cancel()
+	require.NoError(t, <-ended)
+	relay.mutex.Lock()
+	defer relay.mutex.Unlock()
+	require.Equal(t, []bool{true}, relay.restored[:1], "its log is final on disk")
+}
+
+// The stop flushes the relay only once the leader has the stopped run's finished and the last
+// capacity: the runs' last output follows their final frames (B86, B89).
+func TestTheRelayIsFlushedAfterTheStopsLastFrames(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	leader := newLeaderFake(t, run, true)
+	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
+	relay := &relayFake{}
+	sawFinished := make(chan bool, 1)
+	relay.atFlush = func() {
+		sawFinished <- assert.Eventually(t, func() bool {
+			frames := leader.received(t)
+			finished := slices.ContainsFunc(frames, func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Run == run })
+			if !finished {
+				return false
+			}
+			last, ok := frames[len(frames)-1].(protocol.CapacityReport)
+			return ok && len(last.Occupied) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	}
+	cancel, ended := relayHost(t, leader, relay, newMemoryStore(), executor)
+	require.Equal(t, run, <-executor.started)
+	cancel()
+	require.NoError(t, <-ended)
+	require.True(t, <-sawFinished, "at the relay's flush the leader had the finished and the last capacity")
 }
