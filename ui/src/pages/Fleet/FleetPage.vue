@@ -2,8 +2,8 @@
 // The fleet (an admin's page, design B82 to B85): every agent the record knows, the most recently
 // connected first (the server answers at most 1000), with its state, version, limits, slots and
 // connection, and each agent's running runs under it. Two live subscriptions, whatever the number
-// of agents: the agents, and the running runs that have an agent, grouped here (runs/RunRow.vue
-// draws each). An agent that is gone and will not come back can be forgotten behind a confirmation
+// of agents: the agents, and the running runs that agents hold (agentRuns), grouped here
+// (runs/RunRow.vue draws each). An agent that is gone and will not come back can be forgotten behind a confirmation
 // (B85); the server refuses a connected one.
 import { computed, ref, watch } from 'vue'
 import { calls, live } from '@/api/api'
@@ -33,11 +33,9 @@ const runsLimit = 100
 const pair = useLivePair()
 const now = useNow()
 const agents = useLiveList(live.agents, {})
-const running = useLiveList(live.runs, {
-  filter: { where: { and: [{ field: 'state', op: 'eq', value: 'running' }, { field: 'agentId', op: 'isNull', value: false }] } },
-  sort: ['createdAt'],
-  limit: runsLimit,
-})
+// the agentRuns read: the runs the server narrows to the running runs agents hold, with the state
+// written as a literal, so its plan always reads the partial index of those runs
+const running = useLiveList(live.agentRuns, { sort: ['createdAt', 'id'], limit: runsLimit })
 const grouped = computed(() => runsByAgent(running.items.value))
 const runningTotal = computed(() => running.total.value ?? running.items.value.length)
 /** The one list holds the oldest runsLimit running runs of all agents; past it each agent's count is of those shown. */

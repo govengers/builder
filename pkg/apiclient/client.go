@@ -236,6 +236,60 @@ func (c *Client) SubscribeRunsItem(ctx context.Context, parameters RunsItemParam
 	return client.Subscribe[api.RunItem](ctx, c.runtime, "runs.item", wire)
 }
 
+// AgentRunsListQuery are the parameters of GetAgentRuns and SubscribeAgentRuns.
+type AgentRunsListQuery struct {
+	// Filter: an inline filter document (JSON, D12).
+	Filter *AgentRunsFilter
+	// FilterID: the id of a stored filter (D13).
+	FilterID string
+	// Sort: sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt).
+	Sort []AgentRunsSortTerm
+	// Limit: the page size, clamped to the maximum (D14).
+	Limit int
+	// Offset: the rows to skip.
+	Offset int
+	// After: the next of the previous page (cursor mode, D38).
+	After string
+}
+
+func (parameters AgentRunsListQuery) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	if parameters.Filter != nil {
+		if err := wire.SetJSON("filter", parameters.Filter); err != nil {
+			return nil, err
+		}
+	}
+	wire.Set("filterId", parameters.FilterID)
+	wire.Set("sort", client.Strings(parameters.Sort))
+	wire.Set("limit", parameters.Limit)
+	wire.Set("offset", parameters.Offset)
+	wire.Set("after", parameters.After)
+	return wire, nil
+}
+
+// GetAgentRuns reads GET /api/v1/agent-runs, the socket target "agentRuns".
+func (c *Client) GetAgentRuns(ctx context.Context, parameters AgentRunsListQuery) (*livewire.ListResponse[api.RunItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response livewire.ListResponse[api.RunItem]
+	if err := c.runtime.Read(ctx, "/agent-runs", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeAgentRuns subscribes to the socket target "agentRuns" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeAgentRuns(ctx context.Context, parameters AgentRunsListQuery) (<-chan client.Push[livewire.ListResponse[api.RunItem]], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[livewire.ListResponse[api.RunItem]](ctx, c.runtime, "agentRuns", wire)
+}
+
 // RunFiguresParameters are the parameters of GetRunFigures and SubscribeRunFigures.
 type RunFiguresParameters struct {
 	// Project: query parameter.

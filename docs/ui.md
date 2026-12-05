@@ -96,7 +96,7 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
 | `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
-| `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list of the running runs that have an agent (`agentId`), `forgetAgent` |
+| `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list `agentRuns` (the running runs agents hold), `forgetAgent`, `runHousekeeping` |
 
 No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
 that clock at the local midnight (a timer set for midnight would fire late after the machine slept
@@ -138,8 +138,10 @@ The Fleet page lists every agent the record knows (design B82), the most recentl
 connected (its connection is current), gone (it ended, `disconnectedAt`) or forgotten
 (`forgottenAt`), with its version, the limits of one sandbox, its slots and its connection's
 generation. Under each agent are its running runs: the page reads all of them in one subscription
-(state `running` with an agent, oldest first, at most 100, said past that) and groups them, so the
-number of agents never adds subscriptions; their plan uses `runs_agent_running`. A gone agent can be
+of `agentRuns` (the runs the server narrows to the running runs agents hold, oldest first, at most
+100) and groups them, so the number of agents never adds subscriptions; past 100 the page says so,
+and each agent's line counts the runs shown. The server writes that narrowing as literals, so every
+plan of the statement, the generic plan of a re-run included, reads a partial index of open runs. A gone agent can be
 forgotten behind a confirmation (B85: its runs are not waited for any longer, and a later hello of
 its session is told to stop every run it holds); the server refuses a connected one, and the page
 offers it only for a gone one. The journeys connect agents with `test/fakeagent`, which dials, says

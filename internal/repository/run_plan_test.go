@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -98,13 +99,17 @@ func applyMigration(t *testing.T, pool *pgxpool.Pool, pattern string) {
 	}
 }
 
-// The Fleet page's running runs of the agents (state running and an agent, oldest first, a page of
-// 100 and its capped count; the page groups them by agent) are read again on every change of runs
-// for every viewer (B43). The plans come from runs_agent_running (00020), exactly those runs, with
-// real statistics and every plan allowed; also as livewire re-runs the statement, prepared on one
-// connection past the five custom plans: at this scale the generic plan, which cannot see the
-// literal state and so not the partial index, costs more than the custom one, and PostgreSQL keeps
-// the custom plan (at 6000 runs it did not, and the count scanned).
+// The Fleet page's running runs of the agents (the agentRuns resource, scoped by RunningOnAgents,
+// oldest first, a page of 100 and its capped count; the page groups them by agent) are read again on
+// every change of runs for every viewer (B43). The plans come from runs_agent_running (00020),
+// exactly those runs, with real statistics and every plan allowed; also as livewire re-runs the
+// statement, prepared on one connection past the five custom plans. The scope writes the state as a
+// literal, so the generic plan matches the partial index too: at 6000 runs, where a bound state's
+// count went generic and scanned, it holds.
+// partialOpenIndex names the partial indexes that hold only open runs: the agents' running runs
+// (runs_agent_running, 00020) or the open runs by state (runs_open_state); either reads only them.
+var partialOpenIndex = regexp.MustCompile(`using (runs_agent_running|runs_open_state) on runs`)
+
 func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
@@ -115,10 +120,8 @@ func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
 	require.NoError(t, err)
 	template, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "fleet", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	// a year of the one agent's ended runs, and three running now: near production's scale, where the
-	// generic plan's scan costs far more than the custom plan's index read (at a few thousand runs
-	// the two cost alike, and PostgreSQL took the generic plan with its scan)
-	copyRuns(t, application.Pool, template.ID, 30000, map[string]string{
+	// a year of the one agent's ended runs, and three running now
+	copyRuns(t, application.Pool, template.ID, 6000, map[string]string{
 		"state":         "CASE WHEN g <= 3 THEN 'running' ELSE 'cancelled' END",
 		"commit_hash":   "repeat('a', 40)",
 		"agent_id":      fmt.Sprintf("'%s'::uuid", agent.ID),
@@ -129,10 +132,9 @@ func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
 	_, err = application.Pool.Exec(t.Context(), "ANALYZE runs")
 	require.NoError(t, err)
 
-	document, err := query.Parse(repository.RunFields(), []byte(fmt.Sprintf(
-		`{"where":{"and":[{"field":"state","op":"eq","value":"running"},{"field":"agentId","op":"isNull","value":%t}]}}`, false)))
+	document, err := query.Parse(repository.RunFields(), []byte(`{}`))
 	require.NoError(t, err)
-	listQuery, err := query.Compile(repository.RunFields(), document, []query.SortTerm{{Field: "createdAt"}}, query.Page{Limit: 100}, nil)
+	listQuery, err := query.Compile(repository.RunFields(), document, []query.SortTerm{{Field: "createdAt"}, {Field: "id"}}, query.Page{Limit: 100}, repository.RunningOnAgents)
 	require.NoError(t, err)
 	listQuery.CountCap = controller.CountCap
 	pageSQL, pageArguments := listQuery.PageSQL(repository.RunSQL)
@@ -142,13 +144,13 @@ func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
 		arguments []any
 	}{"page": {pageSQL, pageArguments}, "count": {countSQL, countArguments}} {
 		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
-		require.Contains(t, plan, "runs_agent_running", "%s:\n%s", name, plan)
+		require.Regexp(t, partialOpenIndex, plan, "%s:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
 		// as livewire re-runs it: one prepared statement executed again and again on one
 		// connection, past the five custom plans after which PostgreSQL may switch to its generic
 		// plan; the plan it then uses still reads the index
 		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, 10)
-		require.Contains(t, plan, "runs_agent_running", "%s, repeated:\n%s", name, plan)
+		require.Regexp(t, partialOpenIndex, plan, "%s, repeated:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s, repeated:\n%s", name, plan)
 	}
 }

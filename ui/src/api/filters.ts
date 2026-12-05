@@ -72,8 +72,55 @@ export type RunsSortField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 've
 export type RunsSortTerm = SortTerm<RunsSortField>
 export type RunsDistinctField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 'verdict' | 'commit' | 'requestedBy' | 'createdAt' | 'finishedAt' | 'endedAt' | 'filesPrunedAt' | 'agentId'
 
+/** The conditions of the resource agentRuns. */
+export type AgentRunsCondition =
+  | { field: 'id'; op: 'eq' | 'ne'; value: string }
+  | { field: 'id'; op: 'in' | 'notIn'; value: readonly string[] }
+  | { field: 'id'; op: 'isNull'; value: boolean }
+  | { field: 'project'; op: 'eq' | 'ne' | 'contains' | 'startsWith'; value: string }
+  | { field: 'project'; op: 'in' | 'notIn'; value: readonly string[] }
+  | { field: 'project'; op: 'isNull'; value: boolean }
+  | { field: 'recipe'; op: 'eq' | 'ne' | 'contains' | 'startsWith'; value: string }
+  | { field: 'recipe'; op: 'in' | 'notIn'; value: readonly string[] }
+  | { field: 'recipe'; op: 'isNull'; value: boolean }
+  | { field: 'kind'; op: 'eq' | 'ne'; value: 'check' | 'full' }
+  | { field: 'kind'; op: 'in' | 'notIn'; value: readonly ('check' | 'full')[] }
+  | { field: 'kind'; op: 'isNull'; value: boolean }
+  | { field: 'state'; op: 'eq' | 'ne'; value: 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled' }
+  | { field: 'state'; op: 'in' | 'notIn'; value: readonly ('waiting' | 'queued' | 'running' | 'finished' | 'cancelled')[] }
+  | { field: 'state'; op: 'isNull'; value: boolean }
+  | { field: 'verdict'; op: 'eq' | 'ne'; value: 'green' | 'red' | 'errored' }
+  | { field: 'verdict'; op: 'in' | 'notIn'; value: readonly ('green' | 'red' | 'errored')[] }
+  | { field: 'verdict'; op: 'isNull'; value: boolean }
+  | { field: 'commit'; op: 'eq' | 'ne' | 'contains' | 'startsWith'; value: string }
+  | { field: 'commit'; op: 'in' | 'notIn'; value: readonly string[] }
+  | { field: 'commit'; op: 'isNull'; value: boolean }
+  | { field: 'requestedBy'; op: 'eq' | 'ne'; value: string }
+  | { field: 'requestedBy'; op: 'in' | 'notIn'; value: readonly string[] }
+  | { field: 'requestedBy'; op: 'isNull'; value: boolean }
+  | { field: 'createdAt'; op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; value: TimeValue }
+  | { field: 'createdAt'; op: 'in' | 'notIn'; value: readonly TimeValue[] }
+  | { field: 'createdAt'; op: 'isNull'; value: boolean }
+  | { field: 'finishedAt'; op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; value: TimeValue }
+  | { field: 'finishedAt'; op: 'in' | 'notIn'; value: readonly TimeValue[] }
+  | { field: 'finishedAt'; op: 'isNull'; value: boolean }
+  | { field: 'endedAt'; op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; value: TimeValue }
+  | { field: 'endedAt'; op: 'in' | 'notIn'; value: readonly TimeValue[] }
+  | { field: 'endedAt'; op: 'isNull'; value: boolean }
+  | { field: 'filesPrunedAt'; op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; value: TimeValue }
+  | { field: 'filesPrunedAt'; op: 'in' | 'notIn'; value: readonly TimeValue[] }
+  | { field: 'filesPrunedAt'; op: 'isNull'; value: boolean }
+  | { field: 'agentId'; op: 'eq' | 'ne'; value: string }
+  | { field: 'agentId'; op: 'in' | 'notIn'; value: readonly string[] }
+  | { field: 'agentId'; op: 'isNull'; value: boolean }
+export type AgentRunsFilter = SearchableFilterDocument<AgentRunsCondition>
+export type AgentRunsSortField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 'verdict' | 'createdAt' | 'finishedAt' | 'endedAt'
+export type AgentRunsSortTerm = SortTerm<AgentRunsSortField>
+export type AgentRunsDistinctField = 'id' | 'project' | 'recipe' | 'kind' | 'state' | 'verdict' | 'commit' | 'requestedBy' | 'createdAt' | 'finishedAt' | 'endedAt' | 'filesPrunedAt' | 'agentId'
+
 /** The filter document of every target a stored filter may name (D13, D56). */
 export interface FilterDocuments {
   projects: ProjectsFilter
   runs: RunsFilter
+  agentRuns: AgentRunsFilter
 }

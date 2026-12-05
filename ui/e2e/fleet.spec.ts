@@ -11,33 +11,41 @@ test('a connected agent shows live with its limits and slots; gone, it is forgot
   await expect(page.getByRole('heading', { name: 'Fleet', level: 1 })).toBeVisible()
 
   const key = ((await issued.json()) as { key: string }).key
-  const agent = await connectAgent(key)
-  const section = page.locator(`[data-agent="${name}"]`)
-  await expect(section).toHaveAttribute('data-state', 'connected')
-  await expect(section).toContainText('fakeagent') // its version
-  await expect(section).toContainText('2 CPUs · 1 GB · 512 processes')
-  await expect(section).toContainText('0 of 2 slots running')
-  await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0) // the server refuses a connected agent
+  // every agent the journey starts stops, also when an expectation fails
+  const started: { stop: () => Promise<void> }[] = []
+  try {
+    const agent = await connectAgent(key)
+    started.push(agent)
+    const section = page.locator(`[data-agent="${name}"]`)
+    await expect(section).toHaveAttribute('data-state', 'connected')
+    await expect(section).toContainText('fakeagent') // its version
+    await expect(section).toContainText('2 CPUs · 1 GB · 512 processes')
+    await expect(section).toContainText('0 of 2 slots running')
+    await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0) // the server refuses a connected agent
 
-  // its process ends: the record says it is gone, live (B1)
-  await agent.stop()
-  await expect(section).toHaveAttribute('data-state', 'gone')
-  await section.getByRole('button', { name: 'Forget' }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Keep it' }).click()
-  await expect(section).toHaveAttribute('data-state', 'gone')
-  await section.getByRole('button', { name: 'Forget' }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Forget' }).click()
-  await expect(page.getByText(`The agent ${name} is forgotten.`)).toBeVisible()
-  await expect(section).toHaveAttribute('data-state', 'forgotten')
-  await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0)
+    // its process ends: the record says it is gone, live (B1)
+    await agent.stop()
+    await expect(section).toHaveAttribute('data-state', 'gone')
+    await section.getByRole('button', { name: 'Forget' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Keep it' }).click()
+    await expect(section).toHaveAttribute('data-state', 'gone')
+    await section.getByRole('button', { name: 'Forget' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Forget' }).click()
+    await expect(page.getByText(`The agent ${name} is forgotten.`)).toBeVisible()
+    await expect(section).toHaveAttribute('data-state', 'forgotten')
+    await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0)
 
-  // it comes back: connected again, and once that connection ends gone, forgettable anew (B85)
-  const back = await connectAgent(key)
-  await expect(section).toHaveAttribute('data-state', 'connected')
-  await expect(section).toContainText('0 of 2 slots running')
-  await back.stop()
-  await expect(section).toHaveAttribute('data-state', 'gone')
-  await expect(section.getByRole('button', { name: 'Forget' })).toBeVisible()
+    // it comes back: connected again, and once that connection ends gone, forgettable anew (B85)
+    const back = await connectAgent(key)
+    started.push(back)
+    await expect(section).toHaveAttribute('data-state', 'connected')
+    await expect(section).toContainText('0 of 2 slots running')
+    await back.stop()
+    await expect(section).toHaveAttribute('data-state', 'gone')
+    await expect(section.getByRole('button', { name: 'Forget' })).toBeVisible()
+  } finally {
+    await Promise.all(started.map((each) => each.stop()))
+  }
 })
 
 test('a member sees no fleet', async ({ page }) => {

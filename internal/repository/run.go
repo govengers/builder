@@ -47,6 +47,13 @@ func RunFields() query.Fields {
 	}
 }
 
+// RunningOnAgents narrows the runs to the running runs an agent holds (B82, B83), written as
+// literals: every plan of a statement with it, the generic plan of a prepared statement included,
+// matches the partial index runs_agent_running (00020), which a bound state never does.
+func RunningOnAgents(builder *query.Builder) {
+	builder.WriteString("runs.state = 'running' AND runs.agent_id IS NOT NULL")
+}
+
 // RunRepository stores runs.
 type RunRepository struct {
 	transactions transactions

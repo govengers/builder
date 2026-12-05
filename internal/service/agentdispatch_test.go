@@ -70,6 +70,10 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, running.Items, 1)
 	require.Equal(t, run, running.Items[0].ID)
+	held, err := admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, held.Items, 1, "the agents' running runs, the Fleet page's read")
+	require.Equal(t, run, held.Items[0].ID)
 
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
