@@ -23,11 +23,12 @@ import (
 // A log stream whose path goes silent after its first frame, both ways and without a close (a
 // forwarder that hangs, a lost pong), is given up at the client's idle deadline and resumed from
 // the offset reached: the follower gets the whole log and the end frame. A follower's real idle
-// deadline (75 s) lies above the server's 30 s pings (B72), so a healthy stream is never resumed;
-// this one's 3 s does not, and on a loaded host a healthy stream can go 3 s without a frame too,
-// above all after the run's last line, while the run is still ending (its sandbox removed, its
-// verdict written, B66). Such a resume is no loss: the whole log, exactly once, proves that every
-// resume began where its stream stopped.
+// deadline (75 s) lies above the server's 30 s pings (B72), so a healthy stream is resumed only
+// when scheduling or the network delays a ping beyond it; this one's 3 s lies below them, and on a
+// loaded host a healthy stream can go 3 s without a frame, above all after the run's last line,
+// while the run is still ending (its sandbox removed, its verdict written, B66). A resume costs no
+// byte, since it begins at the offset reached; resumes that bring no byte, one after another, use
+// up the follower's attempts (MaximumAttempts), so room is given for as many as load causes.
 func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	t.Parallel()
 	server := start(t)
@@ -44,9 +45,12 @@ func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	var log bytes.Buffer
-	var offsets []int64
+	var offsets, received []int64 // each connection's offset, and the bytes received when it connected
 
-	end, err := follower.Follow(ctx, run.ID.String(), 0, &log, func(offset int64, _ int) { offsets = append(offsets, offset) })
+	end, err := follower.Follow(ctx, run.ID.String(), 0, &log, func(offset int64, _ int) {
+		offsets = append(offsets, offset)
+		received = append(received, int64(log.Len()))
+	})
 
 	require.NoError(t, err, "the log so far: %q", log.String())
 	require.Equal(t, "first line\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n", log.String())
@@ -55,6 +59,7 @@ func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	require.Positive(t, proxy.suppressed.Load(), "and the server's later bytes were held back")
 	require.GreaterOrEqual(t, len(offsets), 2, "the silenced connection was resumed: %v", offsets)
 	require.Equal(t, []int64{0, proxy.firstFrame.Load()}, offsets[:2], "the silenced connection was resumed, where it stopped")
+	require.Equal(t, received, offsets, "every connection began at the bytes received so far")
 }
 
 // silencingProxy forwards TCP to a server. The first WebSocket it sees forwards the server's
