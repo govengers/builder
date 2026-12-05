@@ -319,6 +319,9 @@ type ExecutionOptions struct {
 	BeforeOpen func(name string)
 	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
 	RecordAttemptTimeout time.Duration
+	// AgentVerdictBackoff is the wait before an agent's verdict is written again, nil for the
+	// server's backoff.
+	AgentVerdictBackoff func(attempt int) time.Duration
 	// DataDirectory is the data directory of a test that starts a second server on the first
 	// one's (a restart); empty for one of the test's own.
 	DataDirectory string
