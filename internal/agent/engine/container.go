@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -21,6 +23,7 @@ const (
 	callContainerRemove  = "container_remove"
 	callContainerInspect = "container_inspect"
 	callContainerList    = "container_list"
+	callNetworkList      = "network_list"
 	callNetworkCreate    = "network_create"
 	callNetworkRemove    = "network_remove"
 	callInfo             = "info"
@@ -29,8 +32,18 @@ const (
 // sandboxCalls are every call of this file, for the metrics' label set.
 var sandboxCalls = []string{
 	callContainerCreate, callContainerStart, callContainerKill, callContainerRemove, callContainerInspect, callContainerList,
-	callNetworkCreate, callNetworkRemove, callInfo,
+	callNetworkCreate, callNetworkRemove, callNetworkList, callInfo,
 }
+
+// removeTimeout bounds a container's removal: its writable layer may take longer than callTimeout
+// to delete (B86, B90).
+const removeTimeout = 2 * time.Minute
+
+// ErrNotFound is an inspection of a container the runtime does not have (any more): an answer.
+var ErrNotFound = errors.New("no such container")
+
+// imageID is the form of an image's id as Digest answers it (B74).
+var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // ContainerSpec is a sandbox's container (B90): created from the image's id Digest answered, never
 // its reference (B74, B91), with no capability, no new privileges and no health check.
@@ -64,6 +77,13 @@ type ContainerState struct {
 	FinishedAt time.Time
 }
 
+// NetworkSummary is one of the agent's own networks, as a listing names it.
+type NetworkSummary struct {
+	ID     string
+	Name   string
+	Labels map[string]string
+}
+
 // ContainerSummary is one of the agent's own containers, as a listing names it.
 type ContainerSummary struct {
 	ID     string
@@ -74,7 +94,7 @@ type ContainerSummary struct {
 
 // CreateNetwork creates a sandbox's network (B90), bridged, under its name.
 func (e *Engine) CreateNetwork(ctx context.Context, name string, labels map[string]string) error {
-	return e.call(ctx, callNetworkCreate, func(calling context.Context) error {
+	return e.call(ctx, callNetworkCreate, callTimeout, func(calling context.Context) error {
 		_, err := e.client.NetworkCreate(calling, name, client.NetworkCreateOptions{Driver: "bridge", Labels: labels})
 		return err
 	})
@@ -82,14 +102,18 @@ func (e *Engine) CreateNetwork(ctx context.Context, name string, labels map[stri
 
 // RemoveNetwork removes a network; one that is gone already is removed.
 func (e *Engine) RemoveNetwork(ctx context.Context, name string) error {
-	return e.call(ctx, callNetworkRemove, func(calling context.Context) error {
+	return e.call(ctx, callNetworkRemove, callTimeout, func(calling context.Context) error {
 		_, err := e.client.NetworkRemove(calling, name, client.NetworkRemoveOptions{})
 		return gone(err, cerrdefs.IsNotFound)
 	})
 }
 
-// CreateContainer creates a sandbox's container and answers its full id (B90).
+// CreateContainer creates a sandbox's container and answers its full id (B90). An image that is
+// not an id is refused: a reference would let the run's key and what ran diverge (B74).
 func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (string, error) {
+	if !imageID.MatchString(spec.Image) {
+		return "", fmt.Errorf("container create: the image %q is not an image's id (sha256:<64 hex>)", spec.Image)
+	}
 	mounts := make([]mount.Mount, 0, len(spec.Mounts))
 	for _, bind := range spec.Mounts {
 		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: bind.Source, Target: bind.Target, ReadOnly: bind.ReadOnly})
@@ -111,7 +135,7 @@ func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 		NetworkingConfig: &network.NetworkingConfig{},
 	}
 	var id string
-	err := e.call(ctx, callContainerCreate, func(calling context.Context) error {
+	err := e.call(ctx, callContainerCreate, callTimeout, func(calling context.Context) error {
 		created, err := e.client.ContainerCreate(calling, options)
 		id = created.ID
 		return err
@@ -121,7 +145,7 @@ func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 
 // StartContainer starts a container.
 func (e *Engine) StartContainer(ctx context.Context, id string) error {
-	return e.call(ctx, callContainerStart, func(calling context.Context) error {
+	return e.call(ctx, callContainerStart, callTimeout, func(calling context.Context) error {
 		_, err := e.client.ContainerStart(calling, id, client.ContainerStartOptions{})
 		return err
 	})
@@ -129,26 +153,32 @@ func (e *Engine) StartContainer(ctx context.Context, id string) error {
 
 // KillContainer sends the container SIGKILL; one that ended already is killed.
 func (e *Engine) KillContainer(ctx context.Context, id string) error {
-	return e.call(ctx, callContainerKill, func(calling context.Context) error {
+	return e.call(ctx, callContainerKill, callTimeout, func(calling context.Context) error {
 		_, err := e.client.ContainerKill(calling, id, client.ContainerKillOptions{Signal: "KILL"})
 		return gone(err, cerrdefs.IsNotFound, cerrdefs.IsConflict) // gone, or not running: nothing left to kill
 	})
 }
 
-// RemoveContainer removes a container with its anonymous volumes, running or not; one that is gone
-// already is removed.
+// RemoveContainer removes a container, by its id or its name, with its anonymous volumes, running
+// or not, within removeTimeout; one that is gone already is removed.
 func (e *Engine) RemoveContainer(ctx context.Context, id string) error {
-	return e.call(ctx, callContainerRemove, func(calling context.Context) error {
+	return e.call(ctx, callContainerRemove, removeTimeout, func(calling context.Context) error {
 		_, err := e.client.ContainerRemove(calling, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		return gone(err, cerrdefs.IsNotFound)
 	})
 }
 
-// InspectContainer answers the container's state as the runtime keeps it (B88's slow path).
+// InspectContainer answers the container's state as the runtime keeps it (B88's slow path);
+// ErrNotFound for a container it does not have.
 func (e *Engine) InspectContainer(ctx context.Context, id string) (ContainerState, error) {
 	var state ContainerState
-	err := e.call(ctx, callContainerInspect, func(calling context.Context) error {
+	missing := false
+	err := e.call(ctx, callContainerInspect, callTimeout, func(calling context.Context) error {
 		inspected, err := e.client.ContainerInspect(calling, id, client.ContainerInspectOptions{})
+		if cerrdefs.IsNotFound(err) {
+			missing = true
+			return nil // an answer, not a failed call
+		}
 		if err != nil {
 			return err
 		}
@@ -160,6 +190,9 @@ func (e *Engine) InspectContainer(ctx context.Context, id string) (ContainerStat
 		}
 		return nil
 	})
+	if err == nil && missing {
+		return state, fmt.Errorf("container inspect %s: %w", id, ErrNotFound)
+	}
 	return state, err
 }
 
@@ -167,7 +200,7 @@ func (e *Engine) InspectContainer(ctx context.Context, id string) (ContainerStat
 // reopened event stream may have missed, and the leftovers at the agent's start (B86, B88).
 func (e *Engine) ListOwnContainers(ctx context.Context) ([]ContainerSummary, error) {
 	var summaries []ContainerSummary
-	err := e.call(ctx, callContainerList, func(calling context.Context) error {
+	err := e.call(ctx, callContainerList, callTimeout, func(calling context.Context) error {
 		listed, err := e.client.ContainerList(calling, client.ContainerListOptions{
 			All: true, Filters: client.Filters{}.Add("label", AgentLabel+"="+e.instance),
 		})
@@ -186,10 +219,29 @@ func (e *Engine) ListOwnContainers(ctx context.Context) ([]ContainerSummary, err
 	return summaries, err
 }
 
+// ListOwnNetworks lists every network of the agent's instance: the leftovers of a crashed agent,
+// which would exhaust the runtime's address pools (B86).
+func (e *Engine) ListOwnNetworks(ctx context.Context) ([]NetworkSummary, error) {
+	var summaries []NetworkSummary
+	err := e.call(ctx, callNetworkList, callTimeout, func(calling context.Context) error {
+		listed, err := e.client.NetworkList(calling, client.NetworkListOptions{
+			Filters: client.Filters{}.Add("label", AgentLabel+"="+e.instance),
+		})
+		if err != nil {
+			return err
+		}
+		for _, item := range listed.Items {
+			summaries = append(summaries, NetworkSummary{ID: item.ID, Name: item.Name, Labels: item.Labels})
+		}
+		return nil
+	})
+	return summaries, err
+}
+
 // CgroupDriver answers the runtime's cgroup driver and version (B88: the agent starts only on
 // cgroup v2 with the systemd driver).
 func (e *Engine) CgroupDriver(ctx context.Context) (driver, version string, err error) {
-	err = e.call(ctx, callInfo, func(calling context.Context) error {
+	err = e.call(ctx, callInfo, callTimeout, func(calling context.Context) error {
 		info, infoErr := e.client.Info(calling, client.InfoOptions{})
 		if infoErr != nil {
 			return infoErr
@@ -211,9 +263,9 @@ func gone(err error, answers ...func(error) bool) error {
 	return err
 }
 
-// call runs one call of the runtime within callTimeout and observes it.
-func (e *Engine) call(ctx context.Context, name string, work func(calling context.Context) error) error {
-	calling, cancel := context.WithTimeout(ctx, callTimeout)
+// call runs one call of the runtime within its bound and observes it.
+func (e *Engine) call(ctx context.Context, name string, bound time.Duration, work func(calling context.Context) error) error {
+	calling, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	began := time.Now()
 	err := work(calling)

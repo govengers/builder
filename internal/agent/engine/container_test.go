@@ -24,6 +24,7 @@ type sandboxRuntime struct {
 	status   map[string]int    // path: a failing answer's status
 	inspect  map[string]any
 	listed   []map[string]any
+	networks []map[string]any
 	info     map[string]any
 }
 
@@ -52,6 +53,8 @@ func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request
 		_ = json.NewEncoder(writer).Encode(s.listed)
 	case strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
 		_ = json.NewEncoder(writer).Encode(s.inspect)
+	case path == "/networks" && request.Method == http.MethodGet:
+		_ = json.NewEncoder(writer).Encode(s.networks)
 	case path == "/info":
 		_ = json.NewEncoder(writer).Encode(s.info)
 	case request.Method == http.MethodPost || request.Method == http.MethodDelete:
@@ -61,6 +64,9 @@ func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request
 	}
 	return true
 }
+
+// image is an image's id as Digest answers it.
+var image = "sha256:" + strings.Repeat("ab", 32)
 
 func sandboxEngine(t *testing.T) (*Engine, *sandboxRuntime) {
 	t.Helper()
@@ -82,7 +88,7 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	t.Parallel()
 	engine, runtime := sandboxEngine(t)
 	id, err := engine.CreateContainer(t.Context(), ContainerSpec{
-		Name: "builder-sandbox-1", Image: "sha256:abc", Labels: map[string]string{AgentLabel: "instance-1"}, User: "1000:1000",
+		Name: "builder-sandbox-1", Image: image, Labels: map[string]string{AgentLabel: "instance-1"}, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Env: []string{"HOME=/workspace"},
 		Mounts:  []Mount{{Source: "/data/agent/bin/builder-1", Target: "/opt/builder/builder", ReadOnly: true}},
 		Network: "builder-sandbox-1", CPUs: 1.5, Memory: 1 << 30, Processes: 512,
@@ -99,7 +105,7 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	raw, err := json.Marshal(runtime.created)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(raw, &created))
-	require.Equal(t, "sha256:abc", created.Image, "the image's id, never its reference")
+	require.Equal(t, image, created.Image, "the image's id, never its reference")
 	require.Equal(t, []string{"NONE"}, created.Healthcheck.Test)
 	require.Equal(t, "1000:1000", created.User)
 	host := created.HostConfig
@@ -175,4 +181,36 @@ func TestAListingNamesTheAgentsOwnContainers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "systemd", driver)
 	require.Equal(t, "2", version)
+}
+
+// A container is created only from an image's id: a reference is refused before the runtime is
+// asked (B74).
+func TestAContainerIsCreatedOnlyFromAnImagesID(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	for _, reference := range []string{"example.com/sandbox:1", "sha256:abc", "sha256:" + strings.Repeat("AB", 32)} {
+		_, err := engine.CreateContainer(t.Context(), ContainerSpec{Name: "x", Image: reference})
+		require.ErrorContains(t, err, "is not an image's id", reference)
+	}
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	require.Empty(t, runtime.requests)
+}
+
+// A container the runtime does not have is ErrNotFound, an answer counted ok; the agent's own
+// networks are listed by its label (B86).
+func TestAMissingContainerAndTheOwnNetworks(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	runtime.status["/containers/gone/json"] = http.StatusNotFound
+	_, err := engine.InspectContainer(t.Context(), "gone")
+	require.ErrorIs(t, err, ErrNotFound)
+	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerInspect, outcomeError)), 0)
+	runtime.networks = []map[string]any{{"Id": "n1", "Name": "builder-sandbox-1", "Labels": map[string]string{AgentLabel: "instance-1"}}}
+	networks, err := engine.ListOwnNetworks(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []NetworkSummary{{ID: "n1", Name: "builder-sandbox-1", Labels: map[string]string{AgentLabel: "instance-1"}}}, networks)
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	require.Contains(t, runtime.queries["/networks"], "builder.agent%3Dinstance-1")
 }
