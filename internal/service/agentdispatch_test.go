@@ -473,7 +473,7 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	select {
 	case <-backingOff:
-	case <-t.Context().Done():
+	case <-time.After(30 * time.Second):
 		t.Fatal("no attempt of the verdict failed on the pause")
 	}
 	resumes <- struct{}{}
