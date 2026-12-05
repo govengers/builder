@@ -555,7 +555,7 @@ func TestAStalledLeftoverKeepsNoWindowPastItsEnd(t *testing.T) {
 	select {
 	case collection := <-collected:
 		require.Equal(t, model.CollectionCollected, collection.Result, collection.Reason)
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute): // a FIFO's read blocks for good; a loaded CI runner took over 30 s for a window
 		require.FailNow(t, "the window stalled on the FIFO")
 	}
 	require.FileExists(t, fifo, "no regular file: left alone")
