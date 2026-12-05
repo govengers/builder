@@ -90,10 +90,10 @@ type Store interface {
 
 // Options are a Machine's dependencies; Runs, Executor, Store, Send and Emitter are required. Runs
 // is the agent's slots (RUNS_AT_ONCE); Send writes a frame on the connection that delivers, only
-// if that connection's welcome named generation, failing otherwise. LogBytes is called under the
-// machine's lock and must not call back into it. LogBytes, optional, answers how much of an executing pair's log the agent
-// has (B86's hello). Backoff is the first wait before a durable write or a removal is tried again,
-// 0.5 s when zero; it doubles to 30 s.
+// if that connection's welcome named generation, failing otherwise. LogBytes, optional, answers
+// how much of an executing pair's log the agent has (B86's hello); it is called under the
+// machine's lock and must not call back into it. Backoff is the first wait before a durable write
+// or a removal is tried again, 0.5 s when zero; it doubles to 30 s.
 type Options struct {
 	Runs     int
 	Executor Executor
