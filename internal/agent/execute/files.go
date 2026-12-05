@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/google/uuid"
 
@@ -117,4 +118,38 @@ func readJSON(path string, value any) error {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
 	return nil
+}
+
+// RemoveOutcome removes the run's kept outcome once the leader settled it (B86); none is no error.
+func RemoveOutcome(directory string) error {
+	return removeDurably(directory, outcomeFile)
+}
+
+// RemoveReleased removes the run's kept release once a delivered capacity reflected it (B84); none
+// is no error.
+func RemoveReleased(directory string) error {
+	return removeDurably(directory, releasedFile)
+}
+
+// removeDurably removes name from directory and syncs the directory, so a restart does not find it
+// again; then it removes the directory if it is empty, the last of the run's files gone, and syncs
+// its parent. A file already gone is no error, and its directory's sync and removal are done all
+// the same: a retry after a failed sync finishes them.
+func removeDurably(directory, name string) error {
+	if err := os.Remove(filepath.Join(directory, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", name, err)
+	}
+	if err := syncDirectory(directory); err != nil {
+		if errors.Is(err, os.ErrNotExist) { // the directory is gone too: its parent's sync may not be
+			return syncDirectory(filepath.Dir(directory))
+		}
+		return err
+	}
+	if err := os.Remove(directory); err != nil {
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, os.ErrExist) {
+			return nil // another file of the run is still there
+		}
+		return fmt.Errorf("remove the run's directory: %w", err)
+	}
+	return syncDirectory(filepath.Dir(directory)) // the directory's removal durable, as its creation is
 }

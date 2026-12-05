@@ -43,6 +43,11 @@ const editing = ref(false)
         <dl class="facts">
           <dt>Image</dt><dd class="mono">{{ project.image }}</dd>
           <dt>Origin</dt><dd class="mono">{{ project.originUrl ?? 'none' }}</dd>
+          <template v-if="project.originUrl">
+            <dt>Default branch</dt><dd class="mono">{{ project.defaultBranch ?? 'none' }}</dd>
+            <dt>Protected branches</dt><dd class="mono">{{ (project.protectedBranches ?? []).join(', ') || (project.defaultBranch ?? 'none') }}</dd>
+            <dt>Warm recipes</dt><dd class="mono">{{ (project.warmRecipes ?? []).join(', ') || 'none' }}</dd>
+          </template>
           <dt>Created</dt><dd>{{ formatDateTime(project.createdAt) }}</dd>
           <dt>Changed</dt><dd>{{ formatDateTime(project.updatedAt) }}</dd>
         </dl>

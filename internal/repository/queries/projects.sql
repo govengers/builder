@@ -1,12 +1,21 @@
 -- name: InsertProject :one
-INSERT INTO projects (name, image, origin_url, created_by, updated_by)
-VALUES (@name, @image, @origin_url, @actor, @actor)
+INSERT INTO projects (name, image, origin_url, default_branch, protected_branches, warm_recipes, created_by, updated_by)
+VALUES (@name, @image, @origin_url, @default_branch, @protected_branches, @warm_recipes, @actor, @actor)
 RETURNING *;
 
 -- name: UpdateProject :one
-UPDATE projects SET image = @image, origin_url = @origin_url, updated_by = @actor, updated_at = now()
+UPDATE projects SET image = @image, origin_url = @origin_url, default_branch = @default_branch,
+    protected_branches = @protected_branches, warm_recipes = @warm_recipes,
+    origin_generation = @origin_generation, origin_url_generation = @origin_url_generation,
+    updated_by = @actor, updated_at = now()
 WHERE id = @id
 RETURNING *;
+
+-- name: GetProjectOriginGeneration :one
+SELECT origin_generation FROM projects WHERE id = @id;
+
+-- name: GetProjectOriginGenerationSettled :one
+SELECT origin_generation FROM projects WHERE id = @id FOR SHARE;
 
 -- name: LockProjectByName :one
 SELECT * FROM projects WHERE name = @name FOR UPDATE;
