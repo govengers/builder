@@ -9,6 +9,7 @@ import (
 	"time"
 
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
@@ -53,9 +54,11 @@ type FactService struct {
 	now              func() time.Time
 	queue            chan []model.Run
 	catchUp          chan struct{}
-	// rollups and timeZone keep the Insights rollups after each batch (B118); nil without them.
-	rollups  *repository.RollupRepository
-	timeZone *time.Location
+	// rollups keeps the Insights rollups after each batch (B118), nil without them, in the days
+	// of timeZone, which also bound the retention.
+	rollups   *repository.RollupRepository
+	timeZone  *time.Location
+	rollupLag rollupLag
 }
 
 // FactServiceOptions are the dependencies of a FactService. FactRepository and Emitter are
@@ -69,9 +72,12 @@ type FactServiceOptions struct {
 	// MaintenanceBatch is the most rows a step of the maintenance moves or deletes; 0 is 10 000.
 	MaintenanceBatch int
 	// RollupRepository, when set, keeps the Insights rollups (B118) in the days of TimeZone,
-	// which it then requires.
+	// which it then requires. TimeZone's days also bound the retention; UTC when nil.
 	RollupRepository *repository.RollupRepository
 	TimeZone         *time.Location
+	// Registerer, when set, takes the gauge <Namespace>_rollup_stuck_day_seconds (B118).
+	Registerer prometheus.Registerer
+	Namespace  string
 }
 
 // NewFactService fails without a dependency or a positive retention.
@@ -86,12 +92,22 @@ func NewFactService(options *FactServiceOptions) (*FactService, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &FactService{
+	created := &FactService{
 		facts: options.FactRepository, emitter: options.Emitter, retentionDays: options.RetentionDays, now: now,
 		maintenanceBatch: cmp.Or(options.MaintenanceBatch, factMaintenanceBatch),
 		queue:            make(chan []model.Run, factQueueLength), catchUp: make(chan struct{}, 1),
-		rollups: options.RollupRepository, timeZone: options.TimeZone,
-	}, nil
+		rollups: options.RollupRepository, timeZone: cmp.Or(options.TimeZone, time.UTC),
+	}
+	if options.Registerer != nil {
+		stuck := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: options.Namespace, Subsystem: "rollup", Name: "stuck_day_seconds",
+			Help: "Seconds since the first Insights rollup pass that stopped before today, while none since reached today; 0 when the last pass reached today.",
+		}, func() float64 { return created.rollupLag.seconds(created.now()) })
+		if err := options.Registerer.Register(stuck); err != nil {
+			return nil, fmt.Errorf("fact service: register metrics: %w", err)
+		}
+	}
+	return created, nil
 }
 
 // Observe hands the finished runs among runs to the writer without waiting; a full queue leaves
@@ -128,17 +144,16 @@ func (s *FactService) Run(ctx context.Context) error {
 			return nil
 		case runs := <-s.queue:
 			if s.write(ctx, runs) {
-				if earliest, ended := earliestEnd(runs); ended {
-					s.rollUp(ctx, earliest)
-				}
+				s.rollUp(ctx) // the batch marked its days with its facts (B118)
 			}
 		case <-retry.C:
 			s.requestCatchUp()
 		case <-s.catchUp:
-			earliest, err := s.catchUpFrom(ctx)
-			// what was written is rolled up, also after a catch-up that failed part of the way; at
-			// the start this is the backfill (rollUp computes from the last final day on)
-			s.rollUp(ctx, earliest)
+			err := s.CatchUp(ctx)
+			// what was written marked its days, also after a catch-up that failed part of the way,
+			// and a housekeeping's catch-up and the attach of a staged day marked theirs; at the
+			// start this is the backfill (the days after the last final one)
+			s.rollUp(ctx)
 			if err != nil && ctx.Err() == nil {
 				retry.Reset(backoff)
 				backoff = min(2*backoff, catchUpRetryCap)
@@ -198,31 +213,20 @@ func (s *FactService) record(ctx context.Context, runs []model.Run) (recorded, a
 // fails is written run by run: a run whose fact fails is skipped, so it cannot strand the pages
 // after it, and stays missing for the next catch-up; the answer is then the failure.
 func (s *FactService) CatchUp(ctx context.Context) error {
-	_, err := s.catchUpFrom(ctx)
-	return err
-}
-
-// catchUpFrom is CatchUp; it also answers when the earliest run it read ended (now when none),
-// from which the rollups are computed again.
-func (s *FactService) catchUpFrom(ctx context.Context) (time.Time, error) {
-	earliest := s.now()
 	we := wideevent.Begin(s.emitter, "facts.catch_up")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	since := s.now().AddDate(0, 0, -s.retentionDays)
+	since := s.retained(s.now()).FirstStart
 	total, skipped, after := 0, 0, model.Run{}
 	var failure error
 	for {
 		missing, err := s.missingPage(ctx, since, after)
 		if err != nil {
 			we.Int("facts.recorded", total).Failure(err)
-			return earliest, err
+			return err
 		}
 		if len(missing) == 0 {
 			break
-		}
-		if first, ended := earliestEnd(missing); ended && first.Before(earliest) {
-			earliest = first
 		}
 		recorded, failed, err := s.recordPage(ctx, missing)
 		total, skipped, after = total+recorded, skipped+failed, missing[len(missing)-1]
@@ -231,10 +235,10 @@ func (s *FactService) catchUpFrom(ctx context.Context) (time.Time, error) {
 	we.Int("facts.recorded", total).Int("facts.skipped", skipped)
 	if failure != nil {
 		we.Failure(fmt.Errorf("%d runs without a fact, kept for the next catch-up: %w", skipped, failure))
-		return earliest, failure
+		return failure
 	}
 	we.Success()
-	return earliest, nil
+	return nil
 }
 
 // missingPage reads one page of the runs without a fact, bounded.
@@ -285,6 +289,12 @@ func (s *FactService) Housekeep(ctx context.Context) error {
 // few days a run at most; false when another maintenance was running and this one did nothing.
 func (s *FactService) Maintain(ctx context.Context) (bool, error) {
 	return s.facts.Maintain(ctx, repository.MaintenancePolicy{
-		DaysAhead: factDaysAhead, RetentionDays: s.retentionDays, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
+		DaysAhead: factDaysAhead, FirstDay: s.retained(s.now()).FirstPartition, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
 	})
+}
+
+// retained is what the retention keeps at now (B118): the facts' and the rollups' one cutoff, in
+// the days of the time zone.
+func (s *FactService) retained(now time.Time) model.Retained {
+	return model.RetainedAt(now, s.timeZone, s.retentionDays)
 }

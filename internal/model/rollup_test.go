@@ -60,12 +60,12 @@ func TestADayAddsUpItsRunsPerScope(t *testing.T) {
 		fact(shop, "check", starts.Add(time.Hour), model.VerdictGreen), fact(shop, "check", starts.Add(2*time.Hour), model.VerdictRed),
 		replayed, slow,
 	}
-	rollups, _ := model.RollUpDay(starts, ends, facts, nil)
+	rollups, _ := model.RollUpDay(starts, ends, ends, facts, nil)
 	require.Len(t, rollups, 3, "every project, shop, bakery")
 
 	every := scopeOf(t, rollups, model.EveryProject)
 	require.Empty(t, every.Project)
-	require.Equal(t, starts, every.Day)
+	require.Equal(t, time.Date(starts.Year(), starts.Month(), starts.Day(), 0, 0, 0, 0, time.UTC), every.Day, "the date, at midnight UTC")
 	require.Equal(t, []int{4, 2, 1, 1, 1}, []int{every.Runs, every.Green, every.Red, every.Errored, every.Replayed})
 	require.Equal(t, int64(90), every.SavedSeconds)
 	// 50, 1000, 1000, 9000 by the nearest rank, as Live's figures
@@ -91,7 +91,7 @@ func TestAFixLoopRunsFromTheFirstFailureAfterAGreenToTheNextGreen(t *testing.T) 
 		fact(shop, "full", starts.Add(3*time.Hour), model.VerdictRed),
 		fact(shop, "check", starts.Add(5*time.Hour), model.VerdictGreen),
 	}
-	rollups, states := model.RollUpDay(starts, ends, facts, nil)
+	rollups, states := model.RollUpDay(starts, ends, ends, facts, nil)
 	own := scopeOf(t, rollups, shop)
 	require.Equal(t, 1, own.FixLoops)
 	require.Equal(t, int64(3*3600), own.FixLoopSeconds)
@@ -106,7 +106,7 @@ func TestAFixLoopRunsFromTheFirstFailureAfterAGreenToTheNextGreen(t *testing.T) 
 	first := fact(bakery, "check", starts.Add(time.Hour), model.VerdictRed)
 	green := fact(bakery, "check", starts.Add(2*time.Hour), model.VerdictGreen)
 	green.Replayed = true
-	rollups, _ = model.RollUpDay(starts, ends, []model.RollupFact{first, green}, nil)
+	rollups, _ = model.RollUpDay(starts, ends, ends, []model.RollupFact{first, green}, nil)
 	require.Equal(t, 1, scopeOf(t, rollups, bakery).FixLoops)
 }
 
@@ -117,29 +117,29 @@ func TestALoopCarriesAcrossDaysAndIsAbandonedOnTheDayItPassesTheLimit(t *testing
 
 	// ten days later a green ends it: a fix loop of that day, ten days long
 	starts, ends := day(10)
-	rollups, states := model.RollUpDay(starts, ends, []model.RollupFact{fact(shop, "check", starts.Add(10*time.Hour), model.VerdictGreen)}, before)
+	rollups, states := model.RollUpDay(starts, ends, ends, []model.RollupFact{fact(shop, "check", starts.Add(10*time.Hour), model.VerdictGreen)}, before)
 	require.Equal(t, 1, scopeOf(t, rollups, shop).FixLoops)
 	require.Equal(t, int64(10*24*3600), scopeOf(t, rollups, shop).FixLoopSeconds)
 	require.Nil(t, states[0].OpenSince)
 
 	// fourteen days later, with no run of the recipe that day: abandoned on that day
 	starts, ends = day(14)
-	rollups, states = model.RollUpDay(starts, ends, nil, before)
+	rollups, states = model.RollUpDay(starts, ends, ends, nil, before)
 	require.Equal(t, 1, scopeOf(t, rollups, shop).AbandonedLoops)
 	require.Equal(t, 1, scopeOf(t, rollups, model.EveryProject).AbandonedLoops)
 	require.Zero(t, scopeOf(t, rollups, shop).Runs)
 	require.Equal(t, &opened, states[0].OpenSince, "still open")
 
 	// the day it passes, a green before the limit ends it as a fix loop, not abandoned
-	rollups, _ = model.RollUpDay(starts, ends, []model.RollupFact{fact(shop, "check", starts.Add(9*time.Hour), model.VerdictGreen)}, before)
+	rollups, _ = model.RollUpDay(starts, ends, ends, []model.RollupFact{fact(shop, "check", starts.Add(9*time.Hour), model.VerdictGreen)}, before)
 	require.Equal(t, []int{1, 0}, []int{scopeOf(t, rollups, shop).FixLoops, scopeOf(t, rollups, shop).AbandonedLoops})
 	// a green after the limit that day: abandoned, and no fix loop
-	rollups, _ = model.RollUpDay(starts, ends, []model.RollupFact{fact(shop, "check", starts.Add(11*time.Hour), model.VerdictGreen)}, before)
+	rollups, _ = model.RollUpDay(starts, ends, ends, []model.RollupFact{fact(shop, "check", starts.Add(11*time.Hour), model.VerdictGreen)}, before)
 	require.Equal(t, []int{0, 1}, []int{scopeOf(t, rollups, shop).FixLoops, scopeOf(t, rollups, shop).AbandonedLoops})
 
 	// later, a green ends it: neither a fix loop nor abandoned again
 	starts, ends = day(20)
-	rollups, states = model.RollUpDay(starts, ends, []model.RollupFact{fact(shop, "check", starts.Add(time.Hour), model.VerdictGreen)}, before)
+	rollups, states = model.RollUpDay(starts, ends, ends, []model.RollupFact{fact(shop, "check", starts.Add(time.Hour), model.VerdictGreen)}, before)
 	require.Equal(t, []int{0, 0}, []int{scopeOf(t, rollups, shop).FixLoops, scopeOf(t, rollups, shop).AbandonedLoops})
 	require.Nil(t, states[0].OpenSince)
 }
@@ -150,6 +150,30 @@ func TestADayOfTwentyFiveHoursHoldsItsLastHour(t *testing.T) {
 	starts := time.Date(2026, 10, 25, 0, 0, 0, 0, berlin)
 	ends := starts.AddDate(0, 0, 1)
 	require.Equal(t, 25*time.Hour, ends.Sub(starts))
-	rollups, _ := model.RollUpDay(starts, ends, []model.RollupFact{fact(shop, "check", starts.Add(24*time.Hour+30*time.Minute), model.VerdictGreen)}, nil)
+	rollups, _ := model.RollUpDay(starts, ends, ends, []model.RollupFact{fact(shop, "check", starts.Add(24*time.Hour+30*time.Minute), model.VerdictGreen)}, nil)
 	require.Equal(t, 1, scopeOf(t, rollups, model.EveryProject).Runs)
+}
+
+func TestAGreenExactlyAtTheLimitIsAbandonedNotFixed(t *testing.T) {
+	t.Parallel()
+	opened := dayZero.Add(10 * time.Hour)
+	before := []model.LoopState{{LoopKey: model.LoopKey{ProjectID: shop, Recipe: "check"}, Project: "shop", OpenSince: &opened}}
+	starts, ends := day(14)
+	atLimit := fact(shop, "check", opened.Add(model.FixLoopLimit), model.VerdictGreen)
+	rollups, _ := model.RollUpDay(starts, ends, ends, []model.RollupFact{atLimit}, before)
+	require.Equal(t, []int{0, 1}, []int{scopeOf(t, rollups, shop).FixLoops, scopeOf(t, rollups, shop).AbandonedLoops}, "one class, never both")
+	justBefore := fact(shop, "check", opened.Add(model.FixLoopLimit-time.Second), model.VerdictGreen)
+	rollups, _ = model.RollUpDay(starts, ends, ends, []model.RollupFact{justBefore}, before)
+	require.Equal(t, []int{1, 0}, []int{scopeOf(t, rollups, shop).FixLoops, scopeOf(t, rollups, shop).AbandonedLoops})
+}
+
+func TestTodayCountsAnAbandonmentOnlyOnceItsInstantPassed(t *testing.T) {
+	t.Parallel()
+	opened := dayZero.Add(18 * time.Hour)
+	before := []model.LoopState{{LoopKey: model.LoopKey{ProjectID: shop, Recipe: "check"}, Project: "shop", OpenSince: &opened}}
+	starts, ends := day(14) // the loop passes its limit at 18:00
+	rollups, _ := model.RollUpDay(starts, ends, starts.Add(9*time.Hour), nil, before)
+	require.Zero(t, scopeOf(t, rollups, model.EveryProject).AbandonedLoops, "at 09:00 it is not abandoned yet")
+	rollups, _ = model.RollUpDay(starts, ends, starts.Add(19*time.Hour), nil, before)
+	require.Equal(t, 1, scopeOf(t, rollups, shop).AbandonedLoops, "at 19:00 it is")
 }

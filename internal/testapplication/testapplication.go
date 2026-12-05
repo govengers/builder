@@ -167,7 +167,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 		CountTimeout: options.CountTimeout, ServerVersion: "test",
 	})
 	require.NoError(t, err)
-	application.newRecords(t, repositories)
+	application.newRecords(t, repositories, prepared.registerer(options))
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{
 		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
@@ -200,12 +200,14 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 }
 
 // newRecords builds the services of the fact records (B41), their rollups (B118) and the live
-// figures (B43), in UTC days, and keeps the fact partitions of today and the days ahead.
-func (a *Application) newRecords(t *testing.T, repositories *Repositories) {
+// figures (B43), in UTC days, with their metrics on metrics, and keeps the fact partitions of
+// today and the days ahead.
+func (a *Application) newRecords(t *testing.T, repositories *Repositories, metrics prometheus.Registerer) {
 	t.Helper()
 	var err error
 	a.Facts, err = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: repositories.Facts, Emitter: a.Events, RetentionDays: 30, RollupRepository: repositories.Rollups, TimeZone: time.UTC,
+		Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: time.UTC})

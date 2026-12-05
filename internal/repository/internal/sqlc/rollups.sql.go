@@ -13,17 +13,36 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const clearRollupDirtyDay = `-- name: ClearRollupDirtyDay :exec
+DELETE FROM run_rollup_dirty_days WHERE utc_day = $1::date AND marked_at = $2::timestamptz
+`
+
+type ClearRollupDirtyDayParams struct {
+	UtcDay   pgtype.Date
+	MarkedAt time.Time
+}
+
+// A mark the pass read, cleared in the transaction that replaced the last day it overlaps.
+func (q *Queries) ClearRollupDirtyDay(ctx context.Context, arg ClearRollupDirtyDayParams) error {
+	_, err := q.db.Exec(ctx, clearRollupDirtyDay, arg.UtcDay, arg.MarkedAt)
+	return err
+}
+
 const deleteLoopStatesBefore = `-- name: DeleteLoopStatesBefore :execrows
 DELETE FROM run_rollup_states WHERE ctid IN (
     SELECT s.ctid FROM run_rollup_states s
     WHERE s.day < $1::date
-      AND EXISTS (SELECT FROM run_rollup_states later WHERE later.project_id = s.project_id AND later.recipe = s.recipe AND later.day > s.day)
+      AND EXISTS (
+          SELECT FROM run_rollup_states later
+          WHERE later.project_id = s.project_id AND later.recipe = s.recipe AND later.day > s.day AND later.day < $1::date
+      )
     LIMIT 10000
 )
 `
 
-// The fix loops' states of the days past the retention, a bounded batch; a state of a loop still
-// open is kept: the latest of each project and recipe stays, so a later day still starts from it.
+// The fix loops' states of the days past the retention, a bounded batch. Each recipe keeps its
+// latest state before the cutoff: a retained day computed again starts from it; only the states a
+// later one before the cutoff replaced go.
 func (q *Queries) DeleteLoopStatesBefore(ctx context.Context, day pgtype.Date) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteLoopStatesBefore, day)
 	if err != nil {
@@ -82,10 +101,17 @@ func (q *Queries) GetRollupsThrough(ctx context.Context) (GetRollupsThroughRow, 
 const listLoopStatesBefore = `-- name: ListLoopStatesBefore :many
 SELECT DISTINCT ON (project_id, recipe) project_id, project, recipe, open_since
 FROM run_rollup_states
-WHERE day < $1::date
+WHERE day < $1::date AND (project_id, recipe) > ($2::uuid, $3::text)
 ORDER BY project_id, recipe, day DESC
-LIMIT 10000
+LIMIT $4
 `
+
+type ListLoopStatesBeforeParams struct {
+	Day            pgtype.Date
+	AfterProjectID uuid.UUID
+	AfterRecipe    string
+	Maximum        int32
+}
 
 type ListLoopStatesBeforeRow struct {
 	ProjectID uuid.UUID
@@ -95,9 +121,14 @@ type ListLoopStatesBeforeRow struct {
 }
 
 // The fix loops' state of each project and recipe at the end of the latest day before day that
-// changed it (B118).
-func (q *Queries) ListLoopStatesBefore(ctx context.Context, day pgtype.Date) ([]ListLoopStatesBeforeRow, error) {
-	rows, err := q.db.Query(ctx, listLoopStatesBefore, day)
+// changed it (B118), a page in order of project and recipe after (after_project_id, after_recipe).
+func (q *Queries) ListLoopStatesBefore(ctx context.Context, arg ListLoopStatesBeforeParams) ([]ListLoopStatesBeforeRow, error) {
+	rows, err := q.db.Query(ctx, listLoopStatesBefore,
+		arg.Day,
+		arg.AfterProjectID,
+		arg.AfterRecipe,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +152,31 @@ func (q *Queries) ListLoopStatesBefore(ctx context.Context, day pgtype.Date) ([]
 	return items, nil
 }
 
+const listRollupDirtyDays = `-- name: ListRollupDirtyDays :many
+SELECT utc_day, marked_at FROM run_rollup_dirty_days ORDER BY utc_day LIMIT 10000
+`
+
+// The days marked, oldest first; few: each pass clears what it computed.
+func (q *Queries) ListRollupDirtyDays(ctx context.Context) ([]RunRollupDirtyDay, error) {
+	rows, err := q.db.Query(ctx, listRollupDirtyDays)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RunRollupDirtyDay{}
+	for rows.Next() {
+		var i RunRollupDirtyDay
+		if err := rows.Scan(&i.UtcDay, &i.MarkedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRollupFacts = `-- name: ListRollupFacts :many
 SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, saved_seconds, verdict_milliseconds,
     request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds, slot_milliseconds,
@@ -130,16 +186,22 @@ SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, save
 FROM run_facts
 WHERE finished_on BETWEEN $1::date AND $2::date
   AND finished_at >= $3::timestamptz AND finished_at < $4::timestamptz
+  AND (project_id, recipe, finished_at, run_id)
+      > ($5::uuid, $6::text, $7::timestamptz, $8::uuid)
 ORDER BY project_id, recipe, finished_at, run_id
-LIMIT $5
+LIMIT $9
 `
 
 type ListRollupFactsParams struct {
-	FirstUtcDay pgtype.Date
-	LastUtcDay  pgtype.Date
-	DayStarts   time.Time
-	DayEnds     time.Time
-	Maximum     int32
+	FirstUtcDay     pgtype.Date
+	LastUtcDay      pgtype.Date
+	DayStarts       time.Time
+	DayEnds         time.Time
+	AfterProjectID  uuid.UUID
+	AfterRecipe     string
+	AfterFinishedAt time.Time
+	AfterRunID      uuid.UUID
+	Maximum         int32
 }
 
 type ListRollupFactsRow struct {
@@ -174,14 +236,18 @@ type ListRollupFactsRow struct {
 }
 
 // The facts of one day of the server's TIME_ZONE (B118): the UTC partitions it spans, then its
-// instants; per project and recipe in order, as the fix loops read them. A day holds a bounded
-// number of runs; the limit is a guard, past it the rollup fails rather than read without end.
+// instants; per project and recipe in order, as the fix loops read them; a page after the fact
+// (after_project_id, after_recipe, after_finished_at, after_run_id).
 func (q *Queries) ListRollupFacts(ctx context.Context, arg ListRollupFactsParams) ([]ListRollupFactsRow, error) {
 	rows, err := q.db.Query(ctx, listRollupFacts,
 		arg.FirstUtcDay,
 		arg.LastUtcDay,
 		arg.DayStarts,
 		arg.DayEnds,
+		arg.AfterProjectID,
+		arg.AfterRecipe,
+		arg.AfterFinishedAt,
+		arg.AfterRunID,
 		arg.Maximum,
 	)
 	if err != nil {
@@ -334,6 +400,18 @@ func (q *Queries) ListRollupsOfProject(ctx context.Context, arg ListRollupsOfPro
 		return nil, err
 	}
 	return items, nil
+}
+
+const markRollupDaysDirty = `-- name: MarkRollupDaysDirty :exec
+INSERT INTO run_rollup_dirty_days (utc_day) SELECT unnest($1::date[])
+ON CONFLICT (utc_day) DO UPDATE SET marked_at = clock_timestamp()
+`
+
+// The UTC days whose facts changed, in the transaction of the change (B118): marked anew when
+// they were marked already, so a pass that read the earlier mark does not clear them.
+func (q *Queries) MarkRollupDaysDirty(ctx context.Context, utcDays []pgtype.Date) error {
+	_, err := q.db.Exec(ctx, markRollupDaysDirty, utcDays)
+	return err
 }
 
 const setRollupsThrough = `-- name: SetRollupsThrough :exec

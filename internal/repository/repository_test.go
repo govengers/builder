@@ -376,10 +376,11 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 	_, err := pool.Exec(t.Context(), `
 		INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at)
 		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
-		FROM runs, generate_series(1, 600) WHERE id = $1`, first.ID)
+		FROM runs, generate_series(1, 2000) WHERE id = $1`, first.ID)
 	require.NoError(t, err)
-	// Every statement of this pool waits a second before it runs; the bound per page is 1.5 s,
-	// so two pages take longer than one bound.
+	// Every statement of this pool waits a second before it runs; the bound per page is 4 s, so a
+	// page has 3 s for its query however loaded the host, and the five pages together (2001 runs,
+	// 500 a page) take longer than one bound.
 	configuration := pool.Config().Copy()
 	configuration.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
 		select {
@@ -398,10 +399,10 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 	require.NoError(t, err)
 
 	started := time.Now()
-	open, err := runs.InStatesEachPageWithin(t.Context(), 1500*time.Millisecond, model.RunStateQueued)
+	open, err := runs.InStatesEachPageWithin(t.Context(), 4*time.Second, model.RunStateQueued)
 	require.NoError(t, err)
-	require.Len(t, open, 601)
-	require.Greater(t, time.Since(started), 1500*time.Millisecond, "the pages together took longer than one bound")
+	require.Len(t, open, 2001)
+	require.Greater(t, time.Since(started), 4*time.Second, "the pages together took longer than one bound")
 }
 
 func TestTheNewestJudgedRunIsReadForTheWholeKey(t *testing.T) {

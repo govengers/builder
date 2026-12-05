@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,23 +17,28 @@ import (
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
 
-// Bounds of the rollups' reads and deletes: the facts of one day a rollup reads at most (far
-// above a day's runs; past it the rollup fails rather than read without end), and the rows one
-// delete of the expired days removes.
+// Bounds of the rollups' reads and deletes: the rows one delete of the expired days removes, one
+// read of the loop states, and the marked days a pass reads.
 const (
-	maximumFactsPerDay = 200_000
-	rollupDeleteBatch  = 10_000
+	rollupDeleteBatch = 10_000
+	loopStatesPage    = 1000
+	maximumDirtyDays  = 10_000
+	// defaultFactsPage is one read of a day's facts: a day of any size is read whole, a page at a time.
+	defaultFactsPage = 10_000
 )
 
 // RollupRepository keeps the Insights page's rollups (design B118): per day of the server's time
 // zone and per scope, what the fact records add up to, and the fix loops' state.
 type RollupRepository struct {
 	transactions transactions
+	factsPage    int32
 }
 
 // RollupRepositoryOptions are the dependencies of a RollupRepository.
 type RollupRepositoryOptions struct {
 	Pool *pgxpool.Pool // required
+	// FactsPage is the facts one read of a day answers; 0 is 10 000.
+	FactsPage int32
 }
 
 // NewRollupRepository fails without the pool.
@@ -40,48 +46,89 @@ func NewRollupRepository(options *RollupRepositoryOptions) (*RollupRepository, e
 	if options == nil || options.Pool == nil {
 		return nil, errors.New("rollup repository: Pool is required")
 	}
-	return &RollupRepository{transactions: transactions{pool: options.Pool}}, nil
+	return &RollupRepository{transactions: transactions{pool: options.Pool}, factsPage: cmp.Or(options.FactsPage, defaultFactsPage)}, nil
 }
 
 // FactsOfDay answers the facts of the runs that ended from starts until ends, per project and
-// recipe in order of their end: the UTC partitions the day spans, then its instants.
+// recipe in order of their end: the UTC partitions the day spans, then its instants; every one, a
+// page at a time.
 func (r *RollupRepository) FactsOfDay(ctx context.Context, starts, ends time.Time) ([]model.RollupFact, error) {
-	rows, err := sqlc.New(r.transactions.pool).ListRollupFacts(ctx, sqlc.ListRollupFactsParams{
-		FirstUtcDay: dateOf(starts.UTC()), LastUtcDay: dateOf(ends.Add(-time.Nanosecond).UTC()),
-		DayStarts: starts, DayEnds: ends, Maximum: maximumFactsPerDay,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("the facts from %s: %w", starts.Format(time.RFC3339), err)
+	var facts []model.RollupFact
+	after := model.RollupFact{}
+	for {
+		rows, err := sqlc.New(r.transactions.pool).ListRollupFacts(ctx, sqlc.ListRollupFactsParams{
+			FirstUtcDay: dateOf(starts.UTC()), LastUtcDay: dateOf(ends.Add(-time.Nanosecond).UTC()), DayStarts: starts, DayEnds: ends,
+			AfterProjectID: after.ProjectID, AfterRecipe: after.Recipe, AfterFinishedAt: after.FinishedAt, AfterRunID: after.RunID, Maximum: r.factsPage,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("the facts from %s: %w", starts.Format(time.RFC3339), err)
+		}
+		for _, row := range rows {
+			facts = append(facts, toRollupFact(row))
+		}
+		if len(rows) < int(r.factsPage) {
+			return facts, nil
+		}
+		after = facts[len(facts)-1]
 	}
-	if len(rows) == maximumFactsPerDay {
-		return nil, fmt.Errorf("the facts from %s: more than %d in one day", starts.Format(time.RFC3339), maximumFactsPerDay)
-	}
-	facts := make([]model.RollupFact, 0, len(rows))
-	for _, row := range rows {
-		facts = append(facts, toRollupFact(row))
-	}
-	return facts, nil
 }
 
 // LoopStatesBefore answers each project's recipe's fix loop at the end of the latest day before
-// day that changed it.
+// day that changed it, every one, a page at a time.
 func (r *RollupRepository) LoopStatesBefore(ctx context.Context, day time.Time) ([]model.LoopState, error) {
-	rows, err := sqlc.New(r.transactions.pool).ListLoopStatesBefore(ctx, dateOf(day))
-	if err != nil {
-		return nil, fmt.Errorf("the fix loops before %s: %w", day.Format(time.DateOnly), err)
-	}
-	states := make([]model.LoopState, 0, len(rows))
-	for _, row := range rows {
-		states = append(states, model.LoopState{
-			LoopKey: model.LoopKey{ProjectID: row.ProjectID, Recipe: row.Recipe}, Project: row.Project, OpenSince: row.OpenSince,
+	var states []model.LoopState
+	after := model.LoopKey{}
+	for {
+		rows, err := sqlc.New(r.transactions.pool).ListLoopStatesBefore(ctx, sqlc.ListLoopStatesBeforeParams{
+			Day: dateOf(day), AfterProjectID: after.ProjectID, AfterRecipe: after.Recipe, Maximum: loopStatesPage,
 		})
+		if err != nil {
+			return nil, fmt.Errorf("the fix loops before %s: %w", day.Format(time.DateOnly), err)
+		}
+		for _, row := range rows {
+			states = append(states, model.LoopState{
+				LoopKey: model.LoopKey{ProjectID: row.ProjectID, Recipe: row.Recipe}, Project: row.Project, OpenSince: row.OpenSince,
+			})
+		}
+		if len(rows) < loopStatesPage {
+			return states, nil
+		}
+		after = states[len(states)-1].LoopKey
 	}
-	return states, nil
 }
 
-// ReplaceDay writes a day's rollups and loop states in place of those it had, in one transaction:
-// a live read of the rollups sees the day before or after, never half of it.
-func (r *RollupRepository) ReplaceDay(ctx context.Context, day time.Time, rollups []model.RunRollup, states []model.LoopState) error {
+// DirtyDay is a UTC day whose facts changed since its rollups were computed (B118), with the
+// mark a pass read: only that mark is cleared.
+type DirtyDay struct {
+	UTCDay   time.Time // the date, at midnight UTC
+	MarkedAt time.Time
+}
+
+// Ends is when the UTC day ends.
+func (d DirtyDay) Ends() time.Time { return d.UTCDay.AddDate(0, 0, 1) }
+
+// DirtyDays answers the days marked, oldest first; past maximumDirtyDays it fails rather than
+// leave some unseen.
+func (r *RollupRepository) DirtyDays(ctx context.Context) ([]DirtyDay, error) {
+	rows, err := sqlc.New(r.transactions.pool).ListRollupDirtyDays(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("the days due for their rollups: %w", err)
+	}
+	if len(rows) == maximumDirtyDays {
+		return nil, fmt.Errorf("the days due for their rollups: more than %d", maximumDirtyDays)
+	}
+	days := make([]DirtyDay, 0, len(rows))
+	for _, row := range rows {
+		days = append(days, DirtyDay{UTCDay: row.UtcDay.Time, MarkedAt: row.MarkedAt})
+	}
+	return days, nil
+}
+
+// ReplaceDay writes a day's rollups and loop states in place of those it had, and clears the
+// marks of cleared (the dirty days whose last overlapped day this is), in one transaction: a live
+// read of the rollups sees the day before or after, never half of it, and a mark goes only with
+// the rows it asked for.
+func (r *RollupRepository) ReplaceDay(ctx context.Context, day time.Time, rollups []model.RunRollup, states []model.LoopState, cleared []DirtyDay) error {
 	rows := make([]sqlc.InsertRollupParams, 0, len(rollups))
 	for _, rollup := range rollups {
 		row, err := toRollupRow(day, rollup)
@@ -112,7 +159,15 @@ func (r *RollupRepository) ReplaceDay(ctx context.Context, day time.Time, rollup
 		}
 		queries.InsertRollup(ctx, rows).Exec(collect)
 		queries.InsertLoopState(ctx, stateRows).Exec(collect)
-		return errors.Join(failures...)
+		if err := errors.Join(failures...); err != nil {
+			return err
+		}
+		for _, dirty := range cleared {
+			if err := queries.ClearRollupDirtyDay(ctx, sqlc.ClearRollupDirtyDayParams{UtcDay: dateOf(dirty.UTCDay), MarkedAt: dirty.MarkedAt}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("write the rollups of %s: %w", day.Format(time.DateOnly), err)
@@ -162,7 +217,7 @@ func (r *RollupRepository) Rollups(ctx context.Context, project string, first, l
 	}
 	rollups := make([]model.RunRollup, 0, len(rows))
 	for _, row := range rows {
-		rollup, err := toRollup(row, first.Location())
+		rollup, err := toRollup(row)
 		if err != nil {
 			return nil, err
 		}
@@ -236,15 +291,15 @@ func toRollupRow(day time.Time, rollup model.RunRollup) (sqlc.InsertRollupParams
 	}, nil
 }
 
-// toRollup reads a rollup row; its day is midnight of that date in location, the read's time zone.
-func toRollup(row sqlc.RunRollup, location *time.Location) (model.RunRollup, error) {
+// toRollup reads a rollup row; its day is the date, at midnight UTC (model.DateOf).
+func toRollup(row sqlc.RunRollup) (model.RunRollup, error) {
 	stages := map[model.Stage]model.StageTotal{}
 	if err := json.Unmarshal(row.Stages, &stages); err != nil {
 		return model.RunRollup{}, fmt.Errorf("the stages of the rollup of %s: %w", row.Day.Time.Format(time.DateOnly), err)
 	}
 	day := row.Day.Time
 	return model.RunRollup{
-		Day: time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, location), ProjectID: row.ProjectID, Project: row.Project,
+		Day: time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC), ProjectID: row.ProjectID, Project: row.Project,
 		Runs: int(row.Runs), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), Replayed: int(row.Replayed),
 		SavedSeconds: row.SavedSeconds, TimeToVerdictMedianMs: row.TimeToVerdictMedianMs, TimeToVerdictP90Ms: row.TimeToVerdictP90Ms,
 		Stages: stages, FixLoops: int(row.FixLoops), FixLoopSeconds: row.FixLoopSeconds, FixLoopMedianSeconds: row.FixLoopMedianSeconds,

@@ -368,3 +368,10 @@ check: lint generate-check db-check openapi-check script-test test test-e2e test
 # ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
 # the image and its packages come through the mounted /cache/bun.
 check-sandbox: lint generate-check db-check script-test test test-e2e test-typescript vulncheck
+
+# Proof 5 of B99 with W9a's apply: a test binary for the deployed host (GOARCH its architecture),
+# run there as internal/workspace/proof_test.go says
+proof-apply arch="amd64":
+    mkdir -p sandbox
+    GOOS=linux GOARCH={{arch}} CGO_ENABLED=0 go test -c -tags proof -trimpath -buildvcs=false -o sandbox/proof-apply.test ./internal/workspace
+    echo "built sandbox/proof-apply.test for linux/{{arch}}"

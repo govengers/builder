@@ -54,7 +54,7 @@ type StageTotal struct {
 // RunRollup is what one day's fact records of one scope add up to (B118). ProjectID is
 // EveryProject (and Project "") for the rollup of every project.
 type RunRollup struct {
-	Day                   time.Time // the day's midnight in the server's TIME_ZONE
+	Day                   time.Time // the date of the server's TIME_ZONE, at midnight UTC (DateOf)
 	ProjectID             uuid.UUID
 	Project               string
 	Runs                  int
@@ -79,10 +79,16 @@ type RunRollup struct {
 //
 // A fix loop of a recipe of a project begins with its first red or errored run after a green one
 // (or after no run at all) and ends with its next green run, replayed runs included: an errored
-// run is a failure like a red one. A loop that ends within FixLoopLimit of its beginning is a fix
-// loop of the day of its green run, its length the time between the two runs' ends; one still
-// open when FixLoopLimit has passed is abandoned on the day it passed, whether or when it ends.
-func RollUpDay(starts, ends time.Time, facts []RollupFact, before []LoopState) ([]RunRollup, []LoopState) {
+// run is a failure like a red one. A loop whose green run ends before FixLoopLimit has passed since
+// its beginning is a fix loop of the day of its green run, its length the time between the two
+// runs' ends; one still open at the instant FixLoopLimit has passed (a green exactly then
+// included) is abandoned on the day of that instant, whether or when it ends: the two exclude each
+// other. A day is counted up to now: an abandonment later today is not one yet.
+func RollUpDay(starts, ends, now time.Time, facts []RollupFact, before []LoopState) ([]RunRollup, []LoopState) {
+	// today is open: a loop abandoned later today is not abandoned yet
+	if now.Before(ends) {
+		ends = now
+	}
 	states := map[LoopKey]LoopState{}
 	for _, state := range before {
 		states[state.LoopKey] = state
@@ -155,7 +161,7 @@ func followLoop(openSince *time.Time, runs []RollupFact, starts, ends time.Time)
 			began := run.FinishedAt
 			open = &began
 		case run.Verdict == VerdictGreen && open != nil:
-			if length := run.FinishedAt.Sub(*open); length <= FixLoopLimit {
+			if length := run.FinishedAt.Sub(*open); length < FixLoopLimit {
 				loops = append(loops, length)
 			}
 			open = nil
@@ -232,13 +238,13 @@ func (s *scope) count(runs []RollupFact, loops []time.Duration, abandoned int) {
 	s.abandoned += abandoned
 }
 
-func (s *scope) rollup(day time.Time, projectID uuid.UUID) RunRollup {
+func (s *scope) rollup(starts time.Time, projectID uuid.UUID) RunRollup {
 	var loopSeconds int64
 	for _, length := range s.loops {
 		loopSeconds += int64(length / time.Second)
 	}
 	return RunRollup{
-		Day: day, ProjectID: projectID, Project: s.project, Runs: s.runs, Green: s.green, Red: s.red, Errored: s.errored,
+		Day: DateOf(starts, starts.Location()), ProjectID: projectID, Project: s.project, Runs: s.runs, Green: s.green, Red: s.red, Errored: s.errored,
 		Replayed: s.replayed, SavedSeconds: s.saved, TimeToVerdictMedianMs: in(Percentile(s.toVerdict, 0.5), time.Millisecond),
 		TimeToVerdictP90Ms: in(Percentile(s.toVerdict, 0.9), time.Millisecond), Stages: s.stages, FixLoops: len(s.loops),
 		FixLoopSeconds: loopSeconds, FixLoopMedianSeconds: in(Percentile(s.loops, 0.5), time.Second), AbandonedLoops: s.abandoned,

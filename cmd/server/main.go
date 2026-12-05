@@ -527,7 +527,7 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
-		RollupRepository: rollupRepository, TimeZone: options.Figures.timeZone,
+		RollupRepository: rollupRepository, TimeZone: options.Figures.timeZone, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	created.figures, failures[4] = service.NewFiguresService(&service.FiguresServiceOptions{
 		RunRepository: runRepository, Slots: created.slots.slots, TimeZone: options.Figures.timeZone, Emitter: options.Emitter,

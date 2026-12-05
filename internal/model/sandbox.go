@@ -13,18 +13,19 @@ import (
 var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
 
 // HoldKind is the git work a hold of a repository's objects covers (B117), a closed set for its
-// metrics: a count is an intake's (B92). The fetch's, the index's and the agent's kinds come with
-// their holds (W16, B114).
+// metrics: a count is an intake's (B92), a mirror's publication a fetch's (B117's hold 3). The
+// index's and the agent's kinds come with their holds (W16, B114).
 type HoldKind string
 
 const (
 	HoldPush     HoldKind = "push"
 	HoldIntake   HoldKind = "intake"
 	HoldCheckout HoldKind = "checkout"
+	HoldFetch    HoldKind = "fetch"
 )
 
 // HoldKinds are every kind, in the order the metrics list them.
-func HoldKinds() []HoldKind { return []HoldKind{HoldPush, HoldIntake, HoldCheckout} }
+func HoldKinds() []HoldKind { return []HoldKind{HoldPush, HoldIntake, HoldCheckout, HoldFetch} }
 
 // ErrObjectsCollected is a hold of a repository's objects that would wait: a collection's window
 // holds them (B117).
