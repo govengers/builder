@@ -53,6 +53,11 @@ type Project struct {
 	CreatedAt                      time.Time
 	UpdatedBy                      uuid.UUID
 	UpdatedAt                      time.Time
+	DefaultBranch                  *string
+	ProtectedBranches              []string
+	WarmRecipes                    []string
+	OriginGeneration               int64
+	OriginUrlGeneration            int64
 	OriginCredential               *string
 	OriginCredentialSetAt          *time.Time
 	OriginCredentialClearedAt      *time.Time
@@ -61,11 +66,6 @@ type Project struct {
 	OriginWebhookSecretRotatedAt   *time.Time
 	OriginWebhookSecretFormer      *string
 	OriginWebhookSecretFormerUntil *time.Time
-	DefaultBranch                  *string
-	ProtectedBranches              []string
-	WarmRecipes                    []string
-	OriginGeneration               int64
-	OriginUrlGeneration            int64
 }
 
 type Recipe struct {
