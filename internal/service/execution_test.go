@@ -178,7 +178,9 @@ type clock struct {
 	fired   []bool
 }
 
-func newClock() *clock { return &clock{armed: make(chan time.Duration, 16)} }
+// newClock is a clock whose arms never block the dispatcher: AfterFunc tells armed under the mutex,
+// and a loaded test arms more timers (a failed read's retry, a leftover's removal) than it reads.
+func newClock() *clock { return &clock{armed: make(chan time.Duration, 1024)} }
 
 func (c *clock) AfterFunc(delay time.Duration, work func()) func() bool {
 	c.mutex.Lock()
@@ -205,6 +207,22 @@ func (c *clock) fireAll() {
 	var due []func()
 	for index, work := range c.work {
 		if !c.stopped[index] {
+			c.fired[index] = true
+			due = append(due, work)
+		}
+	}
+	c.mutex.Unlock()
+	for _, work := range due {
+		work()
+	}
+}
+
+// fireUnfired runs the work of every timer armed and neither fired nor stopped yet.
+func (c *clock) fireUnfired() {
+	c.mutex.Lock()
+	var due []func()
+	for index, work := range c.work {
+		if !c.fired[index] && !c.stopped[index] {
 			c.fired[index] = true
 			due = append(due, work)
 		}

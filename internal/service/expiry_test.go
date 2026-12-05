@@ -108,7 +108,9 @@ const triedAgain = "its intake failed for a moment; tried again"
 
 // awaitExpiry waits for the expiry of run that ends with summary and answers its event. A try
 // that failed for a moment on a loaded host (a git read or a count its window cut) is no failure
-// of the test: its next try is fired, up to ten.
+// of the test: its next try is fired, up to ten. The retry was armed before its event; other timers
+// of the same clock may have been armed after it (a failed read's retry on a loaded host), so every
+// timer not fired yet is fired, not the last one, which hurries those retries and nothing else.
 func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
 	t.Helper()
 	seen := 0
@@ -133,8 +135,7 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 		case summary:
 			return latest
 		case triedAgain:
-			awaitArmed(t, timer)
-			timer.fireLast()
+			timer.fireUnfired()
 		}
 	}
 	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
@@ -313,4 +314,31 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, run.State)
 	require.Equal(t, model.SummaryNotTaken, run.Summary)
+}
+
+// awaitExpiry fires a retried takeover's next try even when another timer of the clock was armed
+// after it, as a failed read's retry is on a loaded host: here every arm of the dispatcher is
+// followed by one such timer, which does nothing.
+func TestAwaitExpiryFiresTheRetryWhateverWasArmedAfterIt(t *testing.T) {
+	t.Parallel()
+	fail := &atomic.Bool{}
+	timer := newClock()
+	followed := func(delay time.Duration, work func()) func() bool {
+		stop := timer.AfterFunc(delay, work)
+		timer.AfterFunc(time.Second, func() {})
+		return stop
+	}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc:    followed,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	awaitArmed(t, timer)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken
+	fail.Store(true)                                           // the deadline's takeover fails once
+
+	timer.fireAll()
+	awaitExpiry(t, timer, application, requested.ID, "its push had arrived; queued")
 }
