@@ -6,9 +6,9 @@ import (
 )
 
 // Stages are the durations of an execution's stages the agent measured (B99), nil for a stage
-// the execution did not reach. Fetch is the run's objects copied into the agent's store before
-// the execution (the caller's, B80, B92); claim is the cold sandbox prepared and started, with image (the
-// image's id looked up, a containerd inspect), network, checkout, container (created and
+// the execution did not reach. Fetch is the agent's adapter's, never the executor's: the run's
+// objects copied into the agent's store before Execute (B80, B92). Claim is the cold sandbox
+// prepared and started, with image (the image's id looked up, a containerd inspect), network, checkout, container (created and
 // started) and events (the sandbox registered for its die and oom events) inside it; handoff is
 // the claim's end to the runner's acknowledgement of exec (`started.at`, B87), command the
 // command's run to `exited.at`, collect `exited`'s arrival to the verdict decided (B88).

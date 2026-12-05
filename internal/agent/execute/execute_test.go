@@ -698,9 +698,9 @@ func TestTheStagesAreAFlatObjectOfMilliseconds(t *testing.T) {
 		return &duration
 	}
 	stages := execute.Stages{
-		Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
+		Fetch: took(3), Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
 	}
-	require.JSONEq(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
-	require.Equal(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
+	require.JSONEq(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
+	require.Equal(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
 	require.Equal(t, `{}`, string(execute.Stages{}.JSON()))
 }
