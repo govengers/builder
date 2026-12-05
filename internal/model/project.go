@@ -208,7 +208,7 @@ type ProjectChange struct {
 	OriginURL      *string
 	ClearOriginURL bool     // also clears the default branch, the protected branches and the warm recipes
 	Recipes        []Recipe // nil keeps the recipes
-	DefaultBranch  *string
+	DefaultBranch  *string  // an empty one clears it
 	// ProtectedBranches and WarmRecipes replace the lists when not nil; an empty list clears.
 	ProtectedBranches []string
 	WarmRecipes       []string
@@ -227,7 +227,10 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	if c.Recipes != nil {
 		changed.Recipes = slices.Clone(c.Recipes)
 	}
-	if c.DefaultBranch != nil {
+	switch {
+	case c.DefaultBranch != nil && *c.DefaultBranch == "":
+		changed.DefaultBranch = nil // cleared; an https origin then asks for one again
+	case c.DefaultBranch != nil:
 		changed.DefaultBranch = c.DefaultBranch
 	}
 	if c.ProtectedBranches != nil {

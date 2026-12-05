@@ -105,16 +105,17 @@ type CreateProjectRequest struct {
 }
 
 // UpdateProjectRequest changes the fields it carries; clearOriginUrl removes the origin with its
-// default branch, protected branches and warm recipes; recipes, protectedBranches and warmRecipes
-// replace their lists (an empty list clears it).
+// default branch, protected branches and warm recipes; an empty defaultBranch clears it (refused
+// while the origin is https); recipes replaces the recipes; protectedBranches and warmRecipes,
+// when present, replace their lists, and an empty list clears one.
 type UpdateProjectRequest struct {
-	Image             *string  `json:"image,omitempty"`
-	OriginURL         *string  `json:"originUrl,omitempty"`
-	ClearOriginURL    bool     `json:"clearOriginUrl,omitempty"`
-	Recipes           []Recipe `json:"recipes,omitempty" validate:"omitempty,dive"`
-	DefaultBranch     *string  `json:"defaultBranch,omitempty"`
-	ProtectedBranches []string `json:"protectedBranches,omitempty"`
-	WarmRecipes       []string `json:"warmRecipes,omitempty"`
+	Image             *string   `json:"image,omitempty"`
+	OriginURL         *string   `json:"originUrl,omitempty"`
+	ClearOriginURL    bool      `json:"clearOriginUrl,omitempty"`
+	Recipes           []Recipe  `json:"recipes,omitempty" validate:"omitempty,dive"`
+	DefaultBranch     *string   `json:"defaultBranch,omitempty"`
+	ProtectedBranches *[]string `json:"protectedBranches,omitempty"`
+	WarmRecipes       *[]string `json:"warmRecipes,omitempty"`
 }
 
 // ProjectParameters name one project.

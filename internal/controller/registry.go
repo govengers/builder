@@ -245,7 +245,7 @@ func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameter
 func (c *controllers) updateProject(ctx context.Context, parameters *api.ProjectParameters, body *api.UpdateProjectRequest) (*api.ProjectItem, error) {
 	change := model.ProjectChange{
 		Image: body.Image, OriginURL: body.OriginURL, ClearOriginURL: body.ClearOriginURL,
-		DefaultBranch: body.DefaultBranch, ProtectedBranches: body.ProtectedBranches, WarmRecipes: body.WarmRecipes,
+		DefaultBranch: body.DefaultBranch, ProtectedBranches: replacement(body.ProtectedBranches), WarmRecipes: replacement(body.WarmRecipes),
 	}
 	if body.Recipes != nil {
 		change.Recipes = toRecipes(body.Recipes)
@@ -255,6 +255,17 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 		return nil, responseError(err)
 	}
 	return new(toProjectItem(*project)), nil
+}
+
+// replacement is a list a change replaces: nil when the request leaves it, empty when it clears it.
+func replacement(list *[]string) []string {
+	switch {
+	case list == nil:
+		return nil
+	case *list == nil:
+		return []string{}
+	}
+	return *list
 }
 
 func (c *controllers) requestRun(ctx context.Context, _ *livewire.NoParameters, body *api.RequestRunRequest) (*api.RequestedRunItem, error) {

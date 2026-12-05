@@ -157,3 +157,16 @@ func TestClearingTheOriginClearsItsSettings(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{"originUrl", "defaultBranch", "protectedBranches"}, fields)
 }
+
+func TestAnEmptyDefaultBranchClearsItUnlessTheOriginIsHTTPS(t *testing.T) {
+	ssh := model.Project{Image: "sandbox:1", OriginURL: new("ssh://example.com/r.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")}}
+	cleared, err := model.ProjectChange{DefaultBranch: new("")}.Apply(ssh)
+	require.NoError(t, err)
+	require.Nil(t, cleared.DefaultBranch)
+
+	https := model.Project{Image: "sandbox:1", OriginURL: new("https://example.com/r.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")}}
+	_, err = model.ProjectChange{DefaultBranch: new("")}.Apply(https)
+	var validation *model.ValidationError
+	require.ErrorAs(t, err, &validation)
+	require.Contains(t, validation.Fields, "defaultBranch")
+}

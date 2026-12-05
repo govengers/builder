@@ -241,8 +241,8 @@ export interface UpdateProjectRequest {
   clearOriginUrl?: boolean
   recipes?: Recipe[]
   defaultBranch?: string
-  protectedBranches?: string[]
-  warmRecipes?: string[]
+  protectedBranches?: string[] | null
+  warmRecipes?: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.Verdict */

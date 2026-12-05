@@ -4469,6 +4469,7 @@
             "items": {
               "type": "string"
             },
+            "nullable": true,
             "type": "array"
           },
           "recipes": {
@@ -4481,6 +4482,7 @@
             "items": {
               "type": "string"
             },
+            "nullable": true,
             "type": "array"
           }
         },
