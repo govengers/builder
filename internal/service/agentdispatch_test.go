@@ -83,6 +83,9 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	})
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the report of its own fence, not the other")
+	held, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Empty(t, held.Items, "a finished run leaves the agents' running runs")
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
@@ -154,12 +157,19 @@ func TestACancelledRunIsSettledOnItsAgent(t *testing.T) {
 	run := requestRef(t, application, commit)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
+	admin := application.Client(t, testapplication.AdminKey)
+	held, err := admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, held.Items, 1, "the assigned run is the agent's running run")
 
-	_, err := application.Runs.Cancel(asAdmin(t, application), run)
+	_, err = application.Runs.Cancel(asAdmin(t, application), run)
 	require.NoError(t, err)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, settled)
+	held, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
+	require.NoError(t, err)
+	require.Empty(t, held.Items, "a cancelled run leaves the agents' running runs")
 }
 
 // An assignment whose commit lands while its agent reconnects is in the new connection's welcome:

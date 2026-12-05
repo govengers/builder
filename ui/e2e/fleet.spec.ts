@@ -54,4 +54,12 @@ test('a member sees no fleet', async ({ page }) => {
   await expect(page.getByRole('link', { name: 'Fleet' })).toHaveCount(0)
   await page.goto('/fleet')
   await expect(page.getByText('Only an admin key may see the fleet.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Run housekeeping now' })).toHaveCount(0)
+})
+
+test('an admin requests a housekeeping pass from the Fleet page', async ({ page }) => {
+  await signIn(page)
+  await page.goto('/fleet')
+  await page.getByRole('button', { name: 'Run housekeeping now' }).click()
+  await expect(page.getByText(/Housekeeping requested \(job [0-9a-f]{8}\): a worker starts it within a minute\./)).toBeVisible()
 })
