@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -503,11 +504,18 @@ func removeTree(path string) error {
 	return os.Remove(path)
 }
 
-// flatten empties the root: see removeTree.
+// listBatch bounds the entries a removal lists at once: a directory of millions costs no more
+// memory than this many entries.
+const listBatch = 1024
+
+// flatten empties the root: see removeTree. Each round lists at most listBatch entries of the top
+// and handles them: a file or a link removed, a directory emptied into the top and removed. Every
+// round removes at least one entry of the tree and moving adds none, so the rounds end with the
+// top empty.
 func flatten(root *os.Root) error {
 	hoist := &hoister{root: root}
 	for {
-		entries, err := readNames(root, ".")
+		entries, err := readBatch(root, ".")
 		if err != nil {
 			return err
 		}
@@ -520,7 +528,7 @@ func flatten(root *os.Root) error {
 			} else {
 				err = hoist.empty(entry.Name())
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, os.ErrNotExist) { // a hoisted entry the batch named may be gone
 				return err
 			}
 		}
@@ -533,31 +541,41 @@ type hoister struct {
 	hoisted int
 }
 
-// empty gives the directory at the top u+rwx, moves its entries up and removes it.
+// empty gives the directory at the top u+rwx, moves its entries up, a batch at a time, and removes
+// it.
 func (h *hoister) empty(directory string) error {
 	if err := h.root.Chmod(directory, 0o700); err != nil {
 		return err
 	}
-	children, err := readNames(h.root, directory)
-	if err != nil {
-		return err
-	}
-	for _, child := range children {
-		inner := directory + "/" + child.Name()
-		if child.IsDir() {
-			if err := h.root.Chmod(inner, 0o700); err != nil { // moving a directory rewrites its ..
-				return err
-			}
-		}
-		name, err := h.fresh()
+	for {
+		children, err := readBatch(h.root, directory)
 		if err != nil {
 			return err
 		}
-		if err := h.root.Rename(inner, name); err != nil {
+		if len(children) == 0 {
+			return h.root.Remove(directory)
+		}
+		for _, child := range children {
+			if err := h.up(directory+"/"+child.Name(), child.IsDir()); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// up moves one entry into the top under a fresh name; a directory is given u+rwx first, as moving
+// it rewrites its "..".
+func (h *hoister) up(inner string, isDirectory bool) error {
+	if isDirectory {
+		if err := h.root.Chmod(inner, 0o700); err != nil {
 			return err
 		}
 	}
-	return h.root.Remove(directory)
+	name, err := h.fresh()
+	if err != nil {
+		return err
+	}
+	return h.root.Rename(inner, name)
 }
 
 // fresh is a name nothing at the top has.
@@ -573,13 +591,17 @@ func (h *hoister) fresh() (string, error) {
 	}
 }
 
-// readNames lists a directory of the root, never following a link.
-func readNames(root *os.Root, name string) ([]os.DirEntry, error) {
+// readBatch lists at most listBatch entries of a directory of the root, never following a link;
+// the directory is opened afresh each time, so entries moved or removed meanwhile are not reread.
+func readBatch(root *os.Root, name string) ([]os.DirEntry, error) {
 	directory, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := directory.ReadDir(-1)
+	entries, err := directory.ReadDir(listBatch)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
 	return entries, errors.Join(err, directory.Close())
 }
 

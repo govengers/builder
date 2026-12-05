@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -53,6 +54,24 @@ func deepTree(t *testing.T, parent, name string, levels int) {
 	require.NoError(t, root.Close())
 }
 
+// Directories wider than one listing's batch, at the top and below it, are removed: the removal
+// lists a batch at a time and opens the directory afresh after each.
+func TestAReleaseRemovesDirectoriesWiderThanABatch(t *testing.T) {
+	t.Parallel()
+	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
+	directory := filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String())
+	wide := filepath.Join(directory, "workspace", "wide")
+	require.NoError(t, os.MkdirAll(filepath.Join(wide, "below"), 0o750))
+	for index := range 2*1024 + 100 { // past two batches of 1 024, in both directories
+		name := "f" + strconv.Itoa(index)
+		require.NoError(t, os.WriteFile(filepath.Join(wide, name), nil, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(wide, "below", name), nil, 0o600))
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(wide, "below", "closed"), 0o000))
+	require.NoError(t, run.result.Release(t.Context()))
+	require.NoDirExists(t, directory)
+}
+
 // pathMaximum is the platform's PATH_MAX: 4096 on Linux, 1024 on macOS, whose deep directories
 // are slow to build; a tree of short names goes just past it.
 func pathMaximum() int {
@@ -96,6 +115,7 @@ func TestAReleaseRemovesWhatAJobLockedDown(t *testing.T) {
 	outside := filepath.Join(run.data, "outside")
 	require.NoError(t, os.MkdirAll(outside, 0o500))
 	lockDown(t, filepath.Join(directory, "workspace"), outside)
+	require.NoError(t, os.Chmod(filepath.Join(directory, "workspace"), 0o000), "the job closes its own workspace too")
 	require.NoError(t, run.result.Release(t.Context()))
 	require.NoDirExists(t, directory)
 	info, err := os.Stat(outside)
