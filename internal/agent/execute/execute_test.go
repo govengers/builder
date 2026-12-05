@@ -57,12 +57,13 @@ type fakeRuntime struct {
 	checkErr error                                 // what the checkout answers
 	options  func(execute.Options) execute.Options // shapes the executor's options last, if set
 
-	failKills    int  // the next kills that fail
-	kills        int  // the kills asked for
-	runsUntil    bool // the container runs until a kill succeeds, as inspected
-	failRemovals int  // the next container removals that fail
-	loseCreate   bool // the container's create answers an error after it made the container
-	gone         bool // an inspection finds no container
+	failKills    int           // the next kills that fail
+	kills        int           // the kills asked for
+	runsUntil    bool          // the container runs until a kill succeeds, as inspected
+	killGate     chan struct{} // a successful kill waits for it, at most 5 s
+	failRemovals int           // the next container removals that fail
+	loseCreate   bool          // the container's create answers an error after it made the container
+	gone         bool          // an inspection finds no container
 	networks     []string
 	leftovers    []engine.ContainerSummary
 	leftNetworks []engine.NetworkSummary
@@ -169,6 +170,14 @@ func (r *fakeRuntime) KillContainer(_ context.Context, id string) error {
 		r.failKills--
 		r.mutex.Unlock()
 		return errors.New("the daemon does not answer")
+	}
+	if gate := r.killGate; gate != nil { // the kill succeeds only once the gate opened, or 5 s on
+		r.mutex.Unlock()
+		select {
+		case <-gate:
+		case <-time.After(5 * time.Second):
+		}
+		r.mutex.Lock()
 	}
 	r.killed = true
 	r.state.FinishedAt = time.Now()
@@ -993,7 +1002,8 @@ func TestAnExecutorNeedsTheShutdownContext(t *testing.T) {
 func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
-	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true}
+	eof := make(chan struct{}) // the runner saw its connection end: only then may a kill succeed
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true, killGate: eof}
 	started, closed := make(chan struct{}), make(chan bool, 1)
 	runtime.script = func(_ *testing.T, runner *fakeRunner) {
 		runner.started()
@@ -1002,6 +1012,7 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 		runtime.mutex.Lock()
 		closed <- runtime.killed // B87: a runner whose connection ends kills its sandbox's job
 		runtime.mutex.Unlock()
+		close(eof)
 	}
 	syncing, stalled := make(chan struct{}), make(chan struct{})
 	var killsAtSync int
