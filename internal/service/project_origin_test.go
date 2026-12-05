@@ -17,6 +17,7 @@ import (
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/livewire"
 )
 
 // mirrorResets records the resets of a project's mirror and checks that the project's lock is held.
@@ -140,11 +141,12 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 // originFixture is a project with an https origin and the service that changes it, with the
 // options the test sets.
 type originFixture struct {
-	projects *service.ProjectService
-	locks    *service.ProjectLocks
-	pool     *pgxpool.Pool
-	ctx      context.Context //nolint:containedctx // the admin's, for the test's calls
-	created  *model.Project
+	projects     *service.ProjectService
+	repositories *testapplication.Repositories
+	locks        *service.ProjectLocks
+	pool         *pgxpool.Pool
+	ctx          context.Context //nolint:containedctx // the admin's, for the test's calls
+	created      *model.Project
 }
 
 func newOriginFixture(t *testing.T, mirror interface {
@@ -153,7 +155,7 @@ func newOriginFixture(t *testing.T, mirror interface {
 ) originFixture {
 	t.Helper()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
-	fixture := originFixture{locks: service.NewProjectLocks(), pool: pool}
+	fixture := originFixture{locks: service.NewProjectLocks(), pool: pool, repositories: repositories}
 	if resets, isFake := mirror.(*mirrorResets); isFake {
 		resets.locks = fixture.locks
 	}
@@ -342,4 +344,83 @@ func TestAPublicationWhoseNoteTurnsUnknownDuringItsReadIsRefused(t *testing.T) {
 
 	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "the note was observed before the read: the read may predate the commit")
 	require.Empty(t, store.transactions)
+}
+
+// newFencedPublisher is a publisher whose fence is the project's row in PostgreSQL.
+func newFencedPublisher(t *testing.T, fixture originFixture, store *mirrorStore) *service.MirrorPublisher {
+	t.Helper()
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: store, Fence: fixture.repositories.Projects, Locks: fixture.locks, Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
+	})
+	require.NoError(t, err)
+	return publisher
+}
+
+func (f originFixture) publication(generation int64) service.MirrorPublication {
+	listed := map[string]string{"main": "a"}
+	publication := publication(service.MirrorStepProtected, listed, listed)
+	publication.Project, publication.OriginGeneration = f.created.ID, generation
+	return publication
+}
+
+func TestAChangeTheEnginesTransactionRollsBackLeavesPublicationsWorking(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	inEngine := livewire.WithTransaction(fixture.ctx, engine) // a batch whose later call fails, say
+
+	changed, err := fixture.projects.Update(inEngine, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.Greater(t, changed.OriginGeneration, fixture.created.OriginGeneration)
+	require.NoError(t, engine.Rollback(t.Context()))
+
+	store := &mirrorStore{heads: map[string]string{}}
+	_, err = newFencedPublisher(t, fixture, store).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
+	require.NoError(t, err, "the row kept its generation: a fetch of it publishes")
+	require.NotEmpty(t, store.transactions)
+}
+
+func TestAChangeTheEnginesTransactionCommitsMovesTheGeneration(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	inEngine := livewire.WithTransaction(fixture.ctx, engine)
+
+	changed, err := fixture.projects.Update(inEngine, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.NoError(t, engine.Commit(t.Context()))
+
+	_, err = newFencedPublisher(t, fixture, &mirrorStore{heads: map[string]string{}}).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
+	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "a fetch of the former generation")
+	store := &mirrorStore{heads: map[string]string{}}
+	_, err = newFencedPublisher(t, fixture, store).Publish(t.Context(), fixture.publication(changed.OriginGeneration))
+	require.NoError(t, err, "a fetch of the committed generation publishes")
+	require.NotEmpty(t, store.transactions)
+}
+
+func TestAPublicationReadsTheRowWithALockWhileAnOutcomeIsUnknown(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	fixture.locks.Unknown(fixture.created.ID)
+	holder := fixture.lockRow(t) // a change in flight that commits a new generation
+	_, err := holder.Exec(t.Context(), "UPDATE projects SET origin_generation = origin_generation + 1 WHERE id = $1", fixture.created.ID)
+	require.NoError(t, err)
+	committed := make(chan error, 1)
+	time.AfterFunc(300*time.Millisecond, func() { committed <- holder.Commit(context.WithoutCancel(t.Context())) })
+
+	_, err = newFencedPublisher(t, fixture, &mirrorStore{heads: map[string]string{}}).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
+
+	require.NoError(t, <-committed)
+	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "the fence waited for the change's commit: a plain read would have answered the row before it")
+}
+
+func TestAMirrorWithoutTheServersShutdownIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	_, err := service.NewProjectService(&service.ProjectServiceOptions{
+		ProjectRepository: repositories.Projects, Mirror: &mirrorResets{}, Locks: service.NewProjectLocks(),
+	})
+	require.Error(t, err, "a reset needs the server's shutdown to end at")
 }

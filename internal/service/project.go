@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
 	wideevent "github.com/govengers/wide-event-logger"
 
@@ -172,6 +173,18 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 		}
 		return changed, nil
 	})
+	if postgresadapter.TransactionFrom(ctx) != nil {
+		// The engine's transaction (a livewire mutation or batch) commits after this returns, and
+		// may still roll back: nothing here knows the outcome, and a read inside that transaction
+		// would only see its own writes. The note says unknown; the next publication's locking read
+		// waits for the engine's commit and settles it. The bound above then bounds the
+		// statements, not the commit.
+		s.locks.Unknown(current.ID)
+		if err != nil {
+			return nil, err
+		}
+		return updated, nil
+	}
 	if err != nil {
 		s.settleGeneration(ctx, current.ID)
 		return nil, err
