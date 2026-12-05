@@ -199,7 +199,28 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 		refs: r.Path(project), configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
 	})
+	if ctx.Err() == nil {
+		// The push's answer is written: a recovery that fails is on the event only
+		// (recoverRefLocks), and the next push or pass tries again.
+		r.recoverPush(ctx, project, run)
+	}
 	return err
+}
+
+// recoverPush heals the repository after a push whose ref a stale lock kept out (B75):
+// receive-pack reports that in its answer and exits 0, and its input cannot be read again, so the
+// push is not run again. When the run's ref is not there and its lock is, the stale ref locks are
+// removed under the refs lock held exclusive (recoverRefLocks), so the client's next push passes.
+func (r *Repositories) recoverPush(ctx context.Context, project, run uuid.UUID) {
+	path := r.Path(project)
+	ref := filepath.Join(path, filepath.FromSlash(runRefs+run.String()))
+	if _, err := os.Lstat(ref); err == nil {
+		return
+	}
+	if _, err := os.Lstat(ref + ".lock"); err != nil {
+		return
+	}
+	_ = recoverRefLocks(ctx, path) // on the event
 }
 
 // receiveConfiguration is what receive-pack runs with (B65, B68).
@@ -568,8 +589,20 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	return r.run(ctx, directory, call)
 }
 
-// run runs one git process as git says.
+// errUnfencedRefWriter is a git that would write a project repository's refs without its refs
+// lock, or with limits that would drop the lock's descriptor: refused, never run (B75).
+var errUnfencedRefWriter = errors.New("git: a ref writer of a project repository runs under its refs lock, without limits")
+
+// run runs one git process as git says. It refuses a git that writes a project repository's refs
+// (update-ref, receive-pack but its advertisement) without call.refs, and call.refs together with
+// limits: limit-exec hands its child descriptors 0 to 2 only, so the refs lock would be lost.
 func (r *Repositories) run(ctx context.Context, directory string, call gitCall) ([]byte, error) {
+	if repository, writes := r.writesProjectRefs(directory, call.arguments); writes && call.refs == "" {
+		return nil, fmt.Errorf("%w: %s in %s without its refs lock", errUnfencedRefWriter, call.arguments[0], repository)
+	}
+	if call.refs != "" && call.limits != nil {
+		return nil, fmt.Errorf("%w: %s with limits", errUnfencedRefWriter, call.arguments[0])
+	}
 	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false"}
 	for _, entry := range call.configuration {
 		arguments = append(arguments, "-c", entry)
@@ -594,6 +627,25 @@ func (r *Repositories) run(ctx context.Context, directory string, call gitCall) 
 		return nil, fmt.Errorf("git %s: %w", call.arguments[0], err)
 	}
 	return result.Stdout, nil
+}
+
+// writesProjectRefs answers the project repository whose refs the git writes, if it writes any:
+// update-ref in its directory, receive-pack (but its advertisement) in the repository it names.
+// A git in a repository outside <data>/git (a fetch's scratch repository) is none.
+func (r *Repositories) writesProjectRefs(directory string, arguments []string) (string, bool) {
+	repository := ""
+	switch {
+	case len(arguments) == 0:
+		return "", false
+	case arguments[0] == "update-ref":
+		repository = directory
+	case arguments[0] == "receive-pack" && !slices.Contains(arguments, "--advertise-refs"):
+		repository = arguments[len(arguments)-1]
+	default:
+		return "", false
+	}
+	inside, err := filepath.Rel(r.repositories, repository)
+	return repository, err == nil && inside != ".." && !strings.HasPrefix(inside, ".."+string(filepath.Separator))
 }
 
 // isolatedEnvironment is built from nothing (B111): the path, an empty home of the server's own,

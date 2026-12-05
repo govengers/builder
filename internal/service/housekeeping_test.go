@@ -259,6 +259,16 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	events = nil
 	require.Error(t, service.RemoveStaleRefLocks(t.Context(), staleLocks{listing: errors.New("no data directory")}, emitter), "a listing that fails fails the start")
 	require.Equal(t, "failure", events[0]["outcome"])
+
+	for name, answer := range map[string]error{"busy only": fmt.Errorf("%w: %s", git.ErrRefsBusy, busy), "a failure only": errors.New("permission denied")} {
+		events = nil
+		alone := staleLocks{projects: []uuid.UUID{busy}, answers: map[uuid.UUID]error{busy: answer}}
+		require.NoError(t, service.RemoveStaleRefLocks(t.Context(), alone, emitter))
+		require.Equal(t, true, events[0]["degraded"], name)
+	}
+	events = nil
+	require.NoError(t, service.RemoveStaleRefLocks(t.Context(), staleLocks{projects: []uuid.UUID{removed}}, emitter))
+	require.NotContains(t, events[0], "degraded", "a removal alone is no degradation")
 }
 
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {

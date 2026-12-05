@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"io"
 	"path/filepath"
 
 	"github.com/google/uuid"
@@ -76,3 +77,23 @@ type DirectoryReader = directoryReader
 func RemoveLeftoversOpening(ctx context.Context, path string, open func(path string) (DirectoryReader, error)) error {
 	return leftoverRemover{open: open}.remove(ctx, path)
 }
+
+// TestCall is one git as the package runs it: in Directory, writing the refs of Refs (empty for
+// none), with limits when Limited, on Stdin.
+type TestCall struct {
+	Directory, Refs string
+	Limited         bool
+	Stdin           io.Reader
+}
+
+// GitCall runs git with arguments as call says.
+func (r *Repositories) GitCall(ctx context.Context, call TestCall, arguments ...string) ([]byte, error) {
+	run := gitCall{arguments: arguments, refs: call.Refs, stdin: call.Stdin}
+	if call.Limited {
+		run.limits = &model.FetchLimits{}
+	}
+	return r.git(ctx, call.Directory, run)
+}
+
+// ErrUnfencedRefWriter is the refusal of a ref writer without its refs lock.
+var ErrUnfencedRefWriter = errUnfencedRefWriter

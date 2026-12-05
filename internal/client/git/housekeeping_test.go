@@ -696,3 +696,66 @@ func orphans(pids string) int {
 	written, _ := os.ReadFile(pids) //nolint:gosec // G304: the test's own file
 	return strings.Count(string(written), "\n")
 }
+
+// A git that would write a project repository's refs without its refs lock is refused, never
+// run, and so is one with limits beside it (limit-exec would drop the lock's descriptor); a git
+// outside the project repositories, a reader and receive-pack's advertisement run (B75).
+func TestARefWriterWithoutItsRefsLockIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+	commit := gitInput(t, path, "", "hash-object", "-w", "--stdin")
+	_, err := repositories.GitCall(t.Context(), git.TestCall{Directory: path}, "update-ref", "refs/other/a", commit)
+	require.ErrorIs(t, err, git.ErrUnfencedRefWriter, "update-ref without the lock")
+	_, err = repositories.GitCall(t.Context(), git.TestCall{Stdin: strings.NewReader("")}, "receive-pack", "--stateless-rpc", path)
+	require.ErrorIs(t, err, git.ErrUnfencedRefWriter, "receive-pack without the lock")
+	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: path, Refs: path, Limited: true}, "update-ref", "refs/other/a", commit)
+	require.ErrorIs(t, err, git.ErrUnfencedRefWriter, "the lock with limits")
+	require.Empty(t, gitOutput(t, path, "for-each-ref", "refs/other/"), "nothing ran")
+
+	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: path}, "for-each-ref")
+	require.NoError(t, err, "a reader")
+	_, err = repositories.GitCall(t.Context(), git.TestCall{}, "receive-pack", "--stateless-rpc", "--advertise-refs", path)
+	require.NoError(t, err, "the advertisement")
+	scratch := t.TempDir()
+	gitOutput(t, scratch, "init", "--quiet", "--bare")
+	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: scratch}, "update-ref", "-d", "refs/none")
+	require.NoError(t, err, "a repository outside the project repositories")
+	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: path, Refs: path}, "update-ref", "refs/other/a", commit)
+	require.NoError(t, err, "under its lock")
+}
+
+// A ref write whose input cannot be read again is not run again: the stale locks it failed on
+// stay for a write that can, or for the pass (B75).
+func TestAWriteWhoseInputCannotBeReadAgainIsNotRunAgain(t *testing.T) {
+	t.Parallel()
+	run := uuid.Must(uuid.NewV7())
+	repositories, project, _ := pinnedRepository(t, run)
+	path := repositories.Path(project)
+	killedTransaction(t, path, "delete refs/pins/"+run.String()+"\n")
+	once := io.MultiReader(strings.NewReader("delete refs/pins/" + run.String() + "\n"))
+	_, err := repositories.GitCall(t.Context(), git.TestCall{Directory: path, Refs: path, Stdin: once}, "update-ref", "--stdin")
+	require.Error(t, err)
+	require.NotEmpty(t, lockFiles(t, path), "nothing removed: the write was not run again")
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}), "a write that can recovers")
+}
+
+// A write that fails for a reason of its own beside another writer's live packed-refs.lock is no
+// lock failure: it answers at once, without waiting for the refs lock (B75).
+func TestAFailureOfItsOwnBesideALivePackedRefsLockAnswersAtOnce(t *testing.T) {
+	t.Parallel()
+	program, _ := orphanGit(t)
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{uuid.Must(uuid.NewV7())}), "a live writer holds the refs lock")
+	require.NoError(t, os.WriteFile(filepath.Join(repositories.Path(project), "packed-refs.lock"), nil, 0o600))
+
+	began := time.Now()
+	require.ErrorIs(t, repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), strings.Repeat("e", 40)), model.ErrCommitNotFound)
+	require.Less(t, time.Since(began), 5*time.Second, "no wait for the refs lock")
+}

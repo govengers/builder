@@ -32,7 +32,12 @@ const refsLock = "builder-refs.lock"
 // lock: a git of the server that writes refs, or one that outlived its server, holds it.
 var ErrRefsBusy = errors.New("git: a git that writes the repository's refs is alive")
 
-// recoveryWait bounds a failed ref write's wait for the repository's refs lock (gitWritingRefs).
+// recoveryWait bounds a failed ref write's wait for the repository's refs lock (gitWritingRefs,
+// recoverPush). The exclusive lock is polled and has no place in a queue: pushes back to back, or
+// one slow upload (receive-pack holds the shared lock for all of it), can keep a recovery out for
+// as long as they last. The write then fails with ErrRefsBusy beside git's error, and its caller
+// tries again; that is safe (nothing removed under a live writer) and heals at the next attempt
+// that gets the lock.
 const recoveryWait = 10 * time.Second
 
 // StaleRefLocks are the lock files a removal took away: how many, and the age of the oldest by
@@ -134,25 +139,21 @@ func closeRefsLock(file *os.File) {
 }
 
 // gitWritingRefs runs a git that writes the refs of call.refs while the server holds the
-// repository's refs lock shared and git inherits it. A write that fails on a lock that exists (a
-// packed-refs.lock, or git's "File exists" for a ref's lock) is recovered once: the shared lock is
+// repository's refs lock shared and git inherits it. A write that fails on a lock that exists
+// (git's "File exists" for packed-refs.lock or a ref's lock) is recovered once: the shared lock is
 // let go first (never upgraded in place), the stale locks are removed under the exclusive one,
-// bounded by recoveryWait, and the write runs again, when its input can be read again. The
-// removal is on the unit of work's wide event.
+// bounded by recoveryWait, and the write runs again, when its input can be read again (a write
+// whose input cannot is not run again). The removal is on the unit of work's wide event.
 func (r *Repositories) gitWritingRefs(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	output, err := r.gitSharingRefs(ctx, directory, call)
-	if err == nil || ctx.Err() != nil || !lockedOut(err, call.refs) {
+	if err == nil || ctx.Err() != nil || !lockedOut(err) {
 		return output, err
 	}
 	input, rewindable := call.stdin.(io.Seeker)
 	if call.stdin != nil && !rewindable {
 		return output, err
 	}
-	removed, removeError := removeStaleRefLocks(ctx, call.refs, recoveryWait)
-	if removed.Files > 0 {
-		wideevent.FromContext(ctx).String("git.stale_ref_locks.repository", filepath.Base(call.refs)).
-			Int("git.stale_ref_locks.files", removed.Files).Int64("git.stale_ref_locks.oldest_seconds", int64(removed.Oldest.Seconds()))
-	}
+	removeError := recoverRefLocks(ctx, call.refs)
 	if removeError != nil {
 		return output, errors.Join(err, removeError)
 	}
@@ -182,12 +183,39 @@ func (r *Repositories) gitSharingRefs(ctx context.Context, directory string, cal
 	return r.run(ctx, directory, call)
 }
 
-// lockedOut says whether a ref write failed on a lock that exists: git's "File exists" for a
-// lock it could not create (C locale, isolatedEnvironment), or a packed-refs.lock present now.
-func lockedOut(err error, repository string) bool {
-	if strings.Contains(err.Error(), ".lock': File exists") {
-		return true
-	}
-	_, statError := os.Lstat(filepath.Join(repository, packedRefsLock))
-	return statError == nil
+// lockedOut says whether a ref write failed on a lock that exists: git's "File exists" for a lock
+// it could not create (C locale, isolatedEnvironment), packed-refs.lock's included. A write that
+// failed for a reason of its own beside another writer's live lock is no lock failure.
+func lockedOut(err error) bool {
+	return strings.Contains(err.Error(), ".lock': File exists")
 }
+
+// recoverRefLocks removes the stale ref locks of the repository under its refs lock held
+// exclusive, waiting at most recoveryWait, and adds what it removed to the unit of work's wide
+// event: a unit of work may recover more than once (a discard is three writes).
+func recoverRefLocks(ctx context.Context, repository string) error {
+	removed, err := removeStaleRefLocks(ctx, repository, recoveryWait)
+	we := wideevent.FromContext(ctx)
+	we.String("git.ref_lock_recovery.repository", filepath.Base(repository))
+	combineInt(we, "git.ref_lock_recovery.attempts", 1, add)
+	combineInt(we, "git.ref_lock_recovery.files", removed.Files, add)
+	combineInt(we, "git.ref_lock_recovery.oldest_seconds", int(removed.Oldest.Seconds()), larger)
+	if err != nil {
+		we.Err("git.ref_lock_recovery.error", err)
+	}
+	return err
+}
+
+// combineInt sets the integer field key of the event to value combined with the value it holds.
+func combineInt(we *wideevent.Event, key string, value int, combine func(previous, value int) int) {
+	for _, field := range we.Fields() {
+		if previous, isInt := field.Value.(int); isInt && field.Key == key {
+			value = combine(previous, value)
+		}
+	}
+	we.Int(key, value)
+}
+
+func add(left, right int) int { return left + right }
+
+func larger(left, right int) int { return max(left, right) }

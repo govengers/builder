@@ -68,7 +68,8 @@ const (
 	// may lean on it lives (PushDuration, B66), with a margin.
 	RetiredBaseLife = 2 * time.Hour
 	// refsLockWait bounds a pass's wait for a repository's refs lock before it removes the stale
-	// ref locks (B75): its writers hold it shared only while one git runs.
+	// ref locks (B75): its writers hold it shared while one git runs (a push for its upload); a
+	// repository still busy then is named and skipped, no failure.
 	refsLockWait = 10 * time.Second
 )
 
@@ -490,7 +491,12 @@ func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uui
 	// The ref locks a killed git left would fail every deletion below (B75): removed while
 	// the pass holds the repository's refs lock exclusive, so no git of the server holds it.
 	removed, err := s.remote.RemoveStaleRefLocks(ctx, project, refsLockWait)
-	if err != nil {
+	switch {
+	case errors.Is(err, git.ErrRefsBusy):
+		// A live writer (a push holds the lock for its whole upload), no fault: named, and the
+		// deletions below recover on their own should they meet a stale lock.
+		report.refLocksBusy = append(report.refLocksBusy, project.String())
+	case err != nil:
 		report.failures = append(report.failures, fmt.Errorf("the stale ref locks of project %s: %w", project, err))
 	}
 	if removed.Files > 0 {
@@ -657,8 +663,10 @@ type passReport struct {
 	// the pass requested.
 	collections    []collectionReport
 	collectionJobs int
-	// staleLocks are the stale ref locks the pass removed, per repository (B75).
-	staleLocks []staleLock
+	// staleLocks are the stale ref locks the pass removed, per repository; refLocksBusy the
+	// repositories whose refs lock a live writer held past the pass's wait (B75).
+	staleLocks   []staleLock
+	refLocksBusy []string
 }
 
 // StaleLockRemote is what the start's removal of stale ref locks needs of the repositories.
@@ -766,7 +774,7 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 		collections = append(collections, collection.fields())
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
-	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks))
+	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks)).Set("housekeeping.ref_locks_busy", r.refLocksBusy)
 }
 
 // housekeepingMetrics are the metrics of the passes (B75): closed label sets only (MET-004).
