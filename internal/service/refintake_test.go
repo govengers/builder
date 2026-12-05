@@ -1022,7 +1022,7 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 	require.NoError(t, err)
 	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
 	fail.Store(true)                                           // the startup's intake fails once
-	timer := newClock()
+	timer := newClock(t)
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		AnswerService: application.Execution.Answers,
@@ -1058,7 +1058,7 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 	t.Parallel()
 	fail := &atomic.Bool{}
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc:    timer.AfterFunc,
 		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
@@ -1100,7 +1100,7 @@ func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			fail := &atomic.Bool{}
-			timer := newClock()
+			timer := newClock(t)
 			var offset atomic.Int64
 			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 				AfterFunc:     timer.AfterFunc,
@@ -1171,7 +1171,7 @@ func TestAWindowAtTheStartMovesTheRunsDeadline(t *testing.T) {
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
-	timer := newClock()
+	timer := newClock(t)
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		AnswerService: application.Execution.Answers,

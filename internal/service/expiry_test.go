@@ -186,7 +186,7 @@ func TestAnExhaustedRunWithRefUnderARecordedWindowIsNotTaken(t *testing.T) {
 	t.Parallel()
 	rig := newExpiryRig(t, true)
 	require.NoError(t, rig.application.Runs.RecordMaintenance(t.Context(), rig.run, time.Now()))
-	timer := newClock()
+	timer := newClock(t)
 	var offset atomic.Int64
 	rig.restart(t, func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }, timer.AfterFunc)
 	awaitArmed(t, timer)
@@ -242,7 +242,7 @@ func TestARetryArmedBeforeItsExpirysHandleWasStoredIsStopped(t *testing.T) {
 func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
 	t.Parallel()
 	rig := newExpiryRig(t, false)
-	timer := newClock()
+	timer := newClock(t)
 	later := 2 * time.Hour // the outage: the run's deadline lies 1 h 50 min in the past
 	rig.restart(t, func() time.Time { return time.Now().Add(later) }, timer.AfterFunc)
 	require.Zero(t, awaitArmed(t, timer), "a deadline in the past fires at once")
@@ -259,7 +259,7 @@ func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
 func TestATakeoverTheStopEndsIsNoFailure(t *testing.T) {
 	t.Parallel()
 	rig := newExpiryRig(t, false)
-	timer := newClock()
+	timer := newClock(t)
 	registry, stop := rig.restart(t, nil, timer.AfterFunc)
 	awaitArmed(t, timer)
 	rig.fail.Store(false)
@@ -304,7 +304,7 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	require.NoError(t, err)
 	require.NoError(t, application.Runs.RecordMaintenance(t.Context(), requested.ID, time.Now().Add(-55*time.Minute)))
 	rig := &expiryRig{application: application, run: requested.ID}
-	timer := newClock()
+	timer := newClock(t)
 	rig.restart(t, nil, timer.AfterFunc)
 	awaitArmed(t, timer)
 
@@ -322,7 +322,7 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 func TestAwaitExpiryFiresTheRetryWhateverWasArmedAfterIt(t *testing.T) {
 	t.Parallel()
 	fail := &atomic.Bool{}
-	timer := newClock()
+	timer := newClock(t)
 	followed := func(delay time.Duration, work func()) func() bool {
 		stop := timer.AfterFunc(delay, work)
 		timer.AfterFunc(time.Second, func() {})
