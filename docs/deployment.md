@@ -285,8 +285,9 @@ docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sand
 The image is built for linux/amd64 only, the one host of version 1 (design B50); `--platform linux/amd64`
 builds it on any other host too, under emulation.
 
-It holds user `builder` (uid 1000, home `/home/builder`), git, Go (the toolchain of `go.mod`, with gcc for
-`-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
+It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
+as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
+`go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
 unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. Everything a recipe
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.

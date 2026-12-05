@@ -148,6 +148,32 @@ func (e *Events) await(t *testing.T, wanted string, matches func(fields map[stri
 	}
 }
 
+// Report lists the events emitted at or after since, one per line, with their time relative to
+// it, the last reportLines of them: the failure message of a test's own wait.
+func (e *Events) Report(since time.Time) string {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	var kept []emitted
+	for _, event := range e.events {
+		if !event.at.Before(since) {
+			kept = append(kept, event)
+		}
+	}
+	var lines strings.Builder
+	if earlier := len(kept) - reportLines; earlier > 0 {
+		fmt.Fprintf(&lines, "... %d earlier\n", earlier)
+		kept = kept[earlier:]
+	}
+	for _, event := range kept {
+		fmt.Fprintf(&lines, "%+.3fs %v\n", event.at.Sub(since).Seconds(), event.fields)
+	}
+	return lines.String()
+}
+
+// reportLines bounds a Report: a stuck retry may emit an event every few milliseconds, and its
+// latest events show where it stands.
+const reportLines = 300
+
 // report lists every event kept, one per line, with its time relative to since.
 func (e *Events) report(since time.Time) string {
 	e.mutex.Lock()
