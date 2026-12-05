@@ -124,7 +124,9 @@ func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
 	require.Positive(t, welcome.Generation)
 	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
 	require.Eventually(t, side.socket.Connected, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, side.socket.Send(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2, Occupied: nil}))
+	require.NoError(t, side.socket.Send(welcome.Generation, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2, Occupied: nil}))
+	require.ErrorIs(t, side.socket.Send(welcome.Generation-1, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2}),
+		socket.ErrOtherGeneration, "a frame of an older generation never goes out")
 	time.Sleep(3 * quick.IdleTimeout) // pings keep it: neither side ends an answered connection
 	require.True(t, side.socket.Connected())
 	require.Len(t, side.welcomes, 0, "one connection all along")
@@ -142,6 +144,9 @@ func TestAReplacedConnectionIsDialledAgainWithALaterGeneration(t *testing.T) {
 	intruder.Hello(testapplication.NewHello())
 	second := <-side.welcomes
 	require.Greater(t, second.Generation, first.Generation)
+	require.Eventually(t, side.socket.Connected, 5*time.Second, 10*time.Millisecond)
+	require.ErrorIs(t, side.socket.Send(first.Generation, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2}),
+		socket.ErrOtherGeneration, "the replaced connection's frames never reach the new one")
 	require.Positive(t, side.reconnects())
 	require.Equal(t, protocol.CloseReplaced, intruder.AwaitClose(), "the agent's new connection replaced the intruder's in turn")
 }
@@ -160,7 +165,7 @@ func TestARefusedAgentDialsWithBackoff(t *testing.T) {
 	require.GreaterOrEqual(t, dials, 3.0, "it keeps dialling")
 	require.LessOrEqual(t, dials, 15.0, "with backoff: at most one dial per 0.4 s once it grew, not a tight loop")
 	require.False(t, side.socket.Connected())
-	require.ErrorIs(t, side.socket.Send(protocol.CapacityReport{Type: protocol.TypeCapacity}), socket.ErrNotConnected)
+	require.ErrorIs(t, side.socket.Send(1, protocol.CapacityReport{Type: protocol.TypeCapacity}), socket.ErrNotConnected)
 }
 
 // stallingServer upgrades every dial and then says nothing: no welcome, no ping.

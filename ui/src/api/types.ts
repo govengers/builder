@@ -22,6 +22,7 @@ export interface AgentItem {
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
 export interface CreateKeyRequest {
+  id?: string
   name: string
   role: Role
 }

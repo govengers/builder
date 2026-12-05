@@ -155,6 +155,10 @@
       },
       "CreateKeyRequest": {
         "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -3331,7 +3335,7 @@
         }
       },
       "post": {
-        "description": "Issues an API key; the answer shows the key once.",
+        "description": "Issues an API key; the answer shows the key once. The caller may choose the key's id (a UUIDv7), so it knows the key it made when the answer is lost.",
         "operationId": "createKey",
         "parameters": [
           {

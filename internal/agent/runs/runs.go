@@ -89,15 +89,16 @@ type Store interface {
 }
 
 // Options are a Machine's dependencies; Runs, Executor, Store, Send and Emitter are required. Runs
-// is the agent's slots (RUNS_AT_ONCE); Send writes a frame on the connection that delivers,
-// failing without one. LogBytes, optional, answers how much of an executing pair's log the agent
+// is the agent's slots (RUNS_AT_ONCE); Send writes a frame on the connection that delivers, only
+// if that connection's welcome named generation, failing otherwise. LogBytes is called under the
+// machine's lock and must not call back into it. LogBytes, optional, answers how much of an executing pair's log the agent
 // has (B86's hello). Backoff is the first wait before a durable write or a removal is tried again,
 // 0.5 s when zero; it doubles to 30 s.
 type Options struct {
 	Runs     int
 	Executor Executor
 	Store    Store
-	Send     func(frame any) error
+	Send     func(generation int64, frame any) error
 	Emitter  wideevent.Emitter
 	Now      func() time.Time
 	LogBytes func(pair Pair) int64
@@ -133,7 +134,12 @@ type Machine struct {
 	stopped bool
 	// releases are the kept releases not yet reflected by a delivered capacity (B84).
 	releases map[Pair]protocol.Released
-	// outbox is the ordered queue of frames; generation drops what an older connection queued.
+	// removals are the store's removals, done in order outside the lock and retried until they
+	// succeed; removalsWake wakes their worker.
+	removals     []removal
+	removalsWake chan struct{}
+	// outbox is the ordered queue of frames; generation is the last welcome's: what an older
+	// connection queued is dropped, and Send refuses a frame of another generation (B84).
 	outbox     []outgoing
 	outboxWake chan struct{}
 	generation int64
@@ -153,6 +159,13 @@ type pair struct {
 	occupies  bool // from its assignment until its sandbox's release (B84)
 	executing bool // from its start until its sandbox's release
 	held      *protocol.Held
+}
+
+// removal is a durable removal of the store, done outside the machine's lock.
+type removal struct {
+	name   string
+	key    Pair
+	remove func(key Pair) error
 }
 
 // outgoing is a frame in the queue, with what its delivery acknowledges.
@@ -175,9 +188,10 @@ func New(options Options) (*Machine, error) {
 	}
 	machine := &Machine{
 		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{},
-		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
+		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), removalsWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
 	}
 	machine.wait.Go(machine.deliverQueue)
+	machine.wait.Go(machine.removeQueue)
 	return machine, nil
 }
 
@@ -205,9 +219,7 @@ func (m *Machine) Restore() error {
 		key := Pair{Run: held.Run, Fence: held.Fence}
 		if held.Fence < m.newest[held.Run] {
 			// a higher fence replaced it: never reported again
-			if err := m.options.Store.RemoveOutcome(key); err != nil {
-				m.report("runs.remove_outcome", key, err)
-			}
+			m.removeOutcome(key)
 			continue
 		}
 		m.pairs[key] = &pair{assign: protocol.Assign{Run: held.Run, Fence: held.Fence}, state: Decided, held: &held}
@@ -260,7 +272,7 @@ func encode(held protocol.Held) json.RawMessage {
 // Nothing is sent before the connection delivers (Deliver).
 func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.mutex.Lock()
-	m.generation++
+	m.generation = welcome.Generation
 	m.outbox = nil
 	m.seenSeq = 0
 	for _, key := range m.hello {
@@ -357,9 +369,7 @@ func (m *Machine) retire(key Pair, kept *pair) {
 		kept.state = Stopping // its outcome, once kept, is removed
 	case Decided, Reported:
 		kept.state = Settled
-		if err := m.options.Store.RemoveOutcome(key); err != nil {
-			m.report("runs.remove_outcome", key, err)
-		}
+		m.removeOutcome(key)
 	case Settled, Stopping, Abandoned:
 		// already ended: its slot goes with its release
 	}
@@ -386,9 +396,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 			kept.state = Stopping
 		case Decided, Reported:
 			kept.state = Settled
-			if err := m.options.Store.RemoveOutcome(key); err != nil {
-				m.report("runs.remove_outcome", key, err)
-			}
+			m.removeOutcome(key)
 		case Settled, Stopping, Abandoned:
 			// already ended
 		}
@@ -497,9 +505,7 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if kept.state != Deciding {
-		if err := m.options.Store.RemoveOutcome(key); err != nil { // superseded: never sent again
-			m.report("runs.remove_outcome", key, err)
-		}
+		m.removeOutcome(key) // superseded: never sent again
 		return true
 	}
 	kept.state, kept.held = Decided, &held
@@ -568,7 +574,8 @@ func (m *Machine) Leftovers() int {
 }
 
 // Fence is the self-fence (B85): every pair that executes or waits to stops at once and is
-// abandoned, and nothing starts until a welcome restores the leader's authority.
+// abandoned, as is one whose outcome is being kept (its outcome is never reported), and nothing
+// starts until a welcome restores the leader's authority.
 func (m *Machine) Fence() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -581,6 +588,9 @@ func (m *Machine) Fence() {
 		case kept.state.executes():
 			kept.state = Abandoned
 			kept.stop()
+			m.abandoned[key] = true
+		case kept.state == Deciding:
+			kept.state = Abandoned // its outcome, once kept, is removed and never reported
 			m.abandoned[key] = true
 		}
 	}
@@ -625,8 +635,9 @@ func (m *Machine) Holding() bool {
 	return slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), func(kept *pair) bool { return kept.state.executes() })
 }
 
-// Close ends the queue's sender and the retries of durable writes and removals; the agent's next
-// start takes what is left (B86). Wait waits for both and every execution.
+// Close ends the queue's sender, the store's removals and the retries of durable writes and
+// removals; the agent's next start takes what is left (B86). It cancels no execution: Stop or
+// Fence first, then Close, then Wait.
 func (m *Machine) Close() { m.closeOnce.Do(func() { close(m.closing) }) }
 
 // Wait waits for every execution and the queue's sender to end; Close or a stop ends them.
@@ -659,6 +670,7 @@ func (m *Machine) enqueueReleases() {
 // Once it is written on a delivering connection, the releases it reflects are dropped.
 func (m *Machine) enqueueCapacity() {
 	occupied := m.occupied()
+	// occupied reports the truth and may exceed Runs when the leader over-assigns; free clamps at 0
 	free := max(0, m.options.Runs-len(occupied))
 	if m.stopped {
 		free = 0
@@ -666,13 +678,50 @@ func (m *Machine) enqueueCapacity() {
 	reflected := slices.Collect(maps.Keys(m.releases))
 	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.options.Runs, Free: free, SeenSeq: m.seenSeq, Occupied: occupied}, func() {
 		for _, key := range reflected {
-			if err := m.options.Store.RemoveReleased(key); err != nil {
-				m.report("runs.remove_released", key, err)
-				continue
-			}
 			delete(m.releases, key)
+			m.enqueueRemoval(removal{name: "runs.remove_released", key: key, remove: m.options.Store.RemoveReleased})
 		}
 	})
+}
+
+// removeOutcome removes a pair's kept outcome; the lock is held.
+func (m *Machine) removeOutcome(key Pair) {
+	m.enqueueRemoval(removal{name: "runs.remove_outcome", key: key, remove: m.options.Store.RemoveOutcome})
+}
+
+// enqueueRemoval queues a removal of the store; the lock is held.
+func (m *Machine) enqueueRemoval(next removal) {
+	m.removals = append(m.removals, next)
+	select {
+	case m.removalsWake <- struct{}{}:
+	default:
+	}
+}
+
+// removeQueue does the store's removals in order until Close, each tried again while it fails: a
+// stalled removal holds neither the fence nor the stop. One the agent's end interrupts is done
+// again after its restart, from the store (B84, B86).
+func (m *Machine) removeQueue() {
+	for {
+		select {
+		case <-m.removalsWake:
+		case <-m.closing:
+			return
+		}
+		for {
+			m.mutex.Lock()
+			if len(m.removals) == 0 {
+				m.mutex.Unlock()
+				break
+			}
+			next := m.removals[0]
+			m.removals = m.removals[1:]
+			m.mutex.Unlock()
+			if !m.retry(next.name, next.key, func() error { return next.remove(next.key) }) {
+				return
+			}
+		}
+	}
 }
 
 // enqueue appends a frame to the queue; the lock is held.
@@ -703,7 +752,7 @@ func (m *Machine) deliverQueue() {
 			next := m.outbox[0]
 			m.outbox = m.outbox[1:]
 			m.mutex.Unlock()
-			err := m.options.Send(next.frame)
+			err := m.options.Send(next.generation, next.frame)
 			m.mutex.Lock()
 			if err != nil {
 				m.outbox = slices.DeleteFunc(m.outbox, func(queued outgoing) bool { return queued.generation == next.generation })
