@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,8 @@ type executions struct {
 	ends    map[runs.Pair]chan protocol.Outcome
 	calls   []runs.Pair
 	stopped []runs.Pair
+	// failRemovals are the removals that leave something before one succeeds.
+	failRemovals atomic.Int32
 }
 
 func newExecutions() *executions {
@@ -52,7 +55,12 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	begun, end := e.channels(key)
 	started(time.Now())
 	close(begun)
-	release := func(context.Context) runs.Release { return runs.Release{Sandbox: "sandbox-" + assign.Run.String()} }
+	release := func(context.Context) (runs.Release, error) {
+		if e.failRemovals.Add(-1) >= 0 {
+			return runs.Release{}, errors.New("the network is still in use")
+		}
+		return runs.Release{Sandbox: "sandbox-" + assign.Run.String()}, nil
+	}
 	select {
 	case outcome := <-end:
 		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), Release: release}
@@ -226,11 +234,13 @@ func newMachine(t *testing.T, slots int, kept *store) *machine {
 	built := &machine{executions: newExecutions(), store: kept, wire: &wire{connected: true}}
 	created, err := runs.New(runs.Options{
 		Runs: slots, Executor: built.executions, Store: kept, Send: built.wire.send, Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}),
+		ReleaseBackoff: 20 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	built.Machine = created
 	t.Cleanup(func() {
 		created.Fence() // stops what still runs
+		created.Close()
 		created.Wait()
 	})
 	return built
@@ -428,4 +438,23 @@ func TestAMalformedFrameIsAnError(t *testing.T) {
 	require.ErrorIs(t, agent.Frame(protocol.TypeAssign, []byte(`{"type":"assign","run":"not a uuid"}`)), protocol.ErrMalformed)
 	require.ErrorIs(t, agent.Frame(protocol.TypeSettled, []byte(`{"type":"settled"}`)), protocol.ErrMalformed)
 	require.NoError(t, agent.Frame("prepare", []byte(`{"type":"prepare"}`)), "an unknown type is ignored")
+}
+
+// A removal that leaves something keeps the pair's slot occupied and is tried again until nothing
+// is left; released is kept and sent only then, and the agent counts the leftover meanwhile (B84,
+// B86, B90).
+func TestALeftoverKeepsItsSlotUntilItIsRemoved(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	agent.executions.failRemovals.Store(3)
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	agent.wire.await(t, finishedOf(run))
+	require.Eventually(t, func() bool { return agent.Leftovers() == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.Zero(t, count(agent.wire.sent(), releasedOf(run)), "no release while something is left")
+	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free, "the slot stays occupied")
+	agent.wire.await(t, releasedOf(run))
+	require.Zero(t, agent.Leftovers())
+	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free)
 }

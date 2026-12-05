@@ -48,20 +48,21 @@ func (s State) active() bool { return s == Received || s == Preparing || s == Ru
 
 // Executor executes an assignment (W8f): Execute runs it until it ends or ctx ends (a settled
 // pair, the self-fence, the agent's stop) and answers its end; started is told once the runner
-// acknowledged the command's start (B87). Release removes the execution's sandbox once the agent
-// kept and reported its outcome, and answers what `released` names.
+// acknowledged the command's start (B87).
 type Executor interface {
 	Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) Execution
 }
 
 // Execution is an execution's end: its verdict, the digest of the image it ran, its log's length
-// and its stage times (B86), and the removal of its sandbox.
+// and its stage times (B86). Release removes its sandbox (container, network, files) once the
+// agent kept and reported its outcome: an error means something is left, and Release is called
+// again, removing only what is left, while the pair's slot stays occupied (B84, B86, B90).
 type Execution struct {
 	Outcome  protocol.Outcome
 	Digest   string
 	LogBytes int64
 	Stages   json.RawMessage
-	Release  func(ctx context.Context) Release
+	Release  func(ctx context.Context) (Release, error)
 }
 
 // Release is a removed sandbox as `released` names it (B84).
@@ -82,15 +83,18 @@ type Store interface {
 	Releases() ([]protocol.Released, error)
 }
 
-// Options are a Machine's dependencies; every field but Now is required. Runs is the agent's slots
-// (RUNS_AT_ONCE); Send writes a frame on the connection that delivers, failing without one.
+// Options are a Machine's dependencies; every field but Now and ReleaseBackoff is required. Runs
+// is the agent's slots (RUNS_AT_ONCE); Send writes a frame on the connection that delivers,
+// failing without one. ReleaseBackoff is the first wait before a removal is tried again, 0.5 s
+// when zero; it doubles to 30 s.
 type Options struct {
-	Runs     int
-	Executor Executor
-	Store    Store
-	Send     func(frame any) error
-	Emitter  wideevent.Emitter
-	Now      func() time.Time
+	Runs           int
+	Executor       Executor
+	Store          Store
+	Send           func(frame any) error
+	Emitter        wideevent.Emitter
+	Now            func() time.Time
+	ReleaseBackoff time.Duration
 }
 
 // Machine is the agent's state of its assignments.
@@ -109,6 +113,10 @@ type Machine struct {
 	// stopped is the agent's stop (B86): no pair starts any more.
 	stopped bool
 	wait    sync.WaitGroup
+	// leftovers are the sandboxes whose removal left something; closing ends their retries.
+	leftovers int
+	closing   chan struct{}
+	closeOnce sync.Once
 }
 
 // pair is one {run, fence}.
@@ -129,7 +137,12 @@ func New(options Options) (*Machine, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
-	return &Machine{options: options, pairs: map[uuid.UUID]*pair{}, retiring: map[*pair]bool{}, abandoned: map[uuid.UUID]int64{}}, nil
+	if options.ReleaseBackoff <= 0 {
+		options.ReleaseBackoff = releaseFirst
+	}
+	return &Machine{
+		options: options, pairs: map[uuid.UUID]*pair{}, retiring: map[*pair]bool{}, abandoned: map[uuid.UUID]int64{}, closing: make(chan struct{}),
+	}, nil
 }
 
 // Restore takes what the store kept from before a restart (B86): each kept outcome is a decided
@@ -368,9 +381,9 @@ func (m *Machine) ended(kept *pair, execution Execution) {
 	if decide {
 		m.decide(kept, assign, execution)
 	}
-	release := Release{}
-	if execution.Release != nil {
-		release = execution.Release(context.Background())
+	release, removed := m.release(assign, execution)
+	if !removed {
+		return // the agent stops: the leftover stays, and its next start removes it (B86)
 	}
 	released := protocol.Released{Type: protocol.TypeReleased, Run: assign.Run, Fence: assign.Fence, Sandbox: release.Sandbox, Facts: release.Facts}
 	if err := m.options.Store.WriteReleased(released); err != nil {
@@ -393,6 +406,62 @@ func (m *Machine) ended(kept *pair, execution Execution) {
 	m.sendAll(released, m.capacityLocked())
 	m.startWaiting()
 }
+
+// The backoff of a removal that left something (B66, B86).
+const (
+	releaseFirst = 500 * time.Millisecond
+	releaseCap   = 30 * time.Second
+)
+
+// release removes an execution's sandbox, again with backoff while something is left: the pair's
+// slot stays occupied and the agent counts a leftover meanwhile (B84, B86, B90). It answers false
+// when the agent stopped first.
+func (m *Machine) release(assign protocol.Assign, execution Execution) (Release, bool) {
+	if execution.Release == nil {
+		return Release{}, true
+	}
+	wait := m.options.ReleaseBackoff
+	for attempt := 0; ; attempt++ {
+		release, err := execution.Release(context.Background())
+		if err == nil {
+			if attempt > 0 {
+				m.leftover(-1)
+			}
+			return release, true
+		}
+		if attempt == 0 {
+			m.leftover(1)
+		}
+		m.report("runs.leftover", assign.Run, err)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-m.closing:
+			timer.Stop()
+			return Release{}, false
+		}
+		wait = min(2*wait, releaseCap)
+	}
+}
+
+// leftover counts a sandbox whose removal left something.
+func (m *Machine) leftover(delta int) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	m.leftovers += delta
+}
+
+// Leftovers is how many sandboxes are left that the agent keeps removing: it is not ready
+// meanwhile (B86, B101).
+func (m *Machine) Leftovers() int {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	return m.leftovers
+}
+
+// Close ends the retries of removals that left something; the agent's next start removes what
+// is left (B86).
+func (m *Machine) Close() { m.closeOnce.Do(func() { close(m.closing) }) }
 
 // decide keeps a pair's outcome durably, then sends finished (B86).
 func (m *Machine) decide(kept *pair, assign protocol.Assign, execution Execution) {
