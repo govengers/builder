@@ -35,12 +35,12 @@ func timeOf(id string) (time.Time, error) {
 	return time.Unix(timeBase+seconds, nanoseconds), nil
 }
 
-// writeTree writes every entry into the workspace through root: directories as they come,
-// blobs from one `cat-file --batch` stream in the listing's order, and every directory's time
-// once all its entries were written, deepest first. Nothing is written through a symlink: root
-// refuses a path that leaves the workspace, and a tree never lists a path below one of its own
-// symlinks.
-func (w *Workspaces) writeTree(ctx context.Context, root *os.Root, source string, entries []entry) error {
+// writeTree writes the entries into the workspace through root: the directories as they come,
+// the blobs from one `cat-file --batch` stream in the entries' order, then the time of every
+// directory in timed, deepest first, once every entry below it was written. Nothing is written
+// through a symlink: root refuses a path that leaves the workspace, and a tree never lists a path
+// below one of its own symlinks.
+func (w *Workspaces) writeTree(ctx context.Context, root *os.Root, source string, entries, timed []entry) error {
 	var blobs strings.Builder
 	for _, listed := range entries {
 		if !listed.isDirectory() {
@@ -68,28 +68,32 @@ func (w *Workspaces) writeTree(ctx context.Context, root *os.Root, source string
 	if streamError != nil {
 		return fmt.Errorf("workspace: read the tree's blobs: %w", streamError)
 	}
-	return nil
+	return setDirectoryTimes(root, timed)
 }
 
 func writeEntries(root *os.Root, entries []entry, blobs *blobReader) error {
-	var directories []entry
 	for _, listed := range entries {
 		if listed.isDirectory() {
 			if err := root.Mkdir(listed.path, 0o755); err != nil {
 				return fmt.Errorf("workspace: create the directory %s: %w", listed.path, err)
 			}
-			directories = append(directories, listed)
 			continue
 		}
 		if err := writeBlob(root, listed, blobs); err != nil {
 			return err
 		}
 	}
-	// Deepest first: a directory's time is set after every entry below it was written.
-	slices.SortStableFunc(directories, func(left, right entry) int {
+	return nil
+}
+
+// setDirectoryTimes sets each directory's time from its tree's id, deepest first, so no later
+// write below it changes it.
+func setDirectoryTimes(root *os.Root, directories []entry) error {
+	ordered := slices.Clone(directories)
+	slices.SortStableFunc(ordered, func(left, right entry) int {
 		return strings.Count(right.path, "/") - strings.Count(left.path, "/")
 	})
-	for _, directory := range directories {
+	for _, directory := range ordered {
 		if err := setTime(root, directory.path, directory.id); err != nil {
 			return err
 		}

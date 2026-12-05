@@ -92,7 +92,7 @@ func (w *Workspaces) Prepare(ctx context.Context, preparation Preparation) error
 		return fmt.Errorf("workspace: open %s: %w", preparation.Directory, err)
 	}
 	defer func() { _ = root.Close() }() // read-only use of the handle afterwards: nothing to report
-	if err := w.writeTree(ctx, root, preparation.Source, entries); err != nil {
+	if err := w.writeTree(ctx, root, preparation.Source, entries, directoriesOf(entries)); err != nil {
 		return err
 	}
 	repository := filepath.Join(preparation.Directory, ".git")

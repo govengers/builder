@@ -161,3 +161,14 @@ func filePaths(entries []entry) []string {
 	}
 	return paths
 }
+
+// directoriesOf lists the directories among the entries.
+func directoriesOf(entries []entry) []entry {
+	var directories []entry
+	for _, listed := range entries {
+		if listed.isDirectory() {
+			directories = append(directories, listed)
+		}
+	}
+	return directories
+}
