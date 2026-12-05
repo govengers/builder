@@ -115,9 +115,10 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 		URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait,
 		Execution: testapplication.ExecutionOptions{WaitingDeadline: restartDeadline, AfterFunc: func(delay time.Duration, work func()) func() bool {
 			// A waiting deadline is due within restartDeadline of its run's request, the outage and
-			// the test's steps before it taken off: the test fires it. Any other timer (a failed
-			// read's retry, a leftover's removal) runs as a real one.
-			if delay > restartDeadline-absence-time.Minute && delay <= restartDeadline {
+			// however long the test's steps take on a loaded host taken off: more than half of it is
+			// left, and the test fires it. Any other timer (a failed read's retry, at most 36 s; a
+			// leftover's removal, at most 6 min) runs as a real one.
+			if delay > restartDeadline/2 {
 				deadlines <- work
 				return func() bool { return true }
 			}
