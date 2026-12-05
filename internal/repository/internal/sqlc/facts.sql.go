@@ -34,16 +34,16 @@ func (q *Queries) CountDefaultRunFactDay(ctx context.Context, day pgtype.Date) (
 }
 
 const deleteExpiredDefaultRunFacts = `-- name: DeleteExpiredDefaultRunFacts :one
-SELECT builder_run_facts_delete_expired($1::integer, $2::integer)::integer
+SELECT builder_run_facts_delete_expired($1::date, $2::integer)::integer
 `
 
 type DeleteExpiredDefaultRunFactsParams struct {
-	RetentionDays int32
-	BatchSize     int32
+	FirstDay  pgtype.Date
+	BatchSize int32
 }
 
 func (q *Queries) DeleteExpiredDefaultRunFacts(ctx context.Context, arg DeleteExpiredDefaultRunFactsParams) (int32, error) {
-	row := q.db.QueryRow(ctx, deleteExpiredDefaultRunFacts, arg.RetentionDays, arg.BatchSize)
+	row := q.db.QueryRow(ctx, deleteExpiredDefaultRunFacts, arg.FirstDay, arg.BatchSize)
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -75,16 +75,16 @@ func (q *Queries) DropRunFactPartition(ctx context.Context, partition string) er
 }
 
 const expiredRunFactPartitions = `-- name: ExpiredRunFactPartitions :many
-SELECT name::text FROM builder_run_facts_expired($1::integer, $2::integer) AS name LIMIT 100
+SELECT name::text FROM builder_run_facts_expired($1::date, $2::integer) AS name LIMIT 100
 `
 
 type ExpiredRunFactPartitionsParams struct {
-	RetentionDays int32
-	MaximumDrops  int32
+	FirstDay     pgtype.Date
+	MaximumDrops int32
 }
 
 func (q *Queries) ExpiredRunFactPartitions(ctx context.Context, arg ExpiredRunFactPartitionsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, expiredRunFactPartitions, arg.RetentionDays, arg.MaximumDrops)
+	rows, err := q.db.Query(ctx, expiredRunFactPartitions, arg.FirstDay, arg.MaximumDrops)
 	if err != nil {
 		return nil, err
 	}
@@ -218,16 +218,16 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 }
 
 const runFactDaysDue = `-- name: RunFactDaysDue :many
-SELECT day::date FROM builder_run_facts_days_due($1::integer, $2::integer) AS day LIMIT 4000
+SELECT day::date FROM builder_run_facts_days_due($1::integer, $2::date) AS day LIMIT 4000
 `
 
 type RunFactDaysDueParams struct {
-	DaysAhead     int32
-	RetentionDays int32
+	DaysAhead int32
+	FirstDay  pgtype.Date
 }
 
 func (q *Queries) RunFactDaysDue(ctx context.Context, arg RunFactDaysDueParams) ([]pgtype.Date, error) {
-	rows, err := q.db.Query(ctx, runFactDaysDue, arg.DaysAhead, arg.RetentionDays)
+	rows, err := q.db.Query(ctx, runFactDaysDue, arg.DaysAhead, arg.FirstDay)
 	if err != nil {
 		return nil, err
 	}
