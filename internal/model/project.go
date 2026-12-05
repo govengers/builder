@@ -95,7 +95,14 @@ type OriginSettings struct {
 // Mirrored says whether the project's origin is one the server mirrors: an https URL (B110).
 // The schemes http, ssh and git stay storable but are not mirrored.
 func (p Project) Mirrored() bool {
-	return p.OriginURL != nil && strings.HasPrefix(*p.OriginURL, "https://")
+	return p.OriginURL != nil && MirroredOrigin(*p.OriginURL)
+}
+
+// MirroredOrigin says whether an origin URL is one the server mirrors: its parsed scheme is https,
+// in whatever case it was written.
+func MirroredOrigin(originURL string) bool {
+	parsed, err := url.Parse(originURL)
+	return err == nil && parsed.Scheme == "https"
 }
 
 // Protected answers the patterns that protect branches: the default branch alone when none are
@@ -245,12 +252,13 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 
 // validateOriginSettings checks B110's settings beside the URL.
 func validateOriginSettings(broken violations, originURL *string, settings OriginSettings, recipes []Recipe, requireDefault bool) {
-	mirrored := originURL != nil && strings.HasPrefix(*originURL, "https://")
+	mirrored := originURL != nil && MirroredOrigin(*originURL)
 	switch {
 	case requireDefault && mirrored && settings.DefaultBranch == nil:
 		broken.add("defaultBranch", "required with an https origin")
-	case settings.DefaultBranch != nil && (len(*settings.DefaultBranch) > maximumSettingBranch || !ValidBranchName(*settings.DefaultBranch)):
-		broken.add("defaultBranch", "a branch name git accepts, at most 255 bytes")
+	case settings.DefaultBranch != nil && (len(*settings.DefaultBranch) > maximumSettingBranch || !ValidBranchName(*settings.DefaultBranch) ||
+		strings.HasPrefix(*settings.DefaultBranch, "refs/")):
+		broken.add("defaultBranch", "a branch name git accepts, without refs/heads/, at most 255 bytes")
 	case originURL == nil && settings.DefaultBranch != nil:
 		broken.add("defaultBranch", "only with an origin")
 	}
@@ -259,7 +267,7 @@ func validateOriginSettings(broken violations, originURL *string, settings Origi
 	}
 	for index, pattern := range settings.ProtectedBranches {
 		if len(pattern) > maximumSettingBranch || ValidateBranchPattern(pattern) != nil || slices.Index(settings.ProtectedBranches, pattern) != index {
-			broken.add("protectedBranches["+strconv.Itoa(index)+"]", "unique, a branch name with at most one *, at most 255 bytes")
+			broken.add("protectedBranches["+strconv.Itoa(index)+"]", "unique, a branch name without refs/heads/ with at most one *, at most 255 bytes")
 		}
 	}
 	validateWarmRecipes(broken, settings, recipes)
@@ -294,7 +302,7 @@ func validateSettings(broken violations, image string, originURL *string, recipe
 		broken.add("image", "an image reference of valid UTF-8 without spaces and not starting with '-', at most 255 bytes")
 	}
 	if originURL != nil && !validOriginURL(*originURL) {
-		broken.add("originUrl", "an https, http, ssh or git URL with a host and without credentials")
+		broken.add("originUrl", "an https, http, ssh or git URL with a host, without credentials, query or fragment")
 	}
 	validateRecipes(broken, recipes)
 }
@@ -307,8 +315,19 @@ func validOriginURL(text string) bool {
 		return false
 	}
 	parsed, err := url.Parse(text)
-	// No user info: a credential in the URL would be stored in clear and readable by every key.
-	return err == nil && slices.Contains(originSchemes, parsed.Scheme) && parsed.Host != "" && parsed.User == nil
+	// No user info: a credential in the URL would be stored in clear and readable by every key. No
+	// query and no fragment (B110), which the relay refuses too, and a port within 1 to 65535.
+	return err == nil && slices.Contains(originSchemes, parsed.Scheme) && parsed.Host != "" && parsed.User == nil &&
+		parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" && !strings.Contains(text, "#") && validPort(parsed.Port())
+}
+
+// validPort: no port, or one within 1 to 65535.
+func validPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	number, err := strconv.Atoi(port)
+	return err == nil && number >= 1 && number <= 65535
 }
 
 func validateRecipes(broken violations, recipes []Recipe) {
