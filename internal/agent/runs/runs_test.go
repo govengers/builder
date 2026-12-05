@@ -925,3 +925,19 @@ type executorFunc func(ctx context.Context, assign protocol.Assign, started func
 func (f executorFunc) Execute(ctx context.Context, assign protocol.Assign, started func(time.Time)) runs.Execution {
 	return f(ctx, assign, started)
 }
+
+// A hundred removals at once leave nothing parked behind: each one's link to Close goes with it
+// (goleak at the package's end).
+func TestManyRemovalsLeaveNothingBehind(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 100, nil)
+	assigned := make([]uuid.UUID, 100)
+	for index := range assigned {
+		assigned[index] = uuid.New()
+		require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, assigned[index], 1, int64(index+1))))
+	}
+	for _, run := range assigned {
+		agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	}
+	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).Free == 100 }, 10*time.Second, 5*time.Millisecond)
+}

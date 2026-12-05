@@ -154,8 +154,12 @@ type Machine struct {
 	changed   chan struct{}
 	leftovers int
 	closing   chan struct{}
-	closeOnce sync.Once
-	wait      sync.WaitGroup
+	// afterClose calls f once Close was called and answers its deregistration (context.AfterFunc
+	// on a context Close cancels); endClose cancels that context.
+	afterClose func(f func()) (stop func() bool)
+	endClose   context.CancelFunc
+	closeOnce  sync.Once
+	wait       sync.WaitGroup
 }
 
 // pair is one {run, fence}.
@@ -197,6 +201,9 @@ func New(options Options) (*Machine, error) {
 		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{}, cleaning: options.Cleaning,
 		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), removalsWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
 	}
+	closed, endClose := context.WithCancel(context.Background())
+	machine.afterClose = func(f func()) func() bool { return context.AfterFunc(closed, f) }
+	machine.endClose = endClose
 	machine.wait.Go(machine.deliverQueue)
 	machine.wait.Go(machine.removeQueue)
 	return machine, nil
@@ -530,13 +537,7 @@ func (m *Machine) release(kept *pair, execution Execution) (Release, bool) {
 	// The removal's context ends with the machine (Close), so no removal outlives it.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m.wait.Go(func() { // the execution's goroutine holds the group: Wait cannot have returned
-		select {
-		case <-m.closing:
-			cancel()
-		case <-ctx.Done():
-		}
-	})
+	defer m.afterClose(cancel)()
 	var release Release
 	counted := false
 	removed := m.retry("runs.leftover", Pair{Run: kept.assign.Run, Fence: kept.assign.Fence}, func() error {
@@ -685,7 +686,12 @@ func (m *Machine) Holding() bool {
 // Close ends the queue's sender, the store's removals, the retries of durable writes and
 // removals and the context of every sandbox's removal in flight; the agent's next start takes
 // what is left (B86). It cancels no execution: Stop or Fence first, then Close, then Wait.
-func (m *Machine) Close() { m.closeOnce.Do(func() { close(m.closing) }) }
+func (m *Machine) Close() {
+	m.closeOnce.Do(func() {
+		close(m.closing)
+		m.endClose()
+	})
+}
 
 // Wait waits for every execution and the queue's sender to end; Close or a stop ends them.
 func (m *Machine) Wait() { m.wait.Wait() }
