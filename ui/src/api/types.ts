@@ -185,7 +185,7 @@ export interface RunStages {
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
 
 /** github.com/govengers/builder/pkg/api.Stage */
-export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'record' | 'verdict'
+export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'assign' | 'deliver' | 'report' | 'record' | 'verdict'
 
 /** github.com/govengers/builder/pkg/api.StageDuration */
 export interface StageDuration {

@@ -2856,6 +2856,9 @@
           "launch",
           "command",
           "remove",
+          "assign",
+          "deliver",
+          "report",
           "record",
           "verdict"
         ],
