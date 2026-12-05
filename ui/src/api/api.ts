@@ -166,7 +166,7 @@ export const calls = {
   cancelRun: runtime.mutation<CancelRunParameters, undefined, types.RunItem>({ name: 'cancelRun', method: 'POST', path: '/runs/{id}/cancel', pathParameters: ['id'], body: false, content: true }),
   runHousekeeping: runtime.mutation<RunHousekeepingParameters, undefined, types.HousekeepingItem>({ name: 'runHousekeeping', method: 'POST', path: '/housekeeping', pathParameters: [], body: false, content: true }),
   forgetAgent: runtime.mutation<ForgetAgentParameters, undefined, types.AgentItem>({ name: 'forgetAgent', method: 'POST', path: '/agents/{id}/forget', pathParameters: ['id'], body: false, content: true }),
-  createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true }),
+  createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true, clientID: 7 }),
   revokeKey: runtime.mutation<RevokeKeyParameters, undefined, types.KeyItem>({ name: 'revokeKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: true }),
 } as const
 
