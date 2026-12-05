@@ -11,12 +11,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
+	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
@@ -37,10 +41,13 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 	require.NoError(t, err)
 	template, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "planned", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	// copies of the waiting run, cancelled over the past year, about 80 a day
+	// copies of the waiting run, cancelled over the past year, about 80 a day, each day's between
+	// 11:00 and 12:00 UTC: placed from the test's midnight, not from now, so the runs of "today"
+	// and the plans are the same at any hour the test runs
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	copyRuns(t, application.Pool, template.ID, 30000, map[string]string{
 		"state":        "'cancelled'",
-		"cancelled_at": "now() - make_interval(days => g % 366, secs => g % 3600)",
+		"cancelled_at": fmt.Sprintf("'%s'::timestamptz + interval '12 hours' - make_interval(days => g %% 366, secs => g %% 3600)", midnight.Format(time.RFC3339)),
 	})
 	// as before the migration: the data analyzed, no index on when a run ended; then the migration
 	// itself, and no ANALYZE of the test's: the plans below are the ones right after a deployment
@@ -50,7 +57,6 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 	require.NoError(t, err)
 	applyMigration(t, application.Pool, "*_runs_ended_at_index.sql")
 
-	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	document, err := query.Parse(repository.RunFields(), []byte(fmt.Sprintf(`{"where":{"field":"endedAt","op":"gte","value":%q}}`, midnight.Format(time.RFC3339))))
 	require.NoError(t, err)
 	listQuery, err := query.Compile(repository.RunFields(), document, []query.SortTerm{{Field: "endedAt", Descending: true}}, query.Page{Limit: 100}, nil)
@@ -65,8 +71,13 @@ func TestTheRunsThatEndedTodayAreReadThroughTheirIndex(t *testing.T) {
 		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
 		require.Contains(t, plan, "runs_ended_at", "%s:\n%s\n%s", name, statement.sql, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
-		// as livewire re-runs it, past the five custom plans (explainAfterRepeats)
-		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, 10)
+		// as livewire re-runs it: one statement executed again and again in a read transaction
+		// of the server's transactor, which plans each execution with its values
+		// (database.PlanReadsWithValues); without that, the generic plan's unknown cutoff and cap
+		// made the count scan
+		inLivewireRead(t, application.Pool, func(read session) {
+			plan = explainAfterRepeats(t, read, statement.sql, statement.arguments)
+		})
 		require.Contains(t, plan, "runs_ended_at", "%s, repeated:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s, repeated:\n%s", name, plan)
 	}
@@ -102,10 +113,10 @@ func applyMigration(t *testing.T, pool *pgxpool.Pool, pattern string) {
 // The Fleet page's running runs of the agents (the agentRuns resource, scoped by RunningOnAgents,
 // oldest first, a page of 100 and its capped count; the page groups them by agent) are read again on
 // every change of runs for every viewer (B43). The plans come from runs_agent_running (00020),
-// exactly those runs, with real statistics and every plan allowed; also as livewire re-runs the
-// statement, prepared on one connection past the five custom plans. The scope writes the state as a
-// literal, so the generic plan matches the partial index too: at 6000 runs, where a bound state's
-// count went generic and scanned, it holds.
+// exactly those runs, with real statistics and every plan allowed. The scope writes the state as a
+// literal, so even a generic plan matches the partial index: the repeated statement is planned
+// generic on purpose here (livewire's reads plan with values, database.PlanReadsWithValues, but
+// this read does not depend on it). With a bound state, at 6000 runs, the generic count scanned.
 // partialOpenIndex names the partial indexes that hold only open runs: the agents' running runs
 // (runs_agent_running, 00020) or the open runs by state (runs_open_state); either reads only them.
 var partialOpenIndex = regexp.MustCompile(`using (runs_agent_running|runs_open_state) on runs`)
@@ -146,25 +157,33 @@ func TestTheAgentsRunningRunsAreReadThroughTheirIndex(t *testing.T) {
 		plan := explain(t, application.Pool, "EXPLAIN "+statement.sql, statement.arguments...)
 		require.Regexp(t, partialOpenIndex, plan, "%s:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s:\n%s", name, plan)
-		// as livewire re-runs it: one prepared statement executed again and again on one
-		// connection, past the five custom plans after which PostgreSQL may switch to its generic
-		// plan; the plan it then uses still reads the index
-		plan = explainAfterRepeats(t, application.Pool, statement.sql, statement.arguments, 10)
+		// re-run, and planned generic: without its values the plan still reads the index
+		onGenericPlans(t, application.Pool, func(connection session) {
+			plan = explainAfterRepeats(t, connection, statement.sql, statement.arguments)
+		})
 		require.Regexp(t, partialOpenIndex, plan, "%s, repeated:\n%s", name, plan)
 		require.NotContains(t, plan, "Seq Scan on runs", "%s, repeated:\n%s", name, plan)
 	}
 }
 
-// explainAfterRepeats prepares statement on one connection, executes it times with the arguments
-// and answers the plan its next execution uses (EXPLAIN EXECUTE): the plan cache's choice.
-func explainAfterRepeats(t *testing.T, pool *pgxpool.Pool, statement string, arguments []any, times int) string {
+// repeats is how often explainAfterRepeats executes a statement: past the five custom plans after
+// which PostgreSQL may switch to its generic plan.
+const repeats = 10
+
+// session runs statements on one database session: a connection or a transaction.
+type session interface {
+	Exec(ctx context.Context, statement string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, statement string, arguments ...any) (pgx.Rows, error)
+}
+
+// explainAfterRepeats prepares statement on the session, executes it repeats times with the
+// arguments and answers the plan its next execution uses (EXPLAIN EXECUTE): the plan cache's
+// choice under the session's plan_cache_mode.
+func explainAfterRepeats(t *testing.T, statements session, statement string, arguments []any) string {
 	t.Helper()
-	connection, err := pool.Acquire(t.Context())
+	_, err := statements.Exec(t.Context(), "PREPARE repeated AS "+statement)
 	require.NoError(t, err)
-	defer connection.Release()
-	_, err = connection.Exec(t.Context(), "PREPARE repeated AS "+statement)
-	require.NoError(t, err)
-	defer func() { _, _ = connection.Exec(context.WithoutCancel(t.Context()), "DEALLOCATE repeated") }()
+	defer func() { _, _ = statements.Exec(context.WithoutCancel(t.Context()), "DEALLOCATE repeated") }()
 	literals := make([]string, 0, len(arguments))
 	for _, argument := range arguments {
 		literals = append(literals, sqlLiteral(t, argument))
@@ -173,11 +192,35 @@ func explainAfterRepeats(t *testing.T, pool *pgxpool.Pool, statement string, arg
 	if len(literals) == 0 {
 		execute = "EXECUTE repeated"
 	}
-	for range times {
-		_, err = connection.Exec(t.Context(), execute)
+	for range repeats {
+		_, err = statements.Exec(t.Context(), execute)
 		require.NoError(t, err)
 	}
-	return explainOn(t, connection.Conn(), "EXPLAIN "+execute)
+	return explainOn(t, statements, "EXPLAIN "+execute)
+}
+
+// inLivewireRead runs work in a read transaction as livewire's engine begins one, through the
+// server's transactor (database.NewTransactor), and rolls it back.
+func inLivewireRead(t *testing.T, pool *pgxpool.Pool, work func(read session)) {
+	t.Helper()
+	livewireTransactor, err := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
+	require.NoError(t, err)
+	read, err := database.NewTransactor(livewireTransactor).Begin(t.Context(), livewire.TransactionDetails{ReadOnly: true})
+	require.NoError(t, err)
+	defer func() { _ = read.Rollback(context.WithoutCancel(t.Context())) }()
+	work(read.Handle().(session))
+}
+
+// onGenericPlans runs work on a connection of pool that plans every prepared statement generic.
+func onGenericPlans(t *testing.T, pool *pgxpool.Pool, work func(connection session)) {
+	t.Helper()
+	connection, err := pool.Acquire(t.Context())
+	require.NoError(t, err)
+	defer connection.Release()
+	_, err = connection.Exec(t.Context(), "SET plan_cache_mode = force_generic_plan")
+	require.NoError(t, err)
+	defer func() { _, _ = connection.Exec(context.WithoutCancel(t.Context()), "RESET plan_cache_mode") }()
+	work(connection.Conn())
 }
 
 // sqlLiteral writes an argument of a list query as an SQL literal for EXECUTE.
@@ -207,10 +250,10 @@ func explain(t *testing.T, pool *pgxpool.Pool, statement string, arguments ...an
 	return explainOn(t, connection.Conn(), statement, arguments...)
 }
 
-// explainOn answers the plan of statement on one connection.
-func explainOn(t *testing.T, connection *pgx.Conn, statement string, arguments ...any) string {
+// explainOn answers the plan of statement on one session.
+func explainOn(t *testing.T, statements session, statement string, arguments ...any) string {
 	t.Helper()
-	rows, err := connection.Query(t.Context(), statement, arguments...)
+	rows, err := statements.Query(t.Context(), statement, arguments...)
 	require.NoError(t, err)
 	var plan strings.Builder
 	for rows.Next() {
