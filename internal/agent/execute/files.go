@@ -18,50 +18,33 @@ const (
 	releasedFile = "released"
 )
 
-// Outcome is a run's decided verdict as the agent keeps it until `settled` (B86): written and
-// synced before `finished` is sent, and held in every hello after a restart.
-type Outcome struct {
-	Run      uuid.UUID        `json:"run"`
-	Fence    int64            `json:"fence"`
-	Outcome  protocol.Outcome `json:"outcome"`
-	Digest   string           `json:"digest"`
-	LogBytes int64            `json:"logBytes"`
-	Stages   json.RawMessage  `json:"stages"`
-}
-
-// Released is a sandbox's removal as the agent keeps it until the leader acknowledges it (B84).
-type Released struct {
-	Run     uuid.UUID       `json:"run"`
-	Fence   int64           `json:"fence"`
-	Sandbox uuid.UUID       `json:"sandbox"`
-	Facts   json.RawMessage `json:"facts"`
-}
-
 // RunDirectory is the run's directory in the agent's directory.
 func RunDirectory(agentDirectory string, run uuid.UUID) string {
 	return filepath.Join(agentDirectory, "runs", run.String())
 }
 
-// WriteOutcome keeps the run's outcome durably: written to a temporary file, synced, renamed over
-// outcome.json and the directory synced, so a crash leaves either none or the whole of it.
-func WriteOutcome(directory string, outcome Outcome) error {
+// WriteOutcome keeps the run's decided verdict durably until `settled` (B86), as the hello holds
+// it after a restart: written to a temporary file, synced, renamed over outcome.json and the path
+// synced, so a crash leaves either none or the whole of it.
+func WriteOutcome(directory string, outcome protocol.Held) error {
 	return writeDurably(directory, outcomeFile, outcome)
 }
 
 // ReadOutcome reads the run's kept outcome; os.ErrNotExist when there is none.
-func ReadOutcome(directory string) (Outcome, error) {
-	var outcome Outcome
+func ReadOutcome(directory string) (protocol.Held, error) {
+	var outcome protocol.Held
 	return outcome, readJSON(filepath.Join(directory, outcomeFile), &outcome)
 }
 
-// WriteReleased keeps the sandbox's removal durably, as WriteOutcome does.
-func WriteReleased(directory string, released Released) error {
+// WriteReleased keeps the sandbox's removal durably until the leader acknowledges it (B84), as
+// WriteOutcome does.
+func WriteReleased(directory string, released protocol.Released) error {
 	return writeDurably(directory, releasedFile, released)
 }
 
 // ReadReleased reads the run's kept release; os.ErrNotExist when there is none.
-func ReadReleased(directory string) (Released, error) {
-	var released Released
+func ReadReleased(directory string) (protocol.Released, error) {
+	var released protocol.Released
 	return released, readJSON(filepath.Join(directory, releasedFile), &released)
 }
 

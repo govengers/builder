@@ -3,6 +3,7 @@ package runlog_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -252,4 +253,38 @@ func TestALogHasOneWriterAtATime(t *testing.T) {
 	defer follower.Close()
 	logs.End(run)
 	require.Equal(t, "the first writer goes on\na later attempt\n", readAll(t, follower, 0))
+}
+
+// A durable close syncs the file once, after the head, the cut line and the tail are written and
+// before it closes; a plain close never syncs (B89).
+func TestADurableCloseSyncsTheWholeLog(t *testing.T) {
+	t.Parallel()
+	var synced []int64
+	logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir(), Head: 10, Tail: 5, Sync: func(file *os.File) error {
+		information, err := file.Stat()
+		require.NoError(t, err)
+		synced = append(synced, information.Size())
+		return file.Sync()
+	}})
+	require.NoError(t, err)
+	durable, err := logs.Create(uuid.New())
+	require.NoError(t, err)
+	_, err = durable.Write([]byte(strings.Repeat("h", 10) + strings.Repeat("x", 20) + "tail!"))
+	require.NoError(t, err)
+	require.NoError(t, durable.CloseDurably())
+	require.Equal(t, []int64{durable.Size()}, synced, "one sync, of the whole log: head, cut line and tail")
+	require.Greater(t, durable.Size(), int64(15), "the cut line is in it")
+
+	plain, err := logs.Create(uuid.New())
+	require.NoError(t, err)
+	_, err = plain.Write([]byte("plain"))
+	require.NoError(t, err)
+	require.NoError(t, plain.Close())
+	require.Len(t, synced, 1, "a plain close does not sync")
+
+	failing, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir(), Sync: func(*os.File) error { return errors.New("fsync failed") }})
+	require.NoError(t, err)
+	writer, err := failing.Create(uuid.New())
+	require.NoError(t, err)
+	require.ErrorContains(t, writer.CloseDurably(), "fsync failed")
 }

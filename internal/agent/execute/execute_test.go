@@ -3,11 +3,14 @@ package execute_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
@@ -40,6 +44,16 @@ type fakeRuntime struct {
 	noScope bool   // a started container gets no cgroup where the agent looks
 	state   engine.ContainerState
 
+	image    string                                // the assignment's image reference, reference if empty
+	run      uuid.UUID                             // the assignment's run
+	sync     func(file *os.File) error             // the log's file sync, the file's own when nil
+	head     int                                   // the log's live head (B71), runlog's when 0
+	tail     int                                   // the log's kept tail (B71), runlog's when 0
+	lookups  []string                              // the references Digest was asked
+	started  atomic.Pointer[time.Time]             // what the started callback was told
+	checkErr error                                 // what the checkout answers
+	options  func(execute.Options) execute.Options // shapes the executor's options last, if set
+
 	failRemovals int  // the next container removals that fail
 	loseCreate   bool // the container's create answers an error after it made the container
 	gone         bool // an inspection finds no container
@@ -47,6 +61,22 @@ type fakeRuntime struct {
 	leftovers    []engine.ContainerSummary
 	leftNetworks []engine.NetworkSummary
 	removedNets  []string
+}
+
+func (r *fakeRuntime) Digest(_ context.Context, image string) (string, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.lookups = append(r.lookups, image)
+	if image == missingImage {
+		return "", model.ErrImageMissing
+	}
+	return imageID, nil
+}
+
+func (r *fakeRuntime) checkout(context.Context, execute.Assignment, string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.checkErr
 }
 
 func (r *fakeRuntime) CreateNetwork(_ context.Context, name string, _ map[string]string) error {
@@ -234,16 +264,41 @@ type execution struct {
 	runtime  *fakeRuntime
 	executor *execute.Executor
 	data     string
+	run      uuid.UUID
 	sandbox  uuid.UUID
-	mutex    *sync.Mutex
-	written  *[]byte
 }
 
+// output is the run's log file as the execution left it.
 func (e execution) output() []byte {
-	e.mutex.Lock()
-	defer e.mutex.Unlock()
-	return *e.written
+	return readLog(e.data, e.run)
 }
+
+// readLog reads a run's log in the agent's directory.
+func readLog(data string, run uuid.UUID) []byte {
+	output, _ := os.ReadFile(filepath.Join(data, "agent", "runs", run.String(), "log")) //nolint:gosec // G304: the test's own directory
+	return output
+}
+
+// logsOf is the agent's logs below the data directory, as cmd/builder makes them.
+func logsOf(t *testing.T, data string) *runlog.Logs {
+	t.Helper()
+	return boundedLogs(t, data, 0, 0, nil)
+}
+
+// boundedLogs is logsOf with the bounds of B71 set, runlog's own where 0, and the file's sync.
+func boundedLogs(t *testing.T, data string, head, tail int, sync func(file *os.File) error) *runlog.Logs {
+	t.Helper()
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent"), Head: head, Tail: tail, Sync: sync})
+	require.NoError(t, err)
+	return logs
+}
+
+// reference is the image's reference an assignment names; the fake runtime's id of it is imageID.
+const (
+	reference    = "example.com/sandbox:1"
+	imageID      = "sha256:abc"
+	missingImage = "example.com/missing:1"
+)
 
 // unreleased runs one assignment through a fake runtime shaped first and playing the script.
 func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fakeRuntime)) execution {
@@ -251,28 +306,30 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: play}
 	shape(runtime)
-	var output []byte
-	var outputMutex sync.Mutex
-	executor, err := execute.New(execute.Shortened(execute.Options{
+	options := execute.Shortened(execute.Options{
 		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
-		Cgroups:  runtime.cgroups,
-		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
-		Output: func(_ uuid.UUID, data []byte) {
-			outputMutex.Lock()
-			defer outputMutex.Unlock()
-			output = append(output, data...)
-		},
-	}, time.Second, time.Millisecond))
+		Cgroups: runtime.cgroups, Logs: boundedLogs(t, data, runtime.head, runtime.tail, runtime.sync), Checkout: runtime.checkout,
+	}, time.Second, time.Millisecond)
+	if runtime.options != nil {
+		options = runtime.options(options)
+	}
+	executor, err := execute.New(options)
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	sandbox := uuid.New()
+	sandbox, run := uuid.New(), uuid.New()
+	runtime.run = run
+	image := reference
+	if runtime.image != "" {
+		image = runtime.image
+	}
 	result := executor.Execute(ctx, execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: sandbox, Image: "sha256:abc", Command: []string{"just", "check"},
+		Run: run, Fence: 1, Project: uuid.New(), Sandbox: sandbox, Commit: "c0ffee", Tree: "7ee", Image: image, Command: []string{"just", "check"},
 		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
+		Started: func(at time.Time) { runtime.started.Store(&at) },
 	})
-	return execution{result: result, runtime: runtime, executor: executor, data: data, sandbox: sandbox, mutex: &outputMutex, written: &output}
+	return execution{result: result, runtime: runtime, executor: executor, data: data, run: run, sandbox: sandbox}
 }
 
 // A command that exits 0 with one process left and an echo after the reads is green, its output
@@ -287,14 +344,20 @@ func TestAnExecutionThatExitsZeroIsGreen(t *testing.T) {
 		runner.echo()
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict)
-	require.False(t, result.Stages.Started.IsZero())
-	require.False(t, result.Stages.Exited.IsZero())
-	require.False(t, result.Stages.Claimed.After(result.Stages.Collected))
+	for name, stage := range map[string]*time.Duration{
+		"claim": result.Stages.Claim, "image": result.Stages.Image, "network": result.Stages.Network, "checkout": result.Stages.Checkout,
+		"container": result.Stages.Container, "events": result.Stages.Events, "handoff": result.Stages.Handoff,
+		"command": result.Stages.Command, "collect": result.Stages.Collect,
+	} {
+		require.NotNil(t, stage, "stage %s measured", name)
+	}
+	require.NotNil(t, runtime.started.Load(), "the started callback was told")
 	require.Equal(t, "hello world", string(output))
-	require.Equal(t, int64(len("hello world")), result.LogBytes)
-	require.Equal(t, "sha256:abc", result.Digest, "the image that ran")
+	require.Equal(t, int64(len("hello world")), result.LogBytes, "the log file's length")
+	require.Equal(t, imageID, result.Digest, "the image that ran")
+	require.Equal(t, []string{reference}, runtime.lookups, "the reference looked up once")
 	spec := runtime.specs[0]
-	require.Equal(t, "sha256:abc", spec.Image, "the image's id, never its reference")
+	require.Equal(t, imageID, spec.Image, "the image's id, never its reference")
 	require.Equal(t, "1000:1000", spec.User)
 	require.Equal(t, []string{"/opt/builder/builder", "runner"}, spec.Entrypoint)
 	require.Equal(t, "instance-1", spec.Labels["builder.agent"])
@@ -528,7 +591,7 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
 	require.NoError(t, os.MkdirAll(left, 0o750))
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -551,7 +614,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		runner.read(protocol.TypeStop) // the command runs on until the release closes the connection
 	}
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -563,11 +626,215 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	}()
 	began := time.Now()
 	result := executor.Execute(ctx, execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: "sha256:abc", Command: []string{"sleep", "300"},
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
 		Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	require.Less(t, time.Since(began), 5*time.Second)
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
 	require.NoError(t, result.Release(ctx), "the release removes on its own context")
 	require.Len(t, runtime.removed, 1)
+}
+
+// An image the runtime lacks is errored as M1 names it, before anything is created; its reference
+// is looked up once (B91).
+func TestAMissingImageIsErroredBeforeAnythingIsCreated(t *testing.T) {
+	t.Parallel()
+	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) { runtime.image = missingImage })
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Equal(t, "the image is missing: "+missingImage, result.Outcome.Summary)
+	require.Empty(t, result.Digest)
+	require.Empty(t, runtime.specs, "no container")
+	require.Empty(t, runtime.networks, "no network")
+	require.NotNil(t, result.Stages.Image)
+	require.Nil(t, result.Stages.Claim, "the claim did not end")
+}
+
+// A checkout's error that names its summary errors the run with exactly that summary; any other
+// gets the generic one (B92's errors through the Checkout seam).
+func TestACheckoutErrorMayNameItsSummary(t *testing.T) {
+	t.Parallel()
+	own, _, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.checkErr = fmt.Errorf("apply: %w", &execute.SummaryError{Summary: "the tree cannot be written: a link to nothing", Err: errors.New("dangling")})
+	})
+	require.Equal(t, model.VerdictErrored, own.Outcome.Verdict)
+	require.Equal(t, "the tree cannot be written: a link to nothing", own.Outcome.Summary)
+
+	generic, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) { runtime.checkErr = errors.New("the disk is full") })
+	require.Equal(t, "the sandbox could not be prepared: check out the workspace: the disk is full", generic.Outcome.Summary)
+	require.Empty(t, runtime.specs, "the container comes after the checkout")
+	require.Len(t, runtime.networks, 1, "the network before it")
+}
+
+// Output past the log's bound is cut as B71 says: the file holds the head, the cut line and the
+// tail, and the result's LogBytes is the file's length, which the executor also answers while
+// the run writes (B86's hello).
+func TestTheLogIsCutAndItsLengthIsTheFiles(t *testing.T) {
+	t.Parallel()
+	chunk := strings.Repeat("x", 100)
+	var live atomic.Int64
+	run := unreleased(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.send(protocol.Output(chunk))
+		require.Eventually(runner.t, func() bool {
+			live.Store(runner.runtime.executor().LogBytes(runner.runtime.run))
+			return live.Load() > 0
+		}, 5*time.Second, time.Millisecond)
+		for range 50 {
+			runner.send(protocol.Output(chunk))
+		}
+		runner.exited(0)
+		runner.echo()
+	}, func(runtime *fakeRuntime) { runtime.head, runtime.tail = 1000, 500 })
+	require.NoError(t, run.result.Release(t.Context()))
+	written := run.output()
+	require.Equal(t, int64(len(written)), run.result.LogBytes, "the file's length")
+	require.Less(t, len(written), 51*len(chunk), "cut")
+	require.Contains(t, string(written), "cut")
+	require.True(t, strings.HasSuffix(string(written), strings.Repeat("x", 100)), "the tail kept")
+	require.Equal(t, int64(len(chunk)), live.Load(), "the live length, without I/O")
+	require.Zero(t, run.executor.LogBytes(run.run), "an ended run is no longer written")
+}
+
+// finished.stages is a flat object of milliseconds in B99's order, claim's inner stages beside
+// it, a stage not reached left out (B86, B99).
+func TestTheStagesAreAFlatObjectOfMilliseconds(t *testing.T) {
+	t.Parallel()
+	took := func(milliseconds int) *time.Duration {
+		duration := time.Duration(milliseconds)*time.Millisecond + 400*time.Microsecond
+		return &duration
+	}
+	stages := execute.Stages{
+		Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
+	}
+	require.JSONEq(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
+	require.Equal(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
+	require.Equal(t, `{}`, string(execute.Stages{}.JSON()))
+}
+
+// A log that cannot be written, or not closed durably, errors a run that would have been green:
+// the log is the original `finished` names the length of (B89).
+func TestALogThatFailsErrorsTheRun(t *testing.T) {
+	t.Parallel()
+	written, _, _ := executesOn(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			return execute.WithFailingLog(options, errors.New("the disk is full"), nil)
+		}
+	})
+	require.Equal(t, model.VerdictErrored, written.Outcome.Verdict)
+	require.Equal(t, "the run's log could not be written: the disk is full", written.Outcome.Summary)
+
+	closed, _, _ := executesOn(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			return execute.WithFailingLog(options, nil, errors.New("fsync failed"))
+		}
+	})
+	require.Equal(t, model.VerdictErrored, closed.Outcome.Verdict)
+	require.Equal(t, "the run's log could not be written: fsync failed", closed.Outcome.Summary)
+	require.Zero(t, closed.LogBytes, "no byte was made durable: the outcome names none (B89)")
+}
+
+// The log's file is synced once, whole, before Execute answers the length it names; a sync that
+// fails leaves the outcome naming no byte (B89).
+func TestTheLogIsSyncedBeforeItsLengthIsNamed(t *testing.T) {
+	t.Parallel()
+	var synced []int64
+	var mutex sync.Mutex
+	run := unreleased(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.head, runtime.tail = 5, 4
+		runtime.sync = func(file *os.File) error {
+			information, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			mutex.Lock()
+			defer mutex.Unlock()
+			synced = append(synced, information.Size())
+			return file.Sync()
+		}
+	})
+	mutex.Lock()
+	require.Equal(t, []int64{run.result.LogBytes}, synced, "one sync of the whole log, head, cut line and tail, before Execute answered")
+	mutex.Unlock()
+	require.Equal(t, int64(len(run.output())), run.result.LogBytes)
+	require.NoError(t, run.result.Release(t.Context()))
+
+	failed := unreleased(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.sync = func(*os.File) error { return errors.New("fsync failed") }
+	})
+	require.Equal(t, model.VerdictErrored, failed.result.Outcome.Verdict)
+	require.Contains(t, failed.result.Outcome.Summary, "fsync failed")
+	require.Zero(t, failed.result.LogBytes, "the unsynced bytes are not promised")
+	require.NoError(t, failed.result.Release(t.Context()))
+}
+
+// outputScript writes some output and exits 0 on the fast path.
+func outputScript(_ *testing.T, runner *fakeRunner) {
+	runner.started()
+	runner.send(protocol.Output("some output"))
+	runner.exited(0)
+	runner.echo()
+}
+
+// A summary with its prefix stays within the bound Run.Finished takes, whatever the error's
+// length: the bound applies to the whole line, a SummaryError's own summary included.
+func TestASummaryWithItsPrefixStaysWithinTheBound(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("e", 600)
+	generic, _, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) { runtime.checkErr = errors.New(long) })
+	require.Equal(t, model.SummaryLine(generic.Outcome.Summary), generic.Outcome.Summary)
+	require.Len(t, generic.Outcome.Summary, len(model.SummaryLine(long)), "cut at the bound with the prefix inside it")
+	require.True(t, strings.HasPrefix(generic.Outcome.Summary, "the sandbox could not be prepared: check out the workspace: "))
+
+	own, _, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.checkErr = &execute.SummaryError{Summary: "the tree cannot be written: " + long, Err: errors.New("x")}
+	})
+	require.Len(t, own.Outcome.Summary, len(model.SummaryLine(long)))
+
+	written, _, _ := executesOn(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			return execute.WithFailingLog(options, errors.New(long), nil)
+		}
+	})
+	require.Len(t, written.Outcome.Summary, len(model.SummaryLine(long)))
+}
+
+// `started` that arrives only after the container's die event still reaches the callback, with
+// the runner's own time of it (B87).
+func TestStartedAfterADieEventIsTold(t *testing.T) {
+	t.Parallel()
+	acknowledged := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	taken := make(chan struct{})
+	result, runtime, _ := executesOn(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.runtime.executor().ContainerDied(runner.id)
+		<-taken // the supervision follows the die before `started` is sent
+		runner.send(protocol.Started{PID: 2, At: acknowledged})
+		runner.exited(0)
+		runner.echo()
+		runner.read(protocol.TypeStop)
+	}, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			return execute.OnDiedTaken(options, func() { close(taken) })
+		}
+	})
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	told := runtime.started.Load()
+	require.NotNil(t, told)
+	require.True(t, acknowledged.Equal(*told), "the runner's own time")
+}
+
+// A log whose directory cannot be synced errors the run too. Not parallel: it replaces the
+// package's directory sync.
+func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:paralleltest // replaces a package variable
+	original := *execute.SyncDirectory
+	t.Cleanup(func() { *execute.SyncDirectory = original })
+	*execute.SyncDirectory = func(directory string) error {
+		if filepath.Base(filepath.Dir(directory)) == "runs" {
+			return errors.New("the directory's sync failed")
+		}
+		return original(directory)
+	}
+	result, _, _ := executes(t, time.Minute, outputScript)
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Equal(t, "the run's log could not be written: the directory's sync failed", result.Outcome.Summary)
+	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
 }

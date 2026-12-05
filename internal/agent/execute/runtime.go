@@ -9,6 +9,9 @@ import (
 // Runtime is what an execution asks of the container runtime (B88, B90): the agent's Engine API
 // client (internal/agent/engine) in production. Every call is bounded by the client.
 type Runtime interface {
+	// Digest looks the image's id up by its reference at every call (B91); model.ErrImageMissing
+	// for an image the runtime lacks.
+	Digest(ctx context.Context, reference string) (string, error)
 	CreateNetwork(ctx context.Context, name string, labels map[string]string) error
 	RemoveNetwork(ctx context.Context, name string) error
 	// CreateContainer creates the container and answers its full id.
