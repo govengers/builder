@@ -491,20 +491,22 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	t.Parallel()
 	ownerFailed, released := make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	var once, releasing sync.Once
+	release := func() { releasing.Do(func() { close(released) }) }
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		OnAgents: true, RecordAttemptTimeout: time.Second,
 		AgentVerdictBackoff: func(int) time.Duration {
 			once.Do(func() {
 				close(ownerFailed) // the owner's first attempt failed on the lock
-				select {           // pending until the other's report ended and the lock went
-				case <-released:
-				case <-time.After(30 * time.Second):
-				}
+				<-released         // pending until the other's report ended and the lock went, or the test ended
 			})
 			return 100 * time.Millisecond
 		},
 	})
+	// Registered after the application, so it runs before the application's cleanup waits for the
+	// held verdict: a test that failed before the release leaves nothing hanging. A gate never
+	// lets the verdict go on its own: only the test, or its end, does.
+	t.Cleanup(release)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	otherID, otherKey := application.IssueAgentKey(t, "agent-2")
 	_, commit := project(t, application)
@@ -532,7 +534,7 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
 	application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String(), "agent.key": otherID.String()}) // refused
 	require.NoError(t, locking.Rollback(t.Context()))
-	close(released)
+	release()
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's verdict")
