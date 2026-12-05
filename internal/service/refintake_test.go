@@ -642,10 +642,10 @@ func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
 
 // keepingWindow and keepingReserve are the recovery window of the tests that keep a push for a
 // later count and the part of it kept for the keep: the wait for a free count gives up after 1 s,
-// and the keep's ref reads and transaction have 5 s on a busy test runner.
+// and the keep's ref reads and transaction have 29 s; 5 s ran out on a loaded runner.
 const (
-	keepingWindow  = 6 * time.Second
-	keepingReserve = 5 * time.Second
+	keepingWindow  = 30 * time.Second
+	keepingReserve = 29 * time.Second
 )
 
 // A push whose count finds no free count within its taking has landed all the same: it answers
@@ -731,7 +731,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second,
+		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second, CountTimeout: heldCountTimeout,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
 			return failingKeeps{Repositories: remote, deadlines: deadlines, read: &sync.Map{}}
 		},
@@ -749,7 +749,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, "receive-pack reported the ref: %s", output)
 	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
-	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended")
+	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended: %v", request)
 	taking, keeping := <-deadlines, <-deadlines
 	require.False(t, taking.IsZero())
 	require.Equal(t, taking, keeping, "the taking and the keep share one window, not one each")
@@ -837,17 +837,22 @@ func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, late.State)
 }
 
-// slowSnapshots is the git remote whose first snapshot read takes delay, as a loaded host's git
-// would.
+// slowSnapshots is the git remote whose first snapshot read ends only after the count's part of
+// its window, its deadline less reserve, as a loaded host's git would: the read decides it by the
+// deadline, not by a delay a loaded runner may outlast.
 type slowSnapshots struct {
 	*git.Repositories
-	delay time.Duration
-	slow  *atomic.Bool
+	reserve time.Duration
+	slow    *atomic.Bool
 }
 
 func (s slowSnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
 	if s.slow.CompareAndSwap(true, false) {
-		time.Sleep(s.delay)
+		deadline, bounded := ctx.Deadline()
+		if !bounded {
+			return model.Snapshot{}, errors.New("the read of a push has no window")
+		}
+		time.Sleep(time.Until(deadline.Add(-s.reserve)) + 100*time.Millisecond) //nolint:forbidigo // past the count's part of the window
 	}
 	return s.Repositories.Snapshot(ctx, project, run)
 }
@@ -862,7 +867,7 @@ func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
-			return slowSnapshots{Repositories: remote, delay: keepingWindow - keepingReserve + 500*time.Millisecond, slow: slow}
+			return slowSnapshots{Repositories: remote, reserve: keepingReserve, slow: slow}
 		},
 	})
 	project(t, application)

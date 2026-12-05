@@ -108,9 +108,10 @@ const triedAgain = "its intake failed for a moment; tried again"
 
 // awaitExpiry waits for the expiry of run that ends with summary and answers its event. A try
 // that failed for a moment on a loaded host (a git read or a count its window cut) is no failure
-// of the test: its next try is fired, up to ten. The retry was armed before its event; other timers
-// of the same clock may have been armed after it (a failed read's retry on a loaded host), so every
-// timer not fired yet is fired, not the last one, which hurries those retries and nothing else.
+// of the test: its next try is fired, up to ten. While it waits it fires every timer the clock
+// armed and nothing fired yet: a retry's next try, and a deadline armed late. On a loaded host the
+// dispatcher's read of a new run can fail; its retry is then the arm a test took for the deadline,
+// and the deadline is armed only once that retry ran, after the test fired what it had armed.
 func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
 	t.Helper()
 	seen := 0
@@ -119,6 +120,7 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 		wait := expiryEventWait(deadline, bounded, time.Now()) // what is left of the test, at each event
 		var latest map[string]any
 		require.Eventually(t, func() bool {
+			timer.fireUnfired()
 			var expiries []map[string]any
 			for _, event := range application.Events.Matching("name", "run.expire") {
 				if event["run"].(map[string]any)["id"] == run.String() {
@@ -131,11 +133,8 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 			seen, latest = len(expiries), expiries[len(expiries)-1]
 			return true
 		}, wait, 10*time.Millisecond, "no further expiry of the run")
-		switch latest["run"].(map[string]any)["expire"] {
-		case summary:
+		if latest["run"].(map[string]any)["expire"] == summary {
 			return latest
-		case triedAgain:
-			timer.fireUnfired()
 		}
 	}
 	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
@@ -314,6 +313,38 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, run.State)
 	require.Equal(t, model.SummaryNotTaken, run.Summary)
+}
+
+// awaitExpiry fires a deadline armed only after the test fired what was armed, as on a loaded host
+// whose dispatcher read the new run only at the retry of a failed read: here every arm of the
+// dispatcher reaches the clock only once the test fired the clock.
+func TestAwaitExpiryFiresADeadlineArmedAfterTheTestFired(t *testing.T) {
+	t.Parallel()
+	timer := newClock(t)
+	fired := make(chan struct{})
+	late := func(delay time.Duration, work func()) func() bool {
+		stopping := make(chan func() bool, 1)
+		go func() {
+			<-fired
+			stopping <- timer.AfterFunc(delay, work)
+		}()
+		return func() bool {
+			select {
+			case stop := <-stopping:
+				return stop()
+			default:
+				return false
+			}
+		}
+	}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: late})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+
+	timer.fireAll() // nothing armed yet
+	close(fired)
+	awaitExpiry(t, timer, application, requested.ID, model.SummaryNoPush)
 }
 
 // awaitExpiry fires a retried takeover's next try even when another timer of the clock was armed
