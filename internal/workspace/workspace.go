@@ -56,7 +56,8 @@ type Workspaces struct {
 	runner         process.Runner
 	git            string
 	maximumEntries int64
-	// beforeWrite is a test's seam (export_test.go): it runs before each entry is written.
+	// beforeWrite is a test's seam (export_test.go): it runs before each entry is written, and
+	// before each blob an apply removes.
 	beforeWrite func(entry)
 }
 

@@ -3,6 +3,7 @@ package workspace_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -103,4 +104,84 @@ func (r *failingRunner) Run(ctx context.Context, invocation process.Invocation) 
 		}
 	}
 	return process.Exec{}.Run(ctx, invocation)
+}
+
+// An apply past MaximumEntries is the tree's fault, refused in its first pass.
+func TestAnApplyPastTheEntriesBoundIsTheTreesFault(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	base := source.commit(map[string]string{"a.txt": "a\n"}, "")
+	files := map[string]string{"a.txt": "a\n"}
+	for index := range 10 {
+		files[fmt.Sprintf("added-%d.txt", index)] = "added\n"
+	}
+	commit := source.commit(files, base)
+	directory := prepared(t, source, base)
+	bounded, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 5})
+	require.NoError(t, err)
+
+	_, err = bounded.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})
+
+	require.ErrorIs(t, err, workspace.ErrTree)
+	require.ErrorContains(t, err, "more than 5 files and directories")
+	require.NoFileExists(t, filepath.Join(directory, "added-0.txt"), "nothing was written")
+}
+
+// A mark that cannot be looked for (an unsearchable .git) fails the apply: it is never taken for
+// a workspace without one.
+func TestAnApplyWhoseMarkCannotBeLookedForFails(t *testing.T) {
+	t.Parallel()
+	if os.Getuid() == 0 {
+		t.Skip("root searches any directory")
+	}
+	source := newSource(t, "sha1")
+	base := source.commit(map[string]string{"a.txt": "a\n"}, "")
+	directory := prepared(t, source, base)
+	repository := filepath.Join(directory, ".git")
+	require.NoError(t, os.Chmod(repository, 0o000))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(repository, 0o750)) }) //nolint:gosec // G302: the test's own repository
+
+	_, err := newWorkspaces(t).Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(base), Commit: base})
+
+	require.ErrorContains(t, err, "look for an earlier apply's mark")
+	require.NotErrorIs(t, err, workspace.ErrTree)
+}
+
+// A panic in an apply's removal or write pass stops and waits for every git process before it
+// goes on: none runs and no pipe is open the moment the caller recovers it. The difference is large
+// enough that diff-tree is still writing when the panic comes.
+func TestAPanicInAnApplyLeavesNoGitRunning(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	blob := source.gitInput("content\n", "hash-object", "-w", "--stdin")
+	wide := func(prefix string) string {
+		var listing strings.Builder
+		for index := range 3000 {
+			fmt.Fprintf(&listing, "100644 blob %s\t%s-with-a-name-of-some-length-%04d.txt\n", blob, prefix, index)
+		}
+		return source.gitInput(listing.String(), "mktree")
+	}
+	base := source.git("commit-tree", wide("old"), "-m", "base")
+	commit := source.git("commit-tree", wide("new"), "-m", "renamed every file", "-p", base)
+	for name, path := range map[string]string{
+		"the removal pass": "old-with-a-name-of-some-length-0001.txt",
+		"the write pass":   "new-with-a-name-of-some-length-0001.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			directory := prepared(t, source, base)
+			counting := &countingRunner{linger: "diff-tree"}
+			workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: counting, MaximumEntries: testMaximumEntries})
+			require.NoError(t, err)
+			workspace.PanicBeforeWriting(workspaces, path)
+
+			panicked := recovered(func() {
+				_, _ = workspaces.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})
+			})
+
+			require.NotNil(t, panicked, "the panic goes on to the caller")
+			require.Zero(t, counting.running.Load(), "no git process is running when the caller recovers")
+			require.Zero(t, counting.openPipes(), "no pipe of a git process is left open")
+		})
+	}
 }

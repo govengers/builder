@@ -173,12 +173,12 @@ func (w *Workspaces) checkNewSides(ctx context.Context, application Application)
 // gone, and it is never applied to again; it is prepared cold.
 //
 // The mark is not made durable (no fsync), and need not be: a workspace never outlives the agent
-// process that applied to it. Every workspace lives in its sandbox's directory below
-// `<data>/agent/sandboxes`, which the agent removes whole at its start, every leftover sandbox
-// with it (B86, B92), so after a crash of the agent or its host no workspace is applied to again;
-// a crash is handled by discarding the workspace, not by durability. Should a workspace ever be
-// kept across an agent's start (a ready pool that survives restarts), the mark and `.git` must be
-// synced before the first change.
+// process that applied to it. It lives in its sandbox's directory below `<data>/agent/sandboxes`,
+// named by the sandbox's id, which is never reused (B90), and no ready sandbox survives the agent's
+// start (B91): the agent removes every leftover sandbox's directory then. So after a crash of the
+// agent or its host no workspace is applied to again; a crash is handled by discarding the
+// workspace, not by durability. Should a workspace ever be kept across an agent's start (a ready
+// pool that survives restarts), the mark and `.git` must be synced before the first change.
 const applyingMarker = "builder-applying"
 
 // ErrHalfApplied is a workspace an earlier apply left unfinished: the pool's failure, prepared cold.
@@ -296,11 +296,20 @@ func (w *Workspaces) eachChange(ctx context.Context, application Application, vi
 	listed := w.start(listing, gitCall{
 		gitDirectory: application.Source, arguments: []string{"diff-tree", "-r", "-t", "-z", "--no-renames", application.Base, application.Tree}, stdout: output.writer,
 	}, output.writer)
+	waited := false
+	defer func() {
+		if !waited { // visit panicked: git is stopped and waited for before the panic goes on
+			stop()
+			<-listed //nolint:errcheck // the panic goes on; git's end says nothing more
+			_ = output.reader.Close()
+		}
+	}()
 	visited := readChanges(bufio.NewReaderSize(output.reader, listingBuffer), visit)
 	if visited != nil {
 		stop() // git's answer no longer matters
 	}
 	listError := <-listed
+	waited = true
 	_ = output.reader.Close() // git has ended; nothing more is read
 	if visited != nil {
 		return visited
@@ -409,7 +418,7 @@ func (w *Workspaces) removeOldSides(ctx context.Context, application Application
 			<-dropped //nolint:errcheck // the panic goes on; git's end says nothing more
 		}
 	}()
-	removing := &remover{root: root, index: indexInput.writer}
+	removing := &remover{root: root, index: indexInput.writer, beforeRemove: w.beforeWrite}
 	removed := w.eachChange(ctx, application, removing.remove)
 	if removed == nil {
 		removed = removing.leave("")
@@ -432,6 +441,8 @@ type remover struct {
 	index io.Writer // update-index --force-remove's standard input
 	// leaving are the directories that go, outermost first, removed once the listing left them.
 	leaving []string
+	// beforeRemove is the Workspaces' test seam, run before each blob is removed.
+	beforeRemove func(entry)
 }
 
 func (r *remover) remove(listed change) error {
@@ -444,6 +455,7 @@ func (r *remover) remove(listed change) error {
 	if !listed.removesBlob() {
 		return nil
 	}
+	r.beforeRemove(entry{path: listed.path})
 	if err := r.root.Remove(listed.path); err != nil {
 		return fmt.Errorf("workspace: remove %s: %w", listed.path, err)
 	}
