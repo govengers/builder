@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +17,15 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/runlog"
 )
+
+// objectsAtHand is an object store that has every run's objects already.
+type objectsAtHand struct{}
+
+func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (string, error) {
+	return "/nowhere", nil
+}
+
+func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
 
 // runtimeBeforeTheContainer is a runtime whose image and network exist: a run gets as far as its
 // workspace's checkout and no further.
@@ -67,12 +77,15 @@ func TestARunOnAnAgentEndsErroredUntilTheWorkspaceCheckout(t *testing.T) {
 		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet,
 	})
 	require.NoError(t, err)
-	executions := agent.ExecutionsOf(executor, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64})
+	executions := agent.ExecutionsOf(executor, objectsAtHand{}, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64})
 	execution := executions.Execute(t.Context(), protocol.Assign{
 		Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)
 	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary)
+	var stages map[string]int64
+	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
+	require.Contains(t, stages, "fetch", "the objects were fetched before the claim")
 	release, err := execution.Release(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, release.Sandbox)

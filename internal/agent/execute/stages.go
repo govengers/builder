@@ -6,12 +6,14 @@ import (
 )
 
 // Stages are the durations of an execution's stages the agent measured (B99), nil for a stage
-// the execution did not reach. Claim is the cold sandbox prepared and started, with image (the
+// the execution did not reach. Fetch is the run's objects copied into the agent's store before
+// the execution (the caller's, B80, B92); claim is the cold sandbox prepared and started, with image (the
 // image's id looked up, a containerd inspect), network, checkout, container (created and
 // started) and events (the sandbox registered for its die and oom events) inside it; handoff is
 // the claim's end to the runner's acknowledgement of exec (`started.at`, B87), command the
 // command's run to `exited.at`, collect `exited`'s arrival to the verdict decided (B88).
 type Stages struct {
+	Fetch                                              *time.Duration
 	Claim, Image, Network, Checkout, Container, Events *time.Duration
 	Handoff, Command, Collect                          *time.Duration
 }
@@ -19,6 +21,7 @@ type Stages struct {
 // stagesJSON is `finished.stages` (B86, B99): a flat object of milliseconds by stage name in
 // B99's order, claim's inner stages beside it, a stage not reached left out.
 type stagesJSON struct {
+	Fetch     *int64 `json:"fetch,omitempty"`
 	Claim     *int64 `json:"claim,omitempty"`
 	Image     *int64 `json:"image,omitempty"`
 	Network   *int64 `json:"network,omitempty"`
@@ -33,7 +36,7 @@ type stagesJSON struct {
 // JSON is the stages as `finished` carries them.
 func (s Stages) JSON() json.RawMessage {
 	data, _ := json.Marshal(stagesJSON{ //nolint:errchkjson // a struct of integer pointers always encodes
-		Claim: milliseconds(s.Claim), Image: milliseconds(s.Image), Network: milliseconds(s.Network),
+		Fetch: milliseconds(s.Fetch), Claim: milliseconds(s.Claim), Image: milliseconds(s.Image), Network: milliseconds(s.Network),
 		Checkout: milliseconds(s.Checkout), Container: milliseconds(s.Container), Events: milliseconds(s.Events),
 		Handoff: milliseconds(s.Handoff), Command: milliseconds(s.Command), Collect: milliseconds(s.Collect),
 	})

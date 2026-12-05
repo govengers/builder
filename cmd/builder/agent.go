@@ -16,6 +16,7 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/engine"
@@ -113,13 +114,17 @@ func serveAgent() error {
 	if err != nil {
 		return err
 	}
+	objects, err := objectStore(agentDirectory, values.dataDirectory, registry)
+	if err != nil {
+		return err
+	}
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values.dataDirectory, limits, logs, noWorkspaceCheckoutYet), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values.dataDirectory, limits, logs, objects, noWorkspaceCheckoutYet), Store: agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err
@@ -139,10 +144,22 @@ func serveAgent() error {
 	return running.Run(ctx)
 }
 
+// objectStore is the agent's store of the runs' objects (B80, B92), its git processes in an empty
+// home of their own below the agent's directory.
+func objectStore(agentDirectory, dataDirectory string, registry prometheus.Registerer) (*hostshare.Store, error) {
+	home := filepath.Join(agentDirectory, "home")
+	if err := os.MkdirAll(home, 0o750); err != nil {
+		return nil, fmt.Errorf("create the git processes' home: %w", err)
+	}
+	return hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registry, Namespace: "builder"})
+}
+
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
-// (B88) and checkout's workspaces, each sandbox under limits.
-func executionsOf(dataDirectory string, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+// (B88) and checkout's workspaces, each sandbox under limits, each run's objects fetched first.
+func executionsOf(
+	dataDirectory string, limits protocol.Limits, logs *runlog.Logs, objects hostshare.Objects, checkout execute.Checkout,
+) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
 	return func(identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 		runner, err := agent.InstallRunner(filepath.Join(dataDirectory, "agent"), version)
 		if err != nil {
@@ -155,7 +172,7 @@ func executionsOf(dataDirectory string, limits protocol.Limits, logs *runlog.Log
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, limits), nil
+		return agent.ExecutionsOf(executor, objects, limits), nil
 	}
 }
 

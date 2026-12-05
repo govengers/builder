@@ -12,8 +12,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/model"
 )
 
 // Executions executes the agent's assignments on its runtime (W8f): the state machine's
@@ -28,27 +30,58 @@ type Executions interface {
 	Resync(ctx context.Context)
 }
 
-// ExecutionsOf adapts W8f's executor to Executions: each assignment runs in a sandbox of its own
-// id (never reused, B90) under the agent's limits, with the job's environment of B87.
-func ExecutionsOf(executor *execute.Executor, limits protocol.Limits) Executions {
+// ExecutionsOf adapts W8f's executor to Executions: each assignment's objects are fetched into the
+// agent's store first (stage `fetch`, B80, B92, B99), pinned by the run's id until the execution
+// ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
+// the job's environment of B87. The workspace's checkout reads the store itself.
+func ExecutionsOf(executor *execute.Executor, objects hostshare.Objects, limits protocol.Limits) Executions {
 	return &executions{
 		executor: executor,
+		objects:  objects,
 		limits:   execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
 	}
 }
 
 type executions struct {
 	executor *execute.Executor
+	objects  hostshare.Objects
 	limits   execute.Limits
 }
 
+// The fetch's retries of a commit the server's repository lacks for now (B117: a collection's
+// window), bounded as a whole.
+const (
+	fetchBackoffFirst = 500 * time.Millisecond
+	fetchBackoffCap   = 10 * time.Second
+	fetchBound        = 2 * time.Minute
+)
+
+// fetchFailed is the summary prefix of a run whose objects could not be fetched.
+const fetchFailed = "the run's objects could not be fetched: "
+
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
+	pin := assign.Run.String()
+	defer func() { // the checkout unpins once it prepared; a run that ended before leaves no pin either
+		unpinning, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchBound)
+		defer cancel()
+		_ = e.objects.Unpin(unpinning, assign.Project, pin) // a pin left is pruned with W9b's unpinned objects
+	}()
+	began := time.Now()
+	err := e.fetch(ctx, assign.Project, pin, assign.Commit)
+	fetched := time.Since(began)
+	if err != nil {
+		return runs.Execution{
+			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: model.SummaryLine(fetchFailed + err.Error())},
+			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
+		}
+	}
 	sandbox := uuid.New()
 	result := e.executor.Execute(ctx, execute.Assignment{
 		Run: assign.Run, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
 		Environment: []string{"BUILDER_RUN_ID=" + assign.Run.String()}, Limits: e.limits, Started: started,
 	})
+	result.Stages.Fetch = &fetched
 	return runs.Execution{
 		Outcome: protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary},
 		Digest:  result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(),
@@ -58,6 +91,28 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			}
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
+	}
+}
+
+// fetch copies the commit's objects into the store under pin, again with backoff while the
+// server's repository lacks it, within fetchBound; any other failure ends it.
+func (e *executions) fetch(ctx context.Context, project uuid.UUID, pin, commit string) error {
+	bounded, cancel := context.WithTimeout(ctx, fetchBound)
+	defer cancel()
+	wait := fetchBackoffFirst
+	for {
+		_, err := e.objects.Fetch(bounded, project, pin, commit)
+		if !errors.Is(err, hostshare.ErrCommitMissing) {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-bounded.Done():
+			timer.Stop()
+			return err
+		}
+		wait = min(2*wait, fetchBackoffCap)
 	}
 }
 
