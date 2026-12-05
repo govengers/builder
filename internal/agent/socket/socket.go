@@ -149,7 +149,13 @@ func URL(serverURL string) (string, error) {
 		return "", fmt.Errorf("socket: BUILDER_URL %q is no absolute http or https URL with a host", serverURL)
 	}
 	parsed.Scheme = map[string]string{"http": "ws", "https": "wss"}[parsed.Scheme]
-	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + protocol.Route
+	// The escaped path, so an escaped base (/team%2Fbuild) keeps its encoding.
+	escaped := strings.TrimSuffix(parsed.EscapedPath(), "/") + protocol.Route
+	unescaped, err := url.PathUnescape(escaped)
+	if err != nil {
+		return "", fmt.Errorf("socket: BUILDER_URL %q: %w", serverURL, err)
+	}
+	parsed.Path, parsed.RawPath = unescaped, escaped
 	return parsed.String(), nil
 }
 

@@ -151,4 +151,7 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 	url, err := socket.URL("https://builder.example.com/base/")
 	require.NoError(t, err)
 	require.Equal(t, "wss://builder.example.com/base/api/v1/agents/socket", url)
+	url, err = socket.URL("https://builder.example.com/team%2Fbuild/")
+	require.NoError(t, err)
+	require.Equal(t, "wss://builder.example.com/team%2Fbuild/api/v1/agents/socket", url, "an escaped base keeps its encoding")
 }
