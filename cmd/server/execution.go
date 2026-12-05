@@ -56,9 +56,10 @@ func (c executionConfiguration) treeBounds() model.TreeBounds {
 // maximumAnswerAgeHours bounds ANSWER_MAXIMUM_AGE_HOURS: a year.
 const maximumAnswerAgeHours = 24 * 366
 
-// newClients builds the git repositories, with their hook directory written before anything
-// serves and their holds measured, the container runtime's client and the run logs.
-func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer) (*clients, error) {
+// newClients builds the git repositories, with their hook directory written and every stale
+// packed-refs.lock removed before anything serves (B75) and their holds measured, the container
+// runtime's client and the run logs.
+func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer, emitter wideevent.Emitter) (*clients, error) {
 	var created clients
 	holds, err := git.NewHoldMetrics(metrics, server.Namespace)
 	if err != nil {
@@ -76,6 +77,11 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 		return nil, err
 	}
 	if err := created.remote.Prepare(); err != nil {
+		return nil, err
+	}
+	// The server leads and nothing admitted a push or a fetch yet: no git of it runs on a
+	// repository, so a packed-refs.lock there was left by a git that was killed.
+	if err := service.RemoveStaleRefLocks(created.remote, emitter, time.Now()); err != nil {
 		return nil, err
 	}
 	socket, err := engineSocket(values)

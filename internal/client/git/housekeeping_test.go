@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -383,4 +384,74 @@ func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
 	require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX))
 	require.NoError(t, errors.Join(syscall.Flock(int(lock.Fd()), syscall.LOCK_UN), lock.Close()))
 	require.NoError(t, repositories.Consolidate(t.Context(), project), "free once the group has ended")
+}
+
+// A packed-refs.lock that a killed git left fails every deletion of a ref in its repository,
+// though nothing writes packed-refs; once it is removed, deletions pass again (B75).
+func TestAStalePackedRefsLockFailsEveryDeletionUntilItIsRemoved(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	commit := caller.snapshot()
+	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/other/loose")
+	run := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
+	lock := filepath.Join(repositories.Path(project), "packed-refs.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+	stale := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(lock, stale, stale))
+
+	require.Error(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}), "git waits for the lock and fails")
+	require.Equal(t, commit, gitOutput(t, repositories.Path(project), "rev-parse", "refs/pins/"+run.String()))
+
+	age, removed, err := repositories.RemoveStalePackedRefsLock(project, time.Hour, time.Now())
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.InDelta(t, (2 * time.Hour).Seconds(), age.Seconds(), 60)
+	require.NoFileExists(t, lock)
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}))
+	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
+}
+
+// A packed-refs.lock younger than the bound may be a live transaction's and stays; no lock is no
+// error; a link of that name goes itself, its target stays; no other lock is touched.
+func TestOnlyAStalePackedRefsLockAtTheRootGoes(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+
+	_, removed, err := repositories.RemoveStalePackedRefsLock(project, time.Hour, time.Now())
+	require.NoError(t, err)
+	require.False(t, removed, "no lock")
+
+	lock := filepath.Join(path, "packed-refs.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+	age, removed, err := repositories.RemoveStalePackedRefsLock(project, time.Hour, time.Now())
+	require.NoError(t, err)
+	require.False(t, removed, "a fresh lock stays")
+	require.Less(t, age, time.Hour)
+	require.FileExists(t, lock)
+	require.NoError(t, os.Remove(lock))
+
+	other := filepath.Join(path, "HEAD.lock")
+	nested := filepath.Join(path, "refs", "packed-refs.lock")
+	target := filepath.Join(t.TempDir(), "target")
+	for _, file := range []string{other, nested, target} {
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
+		require.NoError(t, os.Chtimes(file, time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour)))
+	}
+	require.NoError(t, os.Symlink(target, lock))
+	_, removed, err = repositories.RemoveStalePackedRefsLock(project, 0, time.Now())
+	require.NoError(t, err)
+	require.True(t, removed)
+	_, err = os.Lstat(lock)
+	require.ErrorIs(t, err, fs.ErrNotExist, "the link went")
+	require.FileExists(t, target, "its target stays")
+	require.FileExists(t, other, "another lock stays")
+	require.FileExists(t, nested, "a lock of that name below the root stays")
 }

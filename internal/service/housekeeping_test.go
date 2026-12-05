@@ -190,6 +190,48 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
 }
 
+// A packed-refs.lock a killed git left more than StalePackedRefsLockAge ago would fail every
+// deletion of a ref: a pass removes it before it deletes the refs, and says so on its event (B75).
+func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	lock := filepath.Join(application.Execution.Remote.Path(projectID), "packed-refs.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+	stale := clock.now().Add(-service.StalePackedRefsLockAge - time.Minute)
+	require.NoError(t, os.Chtimes(lock, stale, stale))
+
+	fields := pass(t, application)
+
+	require.NoFileExists(t, lock)
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()), "the deletion passed")
+	housekeeping := fields["housekeeping"].(map[string]any)
+	require.Equal(t, "completed", housekeeping["result"])
+	locks := housekeeping["stale_ref_locks"].([]map[string]any)
+	require.Len(t, locks, 1)
+	require.Equal(t, projectID.String(), locks[0]["repository"])
+	require.GreaterOrEqual(t, locks[0]["age_seconds"], int64((service.StalePackedRefsLockAge + time.Minute).Seconds()))
+}
+
+// A packed-refs.lock younger than StalePackedRefsLockAge may be a live transaction's: a pass
+// leaves it.
+func TestAPassLeavesAFreshPackedRefsLock(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	lock := filepath.Join(application.Execution.Remote.Path(projectID), "packed-refs.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+	fresh := clock.now().Add(-service.StalePackedRefsLockAge + time.Minute)
+	require.NoError(t, os.Chtimes(lock, fresh, fresh))
+
+	fields := pass(t, application)
+
+	require.FileExists(t, lock)
+	require.Empty(t, fields["housekeeping"].(map[string]any)["stale_ref_locks"])
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}

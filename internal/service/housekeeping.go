@@ -39,6 +39,7 @@ type HousekeepingRemote interface {
 	Projects() ([]uuid.UUID, error)
 	RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error)
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
+	RemoveStalePackedRefsLock(project uuid.UUID, olderThan time.Duration, now time.Time) (time.Duration, bool, error)
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Consolidate(ctx context.Context, project uuid.UUID) error
 	Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection
@@ -65,6 +66,14 @@ const (
 	// RetiredBaseLife is how long a retired base ref stays (B68, B75): longer than any push that
 	// may lean on it lives (PushDuration, B66), with a margin.
 	RetiredBaseLife = 2 * time.Hour
+	// StalePackedRefsLockAge is the age from which a pass removes a repository's packed-refs.lock
+	// (B75). A live transaction holds it only from its prepare to its commit, which the server
+	// sends with every command in one write (update-ref --stdin), so for milliseconds of git's own
+	// work. An hour is beyond any such hold by far: a lock that old belongs to a git that was
+	// killed or stopped making progress. The pass takes no project lock for it: ProjectLocks
+	// (B114) serialises only the mirror's publication, not an accept, a pin or a discard, so it
+	// would not exclude a live transaction; the age does.
+	StalePackedRefsLockAge = time.Hour
 )
 
 // The results of a pass, the closed label set of its duration.
@@ -482,6 +491,15 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, report *passReport
 // deleteProjectRefs deletes the run refs of the project's repository that model.RefAction lets
 // go, and the retired base refs no push can lean on any more.
 func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
+	// A packed-refs.lock a killed git left would fail every deletion below (B75); the start
+	// removes one, this is the backstop for a git killed since.
+	age, removed, err := s.remote.RemoveStalePackedRefsLock(project, StalePackedRefsLockAge, s.now())
+	if err != nil {
+		report.failures = append(report.failures, fmt.Errorf("the packed-refs.lock of project %s: %w", project, err))
+	}
+	if removed {
+		report.staleLocks = append(report.staleLocks, staleLock{project: project, age: age})
+	}
 	runs, err := s.remote.RunRefs(ctx, project)
 	if err != nil {
 		return err
@@ -643,6 +661,63 @@ type passReport struct {
 	// the pass requested.
 	collections    []collectionReport
 	collectionJobs int
+	// staleLocks are the packed-refs.lock files the pass removed (B75).
+	staleLocks []staleLock
+}
+
+// StaleLockRemote is what the start's removal of packed-refs.lock files needs of the repositories.
+type StaleLockRemote interface {
+	Projects() ([]uuid.UUID, error)
+	RemoveStalePackedRefsLock(project uuid.UUID, olderThan time.Duration, now time.Time) (time.Duration, bool, error)
+}
+
+// RemoveStaleRefLocks removes the packed-refs.lock at the root of every project's repository,
+// whatever its age, a unit of work of the start with its own wide event (B75). The leader calls
+// it before it admits a push or a fetch: the server holds the data directory's lock and leads, and
+// no git of it runs on a repository yet, so every such lock was left by a git that was killed,
+// and would fail every deletion of a ref there. A repository whose lock cannot be removed is
+// reported and the start goes on; only a data directory whose repositories cannot be listed
+// fails it.
+func RemoveStaleRefLocks(remote StaleLockRemote, emitter wideevent.Emitter, now time.Time) error {
+	we := wideevent.Begin(emitter, "startup.ref_locks")
+	defer we.Emit()
+	projects, err := remote.Projects()
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	var removed []staleLock
+	var failures []error
+	for _, project := range projects {
+		age, gone, err := remote.RemoveStalePackedRefsLock(project, 0, now)
+		if err != nil {
+			failures = append(failures, err)
+		}
+		if gone {
+			removed = append(removed, staleLock{project: project, age: age})
+		}
+	}
+	we.Int("git.repositories", len(projects)).Set("git.stale_ref_locks", staleLockFields(removed))
+	if err := errors.Join(failures...); err != nil {
+		we.Err("git.ref_lock_error", err).Bool("degraded", true)
+	}
+	we.Success()
+	return nil
+}
+
+// staleLock is a packed-refs.lock removed from a project's repository, with its age then.
+type staleLock struct {
+	project uuid.UUID
+	age     time.Duration
+}
+
+// staleLockFields are the removed locks as a wide event's field: repository and age.
+func staleLockFields(locks []staleLock) []map[string]any {
+	fields := make([]map[string]any, 0, len(locks))
+	for _, lock := range locks {
+		fields = append(fields, map[string]any{"repository": lock.project.String(), "age_seconds": int64(lock.age.Seconds())})
+	}
+	return fields
 }
 
 func newPassReport() *passReport {
@@ -689,6 +764,7 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 		collections = append(collections, collection.fields())
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
+	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks))
 }
 
 // housekeepingMetrics are the metrics of the passes (B75): closed label sets only (MET-004).
