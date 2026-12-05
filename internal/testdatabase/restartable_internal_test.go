@@ -2,6 +2,7 @@ package testdatabase
 
 import (
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -141,4 +142,27 @@ func TestADataPathWithWhitespaceIsRefused(t *testing.T) {
 	for _, path := range []string{"/tmp/a b/data", "/tmp/a\tb", "/tmp/a\nb"} {
 		require.ErrorContains(t, tokenPath(path), "whitespace", path)
 	}
+}
+
+// A port taken between its pick and the first start is no failure: the first start picks another
+// (a parallel test's listener took it on CI: "process already listening on port"). Not parallel:
+// it replaces how ports are picked.
+func TestAPortTakenBeforeTheFirstStartIsReplaced(t *testing.T) {
+	var configuration net.ListenConfig
+	taken, err := configuration.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = taken.Close() })
+	takenPort := uint32(taken.Addr().(*net.TCPAddr).Port) //nolint:gosec,forcetypeassert // G115: a TCP port fits 32 bits; a TCP listener
+	picks := 0
+	pickPort = func(t *testing.T) uint32 {
+		if picks++; picks == 1 {
+			return takenPort
+		}
+		return freePort(t)
+	}
+	t.Cleanup(func() { pickPort = freePort })
+
+	restartable := NewRestartable(t)
+	require.Equal(t, 2, picks, "a second port was picked")
+	require.NotEqual(t, takenPort, restartable.port)
 }
