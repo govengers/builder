@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,26 +17,28 @@ import (
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
 
-// Bounds of the rollups' reads and deletes: the facts of one day a rollup reads at most (far
-// above a day's runs; past it the rollup fails rather than read without end), and the rows one
-// delete of the expired days removes.
+// Bounds of the rollups' reads and deletes: the rows one delete of the expired days removes, one
+// read of the loop states, and the marked days a pass reads.
 const (
-	maximumFactsPerDay = 200_000
-	rollupDeleteBatch  = 10_000
-	// loopStatesPage is one read of the loop states; maximumDirtyDays the marked days a pass reads.
-	loopStatesPage   = 1000
-	maximumDirtyDays = 10_000
+	rollupDeleteBatch = 10_000
+	loopStatesPage    = 1000
+	maximumDirtyDays  = 10_000
+	// defaultFactsPage is one read of a day's facts: a day of any size is read whole, a page at a time.
+	defaultFactsPage = 10_000
 )
 
 // RollupRepository keeps the Insights page's rollups (design B118): per day of the server's time
 // zone and per scope, what the fact records add up to, and the fix loops' state.
 type RollupRepository struct {
 	transactions transactions
+	factsPage    int32
 }
 
 // RollupRepositoryOptions are the dependencies of a RollupRepository.
 type RollupRepositoryOptions struct {
 	Pool *pgxpool.Pool // required
+	// FactsPage is the facts one read of a day answers; 0 is 10 000.
+	FactsPage int32
 }
 
 // NewRollupRepository fails without the pool.
@@ -43,27 +46,31 @@ func NewRollupRepository(options *RollupRepositoryOptions) (*RollupRepository, e
 	if options == nil || options.Pool == nil {
 		return nil, errors.New("rollup repository: Pool is required")
 	}
-	return &RollupRepository{transactions: transactions{pool: options.Pool}}, nil
+	return &RollupRepository{transactions: transactions{pool: options.Pool}, factsPage: cmp.Or(options.FactsPage, defaultFactsPage)}, nil
 }
 
 // FactsOfDay answers the facts of the runs that ended from starts until ends, per project and
-// recipe in order of their end: the UTC partitions the day spans, then its instants.
+// recipe in order of their end: the UTC partitions the day spans, then its instants; every one, a
+// page at a time.
 func (r *RollupRepository) FactsOfDay(ctx context.Context, starts, ends time.Time) ([]model.RollupFact, error) {
-	rows, err := sqlc.New(r.transactions.pool).ListRollupFacts(ctx, sqlc.ListRollupFactsParams{
-		FirstUtcDay: dateOf(starts.UTC()), LastUtcDay: dateOf(ends.Add(-time.Nanosecond).UTC()),
-		DayStarts: starts, DayEnds: ends, Maximum: maximumFactsPerDay,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("the facts from %s: %w", starts.Format(time.RFC3339), err)
+	var facts []model.RollupFact
+	after := model.RollupFact{}
+	for {
+		rows, err := sqlc.New(r.transactions.pool).ListRollupFacts(ctx, sqlc.ListRollupFactsParams{
+			FirstUtcDay: dateOf(starts.UTC()), LastUtcDay: dateOf(ends.Add(-time.Nanosecond).UTC()), DayStarts: starts, DayEnds: ends,
+			AfterProjectID: after.ProjectID, AfterRecipe: after.Recipe, AfterFinishedAt: after.FinishedAt, AfterRunID: after.RunID, Maximum: r.factsPage,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("the facts from %s: %w", starts.Format(time.RFC3339), err)
+		}
+		for _, row := range rows {
+			facts = append(facts, toRollupFact(row))
+		}
+		if len(rows) < int(r.factsPage) {
+			return facts, nil
+		}
+		after = facts[len(facts)-1]
 	}
-	if len(rows) == maximumFactsPerDay {
-		return nil, fmt.Errorf("the facts from %s: more than %d in one day", starts.Format(time.RFC3339), maximumFactsPerDay)
-	}
-	facts := make([]model.RollupFact, 0, len(rows))
-	for _, row := range rows {
-		facts = append(facts, toRollupFact(row))
-	}
-	return facts, nil
 }
 
 // LoopStatesBefore answers each project's recipe's fix loop at the end of the latest day before

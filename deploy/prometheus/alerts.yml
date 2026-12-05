@@ -42,3 +42,11 @@ groups:
           severity: warning
         annotations:
           summary: "a repository's object collection has failed for {{ $value | humanizeDuration }}"
+      - alert: BuilderRollupStuck
+        # The Insights rollups stop at a day that fails for an hour; later days wait behind it, so
+        # the page lags; the facts.roll_up event names the day (rollups.stuck_day, design B118).
+        expr: builder_rollup_stuck_day_seconds > 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: "the Insights rollups have been stuck for {{ $value | humanizeDuration }}"

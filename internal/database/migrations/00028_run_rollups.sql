@@ -58,3 +58,52 @@ CREATE TABLE run_rollups_through (
     day        date NOT NULL,
     time_zone  text NOT NULL
 );
+
+-- The fact retention keeps every UTC partition that overlaps a retained day of the server's
+-- TIME_ZONE (B118): first_day, computed by the server, is the UTC day that holds the start of the
+-- oldest retained local day. In a zone east of UTC that is the UTC day before it, so the first
+-- hours of that local day are kept; the days-based functions of 00012 measured the retention in
+-- UTC days and dropped them.
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_days_due(days_ahead integer, first_day date) RETURNS SETOF date
+    LANGUAGE sql STABLE AS $$
+    SELECT due.day FROM (
+        SELECT DISTINCT finished_on AS day FROM run_facts_default WHERE finished_on >= first_day
+        UNION
+        SELECT (now() AT TIME ZONE 'UTC')::date + offset_days FROM generate_series(0, days_ahead) AS offset_days
+        UNION
+        SELECT day FROM run_facts_staged
+    ) AS due
+    WHERE due.day >= first_day
+      AND NOT builder_run_facts_attached('run_facts_' || to_char(due.day, 'YYYYMMDD'))
+    ORDER BY due.day
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_delete_expired(first_day date, batch_size integer) RETURNS integer
+    LANGUAGE sql AS $$
+    WITH deleted AS (
+        DELETE FROM run_facts_default WHERE ctid IN (
+            SELECT ctid FROM run_facts_default WHERE finished_on < first_day LIMIT batch_size)
+        RETURNING 1)
+    SELECT count(*)::integer FROM deleted
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE FUNCTION builder_run_facts_expired(first_day date, max_drops integer) RETURNS SETOF text
+    LANGUAGE sql STABLE AS $$
+    SELECT child.relname::text
+    FROM pg_class AS child
+    WHERE child.relname ~ '^run_facts_[0-9]{8}$' AND child.relkind = 'r'
+      AND child.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'run_facts'::regclass)
+      AND to_date(substring(child.relname from 11), 'YYYYMMDD') < first_day
+    ORDER BY child.relname
+    LIMIT max_drops
+$$;
+-- +goose StatementEnd
+
+DROP FUNCTION builder_run_facts_days_due(integer, integer);
+DROP FUNCTION builder_run_facts_delete_expired(integer, integer);
+DROP FUNCTION builder_run_facts_expired(integer, integer);

@@ -186,16 +186,22 @@ SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, save
 FROM run_facts
 WHERE finished_on BETWEEN $1::date AND $2::date
   AND finished_at >= $3::timestamptz AND finished_at < $4::timestamptz
+  AND (project_id, recipe, finished_at, run_id)
+      > ($5::uuid, $6::text, $7::timestamptz, $8::uuid)
 ORDER BY project_id, recipe, finished_at, run_id
-LIMIT $5
+LIMIT $9
 `
 
 type ListRollupFactsParams struct {
-	FirstUtcDay pgtype.Date
-	LastUtcDay  pgtype.Date
-	DayStarts   time.Time
-	DayEnds     time.Time
-	Maximum     int32
+	FirstUtcDay     pgtype.Date
+	LastUtcDay      pgtype.Date
+	DayStarts       time.Time
+	DayEnds         time.Time
+	AfterProjectID  uuid.UUID
+	AfterRecipe     string
+	AfterFinishedAt time.Time
+	AfterRunID      uuid.UUID
+	Maximum         int32
 }
 
 type ListRollupFactsRow struct {
@@ -230,14 +236,18 @@ type ListRollupFactsRow struct {
 }
 
 // The facts of one day of the server's TIME_ZONE (B118): the UTC partitions it spans, then its
-// instants; per project and recipe in order, as the fix loops read them. A day holds a bounded
-// number of runs; the limit is a guard, past it the rollup fails rather than read without end.
+// instants; per project and recipe in order, as the fix loops read them; a page after the fact
+// (after_project_id, after_recipe, after_finished_at, after_run_id).
 func (q *Queries) ListRollupFacts(ctx context.Context, arg ListRollupFactsParams) ([]ListRollupFactsRow, error) {
 	rows, err := q.db.Query(ctx, listRollupFacts,
 		arg.FirstUtcDay,
 		arg.LastUtcDay,
 		arg.DayStarts,
 		arg.DayEnds,
+		arg.AfterProjectID,
+		arg.AfterRecipe,
+		arg.AfterFinishedAt,
+		arg.AfterRunID,
 		arg.Maximum,
 	)
 	if err != nil {

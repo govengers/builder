@@ -1,7 +1,7 @@
 -- name: ListRollupFacts :many
 -- The facts of one day of the server's TIME_ZONE (B118): the UTC partitions it spans, then its
--- instants; per project and recipe in order, as the fix loops read them. A day holds a bounded
--- number of runs; the limit is a guard, past it the rollup fails rather than read without end.
+-- instants; per project and recipe in order, as the fix loops read them; a page after the fact
+-- (after_project_id, after_recipe, after_finished_at, after_run_id).
 SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, saved_seconds, verdict_milliseconds,
     request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds, slot_milliseconds,
     checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds, container_milliseconds,
@@ -10,6 +10,8 @@ SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, save
 FROM run_facts
 WHERE finished_on BETWEEN @first_utc_day::date AND @last_utc_day::date
   AND finished_at >= @day_starts::timestamptz AND finished_at < @day_ends::timestamptz
+  AND (project_id, recipe, finished_at, run_id)
+      > (@after_project_id::uuid, @after_recipe::text, @after_finished_at::timestamptz, @after_run_id::uuid)
 ORDER BY project_id, recipe, finished_at, run_id
 LIMIT @maximum;
 

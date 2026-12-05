@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -22,6 +23,7 @@ type rollupFixture struct {
 	pool         *pgxpool.Pool
 	facts        *service.FactService
 	events       *testapplication.Events
+	metrics      *prometheus.Registry
 	now          time.Time
 	project      uuid.UUID
 }
@@ -29,10 +31,13 @@ type rollupFixture struct {
 func newRollupFixture(t *testing.T, now time.Time, retentionDays int) *rollupFixture {
 	t.Helper()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
-	fixture := &rollupFixture{repositories: repositories, pool: pool, events: &testapplication.Events{}, now: now, project: uuid.New()}
+	fixture := &rollupFixture{
+		repositories: repositories, pool: pool, events: &testapplication.Events{}, metrics: prometheus.NewRegistry(), now: now, project: uuid.New(),
+	}
 	facts, err := service.NewFactService(&service.FactServiceOptions{
 		FactRepository: repositories.Facts, Emitter: fixture.events, RetentionDays: retentionDays,
 		RollupRepository: repositories.Rollups, TimeZone: berlin, Now: func() time.Time { return fixture.now },
+		Registerer: fixture.metrics, Namespace: "builder",
 	})
 	require.NoError(t, err)
 	fixture.facts = facts
@@ -256,4 +261,118 @@ func TestTheHousekeepingsCatchUpComputesItsDaysAgain(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rollups, 1)
 	require.Equal(t, 1, rollups[0].Runs, "the day twenty days back counts the run the catch-up wrote")
+}
+
+// stuckSeconds is the gauge builder_rollup_stuck_day_seconds.
+func (f *rollupFixture) stuckSeconds(t *testing.T) float64 {
+	t.Helper()
+	families, err := f.metrics.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "builder_rollup_stuck_day_seconds" {
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	require.Fail(t, "no builder_rollup_stuck_day_seconds")
+	return 0
+}
+
+// refuseRollupsOf makes every write of a day's rollups fail, as a day that cannot be computed.
+func (f *rollupFixture) refuseRollupsOf(t *testing.T, day time.Time) (allow func()) {
+	t.Helper()
+	_, err := f.pool.Exec(t.Context(), `CREATE FUNCTION test_refuse_day() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), fmt.Sprintf(`CREATE TRIGGER refuse BEFORE INSERT ON run_rollups FOR EACH ROW WHEN (NEW.day = DATE '%s') EXECUTE FUNCTION test_refuse_day()`,
+		day.Format(time.DateOnly)))
+	require.NoError(t, err)
+	return func() {
+		_, err := f.pool.Exec(t.Context(), "DROP TRIGGER refuse ON run_rollups")
+		require.NoError(t, err)
+	}
+}
+
+// A pass cut off after the day of a late green, before the days after it: the next server computes
+// them again, since the late fact's mark went only with today's transaction (B118). Without that,
+// the green of 8 December would count the loop the late green ended a second time.
+func TestAPassCutOffAfterADayComputesTheDaysAfterItOnTheNextStart(t *testing.T) {
+	t.Parallel()
+	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
+	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
+	december := func(day, hour int) time.Time { return time.Date(2026, 12, day, hour, 0, 0, 0, berlin) }
+	fixture.record(t, "check", december(5, 10), model.VerdictRed)
+	fixture.record(t, "check", december(8, 10), model.VerdictGreen)
+	fixture.record(t, "check", december(10, 9), model.VerdictGreen)
+	fixture.facts.RollUp(t.Context())
+	require.Equal(t, 1, fixture.day(t, "", december(8, 0)).FixLoops)
+	require.Zero(t, fixture.stuckSeconds(t))
+
+	fixture.record(t, "check", december(7, 10), model.VerdictGreen) // late: it ends the loop a day earlier
+	allow := fixture.refuseRollupsOf(t, december(8, 0))
+	fixture.facts.RollUp(t.Context())
+	passes := fixture.events.Matching("name", "facts.roll_up")
+	failed := passes[len(passes)-1]
+	require.Equal(t, "failure", failed["outcome"])
+	require.Equal(t, "2026-12-08", failed["rollups"].(map[string]any)["stuck_day"])
+	require.Equal(t, 1, fixture.day(t, "", december(7, 0)).FixLoops, "the late green's day is committed")
+	require.Positive(t, fixture.stuckSeconds(t), "the stuck day shows")
+	dirty, err := fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, dirty, 1, "the late fact's mark waits for the chain to reach today")
+
+	allow()
+	restarted, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 7,
+		RollupRepository: fixture.repositories.Rollups, TimeZone: berlin, Now: func() time.Time { return fixture.now },
+	})
+	require.NoError(t, err)
+	restarted.RollUp(t.Context())
+	require.Equal(t, 1, fixture.day(t, "", december(7, 0)).FixLoops)
+	require.Zero(t, fixture.day(t, "", december(8, 0)).FixLoops, "the green of 8 December ends no loop any more")
+	require.Zero(t, fixture.day(t, "", today).FixLoops)
+	dirty, err = fixture.repositories.Rollups.DirtyDays(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, dirty)
+}
+
+// A day that keeps failing stops every pass there, and the gauge counts from its oldest mark until a
+// pass reaches today: later days depend on its loop states, so none is published past it (B118).
+func TestADayThatKeepsFailingHoldsThePassesAndShows(t *testing.T) {
+	t.Parallel()
+	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
+	fixture := newRollupFixture(t, today.Add(12*time.Hour), 7)
+	fixture.facts.RollUp(t.Context())
+	fixture.record(t, "check", today.AddDate(0, 0, -3).Add(10*time.Hour), model.VerdictGreen)
+	allow := fixture.refuseRollupsOf(t, today.AddDate(0, 0, -3))
+	fixture.facts.RollUp(t.Context())
+	first := fixture.stuckSeconds(t)
+	require.Positive(t, first)
+	fixture.record(t, "check", today.Add(11*time.Hour), model.VerdictGreen)
+	fixture.facts.RollUp(t.Context())
+	require.GreaterOrEqual(t, fixture.stuckSeconds(t), first, "still counted from the oldest mark")
+	require.Zero(t, fixture.day(t, "", today).Runs, "today waits behind the failing day")
+
+	allow()
+	fixture.facts.RollUp(t.Context())
+	require.Zero(t, fixture.stuckSeconds(t))
+	require.Equal(t, 1, fixture.day(t, "", today).Runs)
+}
+
+// A day of more facts than a page reads them all, a page at a time.
+func TestADayOfMoreFactsThanAPageReadsThemAll(t *testing.T) {
+	t.Parallel()
+	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
+	fixture := newRollupFixture(t, today.Add(23*time.Hour), 7)
+	rollups, err := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: fixture.pool, FactsPage: 3})
+	require.NoError(t, err)
+	for minute := range 10 {
+		fixture.record(t, "check-"+strconv.Itoa(minute%2), today.Add(time.Hour+time.Duration(minute)*time.Minute), model.VerdictGreen)
+	}
+	facts, err := rollups.FactsOfDay(t.Context(), today, today.AddDate(0, 0, 1))
+	require.NoError(t, err)
+	require.Len(t, facts, 10)
+	runs := map[uuid.UUID]bool{}
+	for _, fact := range facts {
+		runs[fact.RunID] = true
+	}
+	require.Len(t, runs, 10, "each once")
 }

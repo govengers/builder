@@ -9,6 +9,7 @@ import (
 	"time"
 
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
@@ -53,9 +54,11 @@ type FactService struct {
 	now              func() time.Time
 	queue            chan []model.Run
 	catchUp          chan struct{}
-	// rollups and timeZone keep the Insights rollups after each batch (B118); nil without them.
-	rollups  *repository.RollupRepository
-	timeZone *time.Location
+	// rollups keeps the Insights rollups after each batch (B118), nil without them, in the days
+	// of timeZone, which also bound the retention.
+	rollups   *repository.RollupRepository
+	timeZone  *time.Location
+	rollupLag rollupLag
 }
 
 // FactServiceOptions are the dependencies of a FactService. FactRepository and Emitter are
@@ -69,9 +72,12 @@ type FactServiceOptions struct {
 	// MaintenanceBatch is the most rows a step of the maintenance moves or deletes; 0 is 10 000.
 	MaintenanceBatch int
 	// RollupRepository, when set, keeps the Insights rollups (B118) in the days of TimeZone,
-	// which it then requires.
+	// which it then requires. TimeZone's days also bound the retention; UTC when nil.
 	RollupRepository *repository.RollupRepository
 	TimeZone         *time.Location
+	// Registerer, when set, takes the gauge <Namespace>_rollup_stuck_day_seconds (B118).
+	Registerer prometheus.Registerer
+	Namespace  string
 }
 
 // NewFactService fails without a dependency or a positive retention.
@@ -86,12 +92,22 @@ func NewFactService(options *FactServiceOptions) (*FactService, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &FactService{
+	created := &FactService{
 		facts: options.FactRepository, emitter: options.Emitter, retentionDays: options.RetentionDays, now: now,
 		maintenanceBatch: cmp.Or(options.MaintenanceBatch, factMaintenanceBatch),
 		queue:            make(chan []model.Run, factQueueLength), catchUp: make(chan struct{}, 1),
-		rollups: options.RollupRepository, timeZone: options.TimeZone,
-	}, nil
+		rollups: options.RollupRepository, timeZone: cmp.Or(options.TimeZone, time.UTC),
+	}
+	if options.Registerer != nil {
+		stuck := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: options.Namespace, Subsystem: "rollup", Name: "stuck_day_seconds",
+			Help: "Age of the oldest mark of a day due for its Insights rollups while the passes stop before today; 0 when the last pass reached today.",
+		}, created.rollupLag.seconds)
+		if err := options.Registerer.Register(stuck); err != nil {
+			return nil, fmt.Errorf("fact service: register metrics: %w", err)
+		}
+	}
+	return created, nil
 }
 
 // Observe hands the finished runs among runs to the writer without waiting; a full queue leaves
@@ -200,7 +216,7 @@ func (s *FactService) CatchUp(ctx context.Context) error {
 	we := wideevent.Begin(s.emitter, "facts.catch_up")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	since := s.now().AddDate(0, 0, -s.retentionDays)
+	since := s.retained(s.now()).FirstDay
 	total, skipped, after := 0, 0, model.Run{}
 	var failure error
 	for {
@@ -273,6 +289,12 @@ func (s *FactService) Housekeep(ctx context.Context) error {
 // few days a run at most; false when another maintenance was running and this one did nothing.
 func (s *FactService) Maintain(ctx context.Context) (bool, error) {
 	return s.facts.Maintain(ctx, repository.MaintenancePolicy{
-		DaysAhead: factDaysAhead, RetentionDays: s.retentionDays, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
+		DaysAhead: factDaysAhead, FirstDay: s.retained(s.now()).FirstPartition, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
 	})
+}
+
+// retained is what the retention keeps at now (B118): the facts' and the rollups' one cutoff, in
+// the days of the time zone.
+func (s *FactService) retained(now time.Time) model.Retained {
+	return model.RetainedAt(now, s.timeZone, s.retentionDays)
 }

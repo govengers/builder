@@ -653,3 +653,36 @@ func TestTheStagedRowsReadASchemaWhoseNameNeedsQuoting(t *testing.T) {
 	}
 	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM builder_run_facts_staged_rows()"))
 }
+
+// The retention keeps every UTC partition that overlaps its oldest day of the time zone, and drops
+// the one before it (B118): east of UTC the oldest local day begins in the UTC day before its date,
+// west of it the UTC day of its date holds the end of the local day before.
+func TestTheFactRetentionKeepsTheOldestLocalDayWhole(t *testing.T) {
+	t.Parallel()
+	for _, zone := range []string{"Asia/Tokyo", "America/New_York"} {
+		t.Run(zone, func(t *testing.T) {
+			t.Parallel()
+			location, err := time.LoadLocation(zone)
+			require.NoError(t, err)
+			fixture := newFactFixture(t)
+			facts, err := service.NewFactService(&service.FactServiceOptions{
+				FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 7, TimeZone: location,
+			})
+			require.NoError(t, err)
+			retained := model.RetainedAt(time.Now(), location, 7)
+			kept := retained.FirstDay.Add(30 * time.Minute)      // the first half hour of the oldest local day
+			dropped := retained.FirstPartition.Add(-time.Minute) // in the partition before
+			require.True(t, dropped.Before(retained.FirstDay), "a minute of a day past the retention")
+			_, err = fixture.pool.Exec(t.Context(), `INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed, verdict_milliseconds)
+				SELECT uuidv7(), (at AT TIME ZONE 'UTC')::date, at, uuidv7(), 'builder', 'check', 'check', uuidv7(), 'green', false, 1
+				FROM unnest($1::timestamptz[]) AS at`, []time.Time{kept, dropped})
+			require.NoError(t, err)
+
+			_, err = facts.Maintain(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM run_facts WHERE finished_at = $1", kept), "kept, in its day's partition")
+			require.True(t, fixture.isPartition(t, retained.FirstPartition.Format(time.DateOnly)))
+			require.Zero(t, fixture.count(t, "SELECT count(*) FROM run_facts WHERE finished_at = $1", dropped))
+		})
+	}
+}
