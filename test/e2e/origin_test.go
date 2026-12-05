@@ -26,6 +26,7 @@ import (
 
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
+	"github.com/govengers/livewire"
 )
 
 // privateAddress is an address of this machine that is not loopback: safehttp refuses loopback
@@ -70,7 +71,7 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	defer origin.Close()
 	// A small pack limit: its scratch quota, which a fetch reserves on the data volume, fits a runner.
 	server := start(t, "ORIGIN_ALLOWED_NETWORKS="+host+"/32", "SSL_CERT_FILE="+certificates,
-		"ORIGIN_PACK_MAXIMUM_MEBIBYTES=16", "ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES=64")
+		"ORIGIN_PACK_MAXIMUM_MEBIBYTES=16", "ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES=64", "ORIGIN_FETCH_INTERVAL_SECONDS=1")
 	check := server.events.await(t, time.Minute, func(event map[string]any) bool { return event["name"] == "startup.mirror" })
 	if mirror := check["mirror"].(map[string]any); mirror["available"] != true {
 		t.Skipf("the server's git cannot mirror here (B111's start check): %v", mirror["error"])
@@ -89,11 +90,25 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	steps, _ := fetched["fetch"].(map[string]any)
 	protected, _ := steps["protected"].(map[string]any)
 	require.Equal(t, "published", protected["outcome"], "the fetch's event: %v", fetched)
-	mirrored := runCommand(t, filepath.Join(server.data, "git", project.ID.String()+".git"), "git", "rev-parse", "refs/origin/heads/main")
-	require.Equal(t, head, mirrored)
+	require.Equal(t, head, runCommand(t, filepath.Join(server.data, "git", project.ID.String()+".git"), "git", "rev-parse", "refs/origin/heads/main"))
+
+	// A batch whose later call fails rolls back a change of the protected patterns that the
+	// engine's transaction held (B110): the mirror's next publication is not refused for it.
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "second")
+	next := runCommand(t, work, "git", "rev-parse", "HEAD")
+	moving, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "mirrored"}, api.UpdateProjectRequest{ProtectedBranches: &[]string{"main", "release/*"}})
+	require.NoError(t, err)
+	failing, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "missing"}, api.UpdateProjectRequest{Image: new("sandbox:2")})
+	require.NoError(t, err)
+	_, err = admin.Batch(t.Context(), []livewire.BatchCall{moving, failing}, nil)
+	require.Error(t, err, "the batch's second call fails: the first one rolls back")
 
 	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
 	require.NoError(t, err)
+	repository := filepath.Join(server.data, "git", project.ID.String()+".git")
+	require.Eventually(t, func() bool {
+		return runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main") == next
+	}, time.Minute, 200*time.Millisecond, "the rolled-back change refused no publication: the next fetch published the second commit")
 }
 
 // selfSigned makes a certificate for address and answers it with the path of its PEM file, which

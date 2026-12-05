@@ -443,13 +443,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The clients before the services that use them (LAY-002): the run service pins commits and
-	// counts trees in the git repositories (B75, B92).
-	reached, err := newClients(options.Execution, options.Installation, options.Metrics)
-	if err != nil {
-		return nil, err
-	}
-	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
+	reached, businessServices, err := newClientsAndServices(options, livewireStores, jobStore)
 	if err != nil {
 		return nil, err
 	}
@@ -522,6 +516,18 @@ func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(er
 	return &created, errors.Join(failures[:]...)
 }
 
+// newClientsAndServices builds the clients before the services that use them (LAY-002): the run
+// service pins commits and counts trees in the git repositories (B75, B92), the mirror publishes
+// into them (B111).
+func newClientsAndServices(options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store) (*clients, *services, error) {
+	reached, err := newClients(options.Execution, options.Installation, options.Metrics)
+	if err != nil {
+		return nil, nil, err
+	}
+	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
+	return reached, businessServices, err
+}
+
 // newServices builds the business services; the run service pins commits and counts trees in
 // remote (B75, B92).
 func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
@@ -540,14 +546,17 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
 		keyRecords: keyRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
 	}
+	// The projects' admission boundaries (B114), one set for the publisher, the change of an origin
+	// and, from W5b2, the trust index.
+	locks := service.NewProjectLocks()
 	var err error
-	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository); err != nil {
+	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository, housekeepingRepository, locks); err != nil {
 		return nil, err
 	}
 	var failures [6]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{
-		ProjectRepository: projectRepository, Mirror: created.publisher, Fetches: created.origins,
+		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
 	})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
