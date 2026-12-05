@@ -1,6 +1,8 @@
 package push_test
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -331,6 +333,36 @@ func TestPushSaysAPackMayHaveGoneWhenTheUploadFailed(t *testing.T) {
 	require.NotErrorIs(t, err, push.ErrNotSent, "the pack went out: the server may have it")
 }
 
+// A push the server's object collection refuses, a pack under http.postBuffer or over it (where
+// git may see the 503 only as a broken connection), is not tried again once the caller says the
+// server refused it: the caller decides (B117).
+func TestPushStopsAtARefusalOfTheServersCollection(t *testing.T) {
+	isolateGit(t)
+	for _, large := range []bool{false, true} {
+		remote := newGitRemote(t)
+		remote.refuseUnread = true
+		caller := newCallerRepository(t)
+		if large {
+			content := make([]byte, 3<<20) // incompressible, over the default postBuffer of 1 MiB
+			_, err := rand.Read(content)
+			require.NoError(t, err)
+			caller.write("large.bin", string(content))
+		}
+		taken, err := snapshot.Take(t.Context(), caller.root)
+		require.NoError(t, err)
+		asked := 0
+		target := remote.target()
+		target.Refused = func(context.Context) bool { asked++; return true }
+
+		_, err = newPusher(t).Push(t.Context(), caller.root, taken, target)
+
+		require.Error(t, err, "large %t", large)
+		require.NotErrorIs(t, err, push.ErrNotSent, "git push was started: the server may have the pack")
+		require.Equal(t, 1, remote.refused, "one attempt, never retried blindly (large %t)", large)
+		require.LessOrEqual(t, asked, 1)
+	}
+}
+
 func TestPushNeverCallsARefusalAfterTheUploadUnsent(t *testing.T) {
 	isolateGit(t)
 	remote := newGitRemote(t)
@@ -483,6 +515,10 @@ type gitRemote struct {
 	bases        int
 	// packFailures packs are read and answered packStatus instead of being taken.
 	packFailures int
+	// refuseUnread answers every pack 503 before reading a byte, as the server does while its
+	// object collection holds the repository (B117); git's probe of a large push is served.
+	refuseUnread bool
+	refused      int
 	packStatus   int
 	packs        int
 	// discoveries counts the GETs of info/refs; at number pruneBasesAtDiscovery every base ref
@@ -566,6 +602,12 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 		}
 	}
 	if r.count(&r.unavailable) <= r.failures {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if request.Method == http.MethodPost && r.refuseUnread && request.ContentLength != int64(len("0000")) {
+		r.count(&r.refused)
+		writer.Header().Set("Connection", "close")
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

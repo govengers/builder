@@ -100,8 +100,10 @@ func exitStatus(status unix.WaitStatus) int {
 // busybox sh (Alpine).
 const shell = "/bin/sh"
 
-// addressSpaceScript sets the address-space limit, given in KiB as $0, and becomes the program.
-const addressSpaceScript = `ulimit -v "$0" && exec "$@"`
+// addressSpaceScript sets the address-space limit, given in KiB as $0, and becomes the program,
+// with no variable of the shell's own (PWD, OLDPWD, SHLVL) added to the environment it was given
+// (B111's list of what git gets).
+const addressSpaceScript = `unset PWD OLDPWD SHLVL; ulimit -v "$0" && exec "$@"`
 
 // limitChild sets the limits on the current process and replaces it with the program: the limits
 // hold for the program and every process it starts. It returns only on failure. The file, CPU,
@@ -134,7 +136,8 @@ func limitChild(limits Limits, command []string) error {
 	}
 	kibibytes := strconv.FormatInt(limits.AddressBytes/1024, 10)
 	arguments := append([]string{"sh", "-c", addressSpaceScript, kibibytes, program}, command[1:]...)
-	return syscall.Exec(shell, arguments, syscall.Environ()) //nolint:gosec // G204: the image's sh, for the server's own git
+	err = syscall.Exec(shell, arguments, syscall.Environ()) //nolint:gosec // G204: the image's sh, for the server's own git
+	return fmt.Errorf("limit-exec: exec %s for the address-space limit (the image needs it): %w", shell, err)
 }
 
 // fixed is a limit whose soft and hard values are equal; ParseLimitExec admits positive values only.

@@ -64,6 +64,11 @@ type Application struct {
 	Execution *Execution
 	// Leader leads the database of an application of NewLeading; nil for the others.
 	Leader *leadership.Leader
+	// Agents is the agent hub, AgentSockets its socket (B82).
+	Agents       *service.AgentHub
+	AgentSockets *controller.AgentSocketController
+	// AgentMetrics is the hub's registry.
+	AgentMetrics *prometheus.Registry
 
 	stop func() // stops what run started, once
 }
@@ -83,6 +88,7 @@ type Repositories struct {
 	Housekeeping *repository.HousekeepingRepository
 	Jobs         *jobspostgres.Store
 	Facts        *repository.FactRepository
+	Agents       *repository.AgentRepository
 	Audit        *postgresadapter.AuditStore
 }
 
@@ -109,7 +115,9 @@ func newRepositories(t *testing.T, pool *pgxpool.Pool) *Repositories {
 	require.NoError(t, err)
 	housekeeping, err := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: audit, JobStore: jobStore})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Audit: audit}
+	agents, err := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: audit})
+	require.NoError(t, err)
+	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Agents: agents, Audit: audit}
 }
 
 // Option changes the router of a test application.
@@ -165,6 +173,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
 	require.NoError(t, err)
+	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
 	application.Engine = newEngine(t, application, identities)
 	application.Registry = application.Engine.Registry()
@@ -172,7 +181,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	require.NoError(t, err)
 	routerOptions := &server.Options{
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
-		Public: application.Execution.Git.Register, Authenticated: application.Execution.LogStream.Register,
+		Public: application.Execution.Git.Register, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	if leader != nil {
 		routerOptions.Available, routerOptions.Fence = leader.Available, leader.FenceContext
@@ -194,7 +203,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures,
+		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, AgentHub: application.Agents,
 		HousekeepingService: application.Execution.Housekeeping,
 		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
@@ -237,6 +246,8 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	} else {
 		led <- nil
 	}
+	hubbed := make(chan error, 1)
+	go func() { hubbed <- application.Agents.Run(ctx) }()
 	figured, recorded := make(chan error, 1), make(chan error, 1)
 	go func() { figured <- application.whileLeading(ctx, application.Figures.Run) }()
 	go func() { recorded <- application.whileLeading(ctx, application.Facts.Run) }()
@@ -248,6 +259,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	application.stop = sync.OnceFunc(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
 		require.NoError(t, application.Execution.LogStream.Close(context.Background()))
+		require.NoError(t, application.AgentSockets.Close(context.Background()))
 		application.Server.Close()
 		cancel()
 		require.NoError(t, <-stopped)
@@ -255,6 +267,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 		require.NoError(t, <-led)
 		require.NoError(t, <-figured)
 		require.NoError(t, <-recorded)
+		require.NoError(t, <-hubbed)
 	})
 	t.Cleanup(application.stop)
 }

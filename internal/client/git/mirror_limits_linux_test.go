@@ -125,3 +125,12 @@ func TestAPackOverTheAddressSpaceLimitIsBounded(t *testing.T) {
 	require.ErrorAs(t, err, &bounded, "%v", err)
 	require.Equal(t, model.LimitMemory, bounded.Limit)
 }
+
+func TestTheMirrorCheckProvesThePathThroughLimitExec(t *testing.T) {
+	t.Parallel()
+	if err := newRepositories(t).CheckMirrorPrerequisite(t.Context()); err != nil {
+		t.Skipf("this host's git cannot mirror: %v", err)
+	}
+	repositories, _ := newLimitedMirror(t)
+	require.NoError(t, repositories.CheckMirrorPrerequisite(t.Context()), "limit-exec, sh and its ulimit -v work")
+}

@@ -1,0 +1,427 @@
+package service_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/livewire"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
+)
+
+// scriptedRecords answers the generations a test scripts, one per Connect.
+type scriptedRecords struct {
+	mutex       sync.Mutex
+	generations []int64
+}
+
+func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	next := r.generations[0]
+	r.generations = r.generations[1:]
+	return next, nil
+}
+
+func (*scriptedRecords) Disconnect(context.Context, uuid.UUID, int64) error { return nil }
+
+func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
+	return nil, false, nil
+}
+
+func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
+
+// activeKeys answers every key as an active agent key.
+type activeKeys struct{}
+
+func (activeKeys) ByID(_ context.Context, id uuid.UUID) (*model.APIKey, error) {
+	return &model.APIKey{ID: id, Role: model.RoleAgent}, nil
+}
+
+// quietFeed delivers nothing until ctx ends.
+type quietFeed struct{}
+
+func (quietFeed) Run(ctx context.Context, _ func(livewire.Change), _ func()) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// recordedConnection records its close code.
+type recordedConnection struct {
+	mutex sync.Mutex
+	code  int
+}
+
+func (c *recordedConnection) Close(code int, _ string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.code == 0 {
+		c.code = code
+	}
+}
+
+func (*recordedConnection) Send(any) error { return nil }
+
+func (c *recordedConnection) closed() int {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.code
+}
+
+// A connect whose generation the record raised before a newer one's, which connected and left
+// meanwhile, is not admitted: the generation never goes back (B82).
+func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
+	t.Parallel()
+	records := &scriptedRecords{generations: []int64{2, 1}}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	key := uuid.New()
+	newer, older := &recordedConnection{}, &recordedConnection{}
+
+	generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, newer)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), generation)
+	hub.Disconnect(t.Context(), key, 2, service.DisconnectClosed)
+
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, older)
+	require.NoError(t, err)
+	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
+	require.False(t, hub.Current(key, 1))
+}
+
+// unreadableKeys fails every read of a key.
+type unreadableKeys struct{}
+
+func (unreadableKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
+	return nil, errors.New("the database is away")
+}
+
+// A key the hub cannot read after the connect closes the connection with 1013: a key check fails
+// closed, and the agent dials again (B82).
+func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: unreadableKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+
+	key := uuid.New()
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	require.Error(t, err, "no welcome")
+	require.Equal(t, protocol.CloseTryAgain, connection.closed())
+	require.False(t, hub.Current(key, 1), "the closed connection is no connection")
+}
+
+// revokedKeys answers every key as revoked: the revocation landed after the connect's write.
+type revokedKeys struct{}
+
+func (revokedKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
+	return nil, model.ErrNotFound
+}
+
+// A revocation that commits between the connect's write and its registration is seen by the final
+// read: the connection is closed with 4401 and removed before any welcome (B82).
+func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: revokedKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+	key := uuid.New()
+
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	require.ErrorIs(t, err, model.ErrNotFound)
+	require.Equal(t, protocol.CloseUnauthorized, connection.closed())
+	require.False(t, hub.Current(key, 1))
+}
+
+// blockedRecords hold the reconciliation's read until released and answer every connect.
+type blockedRecords struct {
+	scriptedRecords
+	listing  chan struct{}
+	released chan struct{}
+}
+
+func (*blockedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, error) {
+	return 1, nil
+}
+
+func (r *blockedRecords) Stale(ctx context.Context, _ map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
+	close(r.listing)
+	select {
+	case <-r.released:
+	case <-ctx.Done():
+	}
+	return nil, false, nil
+}
+
+// A reconciliation waiting on the database holds no lock a connect of an agent needs (B82's 2 s
+// welcome).
+func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
+	t.Parallel()
+	records := &blockedRecords{listing: make(chan struct{}), released: make(chan struct{})}
+	defer close(records.released)
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = hub.Run(ctx) }()
+	<-records.listing
+
+	connecting, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	_, _, err = hub.Connect(connecting, uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	require.NoError(t, err)
+}
+
+// pausingLeadership leads by the time a write returns, but its fence ended the write: a pause
+// that resumed meanwhile.
+type pausingLeadership struct{}
+
+func (pausingLeadership) Available() error { return nil }
+func (pausingLeadership) Epoch() int64     { return 1 }
+func (pausingLeadership) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	fenced, cancel := context.WithCancelCause(ctx)
+	cancel(leadership.ErrNotLeading)
+	return fenced, func() { cancel(nil) }
+}
+
+// cancelledRecords fail every connect with its context's end.
+type cancelledRecords struct{ scriptedRecords }
+
+func (*cancelledRecords) Connect(ctx context.Context, _ uuid.UUID, _ model.AgentConnection) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+// A pause that ended the connect's write is a refusal as not the leader (4503), even when the
+// server leads again by the time the write returns.
+func TestAConnectAPauseEndedIsRefusedAsNotTheLeader(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &cancelledRecords{}, AgentKeys: activeKeys{}, Leadership: pausingLeadership{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	require.ErrorIs(t, err, leadership.ErrNotLeading)
+}
+
+// reconcilePass is one scripted outcome of the reconciliation.
+type reconcilePass struct {
+	more bool
+	err  error
+}
+
+// passingRecords answers the reconciliation's passes a test scripts and records when each ran.
+type passingRecords struct {
+	scriptedRecords
+	passes []reconcilePass
+	ran    chan time.Time
+}
+
+func (r *passingRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.ran <- time.Now()
+	if len(r.passes) == 0 {
+		return nil, false, nil
+	}
+	next := r.passes[0]
+	r.passes = r.passes[1:]
+	return nil, next.more, next.err
+}
+
+// resyncingFeed resynchronises once, then delivers nothing until ctx ends.
+type resyncingFeed struct{}
+
+func (resyncingFeed) Run(ctx context.Context, _ func(livewire.Change), resync func()) error {
+	resync()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A failed reconciliation is tried again after a backoff, a full pass at once, until a pass marks
+// every stale row: no row stays connected until the next resynchronisation (B82).
+func TestTheReconciliationRunsUntilAPassMarksEveryStaleRow(t *testing.T) {
+	t.Parallel()
+	records := &passingRecords{passes: []reconcilePass{{err: errors.New("the database is away")}, {more: true}, {}}, ran: make(chan time.Time, 8)}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- hub.Run(ctx) }()
+
+	var ran []time.Time
+	for range 3 {
+		select {
+		case at := <-records.ran:
+			ran = append(ran, at)
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "a pass did not follow", "passes so far: %d", len(ran))
+		}
+	}
+	require.GreaterOrEqual(t, ran[1].Sub(ran[0]), 900*time.Millisecond, "a failed pass backs off")
+	select {
+	case <-records.ran:
+		require.FailNow(t, "a pass that marked every stale row is followed by none")
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	require.NoError(t, <-stopped)
+}
+
+// revocableKeys answer an active agent key until revoke.
+type revocableKeys struct{ revoked atomic.Bool }
+
+func (k *revocableKeys) ByID(_ context.Context, id uuid.UUID) (*model.APIKey, error) {
+	if k.revoked.Load() {
+		return nil, model.ErrNotFound
+	}
+	return &model.APIKey{ID: id, Role: model.RoleAgent}, nil
+}
+
+// changingFeed resynchronises once, then delivers the changes a test sends.
+type changingFeed struct{ changes chan livewire.Change }
+
+func (f changingFeed) Run(ctx context.Context, onChange func(livewire.Change), resync func()) error {
+	resync()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case change := <-f.changes:
+			onChange(change)
+		}
+	}
+}
+
+// A revocation is not queued behind a reconciliation: a reconciliation stalled on the database
+// does not delay the revoked agent's 4401 (B82).
+func TestARevocationDoesNotWaitForAReconciliation(t *testing.T) {
+	t.Parallel()
+	records := &blockedRecords{listing: make(chan struct{}), released: make(chan struct{})}
+	defer close(records.released)
+	keys := &revocableKeys{}
+	feed := changingFeed{changes: make(chan livewire.Change, 1)}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: records, AgentKeys: keys, ChangeFeed: feed,
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	key, connection := uuid.New(), &recordedConnection{}
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = hub.Run(ctx) }()
+	<-records.listing // the reconciliation waits on the database
+
+	keys.revoked.Store(true)
+	feed.changes <- livewire.Change{Table: "api_keys", ID: key.String()}
+	require.Eventually(t, func() bool { return connection.closed() == protocol.CloseUnauthorized }, 5*time.Second, 10*time.Millisecond)
+}
+
+// leadingAgain does not lead at its first check and leads from then on: a resume in the middle
+// of a key check.
+type leadingAgain struct{ checked atomic.Int32 }
+
+func (l *leadingAgain) Available() error {
+	if l.checked.Add(1) == 1 {
+		return leadership.ErrNotLeading
+	}
+	return nil
+}
+func (*leadingAgain) Epoch() int64 { return 1 }
+func (*leadingAgain) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
+
+// A final key read that failed while the server did not lead refuses the dial with 4503, even
+// when the server leads again a moment later.
+func TestAKeyReadThatFailedInAPauseRefusesTheDialAsNotTheLeader(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: unreadableKeys{}, Leadership: &leadingAgain{},
+		ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
+	require.ErrorIs(t, err, leadership.ErrNotLeading)
+	require.Equal(t, protocol.CloseNotLeader, connection.closed())
+}
+
+// flakyKeys fail a key's read first, then answer it revoked.
+type flakyKeys struct{ reads atomic.Int32 }
+
+func (k *flakyKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
+	if k.reads.Add(1) == 1 {
+		return nil, errors.New("the database is away")
+	}
+	return nil, model.ErrNotFound
+}
+
+// revocations is an observer that owns the runs of one agent and records its revocations.
+type revocations struct {
+	owner   uuid.UUID
+	revoked chan uuid.UUID
+}
+
+func (*revocations) Connected(context.Context, uuid.UUID, int64, model.AgentConnection, service.AgentConnection) (service.AgentWelcome, error) {
+	return service.AgentWelcome{}, nil
+}
+func (*revocations) Received(uuid.UUID, int64, string, []byte) error { return nil }
+func (*revocations) Disconnected(uuid.UUID, int64)                   {}
+func (r *revocations) Revoked(key uuid.UUID)                         { r.revoked <- key }
+func (r *revocations) Owners() []uuid.UUID                           { return []uuid.UUID{r.owner} }
+
+// A key check that failed is checked again: the revocation of an agent without a connection is
+// not lost to a failed read (B82).
+func TestAFailedKeyCheckIsCheckedAgain(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{}, AgentKeys: &flakyKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	observer := &revocations{owner: uuid.New(), revoked: make(chan uuid.UUID, 1)}
+	hub.SetObserver(observer)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = hub.Run(ctx) }()
+
+	hub.Check(observer.owner)
+	select {
+	case key := <-observer.revoked:
+		require.Equal(t, observer.owner, key)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the failed check was not checked again")
+	}
+}

@@ -16,10 +16,11 @@ type Role string
 const (
 	RoleAdmin  Role = "admin"
 	RoleMember Role = "member"
+	RoleAgent  Role = "agent"
 )
 
 // Roles are every role, in the order the generated clients list them.
-func Roles() []Role { return []Role{RoleAdmin, RoleMember} }
+func Roles() []Role { return []Role{RoleAdmin, RoleMember, RoleAgent} }
 
 // RecipeKind says how much a recipe runs (design B13).
 type RecipeKind string
@@ -162,6 +163,9 @@ type RunItem struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (design B75); the
 	// run's record stays, its log is gone.
 	FilesPrunedAt *time.Time `json:"filesPrunedAt"`
+	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
+	// a push of the run while it waited (design B117): its waiting deadline lies past it.
+	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.
@@ -301,10 +305,27 @@ type KeyItem struct {
 	RevokedAt *time.Time `json:"revokedAt"`
 }
 
+// AgentItem is an agent as the record knows it (design B82): its key, the session and version
+// of its process, the limits and slots its hello declared, the generation of its current
+// connection and when that connected and, once it ended, disconnected.
+type AgentItem struct {
+	ID             uuid.UUID  `json:"id"` // the agent's key
+	Name           string     `json:"name"`
+	Session        uuid.UUID  `json:"session"`
+	Version        string     `json:"version"`
+	CPUs           float64    `json:"cpus"`
+	MemoryBytes    int64      `json:"memoryBytes"`
+	Processes      int        `json:"processes"`
+	Capacity       int        `json:"capacity"`
+	Generation     int64      `json:"generation"`
+	ConnectedAt    time.Time  `json:"connectedAt"`
+	DisconnectedAt *time.Time `json:"disconnectedAt"`
+}
+
 // CreateKeyRequest issues an API key.
 type CreateKeyRequest struct {
 	Name string `json:"name" validate:"required"`
-	Role Role   `json:"role" validate:"required,oneof=admin member"`
+	Role Role   `json:"role" validate:"required,oneof=admin member agent"`
 }
 
 // IssuedKeyItem is a key just issued; Key is shown this once.

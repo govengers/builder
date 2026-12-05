@@ -151,6 +151,22 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 // run entered the state. A move to the state the run is in writes nothing and answers the run.
 // operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.move(ctx, id, operation, nil, move)
+}
+
+// MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
+// collection's window it was moved past being maintenanceUntil (nil: none), the one the deadline
+// was armed for: a window that moved it meanwhile wins, and the move is decided again on the run
+// as it is then (B66, B117).
+func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operation string, maintenanceUntil *time.Time, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move)
+}
+
+// maintenanceGuard is the end of a collection's window a move expects the run to hold.
+type maintenanceGuard struct{ until *time.Time }
+
+// move is Move, guarded besides on the run's maintenance end when guard is set.
+func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
@@ -168,8 +184,11 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 			moved = current // a repeated move, idempotent where the model allows it (B66)
 			return errNoChange
 		}
-		parameters := toMoveRunParameters(next, current.State)
+		parameters := toMoveRunParameters(next, *current)
 		parameters.Judged = judgesItsKey(*current, next)
+		if guard != nil {
+			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, guard.until
+		}
 		written, err := queries.MoveRun(ctx, parameters)
 		if err != nil {
 			return err
@@ -218,7 +237,7 @@ func moveWithin(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move f
 	if err != nil {
 		return nil, err
 	}
-	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, current.State))
+	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, *current))
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +468,8 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	return toRun(row.Run, row.Project, row.FilesPrunedAt), nil
 }
 
-func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunParams {
+func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
+	expected := current.State
 	stages := run.Stages
 	parameters := sqlc.MoveRunParams{
 		ID: run.ID, ExpectedState: string(expected), State: string(run.State), Summary: run.Summary, CancelledBy: run.CancelledBy,
@@ -463,6 +483,7 @@ func toMoveRunParameters(run model.Run, expected model.RunState) sqlc.MoveRunPar
 		LogBytes:        stages.LogBytes,
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
+		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
 	}
 	if run.SavedSeconds != nil {
 		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
@@ -498,6 +519,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
+		MaintenanceUntil: row.MaintenanceUntil,
 		Stages: model.Stages{
 			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
 			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
@@ -529,6 +551,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	if row.ImageDigest != nil {
 		run.ImageDigest = *row.ImageDigest
 	}
+	run.AgentID, run.AgentSession, run.AssignmentFence = row.AgentID, row.AgentSession, row.AssignmentFence
 	if row.TreeHash != nil {
 		run.Tree = *row.TreeHash
 	}
@@ -595,6 +618,31 @@ func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince ti
 	return nil
 }
 
+// RecordMaintenance records until, the end of the collection's window that refused a push of the
+// waiting run, which moves its waiting deadline (B66, B117), guarded on the run waiting and on
+// until being later than the end recorded: no state changes (B62). Outside the engine it writes
+// its own audit row (INT-001); a write that moves nothing writes none. It answers whether it
+// wrote.
+func (r *RunRepository) RecordMaintenance(ctx context.Context, id uuid.UUID, until time.Time) (bool, error) {
+	written := false
+	change := Change{Operation: "recordRunMaintenance", Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		rows, err := queries.RecordRunMaintenance(ctx, sqlc.RecordRunMaintenanceParams{ID: id, MaintenanceUntil: &until})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return errNoChange
+		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("record the maintenance of run %s: %w", id, mapError(err))
+	}
+	return written, nil
+}
+
 // RecordCancelledStages writes the stages a cancelled run's execution passed (B8), guarded on the
 // run being cancelled: no state changes (B62), and a stage the record holds stays. Outside the
 // engine it writes its own audit row (INT-001); a run that is not cancelled, or whose stages were
@@ -623,4 +671,17 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 		return false, fmt.Errorf("record the stages of cancelled run %s: %w", id, mapError(err))
 	}
 	return written, nil
+}
+
+// RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
+func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunningOfAgent(ctx, &agent)
+	if err != nil {
+		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, mapError(err))
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
+	}
+	return runs, nil
 }

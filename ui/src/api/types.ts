@@ -4,6 +4,21 @@ import type { BatchCall, BatchResult, ChangeOperation, DistinctValue, ErrorBody,
 
 export type { BatchCall, BatchResult, ChangeOperation, DistinctValue, ErrorBody, ErrorCode, FilterItem, FilterRequest, ListResponse, PresenceItem, RelativeTime, Version }
 
+/** github.com/govengers/builder/pkg/api.AgentItem */
+export interface AgentItem {
+  id: string
+  name: string
+  session: string
+  version: string
+  cpus: number
+  memoryBytes: number
+  processes: number
+  capacity: number
+  generation: number
+  connectedAt: string
+  disconnectedAt: string | null
+}
+
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
 export interface CreateKeyRequest {
   name: string
@@ -89,7 +104,7 @@ export interface RequestedRunItem {
 }
 
 /** github.com/govengers/builder/pkg/api.Role */
-export type Role = 'admin' | 'member'
+export type Role = 'admin' | 'member' | 'agent'
 
 /** github.com/govengers/builder/pkg/api.RunFiguresItem */
 export interface RunFiguresItem {
@@ -143,6 +158,7 @@ export interface RunItem {
   sourceRun: string | null
   savedSeconds: number | null
   filesPrunedAt: string | null
+  maintenanceUntil: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */

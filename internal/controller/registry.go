@@ -45,19 +45,21 @@ type RegistryOptions struct {
 	FiguresService *service.FiguresService
 	// HousekeepingService takes the requests of a housekeeping pass (B75).
 	HousekeepingService *service.HousekeepingService
-	Observer            livewire.Observer
-	StartUnit           livewire.UnitStarter
+	// AgentHub answers the agents (B82).
+	AgentHub  *service.AgentHub
+	Observer  livewire.Observer
+	StartUnit livewire.UnitStarter
 }
 
 // NewRegistry declares the API of M1 (docs/design.md): projects, runs and API keys.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil || options.HousekeepingService == nil ||
-		options.FiguresService == nil {
-		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService and the FiguresService")
+		options.FiguresService == nil || options.AgentHub == nil {
+		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService, the FiguresService and the AgentHub")
 	}
 	return newRegistry(&controllers{
 		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
-		figures: options.FiguresService,
+		figures: options.FiguresService, agents: options.AgentHub,
 	}, options.Observer, options.StartUnit)
 }
 
@@ -66,7 +68,7 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 func Contract() (*livewire.Registry, error) {
 	return newRegistry(&controllers{
 		projects: &service.ProjectService{}, runs: &service.RunService{}, keys: &service.KeyService{}, housekeeping: &service.HousekeepingService{},
-		figures: &service.FiguresService{},
+		figures: &service.FiguresService{}, agents: &service.AgentHub{},
 	}, nil, nil)
 }
 
@@ -77,6 +79,7 @@ type controllers struct {
 	keys         *service.KeyService
 	housekeeping *service.HousekeepingService
 	figures      *service.FiguresService
+	agents       *service.AgentHub
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -110,6 +113,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		livewire.NewMutation("runHousekeeping", http.MethodPost, "/housekeeping", &livewire.MutationOptions[livewire.NoParameters, livewire.NoBody, api.HousekeepingItem]{
 			Description: "Requests a housekeeping pass (design B75): the files and accepted refs of runs past the retention go, git packs and prunes. A worker starts it within a minute; a pass already waiting takes the request.",
 			Check:       isAdmin, Status: http.StatusAccepted, Handle: declarations.runHousekeeping,
+		}),
+		livewire.NewList("agents", "/agents", &livewire.ListOptions[api.AgentItem, livewire.NoParameters]{
+			Description: "The agents that connected (design B82), the most recently connected first, at most 1000: each key's session, version, limits, slots and the generation of its current connection.",
+			Tables:      []string{"agents"}, Read: isAdmin, Load: declarations.listAgents,
 		}),
 		livewire.NewList("keys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
 			Description: "The newest API keys, revoked ones included, at most 1000.",
@@ -241,6 +248,14 @@ func (c *controllers) runHousekeeping(ctx context.Context, _ *livewire.NoParamet
 		return nil, responseError(err)
 	}
 	return &api.HousekeepingItem{JobID: job}, nil
+}
+
+func (c *controllers) listAgents(ctx context.Context, _ *livewire.NoParameters) ([]api.AgentItem, error) {
+	agents, err := c.agents.List(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return mapItems(agents, toAgentItem), nil
 }
 
 func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([]api.KeyItem, error) {

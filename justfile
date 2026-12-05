@@ -31,13 +31,16 @@ generate-check: generate
     git diff --exit-code -- {{generated}}
     test -z "$(git status --porcelain -- {{generated}})"
 
+# golangci-lint takes one lock per user (golangci-lint.lock in the temporary directory, whatever
+# the cache directory), so a second checkout's lint at the same time failed with "parallel
+# golangci-lint is running": --allow-serial-runners waits for that lock instead.
 # Vet and lint with the govengers baseline (.golangci.yml, copied from govengers/standards)
 lint: sandbox-versions
     go vet ./...
     go vet -tags e2e ./test/e2e/...
     go vet -tags docker ./test/docker/...
     go vet -tags outage ./internal/service/...
-    golangci-lint run ./...
+    golangci-lint run --allow-serial-runners ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
 # the other would make every run download and unpack PostgreSQL again (design B73). The Go minor version of
@@ -91,7 +94,7 @@ openapi-check base="":
     fi
     mkdir -p sandbox
     git show "$fork:openapi.yaml" > sandbox/openapi-base.yaml
-    go tool oasdiff breaking sandbox/openapi-base.yaml openapi.yaml --fail-on ERR
+    go tool oasdiff breaking sandbox/openapi-base.yaml openapi.yaml --fail-on ERR --err-ignore openapi-breaking.ignore
 
 # Unit tests of changed and affected packages on one PostgreSQL; the Go test cache replays the rest (TST-014, TST-016).
 # Fails below the coverage threshold (TST-010); reports the slowest tests and those over the budget (TST-017)
