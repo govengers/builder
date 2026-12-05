@@ -87,9 +87,12 @@ type FakeAgent struct {
 
 	mutex   sync.Mutex
 	frames  [][]byte      // text frames read and not yet taken
-	arrived chan struct{} // a frame was queued
-	ended   chan struct{} // the reader ended; err says why
-	err     error
+	done    bool          // the reader ended; err says why
+	err     error         // set with done
+	arrived chan struct{} // wakes a read: a frame was queued
+	ended   chan struct{} // wakes a read and the test's end: the reader ended
+	// waiting, when set, runs when a read found nothing and is about to wait (a test of Next).
+	waiting func()
 }
 
 // AgentDial are a fake agent's dial: its key, and the subprotocols it offers (the version's when
@@ -123,8 +126,14 @@ func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
 	connection, response, err := dialer.DialContext(t.Context(), url, header)
 	require.NoError(t, err)
 	_ = response.Body.Close()
+	return newFakeAgent(t, connection, dial.Silent)
+}
+
+// newFakeAgent starts the reader of an agent's connection; the test's end closes it.
+func newFakeAgent(t *testing.T, connection *websocket.Conn, silent bool) *FakeAgent {
+	t.Helper()
 	agent := &FakeAgent{t: t, Connection: connection, arrived: make(chan struct{}, 1), ended: make(chan struct{})}
-	if dial.Silent {
+	if silent {
 		connection.SetPingHandler(func(string) error { return nil })
 	}
 	go agent.read()
@@ -143,7 +152,7 @@ func (f *FakeAgent) read() {
 		kind, data, err := f.Connection.ReadMessage()
 		f.mutex.Lock()
 		if err != nil {
-			f.err = err
+			f.err, f.done = err, true
 			f.mutex.Unlock()
 			return
 		}
@@ -159,7 +168,8 @@ func (f *FakeAgent) read() {
 }
 
 // Next takes the next text frame the server sent within within: ErrNoFrame when none came, the
-// connection's end (a *websocket.CloseError for a close frame) when it ended first.
+// connection's end (a *websocket.CloseError for a close frame) once every frame before it was
+// taken. The queue and the end are read together under the mutex; the channels only wake.
 func (f *FakeAgent) Next(within time.Duration) ([]byte, error) {
 	timer := time.NewTimer(within)
 	defer timer.Stop()
@@ -171,12 +181,13 @@ func (f *FakeAgent) Next(within time.Duration) ([]byte, error) {
 			f.mutex.Unlock()
 			return data, nil
 		}
-		err := f.err
+		done, err := f.done, f.err
 		f.mutex.Unlock()
-		select {
-		case <-f.ended:
+		if done {
 			return nil, err
-		default:
+		}
+		if f.waiting != nil {
+			f.waiting()
 		}
 		select {
 		case <-f.arrived:
