@@ -23,9 +23,15 @@ type ProjectService struct {
 	projects         *repository.ProjectRepository
 	mirror           originChanges
 	locks            *ProjectLocks
-	shutdown         context.Context //nolint:containedctx // the server's life, which ends a mirror's reset
+	leadership       resetFence
 	mirrorResetBound time.Duration
 	fetches          fetchRequests
+}
+
+// resetFence ends a mirror's reset when the server stops leading (leadership.Leader): a reset under
+// a server that no longer leads holds the project's lock for nothing.
+type resetFence interface {
+	FenceContext(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // fetchRequests ask for a fetch of a project's origin (OriginService).
@@ -48,9 +54,9 @@ type ProjectServiceOptions struct {
 	// Locks are the projects' admission boundaries (B114), required with Mirror: the reset runs
 	// under the project's.
 	Locks *ProjectLocks
-	// Shutdown is the server's life, required with Mirror: a mirror's reset does not end with the
-	// request that asked for it, but ends at the server's shutdown.
-	Shutdown context.Context //nolint:containedctx // the server's life
+	// Leadership, required with Mirror, ends a mirror's reset when the server stops leading (its
+	// shutdown included): the reset does not end with the request that asked for it.
+	Leadership resetFence
 	// MirrorResetBound bounds a mirror's reset; 0 is two minutes.
 	MirrorResetBound time.Duration
 	// Fetches take the admin's fetchOrigin (B112 (3)). A project created with a mirrored origin and
@@ -61,11 +67,11 @@ type ProjectServiceOptions struct {
 
 // NewProjectService fails without the ProjectRepository, and with a Mirror but no Locks.
 func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) {
-	if options == nil || options.ProjectRepository == nil || options.Mirror != nil && (options.Locks == nil || options.Shutdown == nil) {
-		return nil, errors.New("project service: ProjectRepository is required, and Locks and Shutdown with a Mirror")
+	if options == nil || options.ProjectRepository == nil || options.Mirror != nil && (options.Locks == nil || options.Leadership == nil) {
+		return nil, errors.New("project service: ProjectRepository is required, and Locks and Leadership with a Mirror")
 	}
 	return &ProjectService{
-		projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks, shutdown: options.Shutdown,
+		projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks, leadership: options.Leadership,
 		mirrorResetBound: cmp.Or(options.MirrorResetBound, defaultMirrorResetBound),
 		fetches:          options.Fetches,
 	}, nil
@@ -212,15 +218,15 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 }
 
 // resetMirror runs the mirror's reset on a context of its own: not the request's, whose end would
-// cut a ref transaction mid-way, but bounded by mirrorResetBound and ended at the server's
-// shutdown. Either end interrupts git, never kills it; a reset cut so leaves the change
-// uncommitted, and the next mark compares the marker with the row.
+// cut a ref transaction mid-way, but bounded by mirrorResetBound and ended when the server stops
+// leading (its shutdown included). Either end interrupts git, never kills it; a reset cut so
+// leaves the change uncommitted, and the next mark compares the marker with the row.
 func (s *ProjectService) resetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error {
 	resetting, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.mirrorResetBound)
 	defer cancel()
-	stop := context.AfterFunc(s.shutdown, cancel)
-	defer stop()
-	return s.mirror.ResetMirror(resetting, project, urlGeneration)
+	fenced, release := s.leadership.FenceContext(resetting)
+	defer release()
+	return s.mirror.ResetMirror(fenced, project, urlGeneration)
 }
 
 // generationsMove says whether a change raises either of the origin's generations (B110).

@@ -50,7 +50,7 @@ func TestAChangeOfTheOriginResetsTheMirrorBeforeItCommits(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	mirror := &mirrorResets{locks: service.NewProjectLocks()}
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Shutdown: t.Context()})
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Leadership: alwaysLeading{}})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -82,7 +82,7 @@ func TestAChangeThatKeepsTheGenerationsTakesNoLock(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	mirror := &mirrorResets{locks: service.NewProjectLocks()}
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Shutdown: t.Context()})
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Leadership: alwaysLeading{}})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -106,7 +106,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	locks := service.NewProjectLocks()
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: &mirrorResets{locks: locks}, Locks: locks, Shutdown: t.Context()})
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: &mirrorResets{locks: locks}, Locks: locks, Leadership: alwaysLeading{}})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -159,7 +159,7 @@ func newOriginFixture(t *testing.T, mirror interface {
 	if resets, isFake := mirror.(*mirrorResets); isFake {
 		resets.locks = fixture.locks
 	}
-	options := &service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: fixture.locks, Shutdown: t.Context()}
+	options := &service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: fixture.locks, Leadership: alwaysLeading{}}
 	if configure != nil {
 		configure(options)
 	}
@@ -257,12 +257,28 @@ func TestARequestThatEndsDuringTheResetDoesNotCutIt(t *testing.T) {
 	require.NoError(t, reset.cutBy(), "the reset ran to its end: a ref transaction is never cut by a request")
 }
 
-func TestTheServersShutdownAndTheResetsBoundEndAReset(t *testing.T) {
+// alwaysLeading is a leadership that never ends.
+type alwaysLeading struct{}
+
+func (alwaysLeading) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return ctx, func() {}
+}
+
+// leadingUntil is a leadership that ends when its context does.
+type leadingUntil struct{ leading context.Context } //nolint:containedctx // the leading period
+
+func (l leadingUntil) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	fenced, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(l.leading, cancel)
+	return fenced, func() { stop(); cancel() }
+}
+
+func TestTheEndOfLeadingAndTheResetsBoundEndAReset(t *testing.T) {
 	t.Parallel()
-	shutdown, stop := context.WithCancel(t.Context())
+	leading, stop := context.WithCancel(t.Context())
 	shut := &delayedReset{delay: time.Minute}
-	fixture := newOriginFixture(t, shut, func(options *service.ProjectServiceOptions) { options.Shutdown = shutdown })
-	time.AfterFunc(100*time.Millisecond, stop)
+	fixture := newOriginFixture(t, shut, func(options *service.ProjectServiceOptions) { options.Leadership = leadingUntil{leading: leading} })
+	time.AfterFunc(100*time.Millisecond, stop) // the server stops leading
 
 	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
 
@@ -369,13 +385,13 @@ func TestAPublicationReadsTheRowWithALockWhileAnOutcomeIsUnknown(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "the fence waited for the change's commit: a plain read would have answered the row before it")
 }
 
-func TestAMirrorWithoutTheServersShutdownIsRefused(t *testing.T) {
+func TestAMirrorWithoutTheLeadershipIsRefused(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	_, err := service.NewProjectService(&service.ProjectServiceOptions{
 		ProjectRepository: repositories.Projects, Mirror: &mirrorResets{}, Locks: service.NewProjectLocks(),
 	})
-	require.Error(t, err, "a reset needs the server's shutdown to end at")
+	require.Error(t, err, "a reset needs the leadership to end with")
 }
 
 func TestAPublicationsLockingReadSettlesAnUnknownOutcomeAndPublishes(t *testing.T) {
@@ -522,4 +538,19 @@ func TestAChangeOfTheURLRequestsAFetchWhateverItsCommit(t *testing.T) {
 	_, err = fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 	require.NoError(t, err)
 	require.Len(t, fetches.requested, 1, "a change without a reset reaches the origins through the change feed")
+}
+
+func TestAPublicationsLockingReadEndsWithTheFetchsContext(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	fixture.locks.Unknown(fixture.created.ID)
+	fixture.lockRow(t) // a transaction that holds the row past the fetch's budget
+	fetching, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	began := time.Now()
+	_, err := newFencedPublisher(t, fixture, &mirrorStore{heads: map[string]string{}}).Publish(fetching, fixture.publication(fixture.created.OriginGeneration))
+
+	require.Error(t, err)
+	require.Less(t, time.Since(began), 5*time.Second, "the read ends with the fetch's bound (the origin service's budget), not the row's holder")
 }
