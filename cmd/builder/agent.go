@@ -123,7 +123,7 @@ func serveAgent() error {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, limits, logs, noWorkspaceCheckoutYet), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values, limits, logs, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err
@@ -147,7 +147,7 @@ func serveAgent() error {
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
 // (B88) and checkout's workspaces, each sandbox under limits.
 func executionsOf(
-	values *agentSettings, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout,
+	values *agentSettings, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout, emitter wideevent.Emitter,
 ) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
 	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
@@ -156,7 +156,7 @@ func executionsOf(
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
-			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logs, Checkout: checkout, Shutdown: shutdown,
+			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logs, Checkout: checkout, Shutdown: shutdown, Emitter: emitter,
 		})
 		if err != nil {
 			return nil, err

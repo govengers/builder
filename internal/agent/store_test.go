@@ -93,3 +93,29 @@ func TestARemovalAfterAFailedSyncFinishesTheDirectory(t *testing.T) {
 	_, err := os.Stat(execute.RunDirectory(directory, run))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+// A file of valid JSON whose field has the wrong type may be another fence's: neither removal
+// deletes it, both answer the decoding error; a file that is not JSON at all goes (B86).
+func TestOnlyAFileThatIsNotJSONGoesBlind(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"outcome.json", "released"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			store := agent.NewFileStore(directory, newEvents().emitter())
+			remove := store.RemoveOutcome
+			if name == "released" {
+				remove = store.RemoveReleased
+			}
+			run := uuid.New()
+			file := filepath.Join(execute.RunDirectory(directory, run), name)
+			require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+			require.NoError(t, os.WriteFile(file, []byte(`{"run":"`+run.String()+`","fence":"two"}`), 0o600))
+			require.Error(t, remove(runs.Pair{Run: run, Fence: 1}), "its fence cannot be verified")
+			require.FileExists(t, file)
+			require.NoError(t, os.WriteFile(file, []byte("{"), 0o600))
+			require.NoError(t, remove(runs.Pair{Run: run, Fence: 1}))
+			require.NoFileExists(t, file)
+		})
+	}
+}

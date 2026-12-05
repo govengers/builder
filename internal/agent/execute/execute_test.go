@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/engine"
@@ -54,6 +55,9 @@ type fakeRuntime struct {
 	checkErr error                                 // what the checkout answers
 	options  func(execute.Options) execute.Options // shapes the executor's options last, if set
 
+	failKills    int  // the next kills that fail
+	kills        int  // the kills asked for
+	runsUntil    bool // the container runs until a kill succeeds, as inspected
 	failRemovals int  // the next container removals that fail
 	loseCreate   bool // the container's create answers an error after it made the container
 	gone         bool // an inspection finds no container
@@ -158,6 +162,12 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 
 func (r *fakeRuntime) KillContainer(_ context.Context, id string) error {
 	r.mutex.Lock()
+	r.kills++
+	if r.failKills > 0 {
+		r.failKills--
+		r.mutex.Unlock()
+		return errors.New("the daemon does not answer")
+	}
 	r.killed = true
 	r.state.FinishedAt = time.Now()
 	lost := r.lost
@@ -188,7 +198,11 @@ func (r *fakeRuntime) InspectContainer(context.Context, string) (engine.Containe
 	if r.gone {
 		return engine.ContainerState{}, engine.ErrNotFound
 	}
-	return r.state, nil
+	state := r.state
+	if r.runsUntil {
+		state.Running = !r.killed
+	}
+	return state, nil
 }
 
 // fakeRunner is one scripted runner.
@@ -889,4 +903,63 @@ func TestAnExecutorNeedsTheShutdownContext(t *testing.T) {
 		Cgroups: execute.Cgroups{Root: data}, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.ErrorContains(t, err, "Shutdown")
+}
+
+// A stopped execution's container is killed again while a kill fails, until the runtime confirms
+// its end, each failure said on a wide event, before the log's sync, which may stall (B85).
+func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true}
+	started := make(chan struct{})
+	runtime.script = func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		close(started)
+		runner.read(protocol.TypeStop)
+	}
+	syncing, stalled := make(chan struct{}), make(chan struct{})
+	var killsAtSync int
+	var runningAtSync bool
+	sync := func(file *os.File) error {
+		runtime.mutex.Lock()
+		killsAtSync, runningAtSync = runtime.kills, !runtime.killed
+		runtime.mutex.Unlock()
+		close(syncing)
+		<-stalled // a log sync that hangs
+		return file.Sync()
+	}
+	var failures atomic.Int32
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: boundedLogs(t, data, 0, 0, sync), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+		Emitter: wideevent.EmitterFunc(func(event *wideevent.Event) {
+			if event.FieldsMap()["name"] == "execute.kill" {
+				failures.Add(1)
+			}
+		}),
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		<-started
+		cancel()
+	}()
+	done := make(chan execute.Result, 1)
+	go func() {
+		done <- executor.Execute(ctx, execute.Assignment{
+			Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
+			Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		})
+	}()
+	select {
+	case <-syncing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the log's sync never came")
+	}
+	require.Equal(t, 2, killsAtSync, "the failed kill was tried again")
+	require.False(t, runningAtSync, "the container stopped before the log's sync")
+	require.Equal(t, int32(1), failures.Load(), "the failed kill was said")
+	close(stalled)
+	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
 }
