@@ -87,7 +87,7 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	started := &started{address: listener.Addr().String(), events: recorded}
 
 	require.Eventually(t, func() bool { status, _ := started.get(t, health.ReadinessRoute); return status == http.StatusOK },
-		10*time.Second, 50*time.Millisecond, "ready: its socket up, its runtime answering")
+		liveness, 50*time.Millisecond, "ready: its socket up, its runtime answering")
 	session := fmt.Sprint(field(recorded.await(t, "startup.agent"), "agent", "session"))
 	list, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
 	require.NoError(t, err)
@@ -99,5 +99,5 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	require.Eventually(t, func() bool {
 		status, body := started.get(t, health.ReadinessRoute)
 		return status == http.StatusServiceUnavailable && strings.Contains(body, `"runtime":"failed"`)
-	}, 10*time.Second, 50*time.Millisecond, "not ready once the runtime is silent")
+	}, liveness, 50*time.Millisecond, "not ready once the runtime is silent")
 }
