@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,46 +22,79 @@ import (
 const packedRefsLock = "packed-refs.lock"
 
 // refsLock is the file at a project repository's root whose flock fences the server's ref
-// writers from the removal of a stale packed-refs.lock (B75). Every git of the server that writes
+// writers from the removal of stale ref locks (B75). Every git of the server that writes
 // the repository's refs runs while the server holds it shared and inherits that descriptor, so a
 // git that outlives its call, or its server, still holds it; a removal holds it exclusive. While
-// the removal holds it, no git of the server can hold packed-refs.lock: one found then is stale.
+// the removal holds it, no git of the server can hold a ref lock: one found then is stale.
 const refsLock = "builder-refs.lock"
 
-// ErrRefsBusy is a removal of a stale packed-refs.lock that did not get the repository's refs
+// ErrRefsBusy is a removal of stale ref locks that did not get the repository's refs
 // lock: a git of the server that writes refs, or one that outlived its server, holds it.
 var ErrRefsBusy = errors.New("git: a git that writes the repository's refs is alive")
 
 // recoveryWait bounds a failed ref write's wait for the repository's refs lock (gitWritingRefs).
 const recoveryWait = 10 * time.Second
 
-// RemoveStalePackedRefsLock removes the packed-refs.lock at the root of the project's repository
-// while it holds the repository's refs lock exclusive (refsLock), and answers whether it went and
-// its age by its modification time, for the report only. within bounds the wait for the refs
-// lock; zero takes it only if it is free at once. A busy lock is ErrRefsBusy, no lock is no error.
-func (r *Repositories) RemoveStalePackedRefsLock(ctx context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error) {
-	return removeStalePackedRefsLock(ctx, r.Path(project), within)
+// StaleRefLocks are the lock files a removal took away: how many, and the age of the oldest by
+// its modification time, for the report only.
+type StaleRefLocks struct {
+	Files  int
+	Oldest time.Duration
 }
 
-func removeStalePackedRefsLock(ctx context.Context, repository string, within time.Duration) (time.Duration, bool, error) {
+// RemoveStaleRefLocks removes, while it holds the repository's refs lock exclusive (refsLock),
+// every lock a killed ref transaction leaves: packed-refs.lock at the repository's root and every
+// *.lock below refs/. While the exclusive lock is held, no git of the server, and none that
+// outlived one, holds any of them, whatever their age. within bounds the wait for the refs lock;
+// zero takes it only if it is free at once. A busy lock is ErrRefsBusy.
+func (r *Repositories) RemoveStaleRefLocks(ctx context.Context, project uuid.UUID, within time.Duration) (StaleRefLocks, error) {
+	return removeStaleRefLocks(ctx, r.Path(project), within)
+}
+
+func removeStaleRefLocks(ctx context.Context, repository string, within time.Duration) (StaleRefLocks, error) {
 	exclusive, err := lockRefs(ctx, repository, syscall.LOCK_EX, within)
 	if err != nil {
-		return 0, false, err
+		return StaleRefLocks{}, err
 	}
 	defer closeRefsLock(exclusive)
-	path := filepath.Join(repository, packedRefsLock)
-	information, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil
-	}
+	root, err := os.OpenRoot(repository)
 	if err != nil {
-		return 0, false, fmt.Errorf("git: inspect %s: %w", path, err)
+		return StaleRefLocks{}, fmt.Errorf("git: open %s: %w", repository, err)
 	}
-	// A link of that name goes itself, never its target; no other lock is touched.
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return 0, false, fmt.Errorf("git: remove %s: %w", path, err)
+	defer func() { _ = root.Close() }() // read and removals done
+	var removed StaleRefLocks
+	now := time.Now()
+	// Every name is inspected with Lstat and removed itself: a link goes, never its target, and
+	// os.Root keeps every path inside the repository.
+	remove := func(name string) error {
+		information, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("git: inspect %s: %w", name, err)
+		}
+		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("git: remove %s in %s: %w", name, repository, err)
+		}
+		removed.Files++
+		removed.Oldest = max(removed.Oldest, now.Sub(information.ModTime()))
+		return nil
 	}
-	return time.Since(information.ModTime()), true, nil
+	failures := []error{remove(packedRefsLock)}
+	err = fs.WalkDir(root.FS(), "refs", func(name string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lock") {
+			failures = append(failures, remove(name))
+		}
+		return nil
+	})
+	return removed, errors.Join(append(failures, err)...)
 }
 
 // lockRefs takes the repository's refs lock as how says: within zero takes it once, else waits
@@ -95,26 +129,27 @@ func closeRefsLock(file *os.File) {
 }
 
 // gitWritingRefs runs a git that writes the refs of call.refs while the server holds the
-// repository's refs lock shared and git inherits it. A write that fails while a packed-refs.lock
-// exists is recovered once: the shared lock is let go first (never upgraded in place), the stale
-// lock is removed under the exclusive one, bounded by recoveryWait, and the write runs again,
-// when its input can be read again. The removal is on the unit of work's wide event.
+// repository's refs lock shared and git inherits it. A write that fails on a lock that exists (a
+// packed-refs.lock, or git's "File exists" for a ref's lock) is recovered once: the shared lock is
+// let go first (never upgraded in place), the stale locks are removed under the exclusive one,
+// bounded by recoveryWait, and the write runs again, when its input can be read again. The
+// removal is on the unit of work's wide event.
 func (r *Repositories) gitWritingRefs(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	output, err := r.gitSharingRefs(ctx, directory, call)
-	if err == nil || ctx.Err() != nil || !exists(filepath.Join(call.refs, packedRefsLock)) {
+	if err == nil || ctx.Err() != nil || !lockedOut(err, call.refs) {
 		return output, err
 	}
 	input, rewindable := call.stdin.(io.Seeker)
 	if call.stdin != nil && !rewindable {
 		return output, err
 	}
-	age, removed, removeError := removeStalePackedRefsLock(ctx, call.refs, recoveryWait)
+	removed, removeError := removeStaleRefLocks(ctx, call.refs, recoveryWait)
+	if removed.Files > 0 {
+		wideevent.FromContext(ctx).String("git.stale_ref_locks.repository", filepath.Base(call.refs)).
+			Int("git.stale_ref_locks.files", removed.Files).Int64("git.stale_ref_locks.oldest_seconds", int64(removed.Oldest.Seconds()))
+	}
 	if removeError != nil {
 		return output, errors.Join(err, removeError)
-	}
-	if removed {
-		wideevent.FromContext(ctx).String("git.stale_ref_lock.repository", filepath.Base(call.refs)).
-			Int64("git.stale_ref_lock.age_seconds", int64(age.Seconds()))
 	}
 	if input != nil {
 		if _, seekError := input.Seek(0, io.SeekStart); seekError != nil {
@@ -142,8 +177,12 @@ func (r *Repositories) gitSharingRefs(ctx context.Context, directory string, cal
 	return r.run(ctx, directory, call)
 }
 
-// exists says whether path names an entry, a link included.
-func exists(path string) bool {
-	_, err := os.Lstat(path)
-	return err == nil
+// lockedOut says whether a ref write failed on a lock that exists: git's "File exists" for a
+// lock it could not create (C locale, isolatedEnvironment), or a packed-refs.lock present now.
+func lockedOut(err error, repository string) bool {
+	if strings.Contains(err.Error(), ".lock': File exists") {
+		return true
+	}
+	_, statError := os.Lstat(filepath.Join(repository, packedRefsLock))
+	return statError == nil
 }

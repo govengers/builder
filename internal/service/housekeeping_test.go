@@ -210,7 +210,8 @@ func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
 	locks := housekeeping["stale_ref_locks"].([]map[string]any)
 	require.Len(t, locks, 1)
 	require.Equal(t, projectID.String(), locks[0]["repository"])
-	require.Contains(t, locks[0], "age_seconds")
+	require.Equal(t, 1, locks[0]["files"])
+	require.Contains(t, locks[0], "oldest_seconds")
 }
 
 // staleLocks is a StaleLockRemote whose repositories answer as the test says.
@@ -222,14 +223,14 @@ type staleLocks struct {
 
 func (s staleLocks) Projects() ([]uuid.UUID, error) { return s.projects, s.listing }
 
-func (s staleLocks) RemoveStalePackedRefsLock(_ context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error) {
+func (s staleLocks) RemoveStaleRefLocks(_ context.Context, project uuid.UUID, within time.Duration) (git.StaleRefLocks, error) {
 	if within != 0 {
-		return 0, false, errors.New("the start never waits for a refs lock")
+		return git.StaleRefLocks{}, errors.New("the start never waits for a refs lock")
 	}
 	if err := s.answers[project]; err != nil {
-		return 0, false, err
+		return git.StaleRefLocks{}, err
 	}
-	return time.Minute, true, nil
+	return git.StaleRefLocks{Files: 2, Oldest: time.Minute}, nil
 }
 
 // The start removes the stale locks it may and goes on past a repository whose refs lock a live
@@ -240,7 +241,7 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	removed, busy, broken := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
 	var events []map[string]any
 	emitter := wideevent.EmitterFunc(func(event *wideevent.Event) { events = append(events, event.FieldsMap()) })
-	remote := staleLocks{projects: []uuid.UUID{removed, busy, broken}, answers: map[uuid.UUID]error{
+	remote := staleLocks{projects: []uuid.UUID{broken, busy, removed}, answers: map[uuid.UUID]error{
 		busy: fmt.Errorf("%w: %s", git.ErrRefsBusy, busy), broken: errors.New("permission denied"),
 	}}
 	require.NoError(t, service.RemoveStaleRefLocks(t.Context(), remote, emitter))
@@ -252,6 +253,7 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	locks := gitFields["stale_ref_locks"].([]map[string]any)
 	require.Len(t, locks, 1)
 	require.Equal(t, removed.String(), locks[0]["repository"])
+	require.Equal(t, 2, locks[0]["files"])
 	require.Contains(t, fmt.Sprint(gitFields["ref_lock_error"]), "permission denied")
 
 	events = nil

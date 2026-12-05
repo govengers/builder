@@ -40,7 +40,7 @@ type HousekeepingRemote interface {
 	Projects() ([]uuid.UUID, error)
 	RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error)
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
-	RemoveStalePackedRefsLock(ctx context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error)
+	RemoveStaleRefLocks(ctx context.Context, project uuid.UUID, within time.Duration) (git.StaleRefLocks, error)
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Consolidate(ctx context.Context, project uuid.UUID) error
 	Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection
@@ -67,8 +67,8 @@ const (
 	// RetiredBaseLife is how long a retired base ref stays (B68, B75): longer than any push that
 	// may lean on it lives (PushDuration, B66), with a margin.
 	RetiredBaseLife = 2 * time.Hour
-	// refsLockWait bounds a pass's wait for a repository's refs lock before it removes a stale
-	// packed-refs.lock (B75): its writers hold it shared only while one git runs.
+	// refsLockWait bounds a pass's wait for a repository's refs lock before it removes the stale
+	// ref locks (B75): its writers hold it shared only while one git runs.
 	refsLockWait = 10 * time.Second
 )
 
@@ -487,14 +487,14 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, report *passReport
 // deleteProjectRefs deletes the run refs of the project's repository that model.RefAction lets
 // go, and the retired base refs no push can lean on any more.
 func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
-	// A packed-refs.lock a killed git left would fail every deletion below (B75): removed while
+	// The ref locks a killed git left would fail every deletion below (B75): removed while
 	// the pass holds the repository's refs lock exclusive, so no git of the server holds it.
-	age, removed, err := s.remote.RemoveStalePackedRefsLock(ctx, project, refsLockWait)
+	removed, err := s.remote.RemoveStaleRefLocks(ctx, project, refsLockWait)
 	if err != nil {
-		report.failures = append(report.failures, fmt.Errorf("the packed-refs.lock of project %s: %w", project, err))
+		report.failures = append(report.failures, fmt.Errorf("the stale ref locks of project %s: %w", project, err))
 	}
-	if removed {
-		report.staleLocks = append(report.staleLocks, staleLock{project: project, age: age})
+	if removed.Files > 0 {
+		report.staleLocks = append(report.staleLocks, staleLock{project: project, removed: removed})
 	}
 	runs, err := s.remote.RunRefs(ctx, project)
 	if err != nil {
@@ -657,19 +657,19 @@ type passReport struct {
 	// the pass requested.
 	collections    []collectionReport
 	collectionJobs int
-	// staleLocks are the packed-refs.lock files the pass removed (B75).
+	// staleLocks are the stale ref locks the pass removed, per repository (B75).
 	staleLocks []staleLock
 }
 
-// StaleLockRemote is what the start's removal of packed-refs.lock files needs of the repositories.
+// StaleLockRemote is what the start's removal of stale ref locks needs of the repositories.
 type StaleLockRemote interface {
 	Projects() ([]uuid.UUID, error)
-	RemoveStalePackedRefsLock(ctx context.Context, project uuid.UUID, within time.Duration) (time.Duration, bool, error)
+	RemoveStaleRefLocks(ctx context.Context, project uuid.UUID, within time.Duration) (git.StaleRefLocks, error)
 }
 
-// RemoveStaleRefLocks removes the packed-refs.lock at the root of every project's repository at
-// the leader's start, before it admits a push or a fetch, a unit of work with its own wide event
-// (B75). Each removal holds the repository's refs lock exclusive, taken only if it is free at
+// RemoveStaleRefLocks removes the stale ref locks (packed-refs.lock, refs/**/*.lock) of every
+// project's repository at the leader's start, before it admits a push or a fetch, a unit of work
+// with its own wide event (B75). Each removal holds the repository's refs lock exclusive, taken only if it is free at
 // once: a git that outlived the previous server holds it shared, and its repository is skipped and
 // named on the event (degraded), as is one whose lock cannot be removed. Only a data directory
 // whose repositories cannot be listed fails the start.
@@ -685,14 +685,15 @@ func RemoveStaleRefLocks(ctx context.Context, remote StaleLockRemote, emitter wi
 	var skipped []string
 	var failures []error
 	for _, project := range projects {
-		age, gone, err := remote.RemoveStalePackedRefsLock(ctx, project, 0)
+		gone, err := remote.RemoveStaleRefLocks(ctx, project, 0)
 		switch {
 		case errors.Is(err, git.ErrRefsBusy):
 			skipped = append(skipped, project.String())
 		case err != nil:
-			failures = append(failures, err)
-		case gone:
-			removed = append(removed, staleLock{project: project, age: age})
+			failures = append(failures, err) // what it removed before the failure is reported too
+		}
+		if gone.Files > 0 {
+			removed = append(removed, staleLock{project: project, removed: gone})
 		}
 	}
 	we.Int("git.repositories", len(projects)).Set("git.stale_ref_locks", staleLockFields(removed)).Set("git.ref_locks_busy", skipped)
@@ -706,17 +707,17 @@ func RemoveStaleRefLocks(ctx context.Context, remote StaleLockRemote, emitter wi
 	return nil
 }
 
-// staleLock is a packed-refs.lock removed from a project's repository, with its age then.
+// staleLock are the stale ref locks removed from a project's repository.
 type staleLock struct {
 	project uuid.UUID
-	age     time.Duration
+	removed git.StaleRefLocks
 }
 
 // staleLockFields are the removed locks as a wide event's field: repository and age.
 func staleLockFields(locks []staleLock) []map[string]any {
 	fields := make([]map[string]any, 0, len(locks))
 	for _, lock := range locks {
-		fields = append(fields, map[string]any{"repository": lock.project.String(), "age_seconds": int64(lock.age.Seconds())})
+		fields = append(fields, map[string]any{"repository": lock.project.String(), "files": lock.removed.Files, "oldest_seconds": int64(lock.removed.Oldest.Seconds())})
 	}
 	return fields
 }

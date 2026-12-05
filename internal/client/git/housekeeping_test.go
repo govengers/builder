@@ -1,6 +1,7 @@
 package git_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -386,11 +387,45 @@ func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
 	require.NoError(t, repositories.Consolidate(t.Context(), project), "free once the group has ended")
 }
 
-// A packed-refs.lock that a killed git left fails every deletion of a ref in its repository,
-// though nothing writes packed-refs. A ref write of the server that fails on it removes it under
-// the repository's refs lock and tries once more, and passes (B75).
-func TestAStalePackedRefsLockFailsADeletionThatRemovesItAndTriesOnceMore(t *testing.T) {
-	t.Parallel()
+// killedTransaction starts git update-ref --stdin on the repository with commands, waits until
+// git prepared the transaction (it holds its locks then), and kills it with SIGKILL, as the end of
+// a call's context or of its server does: its locks stay behind.
+func killedTransaction(t *testing.T, repository, commands string) {
+	t.Helper()
+	command := exec.CommandContext(t.Context(), "git", "-C", repository, "update-ref", "--stdin")
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "LANG=C")
+	input, err := command.StdinPipe()
+	require.NoError(t, err)
+	output, err := command.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, command.Start())
+	_, err = io.WriteString(input, "start\n"+commands+"prepare\n")
+	require.NoError(t, err)
+	lines := bufio.NewScanner(output)
+	for lines.Scan() && lines.Text() != "prepare: ok" {
+	}
+	require.Equal(t, "prepare: ok", lines.Text(), "git prepared the transaction")
+	require.NoError(t, command.Process.Signal(syscall.SIGKILL))
+	_ = command.Wait() // killed: the test's doing
+}
+
+// lockFiles answers the lock files below the repository's refs/ and its packed-refs.lock.
+func lockFiles(t *testing.T, repository string) []string {
+	t.Helper()
+	var locks []string
+	require.NoError(t, filepath.WalkDir(repository, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && strings.HasSuffix(path, ".lock") && !strings.HasPrefix(entry.Name(), "builder-") {
+			relative, _ := filepath.Rel(repository, path)
+			locks = append(locks, relative)
+		}
+		return err
+	}))
+	return locks
+}
+
+// pinnedRepository is a repository with the commit pinned for each run.
+func pinnedRepository(t *testing.T, runs ...uuid.UUID) (*git.Repositories, uuid.UUID, string) {
+	t.Helper()
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
@@ -398,58 +433,106 @@ func TestAStalePackedRefsLockFailsADeletionThatRemovesItAndTriesOnceMore(t *test
 	caller.write("main.go", "package main\n")
 	commit := caller.snapshot()
 	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/other/loose")
-	run := uuid.Must(uuid.NewV7())
-	require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
-	lock := filepath.Join(repositories.Path(project), "packed-refs.lock")
-	require.NoError(t, os.WriteFile(lock, nil, 0o600))
-
-	plain := exec.CommandContext(t.Context(), "git", "-C", repositories.Path(project), "update-ref", "-d", "refs/pins/"+run.String())
-	plain.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
-	output, err := plain.CombinedOutput()
-	require.Error(t, err, "git waits for the lock and fails: %s", output)
-	require.Contains(t, string(output), "packed-refs.lock")
-
-	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{run}), "the write removed the stale lock and tried once more")
-	require.NoFileExists(t, lock)
-	require.Empty(t, gitOutput(t, repositories.Path(project), "for-each-ref", "refs/pins/"))
+	for _, run := range runs {
+		require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
+	}
+	return repositories, project, commit
 }
 
-// Only the packed-refs.lock at the repository's root goes: a link of that name goes itself, a
-// dangling one too, never its target; no lock is no error; no other lock is touched.
-func TestOnlyThePackedRefsLockAtTheRootGoes(t *testing.T) {
+// A deletion killed after its prepare leaves packed-refs.lock and the lock of every ref it named,
+// which fail every later deletion of those refs. A ref write of the server that fails on them
+// removes every stale ref lock under the repository's refs lock and tries once more, and passes
+// (B75).
+func TestADeletionAfterAKilledOneRemovesItsLocksAndTriesOnceMore(t *testing.T) {
+	t.Parallel()
+	runs := []uuid.UUID{uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())}
+	repositories, project, _ := pinnedRepository(t, runs...)
+	path := repositories.Path(project)
+	killedTransaction(t, path, "delete refs/pins/"+runs[0].String()+"\ndelete refs/pins/"+runs[1].String()+"\n")
+	require.ElementsMatch(t, []string{"packed-refs.lock", "refs/pins/" + runs[0].String() + ".lock", "refs/pins/" + runs[1].String() + ".lock"}, lockFiles(t, path),
+		"what a killed deletion leaves")
+
+	plain := exec.CommandContext(t.Context(), "git", "-C", path, "update-ref", "-d", "refs/pins/"+runs[1].String())
+	plain.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "LANG=C")
+	output, err := plain.CombinedOutput()
+	require.Error(t, err, "git fails on the locks: %s", output)
+
+	require.NoError(t, repositories.DeleteRunRefs(t.Context(), project, runs), "the write removed the stale locks and tried once more")
+	require.Empty(t, lockFiles(t, path))
+	require.Empty(t, gitOutput(t, path, "for-each-ref", "refs/pins/"))
+}
+
+// A creation killed after its prepare leaves the lock of its ref alone, no packed-refs.lock; the
+// next write of that ref fails with git's "File exists", which recovers it as well (B75).
+func TestAWriteOfARefAKilledTransactionLockedRecovers(t *testing.T) {
+	t.Parallel()
+	repositories, project, commit := pinnedRepository(t)
+	path := repositories.Path(project)
+	run := uuid.Must(uuid.NewV7())
+	killedTransaction(t, path, "create refs/pins/"+run.String()+" "+commit+"\n")
+	require.Equal(t, []string{"refs/pins/" + run.String() + ".lock"}, lockFiles(t, path), "what a killed creation leaves")
+
+	require.NoError(t, repositories.Pin(t.Context(), project, run, commit))
+	require.Empty(t, lockFiles(t, path))
+	require.Equal(t, commit, gitOutput(t, path, "rev-parse", "refs/pins/"+run.String()))
+}
+
+// Only the stale ref locks go: packed-refs.lock at the root and every *.lock below refs/, each a
+// link itself (a dangling one too), never its target, never through a linked directory; no lock
+// is no error; no other lock is touched.
+func TestOnlyTheRefLocksGo(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	path := repositories.Path(project)
-	lock := filepath.Join(path, "packed-refs.lock")
 
-	_, removed, err := repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
+	removed, err := repositories.RemoveStaleRefLocks(t.Context(), project, 0)
 	require.NoError(t, err)
-	require.False(t, removed, "no lock")
+	require.Zero(t, removed.Files, "no lock")
 
-	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), lock))
-	_, removed, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
-	require.NoError(t, err)
-	require.True(t, removed, "a dangling link of that name goes")
-	_, err = os.Lstat(lock)
-	require.ErrorIs(t, err, fs.ErrNotExist)
-
+	outside := t.TempDir()
+	target, linkedLock := filepath.Join(outside, "target"), filepath.Join(outside, "a.lock")
 	other := filepath.Join(path, "HEAD.lock")
-	nested := filepath.Join(path, "refs", "packed-refs.lock")
-	target := filepath.Join(t.TempDir(), "target")
-	for _, file := range []string{other, nested, target} {
+	for _, file := range []string{target, linkedLock, other} {
 		require.NoError(t, os.WriteFile(file, nil, 0o600))
 	}
-	require.NoError(t, os.Symlink(target, lock))
-	_, removed, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
+	require.NoError(t, os.Symlink(filepath.Join(outside, "gone"), filepath.Join(path, "packed-refs.lock")))
+	require.NoError(t, os.MkdirAll(filepath.Join(path, "refs", "pins"), 0o750))
+	require.NoError(t, os.Symlink(target, filepath.Join(path, "refs", "pins", "linked.lock")))
+	require.NoError(t, os.WriteFile(filepath.Join(path, "refs", "pins", "plain.lock"), nil, 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(path, "refs", "elsewhere")))
+
+	removed, err = repositories.RemoveStaleRefLocks(t.Context(), project, 0)
 	require.NoError(t, err)
-	require.True(t, removed)
-	_, err = os.Lstat(lock)
-	require.ErrorIs(t, err, fs.ErrNotExist, "the link went")
-	require.FileExists(t, target, "its target stays")
+	require.Equal(t, 3, removed.Files, "the dangling link at the root, the link and the file below refs/")
+	require.Empty(t, lockFiles(t, filepath.Join(path, "refs")))
+	_, err = os.Lstat(filepath.Join(path, "packed-refs.lock"))
+	require.ErrorIs(t, err, fs.ErrNotExist, "a dangling link of that name goes")
+	require.FileExists(t, target, "a link's target stays")
+	require.FileExists(t, linkedLock, "a linked directory is not entered")
 	require.FileExists(t, other, "another lock stays")
-	require.FileExists(t, nested, "a lock of that name below the root stays")
+}
+
+// A lock that cannot be removed is an error; the others go all the same.
+func TestARefLockThatCannotBeRemovedIsAnError(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+	stuck := filepath.Join(path, "refs", "stuck")
+	require.NoError(t, os.MkdirAll(stuck, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(stuck, "a.lock"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(path, "packed-refs.lock"), nil, 0o600))
+	require.NoError(t, os.Chmod(stuck, 0o500))       //nolint:gosec // G302: a directory the test locks down
+	t.Cleanup(func() { _ = os.Chmod(stuck, 0o750) }) //nolint:gosec // G302: given back for the cleanup
+
+	removed, err := repositories.RemoveStaleRefLocks(t.Context(), project, 0)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "a.lock")
+	require.Equal(t, 1, removed.Files, "packed-refs.lock went all the same")
+	require.NoFileExists(t, filepath.Join(path, "packed-refs.lock"))
 }
 
 // orphanGit is git, except that update-ref and receive-pack leave a child behind that holds every
@@ -491,16 +574,18 @@ func TestAGitThatOutlivesItsCallKeepsThePackedRefsLockFromItsRemoval(t *testing.
 	lock := filepath.Join(repositories.Path(project), "packed-refs.lock")
 	require.NoError(t, os.WriteFile(lock, nil, 0o600))
 
-	_, removed, err := repositories.RemoveStalePackedRefsLock(t.Context(), project, 0)
+	removed, err := repositories.RemoveStaleRefLocks(t.Context(), project, 0)
 	require.ErrorIs(t, err, git.ErrRefsBusy, "the start skips the repository")
-	require.False(t, removed)
-	_, _, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 300*time.Millisecond)
+	require.Zero(t, removed.Files)
+	began := time.Now()
+	_, err = repositories.RemoveStaleRefLocks(t.Context(), project, 300*time.Millisecond)
 	require.ErrorIs(t, err, git.ErrRefsBusy, "a pass's bounded wait ends without a removal")
+	require.Less(t, time.Since(began), 5*time.Second, "at its bound")
 	require.FileExists(t, lock)
 
 	killOrphans(pids)
-	_, removed, err = repositories.RemoveStalePackedRefsLock(t.Context(), project, 10*time.Second)
+	removed, err = repositories.RemoveStaleRefLocks(t.Context(), project, 10*time.Second)
 	require.NoError(t, err)
-	require.True(t, removed, "once the child ended")
+	require.Equal(t, 1, removed.Files, "once the child ended")
 	require.NoFileExists(t, lock)
 }
