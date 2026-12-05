@@ -78,7 +78,7 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
-		Registerer: registry, Namespace: "builder",
+		Registerer: registry, Namespace: "builder", Executor: greenRuns{}, Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -126,6 +126,7 @@ func TestTheEventStreamWaitsForTheFirstHello(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
+		Executor: greenRuns{}, Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{BackoffFirst: 50 * time.Millisecond, BackoffCap: 100 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -144,7 +145,7 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 		_, err := agent.NewHost(&agent.HostOptions{
 			ServerURL: serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
 			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
-			Registerer: telemetry.NewRegistry(),
+			Registerer: telemetry.NewRegistry(), Executor: greenRuns{}, Store: newMemoryStore(),
 		})
 		require.ErrorContains(t, err, "no absolute http or https URL", serverURL)
 	}
