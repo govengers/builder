@@ -143,8 +143,11 @@ func removeDurably(directory, name string) error {
 	if err := syncDirectory(directory); err != nil {
 		return err
 	}
-	if err := os.Remove(directory); err != nil && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, os.ErrExist) {
+	if err := os.Remove(directory); err != nil {
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, os.ErrExist) {
+			return nil // another file of the run is still there
+		}
 		return fmt.Errorf("remove the run's directory: %w", err)
 	}
-	return nil
+	return syncDirectory(filepath.Dir(directory)) // the directory's removal durable, as its creation is
 }
