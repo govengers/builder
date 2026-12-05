@@ -25,7 +25,7 @@ import Page from '@/ui/Page/Page.vue'
 import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import { toast } from '@/ui/Toast/toast'
-import { agentState, agentStateLabels, forgetFailure, forgettable, runsByAgent } from './fleet'
+import { agentState, agentStateLabels, forgetFailure, forgettable, runsByAgent, slotsLine } from './fleet'
 
 /** The running runs one subscription reads; past it the page says how many it shows. */
 const runsLimit = 100
@@ -40,6 +40,8 @@ const running = useLiveList(live.runs, {
 })
 const grouped = computed(() => runsByAgent(running.items.value))
 const runningTotal = computed(() => running.total.value ?? running.items.value.length)
+/** The one list holds the oldest runsLimit running runs of all agents; past it each agent's count is of those shown. */
+const cut = computed(() => runningTotal.value > running.items.value.length)
 const connected = computed(() => agents.items.value.filter((agent) => agentState(agent) === 'connected'))
 const slots = computed(() => connected.value.reduce((sum, agent) => sum + agent.capacity, 0))
 const forbidden = computed(() => agents.error.value instanceof ApiError && agents.error.value.code === 'forbidden')
@@ -85,13 +87,13 @@ function retry(): void {
     <EmptyState v-else-if="agents.items.value.length === 0" icon="bot" title="No agent yet"
       description="An agent connects with a key of the role agent (Keys page); until then the server runs the sandboxes itself." />
     <template v-else>
-      <p v-if="runningTotal > running.items.value.length" class="sub">Showing the {{ running.items.value.length }} oldest of {{ runningTotal }} running runs.</p>
+      <p v-if="cut" class="sub">Showing the {{ running.items.value.length }} oldest of {{ runningTotal }} running runs.</p>
       <section v-for="agent in agents.items.value" :key="agent.id" class="agent" :data-agent="agent.name" :data-state="agentState(agent)"
         :aria-labelledby="`agent-${agent.id}`">
         <header class="agent__head">
           <h2 :id="`agent-${agent.id}`">{{ agent.name }}</h2>
           <Badge size="sm" :variant="agentState(agent) === 'connected' ? 'success' : 'neutral'" dot>{{ agentStateLabels[agentState(agent)] }}</Badge>
-          <span class="sub num">{{ (grouped.get(agent.id) ?? []).length }} of {{ agent.capacity }} slots running</span>
+          <span class="sub num">{{ slotsLine((grouped.get(agent.id) ?? []).length, agent.capacity, cut) }}</span>
           <Button v-if="isAdmin() && forgettable(agent)" class="agent__forget" variant="ghost" size="sm" data-action="forgetAgent" @click="forgetting = agent">Forget</Button>
         </header>
         <dl class="facts">

@@ -10,7 +10,8 @@ test('a connected agent shows live with its limits and slots; gone, it is forgot
   await page.goto('/fleet')
   await expect(page.getByRole('heading', { name: 'Fleet', level: 1 })).toBeVisible()
 
-  const agent = await connectAgent(((await issued.json()) as { key: string }).key)
+  const key = ((await issued.json()) as { key: string }).key
+  const agent = await connectAgent(key)
   const section = page.locator(`[data-agent="${name}"]`)
   await expect(section).toHaveAttribute('data-state', 'connected')
   await expect(section).toContainText('fakeagent') // its version
@@ -29,6 +30,14 @@ test('a connected agent shows live with its limits and slots; gone, it is forgot
   await expect(page.getByText(`The agent ${name} is forgotten.`)).toBeVisible()
   await expect(section).toHaveAttribute('data-state', 'forgotten')
   await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0)
+
+  // it comes back: connected again, and once that connection ends gone, forgettable anew (B85)
+  const back = await connectAgent(key)
+  await expect(section).toHaveAttribute('data-state', 'connected')
+  await expect(section).toContainText('0 of 2 slots running')
+  await back.stop()
+  await expect(section).toHaveAttribute('data-state', 'gone')
+  await expect(section.getByRole('button', { name: 'Forget' })).toBeVisible()
 })
 
 test('a member sees no fleet', async ({ page }) => {
