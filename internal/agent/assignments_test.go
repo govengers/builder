@@ -617,7 +617,11 @@ type relayFake struct {
 	resends  []protocol.Resend
 	welcomes int
 	delivers int
+	followed []runs.Pair
+	restored []bool
+	closed   int
 	settled  []runs.Pair
+	endings  []runs.Ending
 }
 
 func (r *relayFake) Resend(data []byte) error {
@@ -643,10 +647,24 @@ func (r *relayFake) Deliver() {
 	r.delivers++
 }
 
-func (r *relayFake) Settled(pair runs.Pair) {
+func (r *relayFake) Follow(pair runs.Pair, restored bool) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.followed = append(r.followed, pair)
+	r.restored = append(r.restored, restored)
+}
+
+func (r *relayFake) Close() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.closed++
+}
+
+func (r *relayFake) Settled(pair runs.Pair, why runs.Ending) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.settled = append(r.settled, pair)
+	r.endings = append(r.endings, why)
 }
 
 // The host hands the log relay the leader's resend, each welcome, each delivering connection and
@@ -661,7 +679,7 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
-		Relay:  relay,
+		Relay:  func(*socket.Socket) agent.Relay { return relay },
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -679,6 +697,10 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	defer relay.mutex.Unlock()
 	require.Equal(t, int64(3), relay.resends[0].Offset)
 	require.Equal(t, runs.Pair{Run: run, Fence: 1}, relay.settled[0])
+	require.Equal(t, []runs.Ending{runs.EndSettled}, relay.endings)
+	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, relay.followed)
+	require.Equal(t, []bool{false}, relay.restored, "a starting pair's log is not final")
+	require.Equal(t, 1, relay.closed, "closed once the agent ended")
 	require.Equal(t, 1, relay.welcomes)
 	require.Equal(t, 1, relay.delivers)
 }

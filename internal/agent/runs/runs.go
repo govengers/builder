@@ -94,9 +94,14 @@ type Store interface {
 // how much of an executing pair's log the agent has (B86's hello); it is called under the
 // machine's lock and must not call back into it. Backoff is the first wait before a durable write
 // or a removal is tried again, 0.5 s when zero; it doubles to 30 s. Cleaning says the agent first
-// removes what an earlier process left (B86): no free slot and no start until Cleaned. Settled,
-// optional, learns each pair the leader settled, in order with the store's removals and outside
-// the machine's lock (the log relay's, B89).
+// removes what an earlier process left (B86): no free slot and no start until Cleaned. Follow and
+// Settled, optional, are the log relay's (B89): Follow learns a pair whose log it copies, at the
+// pair's start (restored false: the log appears after it and grows) and at Restore for each kept
+// outcome (restored true: the log is final on disk, though a file on disk alone proves nothing); Settled learns that the leader wants no more of a pair's log, and why. Both
+// are called in the order of the machine's transitions, from the worker of the store's removals,
+// outside the machine's lock, at most once per pair each: Follow(p) before Settled(p, _), and a
+// retired pair's Settled before the Follow of its run's next pair. A panic of either is said on a
+// wide event and not tried again.
 type Options struct {
 	Runs     int
 	Executor Executor
@@ -107,8 +112,23 @@ type Options struct {
 	LogBytes func(pair Pair) int64
 	Backoff  time.Duration
 	Cleaning bool
-	Settled  func(pair Pair)
+	Follow   func(pair Pair, restored bool)
+	Settled  func(pair Pair, why Ending)
 }
+
+// Ending is why the leader wants no more of a pair's log (B89).
+type Ending int
+
+// The endings of a pair's log.
+const (
+	// EndSettled is the leader's settled: a cancelled run's tail and logEnd are still owed.
+	EndSettled Ending = iota + 1
+	// EndRetired is a higher fence of the run taking over: the run's log path is the new pair's
+	// next.
+	EndRetired
+	// EndAbandoned is a welcome that took the pair's abandonment (B85): the leader errs it.
+	EndAbandoned
+)
 
 // SummaryAgentStopped is the verdict of a run the agent's stop ended (B86).
 const SummaryAgentStopped = "the agent stopped"
@@ -240,6 +260,7 @@ func (m *Machine) Restore() error {
 			continue
 		}
 		m.pairs[key] = &pair{assign: protocol.Assign{Run: held.Run, Fence: held.Fence}, state: Decided, held: &held}
+		m.tellFollow(key, true)
 	}
 	return nil
 }
@@ -294,6 +315,7 @@ func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.seenSeq = 0
 	for _, key := range m.hello {
 		delete(m.abandoned, key)
+		m.tellSettled(key, EndAbandoned)
 	}
 	m.hello = nil
 	m.fenced = false
@@ -376,6 +398,9 @@ func (m *Machine) assign(assign protocol.Assign, report bool) {
 // its slot; one that executes stops; a decided one's outcome goes, never reported again. Every
 // one that occupies its slot keeps it until its release. The lock is held.
 func (m *Machine) retire(key Pair, kept *pair) {
+	if kept.state != Settled && kept.state != Stopping && kept.state != Abandoned {
+		m.tellSettled(key, EndRetired)
+	}
 	switch kept.state {
 	case Received:
 		kept.state, kept.occupies = Settled, false
@@ -417,25 +442,36 @@ func (m *Machine) settle(settled protocol.Settled) {
 		case Settled, Stopping, Abandoned:
 			continue // already ended
 		}
-		m.tellSettled(key)
+		m.tellSettled(key, EndSettled)
 	}
 	m.signalChanged()
 }
 
-// tellSettled queues Settled's call for a pair the leader settled; the lock is held. A panic of
-// Settled is said on a wide event and not tried again.
-func (m *Machine) tellSettled(key Pair) {
-	settled := m.options.Settled
-	if settled == nil {
-		return
+// tellFollow queues Follow's call for a pair whose log the relay copies; the lock is held.
+func (m *Machine) tellFollow(key Pair, restored bool) {
+	if follow := m.options.Follow; follow != nil {
+		m.tell("runs.follow", key, func() { follow(key, restored) })
 	}
-	m.enqueueRemoval(removal{name: "runs.settled", key: key, remove: func(key Pair) (err error) {
+}
+
+// tellSettled queues Settled's call for a pair whose log the leader wants no more of; the lock is
+// held.
+func (m *Machine) tellSettled(key Pair, why Ending) {
+	if settled := m.options.Settled; settled != nil {
+		m.tell("runs.settled", key, func() { settled(key, why) })
+	}
+}
+
+// tell queues hook on the worker of the store's removals, in order with them; a panic of hook is
+// said on a wide event and not tried again. The lock is held.
+func (m *Machine) tell(name string, key Pair, hook func()) {
+	m.enqueueRemoval(removal{name: name, key: key, remove: func(key Pair) error {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				m.report("runs.settled", key, fmt.Errorf("panicked: %v", recovered))
+				m.report(name, key, fmt.Errorf("panicked: %v", recovered))
 			}
 		}()
-		settled(key)
+		hook()
 		return nil
 	}})
 }
@@ -478,6 +514,7 @@ func (m *Machine) start(kept *pair) {
 	ctx, cancel := context.WithCancel(context.Background())
 	kept.state, kept.stop, kept.executing = Preparing, cancel, true
 	assign := kept.assign
+	m.tellFollow(Pair{Run: assign.Run, Fence: assign.Fence}, false)
 	m.enqueue(protocol.RunEvent{Type: protocol.TypeAccepted, Run: assign.Run, Fence: assign.Fence, Sandbox: "cold", At: m.options.Now()}, nil)
 	m.wait.Go(func() {
 		defer cancel()

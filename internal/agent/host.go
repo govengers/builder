@@ -26,7 +26,8 @@ import (
 // DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
 // client (W8f's executor, ExecutionsOf), Store keeps their outcomes and releases (FileStore).
-// Relay, nil until W8f-2b, copies the runs' logs to the leader (B89).
+// Relay, nil until W8f-2b, builds the log relay (B89) once the agent's socket exists, the one it
+// sends through.
 type HostOptions struct {
 	ServerURL    string
 	Key          string
@@ -43,18 +44,21 @@ type HostOptions struct {
 	StopBound  time.Duration
 	Executions func(identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
-	Relay      Relay
+	Relay      func(sender *socket.Socket) Relay
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
-// reads the log lengths a welcome names, sends once a connection delivers, and learns which pairs
-// the leader settled, so it removes a log only once it is complete there. Nothing is sent while
-// the agent is fenced: no connection delivers then.
+// reads the log lengths a welcome names, sends once a connection delivers, and learns from the
+// state machine which pairs' logs to follow and when the leader wants no more of one (runs.Options
+// Follow and Settled). Nothing is sent while the agent is fenced: no connection delivers then.
+// Close ends its copies; the Host calls it once its tasks ended, before the state machine ends.
 type Relay interface {
 	Resend(data []byte) error
 	Welcomed(welcome protocol.Welcome)
 	Deliver()
-	Settled(pair runs.Pair)
+	Follow(pair runs.Pair, restored bool)
+	Settled(pair runs.Pair, why runs.Ending)
+	Close()
 }
 
 // Host is the agent's work as who it is: the socket to the leading server, the runtime's client
@@ -138,10 +142,10 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	}
 	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
-	relay := h.options.Relay
+	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
-		LogBytes: executions.LogBytes, Settled: settledOf(relay),
+		LogBytes: executions.LogBytes, Follow: relay.follow, Settled: relay.settled,
 		Send: func(generation int64, frame any) error {
 			if h.sending != nil {
 				h.sending()
@@ -157,17 +161,21 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		machine.Close()
 		machine.Wait()
 	}()
-	if err := machine.Restore(); err != nil {
-		return err
-	}
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
-		Welcomed: welcomedOf(machine, relay), Frame: frameOf(machine, relay), Delivering: deliveringOf(machine, relay),
+		Welcomed: relay.welcomedOf(machine), Frame: relay.frameOf(machine), Delivering: relay.deliveringOf(machine),
 		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
 		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
 	if err != nil {
+		return err
+	}
+	if h.options.Relay != nil {
+		relay.relay = h.options.Relay(connection)
+		defer relay.relay.Close() // before the machine's end: deferred after it
+	}
+	if err := machine.Restore(); err != nil { // the socket starts only below: still before the hello (B86)
 		return err
 	}
 	h.machine.Store(machine)
@@ -240,11 +248,14 @@ func routeEvent(executions Executions, event events.Message) {
 	}
 }
 
+// relayed hands the log relay what is its own, nothing while there is none (W8f-2b).
+type relayed struct{ relay Relay }
+
 // frameOf hands the leader's `resend` to the relay and every other frame to the machine.
-func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []byte) error {
+func (r *relayed) frameOf(machine *runs.Machine) func(frameType string, data []byte) error {
 	return func(frameType string, data []byte) error {
-		if frameType == protocol.TypeResend && relay != nil {
-			return relay.Resend(data)
+		if frameType == protocol.TypeResend && r.relay != nil {
+			return r.relay.Resend(data)
 		}
 		return machine.Frame(frameType, data)
 	}
@@ -252,31 +263,37 @@ func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []b
 
 // welcomedOf tells the machine of a welcome, then the relay, which only reads it: the connection
 // delivers nothing yet.
-func welcomedOf(machine *runs.Machine, relay Relay) func(welcome protocol.Welcome) {
+func (r *relayed) welcomedOf(machine *runs.Machine) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
 		machine.Welcomed(welcome)
-		if relay != nil {
-			relay.Welcomed(welcome)
+		if r.relay != nil {
+			r.relay.Welcomed(welcome)
 		}
 	}
 }
 
 // deliveringOf tells the machine that a connection delivers, then the relay.
-func deliveringOf(machine *runs.Machine, relay Relay) func() {
+func (r *relayed) deliveringOf(machine *runs.Machine) func() {
 	return func() {
 		machine.Deliver()
-		if relay != nil {
-			relay.Deliver()
+		if r.relay != nil {
+			r.relay.Deliver()
 		}
 	}
 }
 
-// settledOf is the machine's Settled for the relay, nil without one.
-func settledOf(relay Relay) func(pair runs.Pair) {
-	if relay == nil {
-		return nil
+// follow is the machine's Follow for the relay.
+func (r *relayed) follow(pair runs.Pair, restored bool) {
+	if r.relay != nil {
+		r.relay.Follow(pair, restored)
 	}
-	return relay.Settled
+}
+
+// settled is the machine's Settled for the relay.
+func (r *relayed) settled(pair runs.Pair, why runs.Ending) {
+	if r.relay != nil {
+		r.relay.Settled(pair, why)
+	}
 }
 
 // stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
