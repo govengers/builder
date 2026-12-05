@@ -124,17 +124,24 @@ func first(arguments []string) string {
 	return arguments[0]
 }
 
-// limitedBuffer keeps the first limit bytes written to it and drops the rest.
+// limitedBuffer keeps the first limit bytes written to it and drops the rest. The buffer is a
+// field, not embedded: an embedded bytes.Buffer's ReadFrom would be promoted, and os/exec's
+// io.Copy of a child's output would call it, never the bounded Write.
 type limitedBuffer struct {
-	bytes.Buffer
-	limit int
+	buffer bytes.Buffer
+	limit  int
 }
 
 func (b *limitedBuffer) Write(data []byte) (int, error) {
-	if room := b.limit - b.Len(); room > 0 {
-		b.Buffer.Write(data[:min(room, len(data))])
+	if room := b.limit - b.buffer.Len(); room > 0 {
+		b.buffer.Write(data[:min(room, len(data))])
 	}
 	return len(data), nil
+}
+
+// Bytes is what the buffer kept.
+func (b *limitedBuffer) Bytes() []byte {
+	return b.buffer.Bytes()
 }
 
 // run runs command, in its group when it has one.
