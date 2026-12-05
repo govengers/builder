@@ -368,7 +368,8 @@ func TestEveryOpenRunIsReadPastOnePage(t *testing.T) {
 }
 
 // Each page of the open runs gets the bound, not the whole list: a list whose pages together take
-// longer than the bound is still read (B71).
+// longer than the bound is still read (B71). Every page's statement carries a deadline of its own,
+// set when the page starts; the test reads the deadlines, not the wall clock, so no load decides it.
 func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 	t.Parallel()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
@@ -378,31 +379,41 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
 		FROM runs, generate_series(1, 2000) WHERE id = $1`, first.ID)
 	require.NoError(t, err)
-	// Every statement of this pool waits a second before it runs; the bound per page is 4 s, so a
-	// page has 3 s for its query however loaded the host, and the five pages together (2001 runs,
-	// 500 a page) take longer than one bound.
+	// Every statement of this pool tells the deadline it runs under: 2001 runs, 500 a page, are five.
+	var mutex sync.Mutex
+	var deadlines []time.Time
 	configuration := pool.Config().Copy()
 	configuration.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
-		select {
-		case <-time.After(time.Second):
-			return true, nil
-		case <-ctx.Done():
-			return true, ctx.Err()
-		}
+		deadline, _ := ctx.Deadline()
+		mutex.Lock()
+		defer mutex.Unlock()
+		deadlines = append(deadlines, deadline)
+		return true, nil
 	}
-	slow, err := pgxpool.NewWithConfig(t.Context(), configuration)
+	bounded, err := pgxpool.NewWithConfig(t.Context(), configuration)
 	require.NoError(t, err)
-	t.Cleanup(slow.Close)
-	audit, err := postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: slow})
+	t.Cleanup(bounded.Close)
+	audit, err := postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: bounded})
 	require.NoError(t, err)
-	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: slow, Auditor: audit})
+	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: bounded, Auditor: audit})
 	require.NoError(t, err)
 
+	const perPage = time.Hour
 	started := time.Now()
-	open, err := runs.InStatesEachPageWithin(t.Context(), 4*time.Second, model.RunStateQueued)
+	open, err := runs.InStatesEachPageWithin(t.Context(), perPage, model.RunStateQueued)
+	ended := time.Now()
 	require.NoError(t, err)
 	require.Len(t, open, 2001)
-	require.Greater(t, time.Since(started), 4*time.Second, "the pages together took longer than one bound")
+	mutex.Lock()
+	defer mutex.Unlock()
+	require.Len(t, deadlines, 5, "one statement a page")
+	for page, deadline := range deadlines {
+		require.False(t, deadline.Before(started.Add(perPage)), "page %d is bounded by the bound from its start", page)
+		require.False(t, deadline.After(ended.Add(perPage)), "page %d is bounded by the bound from its start", page)
+		if page > 0 {
+			require.True(t, deadline.After(deadlines[page-1]), "page %d gets a bound of its own, not the list's", page)
+		}
+	}
 }
 
 func TestTheNewestJudgedRunIsReadForTheWholeKey(t *testing.T) {

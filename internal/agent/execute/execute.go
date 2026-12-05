@@ -51,7 +51,8 @@ const (
 // B90), the commit and tree its workspace is checked out at (B69, B92), the image's reference
 // (the executor looks its id up and creates the sandbox from the id, never the reference, B74,
 // B91), the command, its timeout and the job's environment (B87). Started, optional, is told the
-// runner's acknowledgement of exec (`started.at`) when it comes.
+// runner's acknowledgement of exec (`started.at`) when it comes; it runs in the execution's
+// supervision and must return at once.
 type Assignment struct {
 	Run         uuid.UUID
 	Fence       int64
@@ -92,9 +93,11 @@ type Options struct {
 	Labels        map[string]string
 
 	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
-	// shorten them (export_test.go).
+	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
 	startTimeout   time.Duration
 	releaseBackoff time.Duration
+	openLog        func(run uuid.UUID) (logFile, error)
+	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
 }
 
 // Executor executes assignments in cold sandboxes (B86 to B90).
@@ -102,9 +105,9 @@ type Executor struct {
 	options Options
 
 	mutex   sync.Mutex
-	writers map[uuid.UUID]*runlog.Writer // by run: the logs being written
-	boxes   map[string]*sandbox          // by container id: where the agent's one event stream routes
-	held    map[string]bool              // by sandbox id, from the start of prepare to a complete release
+	writers map[uuid.UUID]logFile // by run: the logs being written
+	boxes   map[string]*sandbox   // by container id: where the agent's one event stream routes
+	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
 }
 
 // New checks the options.
@@ -113,9 +116,20 @@ func New(options Options) (*Executor, error) {
 		options.Cgroups == nil || options.Logs == nil || options.Checkout == nil {
 		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups, Logs and Checkout are required")
 	}
+	if options.openLog == nil {
+		logs := options.Logs
+		options.openLog = func(run uuid.UUID) (logFile, error) { return logs.Create(run) }
+	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
-	return &Executor{options: options, writers: map[uuid.UUID]*runlog.Writer{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+	return &Executor{options: options, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+}
+
+// logFile is a run's log as the executor writes it: runlog's Writer.
+type logFile interface {
+	Write(data []byte) (int, error)
+	Size() int64
+	CloseDurably() error
 }
 
 // Checkout writes the run's workspace (B69, B92) into workspace, an empty directory (0755) of
@@ -277,7 +291,8 @@ type Result struct {
 	Outcome model.Outcome
 	// Digest is the id of the image the sandbox ran, looked up from the assignment's reference
 	// (B74, B91), empty when the lookup failed; LogBytes the length of the run's log file, closed
-	// with B71's bound applied: `finished`'s logBytes (B89).
+	// with B71's bound applied and synced: `finished`'s logBytes (B89), 0 when the durable close
+	// failed, since an outcome names only a durable prefix.
 	Digest   string
 	LogBytes int64
 	Stages   Stages
@@ -301,9 +316,9 @@ func (r Result) Release(ctx context.Context) error {
 // sent, the evidence of its end read. A sandbox that could not be prepared is `errored`. The
 // caller saves the outcome, sends `finished`, then calls Result.Release.
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
-	writer, err := e.options.Logs.Create(assignment.Run)
+	writer, err := e.options.openLog(assignment.Run)
 	if err != nil {
-		return Result{Outcome: errored("the run's log could not be opened: " + model.SummaryLine(err.Error()))}
+		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
 	e.mutex.Lock()
 	e.writers[assignment.Run] = writer
@@ -328,13 +343,22 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 			logErr = follow.logErr
 		}
 	}
-	logErr = errors.Join(logErr, writer.Close()) // the cut line and the last mebibyte go in now (B71)
+	// The cut line and the last mebibyte go in now (B71), and the log is synced with its path
+	// before the caller keeps the outcome that names its length: the log is the original, and an
+	// outcome only ever names a durable prefix of it (B89). Nothing is synced along the way, so a
+	// close or a sync that fails leaves 0 durable.
+	closeErr := writer.CloseDurably()
+	if closeErr == nil {
+		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
+	}
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
-	result.LogBytes = writer.Size()
-	if logErr != nil && result.Outcome.Verdict != model.VerdictErrored { // the log is the original (B89)
-		result.Outcome = errored("the run's log could not be written: " + model.SummaryLine(logErr.Error()))
+	if closeErr == nil {
+		result.LogBytes = writer.Size()
+	}
+	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
+		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
 	}
 	return result
 }
@@ -343,9 +367,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 // summary, else the generic one.
 func prepareFailed(err error) model.Outcome {
 	if summarized, ok := errors.AsType[*SummaryError](err); ok {
-		return errored(model.SummaryLine(summarized.Summary))
+		return errored(summarized.Summary)
 	}
-	return errored("the sandbox could not be prepared: " + model.SummaryLine(err.Error()))
+	return errored("the sandbox could not be prepared: " + err.Error())
 }
 
 // sandbox is one prepared sandbox. Its names and its container's id are set while it is
@@ -713,7 +737,7 @@ func readBatch(root *os.Root, name string) ([]os.DirEntry, error) {
 
 // supervise gives the runner its job and follows it to the command's end, then reads the evidence
 // (B87, B88).
-func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assignment, writer *runlog.Writer) (Evidence, *following) {
+func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assignment, writer logFile) (Evidence, *following) {
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
@@ -741,7 +765,7 @@ type following struct {
 	executor   *Executor
 	box        *sandbox
 	assignment Assignment
-	writer     *runlog.Writer
+	writer     logFile
 	startedAt  time.Time // the runner's `started.at`
 	exitedAt   time.Time // the runner's `exited.at`
 	exitedSeen time.Time // when `exited` reached the agent
@@ -811,6 +835,9 @@ func (f *following) run(ctx context.Context) Evidence {
 			evidence.NoStart = true
 			return evidence
 		case <-f.box.died:
+			if f.executor.options.diedTaken != nil {
+				f.executor.options.diedTaken()
+			}
 			return f.executor.untilEnded(ctx, f)
 		case <-session.Ended():
 			return f.executor.drained(ctx, f)
