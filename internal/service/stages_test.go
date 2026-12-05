@@ -200,10 +200,11 @@ func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
 	<-started
 	requestRef(t, application, commit)
 	// The scheduler announces the run that joins its queue, after the lookup of its answer (B74).
+	bound := time.After(30 * time.Second)
 	for gauge("builder_runs_waiting_for_slot") != 1 {
 		select {
 		case <-changes:
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatal("the second run never waited for a slot")
 		}
 	}

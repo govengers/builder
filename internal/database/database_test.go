@@ -369,6 +369,8 @@ func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool {
 		var running int
+		// No bound of its own: a query its context cuts closes the shared connection (pgx), and
+		// every later look would fail; the Eventually's 10 s bounds the wait.
 		err := observer.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND state = 'active'").Scan(&running)
 		return err == nil && running == 1
 	}, 10*time.Second, 10*time.Millisecond, "the statement runs")
