@@ -19,11 +19,17 @@ func (s scriptedAnswerer) Answer(_ context.Context, _ model.Run, claim func() bo
 }
 
 // lookupDispatcher is the part of a Dispatcher that looks up answers and offers runs: its
-// Scheduler sends the runs it starts to offered, and every handled deadline goes to handled.
-func lookupDispatcher(t *testing.T, answers answerer, offered, handled chan uuid.UUID) *Dispatcher {
+// Scheduler sends the runs it starts to offered, every handled deadline goes to handled, and the
+// work of every lookup deadline it arms goes to armed, for the test to fire: no host's clock
+// decides which comes first.
+func lookupDispatcher(t *testing.T, answers answerer, offered, handled chan uuid.UUID, armed chan func()) *Dispatcher {
 	t.Helper()
 	dispatcher := &Dispatcher{
-		answers: answers, lookupDeadline: 20 * time.Millisecond, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{},
+		answers: answers, lookupDeadline: time.Hour, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{},
+		lookupTimer: func(_ time.Duration, work func()) func() bool {
+			armed <- work
+			return func() bool { return true }
+		},
 		deadlineHandled: func(run uuid.UUID) { handled <- run },
 	}
 	scheduler, err := NewScheduler(&SchedulerOptions{Slots: 4, Start: func(run uuid.UUID) { offered <- run }})
@@ -51,18 +57,21 @@ func requireNoOffer(t *testing.T, offered chan uuid.UUID) {
 // answer that comes after loses the decision and does not move it.
 func TestADeadlineThatComesFirstGivesTheRunToTheExecutor(t *testing.T) {
 	t.Parallel()
-	offered, handled := make(chan uuid.UUID, 4), make(chan uuid.UUID, 4)
-	won := make(chan bool, 1)
+	offered, handled, armed := make(chan uuid.UUID, 4), make(chan uuid.UUID, 4), make(chan func(), 1)
+	proceed, claims := make(chan struct{}), make(chan bool, 1)
 	run := queuedRun()
 	dispatcher := lookupDispatcher(t, scriptedAnswerer(func(claim func() bool) bool {
-		require.Equal(t, run.ID, <-handled, "the deadline came first")
-		won <- claim()
+		<-proceed
+		claims <- claim()
 		return false
-	}), offered, handled)
+	}), offered, handled, armed)
 
 	dispatcher.offer(t.Context(), run)
-	require.Equal(t, run.ID, <-offered, "the deadline offered the run")
-	require.False(t, <-won, "the answer lost the decision")
+	received(t, armed, "the lookup's deadline")() // before the answer claims
+	require.Equal(t, run.ID, received(t, handled, "the deadline's handling"), "the deadline came first")
+	require.Equal(t, run.ID, received(t, offered, "the run's offer"), "the deadline offered the run")
+	close(proceed)
+	require.False(t, received(t, claims, "the answer's claim"), "the answer lost the decision")
 	dispatcher.work.Wait()
 	requireNoOffer(t, offered)
 }
@@ -74,24 +83,44 @@ func TestAnAnswerClaimedFirstIsWaitedFor(t *testing.T) {
 	for name, answered := range map[string]bool{"answered": true, "changed nothing": false} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			offered, handled := make(chan uuid.UUID, 4), make(chan uuid.UUID, 4)
+			offered, handled, armed := make(chan uuid.UUID, 4), make(chan uuid.UUID, 4), make(chan func(), 1)
+			claims, finish := make(chan bool, 1), make(chan struct{})
 			run := queuedRun()
 			dispatcher := lookupDispatcher(t, scriptedAnswerer(func(claim func() bool) bool {
-				require.True(t, claim())
-				require.Equal(t, run.ID, <-handled, "the deadline came while the answer ran")
-				requireNoOffer(t, offered)
+				claims <- claim()
+				<-finish
 				return answered
-			}), offered, handled)
+			}), offered, handled, armed)
 
 			dispatcher.offer(t.Context(), run)
+			deadline := received(t, armed, "the lookup's deadline")
+			require.True(t, received(t, claims, "the answer's claim"), "the answer claimed first")
+			deadline() // while the answer runs
+			require.Equal(t, run.ID, received(t, handled, "the deadline's handling"), "the deadline came while the answer ran")
+			requireNoOffer(t, offered)
+			close(finish)
 			dispatcher.work.Wait()
 			if answered {
 				requireNoOffer(t, offered)
 				return
 			}
-			require.Equal(t, run.ID, <-offered)
+			require.Equal(t, run.ID, received(t, offered, "the run's offer"))
 			requireNoOffer(t, offered)
 		})
+	}
+}
+
+// received answers the next value of values, or fails the test after 30 s, naming what never
+// came: a bare receive would wait for go test's -timeout.
+func received[T any](t *testing.T, values <-chan T, what string) T {
+	t.Helper()
+	select {
+	case value := <-values:
+		return value
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: nothing within 30 s", what)
+		var none T
+		return none
 	}
 }
 

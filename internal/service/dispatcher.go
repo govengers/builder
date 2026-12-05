@@ -39,8 +39,10 @@ type Dispatcher struct {
 	feed       livewire.ChangeFeed
 	emitter    wideevent.Emitter
 	deadline   time.Duration
-	// lookupDeadline bounds one lookup of an answer from the record (B74).
+	// lookupDeadline bounds one lookup of an answer from the record (B74); lookupTimer arms it,
+	// the host's timer but in the lookup's tests, which fire it themselves.
 	lookupDeadline time.Duration
+	lookupTimer    func(delay time.Duration, work func()) (stop func() bool)
 	now            func() time.Time
 	afterFunc      func(delay time.Duration, work func()) (stop func() bool)
 	// agents execute the runs the record did not answer (B80).
@@ -140,6 +142,11 @@ type DispatcherOptions struct {
 	Leadership Leadership
 }
 
+// hostAfterFunc runs work after delay on the host's clock; its stop is time.Timer's.
+func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
+	return time.AfterFunc(delay, work).Stop
+}
+
 // NewDispatcher checks the options and builds its Scheduler.
 func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil || options.Sandboxes == nil ||
@@ -150,7 +157,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
 		sandboxes: options.Sandboxes,
 		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
-		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
+		now: options.Now, afterFunc: options.AfterFunc, lookupTimer: hostAfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
 		unread: map[uuid.UUID]bool{}, maximumUnread: maximumUnread, unreadable: map[uuid.UUID]error{},
@@ -174,7 +181,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.lookupDeadline = defaultLookupDeadline
 	}
 	if dispatcher.afterFunc == nil {
-		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+		dispatcher.afterFunc = hostAfterFunc
 	}
 	dispatcher.agents = options.Agents
 	if dispatcher.agents == nil {
@@ -1073,9 +1080,9 @@ func (d *Dispatcher) startLookups(ctx context.Context) {
 // answer was claimed first.
 func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
 	answered := false
-	deadline := time.AfterFunc(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
+	stopDeadline := d.lookupTimer(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
 	defer func() {
-		deadline.Stop()
+		stopDeadline()
 		d.mutex.Lock()
 		d.lookingUp--
 		d.mutex.Unlock()
