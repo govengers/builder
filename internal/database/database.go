@@ -26,13 +26,16 @@ var migrations embed.FS
 const (
 	livewireSchemaVersion = 2
 	jobsSchemaVersion     = 3
+	agentsLiveVersion     = 17
+	rollupsLiveVersion    = 29
 )
 
 // migrationTimeouts bound a Go migration's waits for a lock and its statements, inside its own
 // transaction, as every SQL migration does (DAT-006).
 const migrationTimeouts = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'"
 
-// LiveTables are the tables whose changes reach the live reads (livewire's change feed).
+// LiveTables are the tables whose changes reach the live reads (livewire's change feed) since
+// migration 2; agents joined with migration 17, run_rollups with migration 29.
 var LiveTables = []string{"projects", "recipes", "runs", "api_keys"}
 
 // NewPool opens the pool with an explicit size (DAT-020); every query counts on the wide event
@@ -97,22 +100,35 @@ func MigrateSession(ctx context.Context, database *sql.DB) error {
 }
 
 func migrate(ctx context.Context, database *sql.DB, options ...goose.ProviderOption) error {
-	files, err := fs.Sub(migrations, "migrations")
+	provider, err := newProvider(database, options...)
 	if err != nil {
-		return fmt.Errorf("migrations: %w", err)
-	}
-	options = append(options, goose.WithGoMigrations(
-		goose.NewGoMigration(livewireSchemaVersion, &goose.GoFunc{RunTx: livewireSchema}, nil),
-		goose.NewGoMigration(jobsSchemaVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, jobspostgres.MigrationV1)}, nil),
-	))
-	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, options...)
-	if err != nil {
-		return fmt.Errorf("migrations: %w", err)
+		return err
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	return nil
+}
+
+// newProvider is goose's provider of every migration, the SQL files and the Go functions.
+func newProvider(database *sql.DB, options ...goose.ProviderOption) (*goose.Provider, error) {
+	files, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("migrations: %w", err)
+	}
+	options = append(options, goose.WithGoMigrations(
+		goose.NewGoMigration(livewireSchemaVersion, &goose.GoFunc{RunTx: livewireSchema}, nil),
+		goose.NewGoMigration(jobsSchemaVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, jobspostgres.MigrationV1)}, nil),
+		// The agents' changes reach the live resource agents (B82); the table is 00015's.
+		goose.NewGoMigration(agentsLiveVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, livewirepostgres.TriggerSQL("agents"))}, nil),
+		// The rollups' changes reach the live read insights (B118); the table is 00028's.
+		goose.NewGoMigration(rollupsLiveVersion, &goose.GoFunc{RunTx: execute(migrationTimeouts, livewirepostgres.TriggerSQL("run_rollups"))}, nil),
+	))
+	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, options...)
+	if err != nil {
+		return nil, fmt.Errorf("migrations: %w", err)
+	}
+	return provider, nil
 }
 
 // livewireSchema is livewire's SQL: the trigger function, a notify trigger per live table and

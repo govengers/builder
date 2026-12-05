@@ -297,6 +297,8 @@ const (
 	RunsSortCreatedAtDescending  RunsSortTerm = "-createdAt"
 	RunsSortFinishedAt           RunsSortTerm = "finishedAt"
 	RunsSortFinishedAtDescending RunsSortTerm = "-finishedAt"
+	RunsSortEndedAt              RunsSortTerm = "endedAt"
+	RunsSortEndedAtDescending    RunsSortTerm = "-endedAt"
 )
 
 // RunsDistinctField is a field a distinct read counts the values of (D15).
@@ -314,7 +316,9 @@ const (
 	RunsDistinctRequestedBy   RunsDistinctField = "requestedBy"
 	RunsDistinctCreatedAt     RunsDistinctField = "createdAt"
 	RunsDistinctFinishedAt    RunsDistinctField = "finishedAt"
+	RunsDistinctEndedAt       RunsDistinctField = "endedAt"
 	RunsDistinctFilesPrunedAt RunsDistinctField = "filesPrunedAt"
+	RunsDistinctAgentID       RunsDistinctField = "agentId"
 )
 
 // RunsIDEqual is the condition id eq.
@@ -637,6 +641,51 @@ func RunsFinishedAtIsNull(value bool) client.Node[RunsField] {
 	return client.Condition(RunsField("finishedAt"), query.OperatorIsNull, value)
 }
 
+// RunsEndedAtEqual is the condition endedAt eq.
+func RunsEndedAtEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorEqual, value)
+}
+
+// RunsEndedAtNotEqual is the condition endedAt ne.
+func RunsEndedAtNotEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorNotEqual, value)
+}
+
+// RunsEndedAtGreater is the condition endedAt gt.
+func RunsEndedAtGreater(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorGreater, value)
+}
+
+// RunsEndedAtGreaterOrEqual is the condition endedAt gte.
+func RunsEndedAtGreaterOrEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// RunsEndedAtLess is the condition endedAt lt.
+func RunsEndedAtLess(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorLess, value)
+}
+
+// RunsEndedAtLessOrEqual is the condition endedAt lte.
+func RunsEndedAtLessOrEqual(value client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorLessOrEqual, value)
+}
+
+// RunsEndedAtIn is the condition endedAt in.
+func RunsEndedAtIn(values ...client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorIn, values)
+}
+
+// RunsEndedAtNotIn is the condition endedAt notIn.
+func RunsEndedAtNotIn(values ...client.Time) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorNotIn, values)
+}
+
+// RunsEndedAtIsNull is the condition endedAt isNull.
+func RunsEndedAtIsNull(value bool) client.Node[RunsField] {
+	return client.Condition(RunsField("endedAt"), query.OperatorIsNull, value)
+}
+
 // RunsFilesPrunedAtEqual is the condition filesPrunedAt eq.
 func RunsFilesPrunedAtEqual(value client.Time) client.Node[RunsField] {
 	return client.Condition(RunsField("filesPrunedAt"), query.OperatorEqual, value)
@@ -680,4 +729,550 @@ func RunsFilesPrunedAtNotIn(values ...client.Time) client.Node[RunsField] {
 // RunsFilesPrunedAtIsNull is the condition filesPrunedAt isNull.
 func RunsFilesPrunedAtIsNull(value bool) client.Node[RunsField] {
 	return client.Condition(RunsField("filesPrunedAt"), query.OperatorIsNull, value)
+}
+
+// RunsAgentIDEqual is the condition agentId eq.
+func RunsAgentIDEqual(value uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorEqual, value)
+}
+
+// RunsAgentIDNotEqual is the condition agentId ne.
+func RunsAgentIDNotEqual(value uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorNotEqual, value)
+}
+
+// RunsAgentIDIn is the condition agentId in.
+func RunsAgentIDIn(values ...uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorIn, values)
+}
+
+// RunsAgentIDNotIn is the condition agentId notIn.
+func RunsAgentIDNotIn(values ...uuid.UUID) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorNotIn, values)
+}
+
+// RunsAgentIDIsNull is the condition agentId isNull.
+func RunsAgentIDIsNull(value bool) client.Node[RunsField] {
+	return client.Condition(RunsField("agentId"), query.OperatorIsNull, value)
+}
+
+// AgentRunsField is a field of the resource agentRuns a filter may name.
+type AgentRunsField string
+
+// AgentRunsFilter is a filter document of the resource agentRuns: its conditions under Where, combined with
+// client.And, Or and Not; the zero value matches every row.
+type AgentRunsFilter struct {
+	Where  *client.Node[AgentRunsField] `json:"where,omitempty"`
+	Search string                       `json:"search,omitempty"`
+}
+
+// AgentRunsKind is a value of the enum field kind.
+type AgentRunsKind string
+
+// The values of AgentRunsKind.
+const (
+	AgentRunsKindCheck AgentRunsKind = "check"
+	AgentRunsKindFull  AgentRunsKind = "full"
+)
+
+// AgentRunsState is a value of the enum field state.
+type AgentRunsState string
+
+// The values of AgentRunsState.
+const (
+	AgentRunsStateWaiting   AgentRunsState = "waiting"
+	AgentRunsStateQueued    AgentRunsState = "queued"
+	AgentRunsStateRunning   AgentRunsState = "running"
+	AgentRunsStateFinished  AgentRunsState = "finished"
+	AgentRunsStateCancelled AgentRunsState = "cancelled"
+)
+
+// AgentRunsVerdict is a value of the enum field verdict.
+type AgentRunsVerdict string
+
+// The values of AgentRunsVerdict.
+const (
+	AgentRunsVerdictGreen   AgentRunsVerdict = "green"
+	AgentRunsVerdictRed     AgentRunsVerdict = "red"
+	AgentRunsVerdictErrored AgentRunsVerdict = "errored"
+)
+
+// AgentRunsSortTerm is a sort term: a sortable field, with a leading - descending.
+type AgentRunsSortTerm string
+
+// The values of AgentRunsSortTerm.
+const (
+	AgentRunsSortID                   AgentRunsSortTerm = "id"
+	AgentRunsSortIDDescending         AgentRunsSortTerm = "-id"
+	AgentRunsSortProject              AgentRunsSortTerm = "project"
+	AgentRunsSortProjectDescending    AgentRunsSortTerm = "-project"
+	AgentRunsSortRecipe               AgentRunsSortTerm = "recipe"
+	AgentRunsSortRecipeDescending     AgentRunsSortTerm = "-recipe"
+	AgentRunsSortKind                 AgentRunsSortTerm = "kind"
+	AgentRunsSortKindDescending       AgentRunsSortTerm = "-kind"
+	AgentRunsSortState                AgentRunsSortTerm = "state"
+	AgentRunsSortStateDescending      AgentRunsSortTerm = "-state"
+	AgentRunsSortVerdict              AgentRunsSortTerm = "verdict"
+	AgentRunsSortVerdictDescending    AgentRunsSortTerm = "-verdict"
+	AgentRunsSortCreatedAt            AgentRunsSortTerm = "createdAt"
+	AgentRunsSortCreatedAtDescending  AgentRunsSortTerm = "-createdAt"
+	AgentRunsSortFinishedAt           AgentRunsSortTerm = "finishedAt"
+	AgentRunsSortFinishedAtDescending AgentRunsSortTerm = "-finishedAt"
+	AgentRunsSortEndedAt              AgentRunsSortTerm = "endedAt"
+	AgentRunsSortEndedAtDescending    AgentRunsSortTerm = "-endedAt"
+)
+
+// AgentRunsDistinctField is a field a distinct read counts the values of (D15).
+type AgentRunsDistinctField string
+
+// The values of AgentRunsDistinctField.
+const (
+	AgentRunsDistinctID            AgentRunsDistinctField = "id"
+	AgentRunsDistinctProject       AgentRunsDistinctField = "project"
+	AgentRunsDistinctRecipe        AgentRunsDistinctField = "recipe"
+	AgentRunsDistinctKind          AgentRunsDistinctField = "kind"
+	AgentRunsDistinctState         AgentRunsDistinctField = "state"
+	AgentRunsDistinctVerdict       AgentRunsDistinctField = "verdict"
+	AgentRunsDistinctCommit        AgentRunsDistinctField = "commit"
+	AgentRunsDistinctRequestedBy   AgentRunsDistinctField = "requestedBy"
+	AgentRunsDistinctCreatedAt     AgentRunsDistinctField = "createdAt"
+	AgentRunsDistinctFinishedAt    AgentRunsDistinctField = "finishedAt"
+	AgentRunsDistinctEndedAt       AgentRunsDistinctField = "endedAt"
+	AgentRunsDistinctFilesPrunedAt AgentRunsDistinctField = "filesPrunedAt"
+	AgentRunsDistinctAgentID       AgentRunsDistinctField = "agentId"
+)
+
+// AgentRunsIDEqual is the condition id eq.
+func AgentRunsIDEqual(value uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("id"), query.OperatorEqual, value)
+}
+
+// AgentRunsIDNotEqual is the condition id ne.
+func AgentRunsIDNotEqual(value uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("id"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsIDIn is the condition id in.
+func AgentRunsIDIn(values ...uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("id"), query.OperatorIn, values)
+}
+
+// AgentRunsIDNotIn is the condition id notIn.
+func AgentRunsIDNotIn(values ...uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("id"), query.OperatorNotIn, values)
+}
+
+// AgentRunsIDIsNull is the condition id isNull.
+func AgentRunsIDIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("id"), query.OperatorIsNull, value)
+}
+
+// AgentRunsProjectEqual is the condition project eq.
+func AgentRunsProjectEqual(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorEqual, value)
+}
+
+// AgentRunsProjectNotEqual is the condition project ne.
+func AgentRunsProjectNotEqual(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsProjectContains is the condition project contains.
+func AgentRunsProjectContains(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorContains, value)
+}
+
+// AgentRunsProjectStartsWith is the condition project startsWith.
+func AgentRunsProjectStartsWith(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorStartsWith, value)
+}
+
+// AgentRunsProjectIn is the condition project in.
+func AgentRunsProjectIn(values ...string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorIn, values)
+}
+
+// AgentRunsProjectNotIn is the condition project notIn.
+func AgentRunsProjectNotIn(values ...string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorNotIn, values)
+}
+
+// AgentRunsProjectIsNull is the condition project isNull.
+func AgentRunsProjectIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("project"), query.OperatorIsNull, value)
+}
+
+// AgentRunsRecipeEqual is the condition recipe eq.
+func AgentRunsRecipeEqual(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorEqual, value)
+}
+
+// AgentRunsRecipeNotEqual is the condition recipe ne.
+func AgentRunsRecipeNotEqual(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsRecipeContains is the condition recipe contains.
+func AgentRunsRecipeContains(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorContains, value)
+}
+
+// AgentRunsRecipeStartsWith is the condition recipe startsWith.
+func AgentRunsRecipeStartsWith(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorStartsWith, value)
+}
+
+// AgentRunsRecipeIn is the condition recipe in.
+func AgentRunsRecipeIn(values ...string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorIn, values)
+}
+
+// AgentRunsRecipeNotIn is the condition recipe notIn.
+func AgentRunsRecipeNotIn(values ...string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorNotIn, values)
+}
+
+// AgentRunsRecipeIsNull is the condition recipe isNull.
+func AgentRunsRecipeIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("recipe"), query.OperatorIsNull, value)
+}
+
+// AgentRunsKindEqual is the condition kind eq.
+func AgentRunsKindEqual(value AgentRunsKind) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("kind"), query.OperatorEqual, value)
+}
+
+// AgentRunsKindNotEqual is the condition kind ne.
+func AgentRunsKindNotEqual(value AgentRunsKind) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("kind"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsKindIn is the condition kind in.
+func AgentRunsKindIn(values ...AgentRunsKind) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("kind"), query.OperatorIn, values)
+}
+
+// AgentRunsKindNotIn is the condition kind notIn.
+func AgentRunsKindNotIn(values ...AgentRunsKind) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("kind"), query.OperatorNotIn, values)
+}
+
+// AgentRunsKindIsNull is the condition kind isNull.
+func AgentRunsKindIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("kind"), query.OperatorIsNull, value)
+}
+
+// AgentRunsStateEqual is the condition state eq.
+func AgentRunsStateEqual(value AgentRunsState) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("state"), query.OperatorEqual, value)
+}
+
+// AgentRunsStateNotEqual is the condition state ne.
+func AgentRunsStateNotEqual(value AgentRunsState) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("state"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsStateIn is the condition state in.
+func AgentRunsStateIn(values ...AgentRunsState) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("state"), query.OperatorIn, values)
+}
+
+// AgentRunsStateNotIn is the condition state notIn.
+func AgentRunsStateNotIn(values ...AgentRunsState) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("state"), query.OperatorNotIn, values)
+}
+
+// AgentRunsStateIsNull is the condition state isNull.
+func AgentRunsStateIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("state"), query.OperatorIsNull, value)
+}
+
+// AgentRunsVerdictEqual is the condition verdict eq.
+func AgentRunsVerdictEqual(value AgentRunsVerdict) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("verdict"), query.OperatorEqual, value)
+}
+
+// AgentRunsVerdictNotEqual is the condition verdict ne.
+func AgentRunsVerdictNotEqual(value AgentRunsVerdict) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("verdict"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsVerdictIn is the condition verdict in.
+func AgentRunsVerdictIn(values ...AgentRunsVerdict) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("verdict"), query.OperatorIn, values)
+}
+
+// AgentRunsVerdictNotIn is the condition verdict notIn.
+func AgentRunsVerdictNotIn(values ...AgentRunsVerdict) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("verdict"), query.OperatorNotIn, values)
+}
+
+// AgentRunsVerdictIsNull is the condition verdict isNull.
+func AgentRunsVerdictIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("verdict"), query.OperatorIsNull, value)
+}
+
+// AgentRunsCommitEqual is the condition commit eq.
+func AgentRunsCommitEqual(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorEqual, value)
+}
+
+// AgentRunsCommitNotEqual is the condition commit ne.
+func AgentRunsCommitNotEqual(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsCommitContains is the condition commit contains.
+func AgentRunsCommitContains(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorContains, value)
+}
+
+// AgentRunsCommitStartsWith is the condition commit startsWith.
+func AgentRunsCommitStartsWith(value string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorStartsWith, value)
+}
+
+// AgentRunsCommitIn is the condition commit in.
+func AgentRunsCommitIn(values ...string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorIn, values)
+}
+
+// AgentRunsCommitNotIn is the condition commit notIn.
+func AgentRunsCommitNotIn(values ...string) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorNotIn, values)
+}
+
+// AgentRunsCommitIsNull is the condition commit isNull.
+func AgentRunsCommitIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("commit"), query.OperatorIsNull, value)
+}
+
+// AgentRunsRequestedByEqual is the condition requestedBy eq.
+func AgentRunsRequestedByEqual(value uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("requestedBy"), query.OperatorEqual, value)
+}
+
+// AgentRunsRequestedByNotEqual is the condition requestedBy ne.
+func AgentRunsRequestedByNotEqual(value uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("requestedBy"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsRequestedByIn is the condition requestedBy in.
+func AgentRunsRequestedByIn(values ...uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("requestedBy"), query.OperatorIn, values)
+}
+
+// AgentRunsRequestedByNotIn is the condition requestedBy notIn.
+func AgentRunsRequestedByNotIn(values ...uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("requestedBy"), query.OperatorNotIn, values)
+}
+
+// AgentRunsRequestedByIsNull is the condition requestedBy isNull.
+func AgentRunsRequestedByIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("requestedBy"), query.OperatorIsNull, value)
+}
+
+// AgentRunsCreatedAtEqual is the condition createdAt eq.
+func AgentRunsCreatedAtEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorEqual, value)
+}
+
+// AgentRunsCreatedAtNotEqual is the condition createdAt ne.
+func AgentRunsCreatedAtNotEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsCreatedAtGreater is the condition createdAt gt.
+func AgentRunsCreatedAtGreater(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorGreater, value)
+}
+
+// AgentRunsCreatedAtGreaterOrEqual is the condition createdAt gte.
+func AgentRunsCreatedAtGreaterOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// AgentRunsCreatedAtLess is the condition createdAt lt.
+func AgentRunsCreatedAtLess(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorLess, value)
+}
+
+// AgentRunsCreatedAtLessOrEqual is the condition createdAt lte.
+func AgentRunsCreatedAtLessOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorLessOrEqual, value)
+}
+
+// AgentRunsCreatedAtIn is the condition createdAt in.
+func AgentRunsCreatedAtIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorIn, values)
+}
+
+// AgentRunsCreatedAtNotIn is the condition createdAt notIn.
+func AgentRunsCreatedAtNotIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorNotIn, values)
+}
+
+// AgentRunsCreatedAtIsNull is the condition createdAt isNull.
+func AgentRunsCreatedAtIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("createdAt"), query.OperatorIsNull, value)
+}
+
+// AgentRunsFinishedAtEqual is the condition finishedAt eq.
+func AgentRunsFinishedAtEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorEqual, value)
+}
+
+// AgentRunsFinishedAtNotEqual is the condition finishedAt ne.
+func AgentRunsFinishedAtNotEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsFinishedAtGreater is the condition finishedAt gt.
+func AgentRunsFinishedAtGreater(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorGreater, value)
+}
+
+// AgentRunsFinishedAtGreaterOrEqual is the condition finishedAt gte.
+func AgentRunsFinishedAtGreaterOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// AgentRunsFinishedAtLess is the condition finishedAt lt.
+func AgentRunsFinishedAtLess(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorLess, value)
+}
+
+// AgentRunsFinishedAtLessOrEqual is the condition finishedAt lte.
+func AgentRunsFinishedAtLessOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorLessOrEqual, value)
+}
+
+// AgentRunsFinishedAtIn is the condition finishedAt in.
+func AgentRunsFinishedAtIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorIn, values)
+}
+
+// AgentRunsFinishedAtNotIn is the condition finishedAt notIn.
+func AgentRunsFinishedAtNotIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorNotIn, values)
+}
+
+// AgentRunsFinishedAtIsNull is the condition finishedAt isNull.
+func AgentRunsFinishedAtIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("finishedAt"), query.OperatorIsNull, value)
+}
+
+// AgentRunsEndedAtEqual is the condition endedAt eq.
+func AgentRunsEndedAtEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorEqual, value)
+}
+
+// AgentRunsEndedAtNotEqual is the condition endedAt ne.
+func AgentRunsEndedAtNotEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsEndedAtGreater is the condition endedAt gt.
+func AgentRunsEndedAtGreater(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorGreater, value)
+}
+
+// AgentRunsEndedAtGreaterOrEqual is the condition endedAt gte.
+func AgentRunsEndedAtGreaterOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// AgentRunsEndedAtLess is the condition endedAt lt.
+func AgentRunsEndedAtLess(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorLess, value)
+}
+
+// AgentRunsEndedAtLessOrEqual is the condition endedAt lte.
+func AgentRunsEndedAtLessOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorLessOrEqual, value)
+}
+
+// AgentRunsEndedAtIn is the condition endedAt in.
+func AgentRunsEndedAtIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorIn, values)
+}
+
+// AgentRunsEndedAtNotIn is the condition endedAt notIn.
+func AgentRunsEndedAtNotIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorNotIn, values)
+}
+
+// AgentRunsEndedAtIsNull is the condition endedAt isNull.
+func AgentRunsEndedAtIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("endedAt"), query.OperatorIsNull, value)
+}
+
+// AgentRunsFilesPrunedAtEqual is the condition filesPrunedAt eq.
+func AgentRunsFilesPrunedAtEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorEqual, value)
+}
+
+// AgentRunsFilesPrunedAtNotEqual is the condition filesPrunedAt ne.
+func AgentRunsFilesPrunedAtNotEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsFilesPrunedAtGreater is the condition filesPrunedAt gt.
+func AgentRunsFilesPrunedAtGreater(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorGreater, value)
+}
+
+// AgentRunsFilesPrunedAtGreaterOrEqual is the condition filesPrunedAt gte.
+func AgentRunsFilesPrunedAtGreaterOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorGreaterOrEqual, value)
+}
+
+// AgentRunsFilesPrunedAtLess is the condition filesPrunedAt lt.
+func AgentRunsFilesPrunedAtLess(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorLess, value)
+}
+
+// AgentRunsFilesPrunedAtLessOrEqual is the condition filesPrunedAt lte.
+func AgentRunsFilesPrunedAtLessOrEqual(value client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorLessOrEqual, value)
+}
+
+// AgentRunsFilesPrunedAtIn is the condition filesPrunedAt in.
+func AgentRunsFilesPrunedAtIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorIn, values)
+}
+
+// AgentRunsFilesPrunedAtNotIn is the condition filesPrunedAt notIn.
+func AgentRunsFilesPrunedAtNotIn(values ...client.Time) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorNotIn, values)
+}
+
+// AgentRunsFilesPrunedAtIsNull is the condition filesPrunedAt isNull.
+func AgentRunsFilesPrunedAtIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("filesPrunedAt"), query.OperatorIsNull, value)
+}
+
+// AgentRunsAgentIDEqual is the condition agentId eq.
+func AgentRunsAgentIDEqual(value uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("agentId"), query.OperatorEqual, value)
+}
+
+// AgentRunsAgentIDNotEqual is the condition agentId ne.
+func AgentRunsAgentIDNotEqual(value uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("agentId"), query.OperatorNotEqual, value)
+}
+
+// AgentRunsAgentIDIn is the condition agentId in.
+func AgentRunsAgentIDIn(values ...uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("agentId"), query.OperatorIn, values)
+}
+
+// AgentRunsAgentIDNotIn is the condition agentId notIn.
+func AgentRunsAgentIDNotIn(values ...uuid.UUID) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("agentId"), query.OperatorNotIn, values)
+}
+
+// AgentRunsAgentIDIsNull is the condition agentId isNull.
+func AgentRunsAgentIDIsNull(value bool) client.Node[AgentRunsField] {
+	return client.Condition(AgentRunsField("agentId"), query.OperatorIsNull, value)
 }

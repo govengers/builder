@@ -34,16 +34,16 @@ func (q *Queries) CountDefaultRunFactDay(ctx context.Context, day pgtype.Date) (
 }
 
 const deleteExpiredDefaultRunFacts = `-- name: DeleteExpiredDefaultRunFacts :one
-SELECT builder_run_facts_delete_expired($1::integer, $2::integer)::integer
+SELECT builder_run_facts_delete_expired($1::date, $2::integer)::integer
 `
 
 type DeleteExpiredDefaultRunFactsParams struct {
-	RetentionDays int32
-	BatchSize     int32
+	FirstDay  pgtype.Date
+	BatchSize int32
 }
 
 func (q *Queries) DeleteExpiredDefaultRunFacts(ctx context.Context, arg DeleteExpiredDefaultRunFactsParams) (int32, error) {
-	row := q.db.QueryRow(ctx, deleteExpiredDefaultRunFacts, arg.RetentionDays, arg.BatchSize)
+	row := q.db.QueryRow(ctx, deleteExpiredDefaultRunFacts, arg.FirstDay, arg.BatchSize)
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -75,16 +75,16 @@ func (q *Queries) DropRunFactPartition(ctx context.Context, partition string) er
 }
 
 const expiredRunFactPartitions = `-- name: ExpiredRunFactPartitions :many
-SELECT name::text FROM builder_run_facts_expired($1::integer, $2::integer) AS name LIMIT 100
+SELECT name::text FROM builder_run_facts_expired($1::date, $2::integer) AS name LIMIT 100
 `
 
 type ExpiredRunFactPartitionsParams struct {
-	RetentionDays int32
-	MaximumDrops  int32
+	FirstDay     pgtype.Date
+	MaximumDrops int32
 }
 
 func (q *Queries) ExpiredRunFactPartitions(ctx context.Context, arg ExpiredRunFactPartitionsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, expiredRunFactPartitions, arg.RetentionDays, arg.MaximumDrops)
+	rows, err := q.db.Query(ctx, expiredRunFactPartitions, arg.FirstDay, arg.MaximumDrops)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +104,7 @@ func (q *Queries) ExpiredRunFactPartitions(ctx context.Context, arg ExpiredRunFa
 }
 
 const listRunsWithoutFacts = `-- name: ListRunsWithoutFacts :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = 'finished' AND runs.finished_at >= $1::timestamptz
   AND (runs.finished_at, runs.id) > ($2::timestamptz, $3::uuid)
@@ -199,6 +199,12 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 			&i.Run.SandboxRemovedAt,
 			&i.Run.LogBytes,
 			&i.Run.ServerVersion,
+			&i.Run.AgentID,
+			&i.Run.AgentSession,
+			&i.Run.AssignmentFence,
+			&i.Run.MaintenanceUntil,
+			&i.Run.DeliveredAt,
+			&i.Run.ReportedAt,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -212,16 +218,16 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 }
 
 const runFactDaysDue = `-- name: RunFactDaysDue :many
-SELECT day::date FROM builder_run_facts_days_due($1::integer, $2::integer) AS day LIMIT 4000
+SELECT day::date FROM builder_run_facts_days_due($1::integer, $2::date) AS day LIMIT 4000
 `
 
 type RunFactDaysDueParams struct {
-	DaysAhead     int32
-	RetentionDays int32
+	DaysAhead int32
+	FirstDay  pgtype.Date
 }
 
 func (q *Queries) RunFactDaysDue(ctx context.Context, arg RunFactDaysDueParams) ([]pgtype.Date, error) {
-	rows, err := q.db.Query(ctx, runFactDaysDue, arg.DaysAhead, arg.RetentionDays)
+	rows, err := q.db.Query(ctx, runFactDaysDue, arg.DaysAhead, arg.FirstDay)
 	if err != nil {
 		return nil, err
 	}

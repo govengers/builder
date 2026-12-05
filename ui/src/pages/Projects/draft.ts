@@ -1,0 +1,101 @@
+// The edit state of a project's form and the request it sends (design B13, B70, B110): a recipe's
+// command is an argument list kept exactly as stored, an argument per field, never split, joined
+// or trimmed; an update sends only the fields that changed, so editing the image leaves the
+// recipes untouched. The origin's settings (its default branch, the protected patterns and the
+// warm recipes) are edited one per line.
+import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, UpdateProjectRequest } from '@/api/types'
+
+export interface RecipeDraft {
+  name: string
+  arguments: string[]
+  timeoutSeconds: number | null
+  kind: RecipeKind
+}
+
+export interface ProjectDraft {
+  name: string
+  image: string
+  origin: string
+  defaultBranch: string
+  /** One pattern per line. */
+  protectedBranches: string
+  /** One recipe's name per line. */
+  warmRecipes: string
+  recipes: RecipeDraft[]
+}
+
+/** The recipe a new project starts with. */
+export const firstRecipe = (): RecipeDraft => ({ name: 'check', arguments: ['just', 'check'], timeoutSeconds: 600, kind: 'check' })
+
+/** The form's state of a project, or of a new one. */
+export function draftOf(project: ProjectItem | undefined): ProjectDraft {
+  if (project === undefined) return { name: '', image: '', origin: '', defaultBranch: '', protectedBranches: '', warmRecipes: '', recipes: [firstRecipe()] }
+  return {
+    name: project.name, image: project.image, origin: project.originUrl ?? '', defaultBranch: project.defaultBranch ?? '',
+    protectedBranches: (project.protectedBranches ?? []).join('\n'), warmRecipes: (project.warmRecipes ?? []).join('\n'),
+    recipes: (project.recipes ?? []).map((recipe) => ({ name: recipe.name, arguments: [...(recipe.command ?? [])], timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind })),
+  }
+}
+
+/** The recipes of a draft as the API takes them: the arguments exactly as typed. */
+export function recipesOf(draft: ProjectDraft): Recipe[] {
+  return draft.recipes.map((recipe) => ({ name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind }))
+}
+
+/** The entries of a one-per-line field: each line trimmed, the empty ones dropped. */
+export function linesOf(text: string): string[] {
+  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '')
+}
+
+/** The line, counted as typed from 1, empty lines included, of the entry at index of linesOf(text). */
+export function lineOfEntry(text: string, index: number): number {
+  let entries = -1
+  const lines = text.split('\n')
+  for (const [line, content] of lines.entries()) {
+    if (content.trim() !== '' && ++entries === index) return line + 1
+  }
+  return index + 1
+}
+
+/** The request that creates the draft's project. */
+export function createRequest(draft: ProjectDraft): CreateProjectRequest {
+  const origin = draft.origin.trim()
+  const request: CreateProjectRequest = { name: draft.name.trim(), image: draft.image.trim(), recipes: recipesOf(draft) }
+  if (origin === '') return request
+  request.originUrl = origin
+  const defaultBranch = draft.defaultBranch.trim()
+  if (defaultBranch !== '') request.defaultBranch = defaultBranch
+  const protectedBranches = linesOf(draft.protectedBranches)
+  if (protectedBranches.length > 0) request.protectedBranches = protectedBranches
+  const warmRecipes = linesOf(draft.warmRecipes)
+  if (warmRecipes.length > 0) request.warmRecipes = warmRecipes
+  return request
+}
+
+/** The request that changes project into the draft: only what differs; empty when nothing does.
+ * An emptied origin clears it with its settings; a list emptied sends the empty list. */
+export function updateRequest(project: ProjectItem, draft: ProjectDraft): UpdateProjectRequest {
+  const request: UpdateProjectRequest = {}
+  const image = draft.image.trim()
+  if (image !== project.image) request.image = image
+  const origin = draft.origin.trim()
+  if (origin !== (project.originUrl ?? '')) {
+    if (origin === '') request.clearOriginUrl = true
+    else request.originUrl = origin
+  }
+  if (origin !== '') {
+    const defaultBranch = draft.defaultBranch.trim()
+    // A changed origin sends its default branch whether it changed or not: the server asks for it.
+    // An emptied one is sent empty, which clears it, and which the server refuses for an https origin.
+    if (defaultBranch !== '' && (defaultBranch !== (project.defaultBranch ?? '') || request.originUrl !== undefined)) request.defaultBranch = defaultBranch
+    else if (defaultBranch === '' && (project.defaultBranch ?? '') !== '') request.defaultBranch = ''
+    const protectedBranches = linesOf(draft.protectedBranches)
+    if (JSON.stringify(protectedBranches) !== JSON.stringify(project.protectedBranches ?? [])) request.protectedBranches = protectedBranches
+    const warmRecipes = linesOf(draft.warmRecipes)
+    if (JSON.stringify(warmRecipes) !== JSON.stringify(project.warmRecipes ?? [])) request.warmRecipes = warmRecipes
+  }
+  const recipes = recipesOf(draft)
+  const stored = (project.recipes ?? []).map((recipe) => ({ ...recipe, command: recipe.command ?? [] }))
+  if (JSON.stringify(recipes) !== JSON.stringify(stored)) request.recipes = recipes
+  return request
+}

@@ -61,7 +61,11 @@ func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, err
 				failures = append(failures, err)
 			}
 		})
-		return errors.Join(append(failures, results.Close())...)
+		if err := errors.Join(append(failures, results.Close())...); err != nil {
+			return err
+		}
+		// the Insights rollups of these days are due again, marked with the facts (B118)
+		return sqlc.New(transaction).MarkRollupDaysDirty(ctx, factDays(facts))
 	})
 	if err != nil {
 		return 0, fmt.Errorf("record %d run facts: %w", len(facts), err)
@@ -96,10 +100,12 @@ const (
 	maintenanceLockTimeout      = "5s"
 )
 
-// MaintenancePolicy bounds a maintenance of the run facts: the days ahead it creates, the days it
-// keeps, the expired days it drops at most per run, and the rows one step moves or deletes.
+// MaintenancePolicy bounds a maintenance of the run facts: the days ahead it creates, the first
+// UTC day it keeps (model.RetainedAt's FirstPartition), the expired days it drops at most per
+// run, and the rows one step moves or deletes.
 type MaintenancePolicy struct {
-	DaysAhead, RetentionDays, MaximumDrops, BatchSize int
+	DaysAhead, MaximumDrops, BatchSize int
+	FirstDay                           time.Time
 }
 
 // Maintain deletes the default partition's expired rows, attaches the partitions of today, the
@@ -150,14 +156,14 @@ func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn) {
 }
 
 func maintainSteps(ctx context.Context, connection *pgx.Conn, policy MaintenancePolicy) error {
-	retention, batch := int32(policy.RetentionDays), int32(policy.BatchSize) //nolint:gosec // G115: main bounds the retention to 3650 days, the batch is a constant
+	retention, batch := dateOf(policy.FirstDay), int32(policy.BatchSize) //nolint:gosec // G115: the batch is a constant
 	// Expired rows never arrive anew (none is written for a day past the retention), so it ends.
 	if err := inBatches(ctx, connection, batch, unboundedBatches, func(queries *sqlc.Queries) (int32, error) {
-		return queries.DeleteExpiredDefaultRunFacts(ctx, sqlc.DeleteExpiredDefaultRunFactsParams{RetentionDays: retention, BatchSize: batch})
+		return queries.DeleteExpiredDefaultRunFacts(ctx, sqlc.DeleteExpiredDefaultRunFactsParams{FirstDay: retention, BatchSize: batch})
 	}); err != nil {
 		return fmt.Errorf("delete the expired rows of the default partition: %w", err)
 	}
-	days, err := sqlc.New(connection).RunFactDaysDue(ctx, sqlc.RunFactDaysDueParams{DaysAhead: int32(policy.DaysAhead), RetentionDays: retention}) //nolint:gosec // G115: a week
+	days, err := sqlc.New(connection).RunFactDaysDue(ctx, sqlc.RunFactDaysDueParams{DaysAhead: int32(policy.DaysAhead), FirstDay: retention}) //nolint:gosec // G115: a week
 	if err != nil {
 		return err
 	}
@@ -168,7 +174,7 @@ func maintainSteps(ctx context.Context, connection *pgx.Conn, policy Maintenance
 		}
 	}
 	expired, err := sqlc.New(connection).ExpiredRunFactPartitions(ctx, sqlc.ExpiredRunFactPartitionsParams{
-		RetentionDays: retention, MaximumDrops: int32(policy.MaximumDrops), //nolint:gosec // G115: a week
+		FirstDay: retention, MaximumDrops: int32(policy.MaximumDrops), //nolint:gosec // G115: a week
 	})
 	if err != nil {
 		return errors.Join(append(failures, err)...)
@@ -224,7 +230,27 @@ func attachDay(ctx context.Context, connection *pgx.Conn, day pgtype.Date, batch
 	if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.ValidateRunFactDay(ctx, day) }); err != nil {
 		return err
 	}
-	return step(ctx, connection, func(queries *sqlc.Queries) error { return queries.AttachRunFactDay(ctx, day) })
+	return step(ctx, connection, func(queries *sqlc.Queries) error {
+		if err := queries.AttachRunFactDay(ctx, day); err != nil {
+			return err
+		}
+		// the day's rows were invisible while staged: its Insights rollups are due again (B118)
+		return queries.MarkRollupDaysDirty(ctx, []pgtype.Date{day})
+	})
+}
+
+// factDays are the UTC days (partitions) of facts, each once.
+func factDays(facts []sqlc.InsertRunFactParams) []pgtype.Date {
+	seen := map[pgtype.Date]bool{}
+	days := make([]pgtype.Date, 0, 1)
+	for _, fact := range facts {
+		day := dateOf(fact.FinishedOn.Time)
+		if !seen[day] {
+			seen[day] = true
+			days = append(days, day)
+		}
+	}
+	return days
 }
 
 // unboundedBatches lets inBatches run until a step takes fewer rows than a batch.
@@ -280,7 +306,8 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 		model.StagePrepare: &fact.PrepareMilliseconds, model.StageImage: &fact.ImageMilliseconds, model.StageNetwork: &fact.NetworkMilliseconds,
 		model.StageContainer: &fact.ContainerMilliseconds, model.StageEvents: &fact.EventsMilliseconds, model.StageStart: &fact.StartMilliseconds,
 		model.StageLaunch: &fact.LaunchMilliseconds, model.StageCommand: &fact.CommandMilliseconds, model.StageRemove: &fact.RemoveMilliseconds,
-		model.StageRecord: &fact.RecordMilliseconds,
+		model.StageRecord: &fact.RecordMilliseconds, model.StageAssign: &fact.AssignMilliseconds,
+		model.StageDeliver: &fact.DeliverMilliseconds, model.StageReport: &fact.ReportMilliseconds,
 	}
 	for _, stage := range run.StageDurations() {
 		if stage.Stage == model.StageTimeToVerdict {

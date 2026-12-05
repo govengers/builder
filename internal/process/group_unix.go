@@ -83,3 +83,9 @@ func (g *Group) AwaitExit() error {
 	g.finished = true
 	return err
 }
+
+// interrupt asks the program to end: SIGTERM, which lets it clean up (os/exec's WaitDelay kills it
+// after that).
+func interrupt(program *os.Process) error {
+	return program.Signal(syscall.SIGTERM)
+}

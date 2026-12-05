@@ -153,7 +153,7 @@ type RunsListQuery struct {
 	Filter *RunsFilter
 	// FilterID: the id of a stored filter (D13).
 	FilterID string
-	// Sort: sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt).
+	// Sort: sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt).
 	Sort []RunsSortTerm
 	// Limit: the page size, clamped to the maximum (D14).
 	Limit int
@@ -236,6 +236,60 @@ func (c *Client) SubscribeRunsItem(ctx context.Context, parameters RunsItemParam
 	return client.Subscribe[api.RunItem](ctx, c.runtime, "runs.item", wire)
 }
 
+// AgentRunsListQuery are the parameters of GetAgentRuns and SubscribeAgentRuns.
+type AgentRunsListQuery struct {
+	// Filter: an inline filter document (JSON, D12).
+	Filter *AgentRunsFilter
+	// FilterID: the id of a stored filter (D13).
+	FilterID string
+	// Sort: sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt).
+	Sort []AgentRunsSortTerm
+	// Limit: the page size, clamped to the maximum (D14).
+	Limit int
+	// Offset: the rows to skip.
+	Offset int
+	// After: the next of the previous page (cursor mode, D38).
+	After string
+}
+
+func (parameters AgentRunsListQuery) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	if parameters.Filter != nil {
+		if err := wire.SetJSON("filter", parameters.Filter); err != nil {
+			return nil, err
+		}
+	}
+	wire.Set("filterId", parameters.FilterID)
+	wire.Set("sort", client.Strings(parameters.Sort))
+	wire.Set("limit", parameters.Limit)
+	wire.Set("offset", parameters.Offset)
+	wire.Set("after", parameters.After)
+	return wire, nil
+}
+
+// GetAgentRuns reads GET /api/v1/agent-runs, the socket target "agentRuns".
+func (c *Client) GetAgentRuns(ctx context.Context, parameters AgentRunsListQuery) (*livewire.ListResponse[api.RunItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response livewire.ListResponse[api.RunItem]
+	if err := c.runtime.Read(ctx, "/agent-runs", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeAgentRuns subscribes to the socket target "agentRuns" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeAgentRuns(ctx context.Context, parameters AgentRunsListQuery) (<-chan client.Push[livewire.ListResponse[api.RunItem]], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[livewire.ListResponse[api.RunItem]](ctx, c.runtime, "agentRuns", wire)
+}
+
 // RunFiguresParameters are the parameters of GetRunFigures and SubscribeRunFigures.
 type RunFiguresParameters struct {
 	// Project: query parameter.
@@ -269,6 +323,61 @@ func (c *Client) SubscribeRunFigures(ctx context.Context, parameters RunFiguresP
 		return nil, err
 	}
 	return client.Subscribe[api.RunFiguresItem](ctx, c.runtime, "runFigures", wire)
+}
+
+// InsightsParameters are the parameters of GetInsights and SubscribeInsights.
+type InsightsParameters struct {
+	// Project: query parameter.
+	Project *string
+	// Weeks: query parameter.
+	Weeks *int64
+}
+
+func (parameters InsightsParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.Set("project", parameters.Project)
+	wire.Set("weeks", parameters.Weeks)
+	return wire, nil
+}
+
+// GetInsights reads GET /api/v1/insights, the socket target "insights".
+func (c *Client) GetInsights(ctx context.Context, parameters InsightsParameters) (*api.InsightsItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.InsightsItem
+	if err := c.runtime.Read(ctx, "/insights", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeInsights subscribes to the socket target "insights" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeInsights(ctx context.Context, parameters InsightsParameters) (<-chan client.Push[api.InsightsItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[api.InsightsItem](ctx, c.runtime, "insights", wire)
+}
+
+// GetAgents reads GET /api/v1/agents, the socket target "agents".
+func (c *Client) GetAgents(ctx context.Context) (*livewire.ListResponse[api.AgentItem], error) {
+	var wire client.Parameters
+	var response livewire.ListResponse[api.AgentItem]
+	if err := c.runtime.Read(ctx, "/agents", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeAgents subscribes to the socket target "agents" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeAgents(ctx context.Context) (<-chan client.Push[livewire.ListResponse[api.AgentItem]], error) {
+	var wire client.Parameters
+	return client.Subscribe[livewire.ListResponse[api.AgentItem]](ctx, c.runtime, "agents", wire)
 }
 
 // GetKeys reads GET /api/v1/keys, the socket target "keys".
@@ -502,10 +611,49 @@ func BatchRunHousekeeping() (livewire.BatchCall, error) {
 	return call, nil
 }
 
+// ForgetAgentParameters are the parameters of ForgetAgent.
+type ForgetAgentParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters ForgetAgentParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// ForgetAgent calls POST /api/v1/agents/{id}/forget, answering 200, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) ForgetAgent(ctx context.Context, parameters ForgetAgentParameters, options *client.CallOptions) (*api.AgentItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.AgentItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/agents/{id}/forget", Parameters: wire, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchForgetAgent is a ForgetAgent call as one call of a batch (D47, Client.Batch).
+func BatchForgetAgent(parameters ForgetAgentParameters) (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "forgetAgent"}
+	wire, err := parameters.wire()
+	if err != nil {
+		return call, err
+	}
+	call.Parameters = wire
+	return call, nil
+}
+
 // CreateKey calls POST /api/v1/keys, answering 201, under the Idempotency-Key of
 // options (D16; a fresh one for nil).
+// A body without an id gets a UUID v7 (D18); PrepareCreateKey makes one to send again.
 func (c *Client) CreateKey(ctx context.Context, body api.CreateKeyRequest, options *client.CallOptions) (*api.IssuedKeyItem, error) {
 	var wire client.Parameters
+	body = withCreateKeyClientID(body)
 	var response api.IssuedKeyItem
 	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/keys", Parameters: wire, Body: body, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
 		return nil, err
@@ -516,12 +664,28 @@ func (c *Client) CreateKey(ctx context.Context, body api.CreateKeyRequest, optio
 // BatchCreateKey is a CreateKey call as one call of a batch (D47, Client.Batch).
 func BatchCreateKey(body api.CreateKeyRequest) (livewire.BatchCall, error) {
 	call := livewire.BatchCall{Target: "createKey"}
+	body = withCreateKeyClientID(body)
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return call, err
 	}
 	call.Body = encoded
 	return call, nil
+}
+
+// PrepareCreateKey prepares a CreateKey call to send again (D16, D18): the body with
+// its id (a fresh UUID v7 when it has none) and options with a fresh Idempotency-Key;
+// pass both to every attempt.
+func PrepareCreateKey(body api.CreateKeyRequest) (api.CreateKeyRequest, client.CallOptions) {
+	return withCreateKeyClientID(body), client.CallOptions{IdempotencyKey: client.NewIdempotencyKey()}
+}
+
+func withCreateKeyClientID(body api.CreateKeyRequest) api.CreateKeyRequest {
+	if body.ID == nil {
+		id := client.NewUUIDv7()
+		body.ID = &id
+	}
+	return body
 }
 
 // RevokeKeyParameters are the parameters of RevokeKey.

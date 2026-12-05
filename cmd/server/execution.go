@@ -4,11 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +17,7 @@ import (
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/runlog"
@@ -35,6 +33,9 @@ const (
 
 // validate refuses values the execution cannot work with, at startup (CFG-003).
 func (c executionConfiguration) validate() error {
+	if c.executionMode != executionServer && c.executionMode != executionAgent {
+		return fmt.Errorf("EXECUTION must be %s or %s", executionServer, executionAgent)
+	}
 	if !filepath.IsAbs(c.dataDirectory) || c.dockerProgram == "" {
 		return errors.New("DATA_DIRECTORY must be an absolute path and DOCKER_BINARY not empty")
 	}
@@ -56,17 +57,20 @@ func (c executionConfiguration) treeBounds() model.TreeBounds {
 const maximumAnswerAgeHours = 24 * 366
 
 // newClients builds the git repositories, with their hook directory written before anything
-// serves, the container runtime's client and the run logs.
-func newClients(values executionConfiguration, installation uuid.UUID) (*clients, error) {
+// serves and their holds measured, the container runtime's client and the run logs.
+func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer) (*clients, error) {
 	var created clients
-	var err error
+	holds, err := git.NewHoldMetrics(metrics, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("the server's own binary, for limit-exec: %w", err)
 	}
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
-		LimitExecutable: executable,
+		HoldMetrics: holds, LimitExecutable: executable,
 	})
 	if err != nil {
 		return nil, err
@@ -74,15 +78,38 @@ func newClients(values executionConfiguration, installation uuid.UUID) (*clients
 	if err := created.remote.Prepare(); err != nil {
 		return nil, err
 	}
+	socket, err := engineSocket(values)
+	if err != nil {
+		return nil, err
+	}
 	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, Instance: installation.String(), CPUs: values.sandboxCPUs,
+		Runner: process.Exec{}, Program: values.dockerProgram, Socket: socket, Instance: installation.String(), CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	})
 	if err != nil {
 		return nil, err
 	}
+	created.room = service.NewRoomLedger(values.dataDirectory)
 	created.logs, err = runlog.New(&runlog.Options{DataDirectory: values.dataDirectory})
 	return &created, err
+}
+
+// engineSocket is the one engine of DOCKER_ENGINE_API, resolved at the start (docker.EngineSocket)
+// and pinned for the Engine API and every command line alike (B74). Only Docker's command line is
+// pinned by DOCKER_HOST: another (Podman follows its own connections) refuses the start. Empty
+// without DOCKER_ENGINE_API: the command line only.
+func engineSocket(values executionConfiguration) (string, error) {
+	if !values.dockerEngineAPI {
+		return "", nil
+	}
+	if filepath.Base(values.dockerProgram) != "docker" {
+		return "", fmt.Errorf("DOCKER_ENGINE_API: %w: DOCKER_BINARY %s is not Docker's command line", docker.ErrEngineUnreachable, values.dockerProgram)
+	}
+	socket, err := docker.EngineSocket(os.Environ())
+	if err != nil {
+		return "", fmt.Errorf("DOCKER_ENGINE_API: %w", err)
+	}
+	return socket, nil
 }
 
 // engineReadTimeout bounds the start's one read of the engine's version.
@@ -141,111 +168,29 @@ func reportMirror(remote *git.Repositories, emitter wideevent.Emitter) error {
 const installationFile = "installation-id"
 
 // installationOf names this installation among the runtime's users (docker.InstanceLabel) and in
-// the database (B81: the leadership row, every session's application_name): a UUID
-// kept in the data directory, published once, at the first start, so every spelling of the
-// directory's path and every later start name the same installation. It is written to a
-// temporary file, synced, and linked into place, which never replaces an id already there; a
-// crash leaves either no id or a whole one. An empty or broken id file (from a copy, a hand edit)
-// is replaced with a new id and a loud event: no container can carry an id that never was. The
-// caller holds the data directory's lock (lockDataDirectory), so no other server reads it meanwhile.
+// the database (B81: the leadership row, every session's application_name): a UUID kept in the
+// data directory, published once (datadir.ID). An empty or broken id file is replaced with a new
+// id and a loud event. The caller holds the data directory's lock (lockDataDirectory).
 func installationOf(dataDirectory string, emitter wideevent.Emitter) (uuid.UUID, error) {
-	path := filepath.Join(dataDirectory, installationFile)
-	content, err := os.ReadFile(path) //nolint:gosec // G304: the server's own data directory
-	if err == nil {
-		if id, parseError := uuid.Parse(strings.TrimSpace(string(content))); parseError == nil {
-			return id, nil
-		}
+	return datadir.ID(dataDirectory, installationFile, func(path string) {
 		we := wideevent.Begin(emitter, "startup.installation")
 		we.String("installation.file", path).Bool("degraded", true).Failure(errors.New("the installation id file holds no id; a new one replaces it"))
 		we.Emit()
-		if err := os.Remove(path); err != nil {
-			return uuid.Nil, fmt.Errorf("replace %s: %w", path, err)
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return uuid.Nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	id := uuid.New()
-	staged := path + ".new"
-	if err := writeSynced(staged, []byte(id.String()+"\n")); err != nil {
-		return uuid.Nil, fmt.Errorf("write %s: %w", staged, err)
-	}
-	defer func() { _ = os.Remove(staged) }() // the link holds the id now, or the start fails
-	if err := os.Link(staged, path); err != nil {
-		return uuid.Nil, fmt.Errorf("publish %s: %w", path, err)
-	}
-	if err := syncDirectory(dataDirectory); err != nil {
-		return uuid.Nil, fmt.Errorf("sync %s: %w", dataDirectory, err)
-	}
-	return id, nil
-}
-
-func writeSynced(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(content)
-	return errors.Join(err, file.Sync(), file.Close())
+	})
 }
 
 // lockFile is the data directory's lock, held by the one server that uses it.
 const lockFile = "lock"
 
-// lockDataDirectory takes an exclusive lock on the data directory, held until the returned file
-// is closed or the process ends: two servers on one directory would remove each other's sandboxes
-// and write the same repositories (B81 (1)). A second server waits for the lock, a standby, and
-// says so on a wide event: the first one's end, not a timer, lets it go on (B1). The wait ends
-// when ctx ends; its flock then stays blocked on the open file until the lock is free or the
-// process exits, which follows.
+// lockDataDirectory takes the data directory's lock (datadir.Lock): two servers on one directory
+// would remove each other's sandboxes and write the same repositories (B81 (1)). A second server
+// waits for the lock, a standby, and says so on a wide event of its own, emitted before the wait.
 func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*os.File, error) {
-	if err := os.MkdirAll(dataDirectory, 0o750); err != nil {
-		return nil, fmt.Errorf("create %s: %w", dataDirectory, err)
-	}
-	path := filepath.Join(dataDirectory, lockFile)
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o640) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
-		err = waitForLock(ctx, file, emitter)
-		if ctx.Err() != nil {
-			// the wait's flock may still use the file: it stays open until the process ends
-			return nil, fmt.Errorf("lock %s: %w", path, ctx.Err())
-		}
-	}
-	if err != nil {
-		_ = file.Close() // the lock is the error to report
-		return nil, fmt.Errorf("lock %s: %w", path, err)
-	}
-	return file, nil
-}
-
-// waitForLock waits for the lock another server holds. That it waits is a wide event of its own,
-// emitted before the wait: an operator, and the tests, see a standby at once.
-func waitForLock(ctx context.Context, file *os.File, emitter wideevent.Emitter) error {
-	we := wideevent.Begin(emitter, "startup.data_lock")
-	we.String("data_lock.file", file.Name()).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
-	we.Emit()
-	locked := make(chan error, 1)
-	descriptor := int(file.Fd())
-	go func() {
-		locked <- recovering(func() error { return syscall.Flock(descriptor, syscall.LOCK_EX) })()
-	}()
-	select {
-	case err := <-locked:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func syncDirectory(path string) error {
-	directory, err := os.Open(path) //nolint:gosec // G304: the server's own data directory
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return datadir.Lock(ctx, dataDirectory, lockFile, func(path string) {
+		we := wideevent.Begin(emitter, "startup.data_lock")
+		we.String("data_lock.file", path).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
+		we.Emit()
+	})
 }
 
 // clients are what the execution reaches outside the process: git, the container runtime and
@@ -257,6 +202,9 @@ type clients struct {
 	// mirror is nil when the server's git can mirror an origin, model.ErrMirrorUnavailable with
 	// the reason otherwise (B111).
 	mirror error
+	// room is the data volume's one ledger: the collection's windows and, from W5b, the origin's
+	// fetches reserve in it (B112, B117).
+	room *service.RoomLedger
 }
 
 // execution is the git remote, the executor, the log stream and housekeeping, wired.
@@ -265,6 +213,59 @@ type execution struct {
 	logs         *controller.LogController
 	dispatcher   *service.Dispatcher
 	housekeeping *service.HousekeepingService
+}
+
+// The executions of EXECUTION (B80): M1's executor in the server's process until W8g, or the
+// agents.
+const (
+	executionServer = "server"
+	executionAgent  = "agent"
+)
+
+// dispatching are the services the dispatcher dispatches through.
+type dispatching struct {
+	intake     *service.IntakeService
+	executions *service.ExecutionService
+	answers    *service.AnswerService
+	reached    *clients
+}
+
+// newDispatcher wires the dispatcher on a LISTEN connection of its own (livewire's engine owns
+// the other, design B1; its failures are recorded and counted with the engine's, LOG-002) and the
+// Agents of EXECUTION.
+func newDispatcher(options *applicationOptions, businessServices *services, with *dispatching, feedErrors func(err error)) (*service.Dispatcher, error) {
+	values := options.Execution
+	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
+		Connect: func(ctx context.Context) (*pgx.Conn, error) {
+			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
+		},
+		OnError: feedErrors,
+	})
+	if err != nil {
+		return nil, err
+	}
+	onAgents, err := agentsOf(options, businessServices, with)
+	if err != nil {
+		return nil, err
+	}
+	return service.NewDispatcher(&service.DispatcherOptions{
+		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
+		Sandboxes: with.reached.sandboxes, Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
+		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
+		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
+		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
+	})
+}
+
+// agentsOf are the dispatcher's Agents of EXECUTION=agent, nil for M1's executor (B80).
+func agentsOf(options *applicationOptions, businessServices *services, with *dispatching) (service.Agents, error) {
+	if options.Execution.executionMode != executionAgent {
+		return nil, nil //nolint:nilnil // nil Agents: M1's executor
+	}
+	return service.NewAgentDispatch(&service.AgentDispatchOptions{
+		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
+		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace,
+	})
 }
 
 // newExecutors wires the services that execute a run and that answer one from the record, both
@@ -286,14 +287,14 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
 		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
-		Registerer: options.Metrics, Namespace: server.Namespace,
+		Disabled: values.executionMode == executionAgent, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	return executions, answers, err
 }
 
 // newExecution wires, on the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error), streams controller.StreamHolder) (*execution, error) {
 	values := options.Execution
 	if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
 		return nil, err
@@ -318,23 +319,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	// The dispatcher's own LISTEN connection: livewire's engine owns the other (design B1). Its
-	// failures are recorded and counted with the engine's (LOG-002).
-	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
-		},
-		OnError: feedErrors,
-	})
-	if err != nil {
-		return nil, err
-	}
-	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
-		RunService: businessServices.runs, IntakeService: intake, ExecutionService: executions, AnswerService: answers, Sandboxes: sandboxes,
-		Logs: logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter, Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
-		Registerer: options.Metrics, Namespace: server.Namespace,
-		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
-	})
+	dispatcher, err := newDispatcher(options, businessServices, &dispatching{intake: intake, executions: executions, answers: answers, reached: reached}, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -343,13 +328,13 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins})
+	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins, Holder: streams})
 	if err != nil {
 		return nil, err
 	}
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Logs: logs, Reconciled: dispatcher.AwaitReconciled,
-		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(),
+		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), Room: reached.room,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

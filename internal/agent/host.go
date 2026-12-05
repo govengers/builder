@@ -1,0 +1,421 @@
+package agent
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/govengers/telemetry/health"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/moby/moby/api/types/events"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/agent/socket"
+)
+
+// HostOptions are what the agent runs as who it is: its connection to the server and to the
+// container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
+// Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
+// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
+// builds what executes the assignments once the agent knows who it is and has its runtime's
+// client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
+// stop is done (B86): the bound of every sandbox's removal, Store keeps their outcomes and releases (FileStore).
+// Relay, nil until W8f-2b, copies the runs' logs to the leader (B89).
+type HostOptions struct {
+	ServerURL    string
+	Key          string
+	DockerSocket string
+	Runs         int
+	Limits       protocol.Limits
+	Version      string
+	Emitter      wideevent.Emitter
+	Registerer   prometheus.Registerer
+	Namespace    string
+	// Rhythm is the socket's timing, zero for B82's and B85's.
+	Rhythm socket.Rhythm
+	// StopBound bounds the agent's stop, zero for B86's 25 s.
+	StopBound  time.Duration
+	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
+	Store      runs.Store
+	Relay      Relay
+}
+
+// Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
+// reads the log lengths a welcome names, sends once a connection delivers, and learns which pairs
+// the leader settled, so it removes a log only once it is complete there. Nothing is sent while
+// the agent is fenced: no connection delivers then.
+type Relay interface {
+	Resend(data []byte) error
+	Welcomed(welcome protocol.Welcome)
+	Deliver()
+	Settled(pair runs.Pair)
+}
+
+// Host is the agent's work as who it is: the socket to the leading server, the runtime's client
+// with its event stream, and the state machine of its assignments.
+type Host struct {
+	options HostOptions
+	socket  atomic.Pointer[socket.Socket]
+	engine  atomic.Pointer[engine.Engine]
+	machine atomic.Pointer[runs.Machine]
+	// cleaned is the start's removal of what an earlier process left, done (B86).
+	cleaned atomic.Bool
+	// sending, nil but in tests, is called before each frame is written: a slow sender.
+	sending func()
+}
+
+// NewHost checks the options.
+func NewHost(options *HostOptions) (*Host, error) {
+	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
+		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
+		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil {
+		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
+			"Executions and the Store are required")
+	}
+	if _, err := socket.URL(options.ServerURL); err != nil {
+		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
+	}
+	return &Host{options: *options}, nil
+}
+
+// errNotStarted is a readiness asked before the agent holds its directory.
+var errNotStarted = errors.New("the agent has not started yet")
+
+// Checks are the agent's readiness (B101): its socket up, its runtime answering. No leftover is
+// held before W8f removes any.
+func (h *Host) Checks() map[string]health.Check {
+	return map[string]health.Check{
+		"server": func(context.Context) error {
+			connected := h.socket.Load()
+			if connected == nil {
+				return errNotStarted
+			}
+			if !connected.Connected() {
+				return socket.ErrNotConnected
+			}
+			return nil
+		},
+		"runtime": func(ctx context.Context) error {
+			runtime := h.engine.Load()
+			if runtime == nil {
+				return errNotStarted
+			}
+			return runtime.Ping(ctx)
+		},
+		// B86, B101: no leftover held, neither of an earlier process nor of a run
+		"leftovers": func(context.Context) error {
+			machine := h.machine.Load()
+			switch {
+			case machine == nil:
+				return errNotStarted
+			case !h.cleaned.Load():
+				return errors.New("what an earlier process of the agent left is not removed yet")
+			case machine.Leftovers() > 0:
+				return fmt.Errorf("%d sandboxes are left; their removal is tried again", machine.Leftovers())
+			}
+			return nil
+		},
+	}
+}
+
+// Start runs the agent as identity until ctx ends. Its kept outcomes and releases come back first,
+// then the socket starts: the hello goes out before anything is touched (B86's start order). The
+// removal of what an earlier process left and the runtime's event stream, whose hooks are where the
+// agent follows and cleans up its containers (W8f), begin only behind socket.Greeted. At ctx's end
+// the agent stops as B86 says while its socket still delivers: no free slot, its runs finished
+// errored "the agent stopped", their sandboxes removed and released, and those frames written;
+// then the socket closes. Start returns once every task it started ended.
+func (h *Host) Start(ctx context.Context, identity Identity) error {
+	shutdown, shut := context.WithCancel(context.Background()) // ends once the stop is done, or at any failed start
+	defer shut()
+	side, err := h.executions(shutdown, identity)
+	if err != nil {
+		return err
+	}
+	runtime, executions, opened := side.runtime, side.executions, side.opened
+	defer func() { _ = runtime.Close() }()
+	var connection *socket.Socket
+	relay := h.options.Relay
+	machine, err := runs.New(runs.Options{
+		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
+		LogBytes: executions.LogBytes, Settled: settledOf(relay),
+		Send: func(generation int64, frame any) error {
+			if h.sending != nil {
+				h.sending()
+			}
+			return connection.Send(generation, frame)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { // whatever ended the agent: nothing executes on and no worker of the machine outlives Start
+		machine.Fence()
+		shut() // the removals still running end; what they left is the next start's leftover (B86)
+		machine.Close()
+		machine.Wait()
+	}()
+	if err := machine.Restore(); err != nil {
+		return err
+	}
+	connection, err = socket.New(&socket.Options{
+		ServerURL: h.options.ServerURL, Key: h.options.Key,
+		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
+		Welcomed: welcomedOf(machine, relay), Frame: frameOf(machine, relay), Delivering: deliveringOf(machine, relay),
+		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
+		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
+	})
+	if err != nil {
+		return err
+	}
+	h.machine.Store(machine)
+	h.socket.Store(connection)
+	h.engine.Store(runtime)
+	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
+	// go out on it; the stop's task ends them all once it is done.
+	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
+	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
+	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
+		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
+		runtime.Watch,
+	})
+}
+
+// executions builds the runtime's client, whose events of the agent's containers go to the
+// executions, and the executions on it.
+// runtimeSide is the agent's runtime client, the executions on it, and the first opening of its
+// event stream.
+type runtimeSide struct {
+	runtime    *engine.Engine
+	executions Executions
+	opened     <-chan struct{}
+}
+
+func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
+	var executions Executions // set before the event stream opens, behind socket.Greeted
+	opened := make(chan struct{})
+	var once sync.Once
+	runtime, err := engine.New(&engine.Options{
+		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
+		ContainerEvent: func(event events.Message) { routeEvent(executions, event) },
+		Opened: func(reopened bool) {
+			if reopened { // events of the gap may be lost: the runtime is asked again (B88)
+				resyncing, cancel := context.WithTimeout(context.Background(), resyncBound)
+				defer cancel()
+				executions.Resync(resyncing)
+			}
+			once.Do(func() { close(opened) })
+		},
+	})
+	if err != nil {
+		return runtimeSide{}, err
+	}
+	executions, err = h.options.Executions(shutdown, identity, runtime)
+	if err != nil {
+		_ = runtime.Close()
+		return runtimeSide{}, err
+	}
+	return runtimeSide{runtime: runtime, executions: executions, opened: opened}, nil
+}
+
+// stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
+func (h *Host) stop(ctx context.Context, machine *runs.Machine) task {
+	return func(running context.Context) error {
+		select {
+		case <-ctx.Done():
+		case <-running.Done():
+			return nil // another task ended the agent
+		}
+		// One deadline for both, and Flush is best effort: the sender writes the stop's frames while
+		// Stop waits, and whatever is not written by the deadline (a late removal's released, a
+		// verdict queued again) is held durably, an outcome or a release in the store, and sent by
+		// the next start's hello, with its capacity counted anew (B86).
+		bounded, cancel := context.WithTimeout(context.Background(), cmp.Or(h.options.StopBound, stopBound))
+		defer cancel()
+		machine.Stop(bounded)
+		machine.Flush(bounded)
+		return errStopDone
+	}
+}
+
+// resyncBound bounds the runtime's questions after its event stream opened again (B88).
+const resyncBound = 30 * time.Second
+
+// routeEvent hands a die or an oom event of the agent's containers to its executions (B88).
+func routeEvent(executions Executions, event events.Message) {
+	switch event.Action { //nolint:exhaustive // the stream's other actions are no evidence
+	case events.ActionDie:
+		executions.ContainerDied(event.Actor.ID)
+	case events.ActionOOM:
+		executions.ContainerOOM(event.Actor.ID)
+	}
+}
+
+// frameOf hands the leader's `resend` to the relay and every other frame to the machine.
+func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []byte) error {
+	return func(frameType string, data []byte) error {
+		if frameType == protocol.TypeResend && relay != nil {
+			return relay.Resend(data)
+		}
+		return machine.Frame(frameType, data)
+	}
+}
+
+// welcomedOf tells the machine of a welcome, then the relay, which only reads it: the connection
+// delivers nothing yet.
+func welcomedOf(machine *runs.Machine, relay Relay) func(welcome protocol.Welcome) {
+	return func(welcome protocol.Welcome) {
+		machine.Welcomed(welcome)
+		if relay != nil {
+			relay.Welcomed(welcome)
+		}
+	}
+}
+
+// deliveringOf tells the machine that a connection delivers, then the relay.
+func deliveringOf(machine *runs.Machine, relay Relay) func() {
+	return func() {
+		machine.Deliver()
+		if relay != nil {
+			relay.Deliver()
+		}
+	}
+}
+
+// settledOf is the machine's Settled for the relay, nil without one.
+func settledOf(relay Relay) func(pair runs.Pair) {
+	if relay == nil {
+		return nil
+	}
+	return relay.Settled
+}
+
+// stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
+// container's usual termination grace.
+const stopBound = 25 * time.Second
+
+// errStopDone ends the agent's tasks once its stop is done.
+var errStopDone = errors.New("the agent stopped")
+
+// prepare readies the agent for its first assignment once its hello went out, while it reports no
+// free slot and is not ready: what an earlier process left removed (B86), the runtime's cgroups
+// proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
+// created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
+func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
+	if err := h.removeLeftovers(ctx, executions); err != nil {
+		return err
+	}
+	if err := executions.ProveCgroups(ctx); err != nil {
+		return fmt.Errorf("agent: the start check of the runtime's cgroups: %w", err)
+	}
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	h.cleaned.Store(true)
+	machine.Cleaned()
+	return nil
+}
+
+// removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
+// with backoff while something is left. It ends with ctx.
+func (h *Host) removeLeftovers(ctx context.Context, executions Executions) error {
+	began := time.Now()
+	attempts := 0
+	wait := 500 * time.Millisecond
+	for {
+		attempts++
+		err := executions.RemoveLeftovers(ctx)
+		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
+		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
+		if err == nil {
+			we.Success()
+			we.Emit()
+			return nil
+		}
+		we.Bool("degraded", true).Failure(err)
+		we.Emit()
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+		wait = min(2*wait, 30*time.Second)
+	}
+}
+
+// fence says that the self-fence stops the running sandboxes and keeps those runs abandoned (B85).
+func (h *Host) fence() {
+	we := wideevent.Begin(h.options.Emitter, "agent.fence")
+	we.String("agent.fence", "no frame from a leader for the self-fence's bound: the running sandboxes stop").Success()
+	we.Emit()
+}
+
+// task is one of the agent's concurrent works; it ends with its context.
+type task func(ctx context.Context) error
+
+// runTasks runs first, and behind once gate is closed, until one of them fails or panics, which
+// ends the others and calls ended at once, before they are joined; it returns once every one
+// ended, with their errors (a cancellation and the stop's end are none).
+func runTasks(ctx context.Context, ended func(), gate <-chan struct{}, first, behind []task) error {
+	running, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(running, ended)() // a bare cancel: it cannot fail
+	var (
+		group sync.WaitGroup
+		mutex sync.Mutex
+		errs  []error
+	)
+	start := func(run task) {
+		group.Go(func() {
+			err := protected(running, run)
+			if err == nil {
+				return
+			}
+			mutex.Lock()
+			errs = append(errs, ignoreEnded(err))
+			mutex.Unlock()
+			cancel()
+		})
+	}
+	for _, run := range first {
+		start(run)
+	}
+	select {
+	case <-gate:
+		for _, run := range behind {
+			start(run)
+		}
+	case <-running.Done():
+	}
+	group.Wait()
+	return errors.Join(errs...)
+}
+
+// protected runs run, its panic an error.
+func protected(ctx context.Context, run task) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("panicked: %v", recovered)
+		}
+	}()
+	return run(ctx)
+}
+
+// ignoreEnded drops the ends that are no failure: a cancellation and the stop's end.
+func ignoreEnded(err error) error {
+	if errors.Is(err, errStopDone) {
+		return nil
+	}
+	return ignoreCanceled(err)
+}

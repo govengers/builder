@@ -28,6 +28,9 @@ type Stages struct {
 	CommandEnded     *time.Time // the runtime answered the container's end
 	SandboxRemoved   *time.Time
 	LogBytes         *int64
+	// An agent's run (B99): the agent's receipt of its assign, the leader's receipt of its verdict.
+	Delivered *time.Time
+	Reported  *time.Time
 }
 
 // With answers the stages with every field later sets taking its value; the others stay.
@@ -35,6 +38,8 @@ func (s Stages) With(later Stages) Stages {
 	merged := s
 	for _, field := range []struct{ into, from **time.Time }{
 		{&merged.PushBegan, &later.PushBegan},
+		{&merged.Delivered, &later.Delivered},
+		{&merged.Reported, &later.Reported},
 		{&merged.PushReceived, &later.PushReceived},
 		{&merged.SlotGranted, &later.SlotGranted},
 		{&merged.CheckoutBegan, &later.CheckoutBegan},
@@ -87,7 +92,12 @@ const (
 	StageLaunch    Stage = "launch"    // to the container's start asked of the runtime
 	StageCommand   Stage = "command"   // the recipe's command, start to the runtime's answer of its end
 	StageRemove    Stage = "remove"    // the sandbox removed
-	StageRecord    Stage = "record"    // the verdict recorded
+	// An agent's run (B99) passes request, push, intake, queue (to its agent taken), these three,
+	// and record; the agent's own stages between deliver and report come with W8e.
+	StageAssign  Stage = "assign"  // to the assignment's commit
+	StageDeliver Stage = "deliver" // to the agent's receipt of its assign
+	StageReport  Stage = "report"  // to the leader's receipt of its verdict
+	StageRecord  Stage = "record"  // the verdict recorded
 	// StageTimeToVerdict spans them all: the request to the verdict.
 	StageTimeToVerdict Stage = "verdict"
 )
@@ -97,7 +107,8 @@ const (
 func AllStages() []Stage {
 	return []Stage{
 		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
-		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageRecord, StageTimeToVerdict,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageReport,
+		StageRecord, StageTimeToVerdict,
 	}
 }
 
@@ -116,10 +127,11 @@ type StageDuration struct {
 // they disagree on by a few microseconds counts as zero, never negative.
 func (r Run) StageDurations() []StageDuration {
 	stages := r.Stages
-	boundaries := []struct {
+	type stageBoundary struct {
 		stage Stage
 		at    *time.Time
-	}{
+	}
+	boundaries := []stageBoundary{
 		{StageRequest, stages.PushBegan},
 		{StagePush, stages.PushReceived},
 		{StageIntake, r.QueuedAt},
@@ -136,6 +148,18 @@ func (r Run) StageDurations() []StageDuration {
 		{StageCommand, stages.CommandEnded},
 		{StageRemove, stages.SandboxRemoved},
 		{StageRecord, r.FinishedAt},
+	}
+	if r.AgentID != nil {
+		boundaries = []stageBoundary{
+			{StageRequest, stages.PushBegan},
+			{StagePush, stages.PushReceived},
+			{StageIntake, r.QueuedAt},
+			{StageQueue, stages.SlotGranted},
+			{StageAssign, r.StartedAt},
+			{StageDeliver, stages.Delivered},
+			{StageReport, stages.Reported},
+			{StageRecord, r.FinishedAt},
+		}
 	}
 	durations := make([]StageDuration, 0, len(boundaries)+1)
 	previous := r.CreatedAt

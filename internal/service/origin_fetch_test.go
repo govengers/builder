@@ -84,7 +84,9 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 	require.NoError(t, err)
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: repositories})
 	require.NoError(t, err)
-	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{Repositories: repositories, Fence: fence{}, RepositoryMaximumBytes: 1 << 30})
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: repositories, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
+	})
 	require.NoError(t, err)
 	events := &testapplication.Events{}
 	ended := make(chan service.OriginFetch, 4)

@@ -34,7 +34,7 @@ func (q *Queries) DeleteRecipes(ctx context.Context, projectID uuid.UUID) error 
 }
 
 const getProjectByID = `-- name: GetProjectByID :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until FROM projects WHERE id = $1
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE id = $1
 `
 
 func (q *Queries) GetProjectByID(ctx context.Context, id uuid.UUID) (Project, error) {
@@ -49,11 +49,6 @@ func (q *Queries) GetProjectByID(ctx context.Context, id uuid.UUID) (Project, er
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
-		&i.DefaultBranch,
-		&i.ProtectedBranches,
-		&i.WarmRecipes,
-		&i.OriginGeneration,
-		&i.OriginUrlGeneration,
 		&i.OriginCredential,
 		&i.OriginCredentialSetAt,
 		&i.OriginCredentialClearedAt,
@@ -62,12 +57,17 @@ func (q *Queries) GetProjectByID(ctx context.Context, id uuid.UUID) (Project, er
 		&i.OriginWebhookSecretRotatedAt,
 		&i.OriginWebhookSecretFormer,
 		&i.OriginWebhookSecretFormerUntil,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
 
 const getProjectByName = `-- name: GetProjectByName :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until FROM projects WHERE name = $1
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1
 `
 
 func (q *Queries) GetProjectByName(ctx context.Context, name string) (Project, error) {
@@ -82,11 +82,6 @@ func (q *Queries) GetProjectByName(ctx context.Context, name string) (Project, e
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
-		&i.DefaultBranch,
-		&i.ProtectedBranches,
-		&i.WarmRecipes,
-		&i.OriginGeneration,
-		&i.OriginUrlGeneration,
 		&i.OriginCredential,
 		&i.OriginCredentialSetAt,
 		&i.OriginCredentialClearedAt,
@@ -95,6 +90,11 @@ func (q *Queries) GetProjectByName(ctx context.Context, name string) (Project, e
 		&i.OriginWebhookSecretRotatedAt,
 		&i.OriginWebhookSecretFormer,
 		&i.OriginWebhookSecretFormerUntil,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
@@ -110,10 +110,21 @@ func (q *Queries) GetProjectOriginGeneration(ctx context.Context, id uuid.UUID) 
 	return origin_generation, err
 }
 
+const getProjectOriginGenerationSettled = `-- name: GetProjectOriginGenerationSettled :one
+SELECT origin_generation FROM projects WHERE id = $1 FOR SHARE
+`
+
+func (q *Queries) GetProjectOriginGenerationSettled(ctx context.Context, id uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getProjectOriginGenerationSettled, id)
+	var origin_generation int64
+	err := row.Scan(&origin_generation)
+	return origin_generation, err
+}
+
 const insertProject = `-- name: InsertProject :one
 INSERT INTO projects (name, image, origin_url, default_branch, protected_branches, warm_recipes, created_by, updated_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until
+RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation
 `
 
 type InsertProjectParams struct {
@@ -146,11 +157,6 @@ func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (P
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
-		&i.DefaultBranch,
-		&i.ProtectedBranches,
-		&i.WarmRecipes,
-		&i.OriginGeneration,
-		&i.OriginUrlGeneration,
 		&i.OriginCredential,
 		&i.OriginCredentialSetAt,
 		&i.OriginCredentialClearedAt,
@@ -159,6 +165,11 @@ func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (P
 		&i.OriginWebhookSecretRotatedAt,
 		&i.OriginWebhookSecretFormer,
 		&i.OriginWebhookSecretFormerUntil,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
@@ -207,7 +218,7 @@ func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredPr
 }
 
 const listProjectsByIDs = `-- name: ListProjectsByIDs :many
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until FROM projects WHERE id = ANY($1::uuid[])
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE id = ANY($1::uuid[])
 `
 
 func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Project, error) {
@@ -228,11 +239,6 @@ func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Pro
 			&i.CreatedAt,
 			&i.UpdatedBy,
 			&i.UpdatedAt,
-			&i.DefaultBranch,
-			&i.ProtectedBranches,
-			&i.WarmRecipes,
-			&i.OriginGeneration,
-			&i.OriginUrlGeneration,
 			&i.OriginCredential,
 			&i.OriginCredentialSetAt,
 			&i.OriginCredentialClearedAt,
@@ -241,6 +247,11 @@ func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Pro
 			&i.OriginWebhookSecretRotatedAt,
 			&i.OriginWebhookSecretFormer,
 			&i.OriginWebhookSecretFormerUntil,
+			&i.DefaultBranch,
+			&i.ProtectedBranches,
+			&i.WarmRecipes,
+			&i.OriginGeneration,
+			&i.OriginUrlGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -284,7 +295,7 @@ func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid
 }
 
 const lockProjectByName = `-- name: LockProjectByName :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until FROM projects WHERE name = $1 FOR UPDATE
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1 FOR UPDATE
 `
 
 func (q *Queries) LockProjectByName(ctx context.Context, name string) (Project, error) {
@@ -299,11 +310,6 @@ func (q *Queries) LockProjectByName(ctx context.Context, name string) (Project, 
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
-		&i.DefaultBranch,
-		&i.ProtectedBranches,
-		&i.WarmRecipes,
-		&i.OriginGeneration,
-		&i.OriginUrlGeneration,
 		&i.OriginCredential,
 		&i.OriginCredentialSetAt,
 		&i.OriginCredentialClearedAt,
@@ -312,12 +318,17 @@ func (q *Queries) LockProjectByName(ctx context.Context, name string) (Project, 
 		&i.OriginWebhookSecretRotatedAt,
 		&i.OriginWebhookSecretFormer,
 		&i.OriginWebhookSecretFormerUntil,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
 
 const shareProjectByName = `-- name: ShareProjectByName :one
-SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until FROM projects WHERE name = $1 FOR SHARE
+SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation FROM projects WHERE name = $1 FOR SHARE
 `
 
 // Holds the project against an update until the transaction ends, so a run copies an image and
@@ -334,11 +345,6 @@ func (q *Queries) ShareProjectByName(ctx context.Context, name string) (Project,
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
-		&i.DefaultBranch,
-		&i.ProtectedBranches,
-		&i.WarmRecipes,
-		&i.OriginGeneration,
-		&i.OriginUrlGeneration,
 		&i.OriginCredential,
 		&i.OriginCredentialSetAt,
 		&i.OriginCredentialClearedAt,
@@ -347,6 +353,11 @@ func (q *Queries) ShareProjectByName(ctx context.Context, name string) (Project,
 		&i.OriginWebhookSecretRotatedAt,
 		&i.OriginWebhookSecretFormer,
 		&i.OriginWebhookSecretFormerUntil,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }
@@ -361,7 +372,7 @@ UPDATE projects SET image = $1, origin_url = $2, default_branch = $3,
     origin_webhook_secret_former = $14, origin_webhook_secret_former_until = $15,
     updated_by = $16, updated_at = now()
 WHERE id = $17
-RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until
+RETURNING id, name, image, origin_url, created_by, created_at, updated_by, updated_at, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation
 `
 
 type UpdateProjectParams struct {
@@ -414,11 +425,6 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (P
 		&i.CreatedAt,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
-		&i.DefaultBranch,
-		&i.ProtectedBranches,
-		&i.WarmRecipes,
-		&i.OriginGeneration,
-		&i.OriginUrlGeneration,
 		&i.OriginCredential,
 		&i.OriginCredentialSetAt,
 		&i.OriginCredentialClearedAt,
@@ -427,6 +433,11 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (P
 		&i.OriginWebhookSecretRotatedAt,
 		&i.OriginWebhookSecretFormer,
 		&i.OriginWebhookSecretFormerUntil,
+		&i.DefaultBranch,
+		&i.ProtectedBranches,
+		&i.WarmRecipes,
+		&i.OriginGeneration,
+		&i.OriginUrlGeneration,
 	)
 	return i, err
 }

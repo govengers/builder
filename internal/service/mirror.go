@@ -108,8 +108,10 @@ type MirrorStepRequest struct {
 	// Lister and URL are the fetch's relay session.
 	Lister RefLister
 	URL    string
-	// Seeds are the mirror's heads of both steps, by branch.
-	Seeds  map[string]string
+	// Seeds answers the mirror's heads of both steps, by branch: read after Listed's publication of
+	// the deletions, so a seed those removed is never trusted to reach anything (B117: the
+	// deletions take no hold of the objects). Nil reads none.
+	Seeds  func(ctx context.Context) (map[string]string, error)
 	Limits model.FetchLimits
 	// Listed, when set, is told the step's selection of each listing before the fetch: the
 	// publication of the deletions the listing alone shows (B111).
@@ -147,9 +149,15 @@ func (f *MirrorFetcher) listAndFetch(ctx context.Context, request MirrorStepRequ
 			return nil, err
 		}
 	}
+	var seeds map[string]string
+	if request.Seeds != nil {
+		if seeds, err = request.Seeds(ctx); err != nil {
+			return nil, err
+		}
+	}
 	fetch := git.MirrorFetch{
 		Project: request.Project, Name: fmt.Sprintf("%s-%s", request.FetchID, request.Step), URL: request.URL,
-		Branches: slices.Sorted(maps.Keys(listed)), Seeds: request.Seeds, Limits: request.Limits,
+		Branches: slices.Sorted(maps.Keys(listed)), Seeds: seeds, Limits: request.Limits,
 	}
 	fetched, err := f.repositories.FetchMirror(ctx, fetch)
 	var rejected *model.FetchRejectedError

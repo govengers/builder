@@ -1,6 +1,7 @@
 name: Sandbox and compose
 
-# Proves on Linux, on every change of the images or the deployment (DEP-004):
+# Proves on Linux, for a release, nightly and on demand, a red scheduled or dispatched run opening an issue (DEP-004,
+# TST-021; builder's own runs check every change, a pull request of docker/** or deploy/** dispatches it, AGENTS.md):
 # - sandbox: docker/sandbox.Dockerfile builds, and this repository's `just check-sandbox` passes in it the way
 #   a run executes (design B70, B73): uid 1000:1000, no capabilities, no-new-privileges, an init, a network of
 #   its own, the four caches mounted, the server's environment, a workspace that is a snapshot without history
@@ -14,44 +15,19 @@ name: Sandbox and compose
 #   without a sandbox (B74), both times in the job summary.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
-  pull_request:
-    paths:
-      - docker/**
-      - deploy/**
-      - cmd/server/**
-      - internal/client/**
-      - internal/service/**
-      - internal/cli/**
-      - cmd/builder/**
-      - justfile
-      - .github/sandbox-run.sh
-      - hack/fetch-postgres.sh
-      - hack/postgres.lock
-      - hack/jarmember.go
-      - .github/workflows/sandbox.yml
+  # builder runs check-sandbox's recipes in its own sandbox on every change (`builder run check`), so this
+  # proof of the image and the compose deployment runs for a release, nightly and on demand.
   push:
-    branches: [main]
-    paths:
-      - docker/**
-      - deploy/**
-      - cmd/server/**
-      - internal/client/**
-      - internal/service/**
-      - internal/cli/**
-      - cmd/builder/**
-      - justfile
-      - .github/sandbox-run.sh
-      - hack/fetch-postgres.sh
-      - hack/postgres.lock
-      - hack/jarmember.go
-      - .github/workflows/sandbox.yml
+    tags: ["v*"]
+  schedule:
+    - cron: "57 2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: sandbox-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   sandbox:
@@ -160,6 +136,10 @@ jobs:
           test "$(docker port builder-server-1)" = "8080/tcp -> 127.0.0.1:8080"
           test -z "$(docker port builder-postgres-1)"
           test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.Config.User}}' builder-server-1)" = "true [ALL] [no-new-privileges:true] 1000:1000"
+          # tini is PID 1 and its one child is the server (the health check's `/server probe` is no child of PID 1)
+          docker exec builder-server-1 ps -o pid,ppid,args
+          test "$(docker exec builder-server-1 cat /proc/1/comm)" = tini
+          test "$(docker exec builder-server-1 sh -c 'for p in /proc/[0-9]*; do [ "$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)" = 1 ] && tr "\0" " " < "$p/cmdline" && echo; done')" = "/server "
       - name: A run end to end in the hardened server (M1)
         working-directory: deploy/compose
         run: |
@@ -259,11 +239,74 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "executed in $executed ms, answered in $answered ms"
           test "$answered" -lt 1000
+      - name: PID 1 reaps orphans (tini), and the server alone as PID 1 does not (control)
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          # An orphan left in the container: the exec's shell ends at once and its long sleep goes to PID 1, which
+          # the test checks, then kills the sleep. A PID 1 that reaps makes it disappear; the server as PID 1 (a Go
+          # program) leaves it a zombie. The control runs the same image with --entrypoint /server on a database of
+          # its own on the compose network (a database belongs to one installation); it has no Docker socket and
+          # never becomes ready, so only its running and being PID 1 are awaited. Its removal is the always() step
+          # below. A test script may wait on a deadline; the server itself polls nothing (B1).
+          docker compose -p builder exec -T postgres createdb -U builder control
+          password="$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)"
+          docker run -d --name builder-control --network builder_default --user 1000:1000 \
+            -e DATABASE_URL="postgres://builder:$password@postgres:5432/control?sslmode=disable" \
+            -e BOOTSTRAP_ADMIN_KEY="$(openssl rand -base64 32)" -e DATA_DIRECTORY=/tmp/data \
+            --entrypoint /server builder-server:ci > /dev/null
+          for _ in $(seq 30); do
+            [ "$(docker inspect -f '{{.State.Running}}' builder-control)" = true ] && break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Running}}' builder-control)" = true
+          test "$(docker exec builder-control cat /proc/1/comm)" = server
+          # orphan <container> <ends>: <ends> is "gone" (reaped) or "zombie" (left by PID 1)
+          orphan() {
+            local pid state
+            pid="$(docker exec "$1" sh -c 'sleep 300 > /dev/null 2>&1 & echo $!')"
+            test "$(docker exec "$1" sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")" = 1
+            docker exec "$1" kill "$pid"
+            for _ in $(seq 30); do
+              state="$(docker exec "$1" sh -c "sed -n 's/^State:[[:space:]]*\\(.\\).*/\\1/p' /proc/$pid/status 2>/dev/null || true")"
+              case "$2:$state" in gone:) return 0 ;; zombie:Z) return 0 ;; esac
+              sleep 1
+            done
+            docker exec "$1" ps -o pid,ppid,stat,args
+            echo "the orphan $pid in $1 is not $2 (state '$state')" >&2
+            return 1
+          }
+          orphan builder-server-1 gone
+          orphan builder-control zombie
+      - name: SIGTERM reaches the server through tini, which drains and exits 0
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          docker compose -p builder stop server
+          test "$(docker inspect -f '{{.State.ExitCode}}' builder-server-1)" = 0
       - name: Logs
         if: failure()
         working-directory: deploy/compose
-        run: docker compose -p builder logs --no-color --tail 200
+        run: |
+          docker compose -p builder logs --no-color --tail 200
+          docker logs --tail 200 builder-control 2>&1 || true
+      - name: Remove the control container
+        if: always()
+        run: docker rm -f builder-control > /dev/null 2>&1 || true
       - name: Down
         if: always()
         working-directory: deploy/compose
         run: docker compose -p builder down -v
+
+  # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
+  # closes it; a run dispatched on a branch alerts nobody (TST-021)
+  alert:
+    needs: [sandbox, compose]
+    if: ${{ always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
+    with:
+      result: ${{ contains(needs.*.result, 'failure') && 'failure' || (contains(needs.*.result, 'cancelled') && 'cancelled' || 'success') }}
+      assignees: ${{ vars.CI_ALERT_ASSIGNEES }}
+    permissions:
+      issues: write # the issue of a red scheduled or dispatched run
+      actions: read # its failed jobs

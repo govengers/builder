@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
@@ -101,6 +102,10 @@ func TestARunningRunSurvivesARestartOfTheDatabase(t *testing.T) {
 // running run's log; the database stays away for absence once the leader paused. The run keeps
 // its execution and gets its verdict after the resume, the log's reader keeps waiting for its end
 // and gets it, the deadline cancels its run only after the resume (B66, B72, B81).
+// restartDeadline is the waiting deadline of restartUnderARun's application: no backoff of a
+// retry comes near it.
+const restartDeadline = time.Hour
+
 func restartUnderARun(t *testing.T, absence time.Duration) {
 	t.Helper()
 	database := testdatabase.NewRestartable(t)
@@ -108,19 +113,31 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	deadlines := make(chan func(), 4)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait,
-		Execution: testapplication.ExecutionOptions{AfterFunc: func(_ time.Duration, work func()) func() bool {
-			deadlines <- work
-			return func() bool { return true }
+		Execution: testapplication.ExecutionOptions{WaitingDeadline: restartDeadline, AfterFunc: func(delay time.Duration, work func()) func() bool {
+			// A waiting deadline is due within restartDeadline of its run's request, the outage and
+			// however long the test's steps take on a loaded host taken off: more than half of it is
+			// left, and the test fires it. Any other timer (a failed read's retry, at most 36 s; a
+			// leftover's removal, at most 6 min) runs as a real one.
+			if delay > restartDeadline/2 {
+				deadlines <- work
+				return func() bool { return true }
+			}
+			return time.AfterFunc(delay, work).Stop
 		}},
 	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
 	_, commit := project(t, application)
-	run := requestRef(t, application, commit)
-	require.Equal(t, run, <-command.started)
+	// The waiting run first: it is the only run, so the first deadline captured is its own.
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	expire := <-deadlines // the waiting run's deadline
+	run := requestRef(t, application, commit)
+	require.Equal(t, run, <-command.started)
+	select { // the run with ref's, if the dispatcher saw it waiting before its intake queued it
+	case <-deadlines:
+	default:
+	}
 	reader, err := application.Execution.LogService.Follow(t.Context(), run)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reader.Close()) }()
@@ -128,7 +145,9 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	// The database restarts under the running run: every session ends, the leader pauses.
 	database.Stop(t)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	expire()               // the deadline falls into the absence: it writes nothing (B81)
+	expire() // the deadline falls into the absence: it writes nothing (B81)
+	// Joined before the resume: its event must not be counted as the resumed expiry's.
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "ended by a pause or the server's stop"})
 	close(command.release) // the command ends and its log becomes whole while the database is away
 	whole := int64(len("before the database went\nafter the database went\n"))
 	var size int64
@@ -165,7 +184,22 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["executing"], "the reconciliation left the executing run alone")
 
-	(<-deadlines)() // the resume armed the deadline again; it is due
+	// The resume armed the waiting run's deadline again; it is due. A capture before it can only be
+	// the run with ref's, whose dispatcher armed it late: fired, it ends nothing (the run moved on).
+	for fired := 0; ; fired++ {
+		require.Less(t, fired, 3, "the waiting run's deadline was never armed again")
+		expiries := len(application.Events.Matching("name", "run.expire"))
+		select {
+		case work := <-deadlines:
+			work()
+		case <-time.After(30 * time.Second):
+			t.Fatal("the resume armed no deadline")
+		}
+		require.Eventually(t, func() bool { return len(application.Events.Matching("name", "run.expire")) > expiries }, 30*time.Second, 10*time.Millisecond)
+		if len(application.Events.Matching("run.expire", model.SummaryNoPush)) > 0 {
+			break
+		}
+	}
 	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 }
 
@@ -380,7 +414,10 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 				require.NoError(t, err)
 			}
 		},
-		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 300 * time.Millisecond},
+		// The bound ends the held commit's attempt; every other attempt (the retry's move and its
+		// read back, the verdict) must fit it on a busy runner too, or it pauses the server once more
+		// and the start takes a third attempt: 3 s, not the 300 ms that a loaded host overran.
+		Execution: testapplication.ExecutionOptions{RecordAttemptTimeout: 3 * time.Second},
 	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
@@ -678,6 +715,9 @@ func TestAMutationWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *test
 		URL: url, Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
+	// the start's rollup pass commits a transaction per day of the retention (B118): the canceller
+	// is armed after it, so the commit it catches is the mutation's
+	application.Events.Await(t, "name", "facts.roll_up")
 	ctx, cancel := context.WithCancel(adminContext(t, application))
 	defer cancel()
 	canceller.arm(cancel) // the socket closes once the commit went out
@@ -706,6 +746,7 @@ func TestAReadWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *testing.T)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
+	application.Events.Await(t, "name", "facts.roll_up") // its day commits are not the read's (B118)
 	ctx, cancel := context.WithCancel(adminContext(t, application))
 	defer cancel()
 	canceller.arm(cancel) // the client goes once the read's commit went out
@@ -912,4 +953,65 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 	awaitFilters(t, observer, 1)
 	require.Equal(t, leadership.StateLeading, leaderState(application.Leader))
 	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
+}
+
+// A paused leader keeps its agents' connections (B81) and closes a new dial with 4503: it is not
+// the leader now (B82).
+func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := agent.Hello(testapplication.NewHello())
+	require.Equal(t, application.Leader.Epoch(), welcome.Epoch)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: key}).AwaitClose())
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: "bld_unknown", Subprotocols: []string{"builder-agent.2"}}).AwaitClose(),
+		"the leadership is checked first, before the key and the version")
+	require.True(t, application.Agents.Current(keyID, welcome.Generation), "the connection stays through the pause")
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Equal(t, welcome.Generation+1, again.Hello(testapplication.NewHello()).Generation, "admitted again once the server leads")
+}
+
+// A disconnect during a pause is lost to the record; the resume marks every agent without a
+// current connection disconnected, so the live resource agents does not show it connected for
+// good (B82).
+func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	require.NoError(t, agent.Connection.Close()) // the agent goes while the record is out of reach
+	require.Eventually(t, func() bool { return !application.Agents.Current(keyID, 1) }, 10*time.Second, 10*time.Millisecond)
+	var disconnected *time.Time
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))
+	require.Nil(t, disconnected, "the paused server wrote nothing")
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	application.Events.AwaitFields(t, map[string]string{"name": "agent.reconcile", "outcome": "success", "agents.marked_disconnected": "1"})
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))
+	require.NotNil(t, disconnected, "the resume marked it")
+	var audited int
+	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_audit WHERE mutation = 'disconnectAgent' AND parameters->>'agent' = $1", keyID.String()).Scan(&audited))
+	require.Equal(t, 1, audited, "with its audit row")
 }

@@ -28,15 +28,22 @@ func TestTheOriginSettingsFollowB110(t *testing.T) {
 		require.NoError(t, originProject(settings).Validate(), settings)
 	}
 	invalid := map[string]model.OriginSettings{
-		"defaultBranch":        {},
-		"defaultBranch/name":   {DefaultBranch: new("a..b")},
-		"protectedBranches[0]": {DefaultBranch: main, ProtectedBranches: []string{"release/*/*"}},
-		"protectedBranches[1]": {DefaultBranch: main, ProtectedBranches: []string{"main", "main"}},
-		"warmRecipes":          {DefaultBranch: main, ProtectedBranches: []string{"release/*"}, WarmRecipes: []string{"check"}},
-		"warmRecipes[0]":       {DefaultBranch: main, WarmRecipes: []string{"missing"}},
+		"defaultBranch":             {},
+		"defaultBranch/name":        {DefaultBranch: new("a..b")},
+		"protectedBranches[0]":      {DefaultBranch: main, ProtectedBranches: []string{"release/*/*"}},
+		"protectedBranches[1]":      {DefaultBranch: main, ProtectedBranches: []string{"main", "main"}},
+		"warmRecipes":               {DefaultBranch: main, ProtectedBranches: []string{"release/*"}, WarmRecipes: []string{"check"}},
+		"warmRecipes[0]":            {DefaultBranch: main, WarmRecipes: []string{"missing"}},
+		"warmRecipes/many":          {DefaultBranch: main, WarmRecipes: []string{"check", "c2", "c3", "c4", "c5", "c6"}},
+		"protectedBranches[0]/refs": {DefaultBranch: main, ProtectedBranches: []string{"refs/heads/main"}},
+		"defaultBranch/refs":        {DefaultBranch: new("refs/heads/main")},
 	}
 	for field, settings := range invalid {
-		err := originProject(settings).Validate()
+		project := originProject(settings)
+		for _, name := range []string{"c2", "c3", "c4", "c5", "c6"} {
+			project.Recipes = append(project.Recipes, model.Recipe{Name: name, Command: []string{"true"}, Timeout: 60e9, Kind: model.RecipeKindCheck})
+		}
+		err := project.Validate()
 		var validation *model.ValidationError
 		require.ErrorAs(t, err, &validation, field)
 		require.Contains(t, validation.Fields, trimmed(field), field)
@@ -64,6 +71,30 @@ func TestAnOriginThatIsNotHTTPSNeedsNoDefaultBranchAndIsNotMirrored(t *testing.T
 	withoutOrigin := originProject(model.OriginSettings{DefaultBranch: new("main")})
 	withoutOrigin.OriginURL = nil
 	require.Error(t, withoutOrigin.Validate(), "a default branch only with an origin")
+}
+
+func TestAnOriginURLHasNoQueryFragmentOrBadPortAndIsMirroredByItsParsedScheme(t *testing.T) {
+	for _, origin := range []string{
+		"https://example.com/r.git?service=x", "https://example.com/r.git?", "https://example.com/r.git#fragment",
+		"https://example.com/r.git#", "https://example.com:99999/r.git", "https://example.com:0/r.git",
+	} {
+		project := originProject(model.OriginSettings{DefaultBranch: new("main")})
+		project.OriginURL = new(origin)
+		require.Error(t, project.Validate(), origin)
+	}
+	for _, origin := range []string{"HTTPS://example.com/r.git", "Https://example.com:8443/r.git"} {
+		project := originProject(model.OriginSettings{})
+		project.OriginURL = new(origin)
+		require.Error(t, project.Validate(), "%s is mirrored, so it needs its default branch", origin)
+		require.True(t, model.Project{OriginURL: new(origin)}.Mirrored(), origin)
+	}
+}
+
+func TestAStarAloneProtectsEveryBranchOfOneComponent(t *testing.T) {
+	pattern := model.BranchPattern("*")
+	require.True(t, pattern.Matches("main"))
+	require.True(t, pattern.Matches("feature"))
+	require.False(t, pattern.Matches("release/1.0"), "a * matches within one path component")
 }
 
 func TestTheProtectedPatternsDefaultToTheDefaultBranch(t *testing.T) {
@@ -125,4 +156,17 @@ func TestClearingTheOriginClearsItsSettings(t *testing.T) {
 		fields = append(fields, change.Field)
 	}
 	require.ElementsMatch(t, []string{"originUrl", "defaultBranch", "protectedBranches"}, fields)
+}
+
+func TestAnEmptyDefaultBranchClearsItUnlessTheOriginIsHTTPS(t *testing.T) {
+	ssh := model.Project{Image: "sandbox:1", OriginURL: new("ssh://example.com/r.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")}}
+	cleared, err := model.ProjectChange{DefaultBranch: new("")}.Apply(ssh)
+	require.NoError(t, err)
+	require.Nil(t, cleared.DefaultBranch)
+
+	https := model.Project{Image: "sandbox:1", OriginURL: new("https://example.com/r.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")}}
+	_, err = model.ProjectChange{DefaultBranch: new("")}.Apply(https)
+	var validation *model.ValidationError
+	require.ErrorAs(t, err, &validation)
+	require.Contains(t, validation.Fields, "defaultBranch")
 }

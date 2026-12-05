@@ -286,10 +286,15 @@ type Execution struct {
 // deadlines and the log stream's write timeout, zero for the real ones. Idle keeps the dispatcher
 // from running, so a requested run stays as the test left it.
 type ExecutionOptions struct {
+	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
+	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
+	SessionRefresh   time.Duration
+	SessionAge       time.Duration
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
+	DispatcherNow    func() time.Time // the dispatcher's clock, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
 	LookupDeadline   time.Duration    // zero for the dispatcher's own
 	ExecutionPolicy  string           // a fingerprint other than the test application's own
@@ -318,15 +323,27 @@ type ExecutionOptions struct {
 	BeforeOpen func(name string)
 	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
 	RecordAttemptTimeout time.Duration
+	// AgentVerdictBackoff is the wait before an agent's verdict is written again, nil for the
+	// server's backoff.
+	AgentVerdictBackoff func(attempt int) time.Duration
 	// DataDirectory is the data directory of a test that starts a second server on the first
 	// one's (a restart); empty for one of the test's own.
 	DataDirectory string
+	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
+	AgentRhythm controller.AgentRhythm
+	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
+	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
+	OnAgents       bool
+	AgentAfterFunc func(delay time.Duration, work func()) func() bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
 	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
 	Trees        func(remote *git.Repositories) service.Trees
 	CountTimeout time.Duration
+	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when
+	// zero (B117).
+	PushHoldTimeout time.Duration
 }
 
 // trees are the trees the run service counts in: the options' replacement, or the remote.
@@ -361,12 +378,16 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	if data == "" {
 		data = t.TempDir()
 	}
-	remote, err := git.New(&git.Options{
+	execution := &Execution{DataDirectory: data, Sandboxes: &Sandboxes{}, Metrics: telemetry.NewRegistry()}
+	holds, err := git.NewHoldMetrics(execution.registerer(options), server.Namespace)
+	require.NoError(t, err)
+	execution.Remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
+		HoldMetrics: holds,
 	})
 	require.NoError(t, err)
-	require.NoError(t, remote.Prepare())
-	return &Execution{DataDirectory: data, Remote: remote, Sandboxes: &Sandboxes{}}
+	require.NoError(t, execution.Remote.Prepare())
+	return execution
 }
 
 // newExecutors builds the services that execute a run and answer one from the record, under one
@@ -392,7 +413,8 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
+		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Disabled: options.OnAgents,
+		Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 }
@@ -401,7 +423,6 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 // already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
 	t.Helper()
-	execution.Metrics = telemetry.NewRegistry()
 	metrics := execution.registerer(options)
 	var err error
 	execution.Logs, err = runlog.New(&runlog.Options{DataDirectory: execution.DataDirectory, Head: options.LogHead, Tail: options.LogTail})
@@ -411,6 +432,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
+		PushHoldTimeout: options.PushHoldTimeout,
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
@@ -434,7 +456,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
-		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc,
+		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution, metrics),
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
 			application.Figures.SlotsChanged()
 			if options.SlotsChanged != nil {
@@ -446,7 +468,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})
 	require.NoError(t, err)
-	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout})
+	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
 	require.NoError(t, err)
 	retention := options.Retention
 	if retention == 0 {
@@ -455,7 +477,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
+		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping

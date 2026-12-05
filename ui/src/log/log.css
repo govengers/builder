@@ -1,0 +1,22 @@
+/*
+ * The 16 base colours of a log's ANSI styles (ansi.ts), per theme, readable on the log's ground
+ * (--ui-sunk). The rest of the 256 colours and RGB are the log's own values.
+ */
+:root {
+  --log-ansi-0: light-dark(#3f3f46, #52525b);
+  --log-ansi-1: light-dark(#c02626, #f87171);
+  --log-ansi-2: light-dark(#0f7b2a, #4ade80);
+  --log-ansi-3: light-dark(#946200, #facc15);
+  --log-ansi-4: light-dark(#1d4ed8, #60a5fa);
+  --log-ansi-5: light-dark(#a21caf, #e879f9);
+  --log-ansi-6: light-dark(#0e7490, #22d3ee);
+  --log-ansi-7: light-dark(#52525b, #d4d4d8);
+  --log-ansi-8: light-dark(#71717a, #a1a1aa);
+  --log-ansi-9: light-dark(#dc2626, #fca5a5);
+  --log-ansi-10: light-dark(#15803d, #86efac);
+  --log-ansi-11: light-dark(#a16207, #fde047);
+  --log-ansi-12: light-dark(#2563eb, #93c5fd);
+  --log-ansi-13: light-dark(#c026d3, #f0abfc);
+  --log-ansi-14: light-dark(#0891b2, #67e8f9);
+  --log-ansi-15: light-dark(#18181b, #fafafa);
+}

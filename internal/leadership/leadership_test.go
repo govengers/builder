@@ -570,9 +570,14 @@ func TestTheLockIsReleasedOnlyByCloseAfterTheServerStopped(t *testing.T) {
 	require.NoError(t, leader.Run(ctx, leadership.Hooks{}), "a second Run that stops at once")
 	require.Equal(t, pid, lockSession(t, test, leader.candidate), "a Run that ends keeps the lock: the writers drain first (LAY-003)")
 	leader.stop()
-	var held int
-	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE pid = $1", pid).Scan(&held))
-	require.Zero(t, held, "Close releases it")
+	// The server ends the closed session's backend on its own time, so the test waits for the
+	// lock itself: another session's pg_advisory_lock returns once Close released it.
+	waiting, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := test.Exec(waiting, "SELECT pg_advisory_lock($1)", leadership.LockKey)
+	require.NoError(t, err, "Close releases it")
+	_, err = test.Exec(t.Context(), "SELECT pg_advisory_unlock($1)", leadership.LockKey)
+	require.NoError(t, err)
 }
 
 func TestMigrateRefusesWhileAServerLeadsAndRunsAlone(t *testing.T) {
@@ -585,6 +590,16 @@ func TestMigrateRefusesWhileAServerLeadsAndRunsAlone(t *testing.T) {
 	require.ErrorIs(t, err, leadership.ErrLeaderRunning, "one serialisation for both (DAT-005)")
 	require.Zero(t, ran)
 	leader.stop()
+	// The server ends the closed lock session's backend on its own time: wait until another session
+	// takes the lock (and lets it go), as TestTheLockIsReleasedOnlyByCloseAfterTheServerStopped does,
+	// so the migration finds it free.
+	administrator := administration(t, url)
+	waiting, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err = administrator.Exec(waiting, "SELECT pg_advisory_lock($1)", leadership.LockKey)
+	require.NoError(t, err, "the stopped leader released the lock")
+	_, err = administrator.Exec(t.Context(), "SELECT pg_advisory_unlock($1)", leadership.LockKey)
+	require.NoError(t, err)
 	require.NoError(t, leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), database.MigrateSession))
 	require.NoError(t, leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), count))
 	require.Equal(t, 1, ran)

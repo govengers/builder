@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
+	"strconv"
 	"syscall"
-	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -30,16 +30,20 @@ func limitExec(limits Limits, command []string, stderr io.Writer) (int, error) {
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
 		return 0, fmt.Errorf("limit-exec: become a subreaper: %w", err)
 	}
+	// The child dies with limit-exec (Pdeathsig), which the server may kill alone; the signal
+	// follows the thread that started the child, so that thread stays this goroutine's.
+	runtime.LockOSThread()
 	arguments := append([]string{selfExecutable, limitChildCommand}, limits.arguments(command)...)
-	child, err := syscall.ForkExec(selfExecutable, arguments, &syscall.ProcAttr{Env: syscall.Environ(), Files: []uintptr{0, 1, 2}}) //nolint:gosec // G204: the server itself, for the server's own git
+	child, err := syscall.ForkExec(selfExecutable, arguments, &syscall.ProcAttr{ //nolint:gosec // G204: the server itself, for the server's own git
+		Env: syscall.Environ(), Files: []uintptr{0, 1, 2}, Sys: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
+	})
 	if err != nil {
 		return 0, fmt.Errorf("limit-exec: start %s: %w", command[0], err)
 	}
 	status, ended := 0, 0
 	for {
 		var waitStatus unix.WaitStatus
-		var usage unix.Rusage
-		reaped, err := unix.Wait4(-1, &waitStatus, 0, &usage)
+		reaped, err := unix.Wait4(-1, &waitStatus, 0, nil)
 		switch {
 		case errors.Is(err, unix.EINTR):
 			continue
@@ -54,7 +58,7 @@ func limitExec(limits Limits, command []string, stderr io.Writer) (int, error) {
 		if reaped == child {
 			status = exitStatus(waitStatus)
 		}
-		if limit := endedOnLimit(waitStatus, usage, limits); limit != 0 && ended == 0 {
+		if limit := endedOnLimit(waitStatus); limit != 0 && ended == 0 {
 			ended = limit
 			_, _ = fmt.Fprintf(stderr, "limit-exec: process %d ended on its %s limit\n", reaped, limitName(limit))
 		}
@@ -62,8 +66,9 @@ func limitExec(limits Limits, command []string, stderr io.Writer) (int, error) {
 }
 
 // endedOnLimit answers which limit ended a reaped process, 0 for none: SIGXCPU at the soft CPU
-// limit, SIGKILL at the hard one (its own time past the hard limit), SIGXFSZ at the file limit.
-func endedOnLimit(status unix.WaitStatus, usage unix.Rusage, limits Limits) int {
+// limit, SIGXFSZ at the file limit. git catches neither, so it never reaches the hard CPU limit;
+// a SIGKILL is no limit's (the kernel's out-of-memory killer, the server's group kill).
+func endedOnLimit(status unix.WaitStatus) int {
 	if !status.Signaled() {
 		return 0
 	}
@@ -72,11 +77,6 @@ func endedOnLimit(status unix.WaitStatus, usage unix.Rusage, limits Limits) int 
 		return ExitCPULimit
 	case unix.SIGXFSZ:
 		return ExitFileLimit
-	case unix.SIGKILL:
-		used := time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
-		if limits.CPU > 0 && used >= limits.CPU+cpuGrace*time.Second {
-			return ExitCPULimit
-		}
 	}
 	return 0
 }
@@ -96,26 +96,23 @@ func exitStatus(status unix.WaitStatus) int {
 	return status.ExitStatus()
 }
 
+// shell is the C program that sets the address-space limit and becomes git: the server image's
+// busybox sh (Alpine).
+const shell = "/bin/sh"
+
+// addressSpaceScript sets the address-space limit, given in KiB as $0, and becomes the program,
+// with no variable of the shell's own (PWD, OLDPWD, SHLVL) added to the environment it was given
+// (B111's list of what git gets).
+const addressSpaceScript = `unset PWD OLDPWD SHLVL; ulimit -v "$0" && exec "$@"`
+
 // limitChild sets the limits on the current process and replaces it with the program: the limits
-// hold for the program and every process it starts. It returns only on failure. Everything the
-// exec needs is prepared before the limits are set, and the address space is limited last, right
-// before the exec, by raw system calls that allocate nothing: a limit below the address space the
-// Go runtime already reserved would fail its next allocation and crash it (the address-space limit
-// of a small P is near the runtime's own reservation).
+// hold for the program and every process it starts. It returns only on failure. The file, CPU,
+// descriptor and core limits are set here; the address-space limit is set by sh, single-threaded
+// C, right before it becomes the program: under that limit no Go runtime may run, whose threads
+// map memory at any time and crash on a limit below what they already reserved (a small P's
+// limit is near that).
 func limitChild(limits Limits, command []string) error {
 	program, err := exec.LookPath(command[0])
-	if err != nil {
-		return fmt.Errorf("limit-exec: %w", err)
-	}
-	path, err := syscall.BytePtrFromString(program)
-	if err != nil {
-		return fmt.Errorf("limit-exec: %w", err)
-	}
-	arguments, err := syscall.SlicePtrFromStrings(command)
-	if err != nil {
-		return fmt.Errorf("limit-exec: %w", err)
-	}
-	environment, err := syscall.SlicePtrFromStrings(syscall.Environ())
 	if err != nil {
 		return fmt.Errorf("limit-exec: %w", err)
 	}
@@ -129,17 +126,18 @@ func limitChild(limits Limits, command []string) error {
 		// which names the cause; at the hard one only SIGKILL.
 		{unix.RLIMIT_CPU, unix.Rlimit{Cur: cpu, Max: cpu + cpuGrace}},
 		{unix.RLIMIT_NOFILE, fixed(limits.Descriptors)},
+		// No core dump: SIGXCPU and SIGXFSZ dump core by default, into the scratch repository and
+		// past the file limit, which does not bind a dump.
+		{unix.RLIMIT_CORE, unix.Rlimit{}},
 	} {
 		if err := unix.Setrlimit(limit.resource, &limit.value); err != nil {
 			return fmt.Errorf("limit-exec: set limit %d: %w", limit.resource, err)
 		}
 	}
-	addressSpace := fixed(limits.AddressBytes)
-	if _, _, errno := syscall.RawSyscall6(unix.SYS_PRLIMIT64, 0, unix.RLIMIT_AS, uintptr(unsafe.Pointer(&addressSpace)), 0, 0, 0); errno != 0 { //nolint:gosec // G103: prlimit's argument, without an allocation
-		return fmt.Errorf("limit-exec: set the address-space limit: %w", errno)
-	}
-	_, _, errno := syscall.RawSyscall(unix.SYS_EXECVE, uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&arguments[0])), uintptr(unsafe.Pointer(&environment[0]))) //nolint:gosec // G103: execve's arguments, prepared before the limit
-	return fmt.Errorf("limit-exec: exec %s: %w", program, errno)
+	kibibytes := strconv.FormatInt(limits.AddressBytes/1024, 10)
+	arguments := append([]string{"sh", "-c", addressSpaceScript, kibibytes, program}, command[1:]...)
+	err = syscall.Exec(shell, arguments, syscall.Environ()) //nolint:gosec // G204: the image's sh, for the server's own git
+	return fmt.Errorf("limit-exec: exec %s for the address-space limit (the image needs it): %w", shell, err)
 }
 
 // fixed is a limit whose soft and hard values are equal; ParseLimitExec admits positive values only.

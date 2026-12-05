@@ -1,0 +1,66 @@
+package execute
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/runner/protocol"
+)
+
+// Shortened sets the bounds the tests cannot wait for: the wait for `started` and a release's
+// backoff.
+func Shortened(options Options, start, backoff time.Duration) Options {
+	options.startTimeout, options.releaseBackoff = start, backoff
+	return options
+}
+
+// SetDecode replaces the session's decoding of the runner's frames.
+func (s *Session) SetDecode(decode func(frame protocol.Frame) (protocol.Message, error)) {
+	s.decode = decode
+}
+
+// SetAccepted runs accepted before Accept publishes the runner's connection.
+func (s *Session) SetAccepted(accepted func()) { s.accepted = accepted }
+
+// SyncDirectory is the seam of the directory syncs of the run's files.
+var SyncDirectory = &syncDirectory
+
+// WithFailingLog makes every run's log fail: its writes with writeErr, its durable close with
+// closeErr, each when not nil; what it holds stays the real file's.
+func WithFailingLog(options Options, writeErr, closeErr error) Options {
+	options.openLog = func(run uuid.UUID) (logFile, error) {
+		writer, err := options.Logs.Create(run)
+		if err != nil {
+			return nil, err
+		}
+		return &failingLog{logFile: writer, writeErr: writeErr, closeErr: closeErr}, nil
+	}
+	return options
+}
+
+type failingLog struct {
+	logFile
+	writeErr, closeErr error
+}
+
+func (f *failingLog) Write(data []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	return f.logFile.Write(data)
+}
+
+func (f *failingLog) CloseDurably() error {
+	err := f.logFile.CloseDurably()
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	return err
+}
+
+// OnDiedTaken tells taken when the supervision takes a die event before `exited`.
+func OnDiedTaken(options Options, taken func()) Options {
+	options.diedTaken = taken
+	return options
+}

@@ -89,7 +89,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 4, alerts, "every rule read")
+	require.Equal(t, 6, alerts, "every rule read")
 }
 
 // requireRegistered fails the test when the expression of the alert uses a metric or a label the

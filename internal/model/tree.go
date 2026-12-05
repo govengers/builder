@@ -56,13 +56,14 @@ func (b TreeBounds) Cut(totals TreeTotals) error {
 // to the bounds, never to the tree: a tree whose objects list more entries than MaximumEntries
 // (files and directories: a workspace holds no more directories than files allow), one tree
 // object larger than MaximumEntries entries of the largest valid entry can be
-// (MaximumTreeObjectBytes), or an entry's name longer than MaximumNameBytes (a file system's
-// limit of a name, which the workspace's apply would refuse too) is refused like a tree over the
-// bounds. The count keeps no entry it counted, but git inflates each tree object whole in its own
+// (MaximumTreeObjectBytes), an entry's name longer than MaximumNameBytes or its path longer than
+// MaximumPathBytes (a file system's limits of a name and a path, which the workspace's writer
+// refuses too) is refused like a tree over the bounds. The count keeps no entry it counted, but git inflates each tree object whole in its own
 // memory, so the name bound is what bounds git's: about 118 MB per tree object at the default
 // bounds.
 const (
 	MaximumNameBytes = 255
+	MaximumPathBytes = 4096
 	// largestEntryBytes is the largest valid entry of a tree object: a mode of 6 digits, a space,
 	// a name of MaximumNameBytes, its NUL and a SHA-256 id.
 	largestEntryBytes = 6 + 1 + MaximumNameBytes + 1 + 32
@@ -91,6 +92,12 @@ func (b TreeBounds) CutTreeObject(size int64) error {
 // CutName is the refusal of a tree with a name longer than MaximumNameBytes.
 func CutName() error {
 	return fmt.Errorf("%w: a name of more than %d bytes", ErrWorkspaceTooLarge, MaximumNameBytes)
+}
+
+// CutPath is the refusal of a tree with a path longer than MaximumPathBytes: nested names that no
+// workspace can hold, and whose listing grows with the square of their depth.
+func CutPath() error {
+	return fmt.Errorf("%w: a path of more than %d bytes", ErrWorkspaceTooLarge, MaximumPathBytes)
 }
 
 // Refused says whether err is a refusal of Check or Cut: a tree over the bounds or with a
