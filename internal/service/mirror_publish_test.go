@@ -138,16 +138,19 @@ func newPublisher(t *testing.T, store publishingStore, generation int64, trust s
 
 func newPublisherWith(t *testing.T, store publishingStore, generation int64, trust service.TrustWithdrawal, consolidations service.Consolidations) *service.MirrorPublisher {
 	t.Helper()
-	return newLockingPublisher(t, store, generation, trust, consolidations, service.NewProjectLocks())
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: store, Fence: fence{generation: generation}, Trust: trust, Locks: service.NewProjectLocks(),
+		Consolidations: consolidations, RepositoryMaximumBytes: 1 << 30,
+	})
+	require.NoError(t, err)
+	return publisher
 }
 
-func newLockingPublisher(
-	t *testing.T, store publishingStore, generation int64, trust service.TrustWithdrawal, consolidations service.Consolidations, locks *service.ProjectLocks,
-) *service.MirrorPublisher {
+// newLockingPublisher shares the test's project locks.
+func newLockingPublisher(t *testing.T, store publishingStore, locks *service.ProjectLocks) *service.MirrorPublisher {
 	t.Helper()
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
-		Repositories: store, Fence: fence{generation: generation}, Trust: trust, Locks: locks,
-		Consolidations: consolidations, RepositoryMaximumBytes: 1 << 30,
+		Repositories: store, Fence: fence{generation: 3}, Locks: locks, Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
 	})
 	require.NoError(t, err)
 	return publisher
@@ -347,7 +350,7 @@ func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
 	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), importing: make(chan struct{})}
 	listed := map[string]string{"main": "a"}
 	publication := publication(service.MirrorStepProtected, listed, listed)
-	publisher := newLockingPublisher(t, store, 3, nil, &consolidationRequests{}, locks)
+	publisher := newLockingPublisher(t, store, locks)
 	done := make(chan error, 1)
 	go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
 
@@ -378,7 +381,7 @@ func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *
 	unlock := locks.Lock(publication.Project)
 	done := make(chan error, 1)
 	go func() {
-		_, err := newLockingPublisher(t, store, 3, nil, &consolidationRequests{}, locks).PublishDeletions(ctx, publication)
+		_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
 		done <- err
 	}()
 
