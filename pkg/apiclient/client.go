@@ -538,8 +538,10 @@ func BatchForgetAgent(parameters ForgetAgentParameters) (livewire.BatchCall, err
 
 // CreateKey calls POST /api/v1/keys, answering 201, under the Idempotency-Key of
 // options (D16; a fresh one for nil).
+// A body without an id gets a UUID v7 (D18); PrepareCreateKey makes one to send again.
 func (c *Client) CreateKey(ctx context.Context, body api.CreateKeyRequest, options *client.CallOptions) (*api.IssuedKeyItem, error) {
 	var wire client.Parameters
+	body = withCreateKeyClientID(body)
 	var response api.IssuedKeyItem
 	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/keys", Parameters: wire, Body: body, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
 		return nil, err
@@ -550,12 +552,28 @@ func (c *Client) CreateKey(ctx context.Context, body api.CreateKeyRequest, optio
 // BatchCreateKey is a CreateKey call as one call of a batch (D47, Client.Batch).
 func BatchCreateKey(body api.CreateKeyRequest) (livewire.BatchCall, error) {
 	call := livewire.BatchCall{Target: "createKey"}
+	body = withCreateKeyClientID(body)
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return call, err
 	}
 	call.Body = encoded
 	return call, nil
+}
+
+// PrepareCreateKey prepares a CreateKey call to send again (D16, D18): the body with
+// its id (a fresh UUID v7 when it has none) and options with a fresh Idempotency-Key;
+// pass both to every attempt.
+func PrepareCreateKey(body api.CreateKeyRequest) (api.CreateKeyRequest, client.CallOptions) {
+	return withCreateKeyClientID(body), client.CallOptions{IdempotencyKey: client.NewIdempotencyKey()}
+}
+
+func withCreateKeyClientID(body api.CreateKeyRequest) api.CreateKeyRequest {
+	if body.ID == nil {
+		id := client.NewUUIDv7()
+		body.ID = &id
+	}
+	return body
 }
 
 // RevokeKeyParameters are the parameters of RevokeKey.

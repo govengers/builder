@@ -133,8 +133,8 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Tables:      []string{"api_keys"}, Read: isAdmin, Load: declarations.listKeys,
 		}),
 		livewire.NewMutation("createKey", http.MethodPost, "/keys", &livewire.MutationOptions[livewire.NoParameters, api.CreateKeyRequest, api.IssuedKeyItem]{
-			Description: "Issues an API key; the answer shows the key once.",
-			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.createKey,
+			Description: "Issues an API key; the answer shows the key once. The caller may choose the key's id (a UUIDv7), so it knows the key it made when the answer is lost.",
+			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, ClientID: livewire.UUIDv7, Handle: declarations.createKey,
 		}),
 		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
 			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
@@ -295,7 +295,7 @@ func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([
 }
 
 func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, body *api.CreateKeyRequest) (*api.IssuedKeyItem, error) {
-	issued, err := c.keys.Create(ctx, model.NewAPIKey{Name: body.Name, Role: model.Role(body.Role)})
+	issued, err := c.keys.Create(ctx, model.NewAPIKey{ID: body.ID, Name: body.Name, Role: model.Role(body.Role)})
 	if err != nil {
 		return nil, responseError(err)
 	}
