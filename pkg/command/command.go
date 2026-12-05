@@ -100,8 +100,17 @@ func Command() *cli.Command {
 				readCommand("list", "GET /api/v1/runs, the socket target runs", "/runs", runsListQuery()),
 				readCommand("item", "GET /api/v1/runs/{id}, the socket target runs.item", "/runs/{id}", runsItemParameters()),
 			}},
+			{Name: "agent-runs", Usage: "the reads of agentRuns", Commands: []*cli.Command{
+				readCommand("list", "GET /api/v1/agent-runs, the socket target agentRuns", "/agent-runs", agentRunsListQuery()),
+			}},
 			{Name: "run-figures", Usage: "the reads of runFigures", Commands: []*cli.Command{
 				readCommand("get", "GET /api/v1/run-figures, the socket target runFigures", "/run-figures", runFiguresParameters()),
+			}},
+			{Name: "insights", Usage: "the reads of insights", Commands: []*cli.Command{
+				readCommand("get", "GET /api/v1/insights, the socket target insights", "/insights", insightsParameters()),
+			}},
+			{Name: "agents", Usage: "the reads of agents", Commands: []*cli.Command{
+				readCommand("list", "GET /api/v1/agents, the socket target agents", "/agents", nil),
 			}},
 			{Name: "keys", Usage: "the reads of keys", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/keys, the socket target keys", "/keys", nil),
@@ -112,10 +121,11 @@ func Command() *cli.Command {
 			callCommand("request-run", "POST /api/v1/runs, answering 201", "POST", "/runs", true, nil),
 			callCommand("cancel-run", "POST /api/v1/runs/{id}/cancel, answering 200", "POST", "/runs/{id}/cancel", false, cancelRunParameters()),
 			callCommand("run-housekeeping", "POST /api/v1/housekeeping, answering 202", "POST", "/housekeeping", false, nil),
+			callCommand("forget-agent", "POST /api/v1/agents/{id}/forget, answering 200", "POST", "/agents/{id}/forget", false, forgetAgentParameters()),
 			callCommand("create-key", "POST /api/v1/keys, answering 201", "POST", "/keys", true, nil),
 			callCommand("revoke-key", "DELETE /api/v1/keys/{id}, answering 200", "DELETE", "/keys/{id}", false, revokeKeyParameters()),
 			batchCommand(),
-			filtersCommand([]string{"projects", "runs"}),
+			filtersCommand([]string{"projects", "runs", "agentRuns"}),
 			{Name: "subscribe", Usage: "streams a live read as NDJSON, one push per line, until interrupted", Commands: []*cli.Command{
 				{Name: "projects", Usage: "the live reads of projects", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to projects (GET /api/v1/projects)", "projects", projectsListQuery()),
@@ -125,8 +135,17 @@ func Command() *cli.Command {
 					subscribeCommand("list", "subscribes to runs (GET /api/v1/runs)", "runs", runsListQuery()),
 					subscribeCommand("item", "subscribes to runs.item (GET /api/v1/runs/{id})", "runs.item", runsItemParameters()),
 				}},
+				{Name: "agent-runs", Usage: "the live reads of agentRuns", Commands: []*cli.Command{
+					subscribeCommand("list", "subscribes to agentRuns (GET /api/v1/agent-runs)", "agentRuns", agentRunsListQuery()),
+				}},
 				{Name: "run-figures", Usage: "the live reads of runFigures", Commands: []*cli.Command{
 					subscribeCommand("get", "subscribes to runFigures (GET /api/v1/run-figures)", "runFigures", runFiguresParameters()),
+				}},
+				{Name: "insights", Usage: "the live reads of insights", Commands: []*cli.Command{
+					subscribeCommand("get", "subscribes to insights (GET /api/v1/insights)", "insights", insightsParameters()),
+				}},
+				{Name: "agents", Usage: "the live reads of agents", Commands: []*cli.Command{
+					subscribeCommand("list", "subscribes to agents (GET /api/v1/agents)", "agents", nil),
 				}},
 				{Name: "keys", Usage: "the live reads of keys", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to keys (GET /api/v1/keys)", "keys", nil),
@@ -647,7 +666,7 @@ func runsListQuery() []parameter {
 	return []parameter{
 		{flag: "filter", wire: "filter", kind: kindDocument, usage: "an inline filter document (JSON, D12)"},
 		{flag: "filter-id", wire: "filterId", kind: kindString, usage: "the id of a stored filter (D13)"},
-		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt)"},
+		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt", "endedAt", "-endedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt)"},
 		{flag: "limit", wire: "limit", kind: kindInteger, usage: "the page size, clamped to the maximum (D14)"},
 		{flag: "offset", wire: "offset", kind: kindInteger, usage: "the rows to skip"},
 		{flag: "after", wire: "after", kind: kindString, usage: "the next of the previous page (cursor mode, D38)"},
@@ -660,9 +679,27 @@ func runsItemParameters() []parameter {
 	}
 }
 
+func agentRunsListQuery() []parameter {
+	return []parameter{
+		{flag: "filter", wire: "filter", kind: kindDocument, usage: "an inline filter document (JSON, D12)"},
+		{flag: "filter-id", wire: "filterId", kind: kindString, usage: "the id of a stored filter (D13)"},
+		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt", "endedAt", "-endedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt)"},
+		{flag: "limit", wire: "limit", kind: kindInteger, usage: "the page size, clamped to the maximum (D14)"},
+		{flag: "offset", wire: "offset", kind: kindInteger, usage: "the rows to skip"},
+		{flag: "after", wire: "after", kind: kindString, usage: "the next of the previous page (cursor mode, D38)"},
+	}
+}
+
 func runFiguresParameters() []parameter {
 	return []parameter{
 		{flag: "project", wire: "project", kind: kindString, usage: "query parameter"},
+	}
+}
+
+func insightsParameters() []parameter {
+	return []parameter{
+		{flag: "project", wire: "project", kind: kindString, usage: "query parameter"},
+		{flag: "weeks", wire: "weeks", kind: kindInteger, usage: "query parameter"},
 	}
 }
 
@@ -679,6 +716,12 @@ func fetchOriginParameters() []parameter {
 }
 
 func cancelRunParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func forgetAgentParameters() []parameter {
 	return []parameter{
 		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
 	}

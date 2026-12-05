@@ -18,6 +18,11 @@ type reporter interface {
 	snapshotTaken(taken snapshot.Snapshot, duration time.Duration)
 	requested(requested RequestedRun)
 	pushed(requested RequestedRun, commit string, duration time.Duration)
+	// maintenance is a push the server's object collection refused, tried again at until.
+	maintenance(until time.Time)
+	// following is a connection to the log stream of run that opened: at offset, the attempt-th
+	// connection of this follow.
+	following(runID string, offset int64, attempt int)
 	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
@@ -64,6 +69,18 @@ func (h *humanReporter) requested(requested RequestedRun) {
 
 func (h *humanReporter) pushed(requested RequestedRun, commit string, duration time.Duration) {
 	h.line("pushed %s as %s in %s", short(commit), requested.RefName, roundDuration(duration))
+}
+
+func (h *humanReporter) maintenance(until time.Time) {
+	h.line("the project's repository is under maintenance until %s at the latest; pushing again then", until.Local().Format(time.RFC3339))
+}
+
+func (h *humanReporter) following(runID string, offset int64, attempt int) {
+	if attempt == 1 {
+		h.line("following run %s", runID)
+		return
+	}
+	h.line("following run %s again from byte %d (attempt %d)", runID, offset, attempt)
 }
 
 func (h *humanReporter) log(string) io.WriteCloser {
@@ -205,6 +222,14 @@ func (j *jsonReporter) pushed(requested RequestedRun, commit string, duration ti
 	j.emit(map[string]any{"event": "pushed", "run": requested.Run.ID, "ref": requested.RefName, "commit": commit, "durationMs": duration.Milliseconds()})
 }
 
+func (j *jsonReporter) maintenance(until time.Time) {
+	j.emit(map[string]any{"event": "maintenance", "until": until.UTC().Format(time.RFC3339)})
+}
+
+func (j *jsonReporter) following(runID string, offset int64, attempt int) {
+	j.emit(map[string]any{"event": "following", "run": runID, "offset": offset, "attempt": attempt})
+}
+
 func (j *jsonReporter) log(runID string) io.WriteCloser {
 	return &logLines{emit: func(text string) error {
 		return j.encode(map[string]any{"event": "log", "run": runID, "text": text})
@@ -247,7 +272,7 @@ func (j *jsonReporter) version(version string) {
 }
 
 func (j *jsonReporter) failed(err error) {
-	j.emit(map[string]any{"event": "error", "message": err.Error(), "exit": ExitFailure})
+	j.emit(map[string]any{"event": "error", "message": err.Error(), "exit": exitCodeOfError(err)})
 	j.stderr.failed(err)
 }
 

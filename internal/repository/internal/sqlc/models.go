@@ -11,6 +11,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Agent struct {
+	KeyID            uuid.UUID
+	Session          uuid.UUID
+	Version          string
+	Cpus             float64
+	MemoryBytes      int64
+	Processes        int64
+	Capacity         int64
+	Generation       int64
+	ConnectedAt      time.Time
+	DisconnectedAt   *time.Time
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
+}
+
 type ApiKey struct {
 	ID        uuid.UUID
 	Name      string
@@ -105,6 +120,12 @@ type Run struct {
 	SandboxRemovedAt   *time.Time
 	LogBytes           *int64
 	ServerVersion      *string
+	AgentID            *uuid.UUID
+	AgentSession       *uuid.UUID
+	AssignmentFence    int64
+	MaintenanceUntil   *time.Time
+	DeliveredAt        *time.Time
+	ReportedAt         *time.Time
 }
 
 type RunFact struct {
@@ -144,6 +165,9 @@ type RunFact struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsAll struct {
@@ -183,6 +207,9 @@ type RunFactsAll struct {
 	CheckoutFiles         *int64
 	CheckoutBytes         *int64
 	LogBytes              *int64
+	AssignMilliseconds    *int64
+	DeliverMilliseconds   *int64
+	ReportMilliseconds    *int64
 }
 
 type RunFactsDefault struct {
@@ -232,4 +259,42 @@ type RunFile struct {
 	RunID    uuid.UUID
 	EndedAt  time.Time
 	PrunedAt *time.Time
+}
+
+type RunRollup struct {
+	Day                   pgtype.Date
+	ProjectID             uuid.UUID
+	Project               string
+	Runs                  int64
+	Green                 int64
+	Red                   int64
+	Errored               int64
+	Replayed              int64
+	SavedSeconds          int64
+	TimeToVerdictMedianMs *int64
+	TimeToVerdictP90Ms    *int64
+	Stages                []byte
+	FixLoops              int64
+	FixLoopSeconds        int64
+	FixLoopMedianSeconds  *int64
+	AbandonedLoops        int64
+}
+
+type RunRollupDirtyDay struct {
+	UtcDay   pgtype.Date
+	MarkedAt time.Time
+}
+
+type RunRollupState struct {
+	Day       pgtype.Date
+	ProjectID uuid.UUID
+	Project   string
+	Recipe    string
+	OpenSince *time.Time
+}
+
+type RunRollupsThrough struct {
+	ID       bool
+	Day      pgtype.Date
+	TimeZone string
 }

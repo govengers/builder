@@ -4,8 +4,25 @@ import type { BatchCall, BatchResult, ChangeOperation, DistinctValue, ErrorBody,
 
 export type { BatchCall, BatchResult, ChangeOperation, DistinctValue, ErrorBody, ErrorCode, FilterItem, FilterRequest, ListResponse, PresenceItem, RelativeTime, Version }
 
+/** github.com/govengers/builder/pkg/api.AgentItem */
+export interface AgentItem {
+  id: string
+  name: string
+  session: string
+  version: string
+  cpus: number
+  memoryBytes: number
+  processes: number
+  capacity: number
+  generation: number
+  connectedAt: string
+  disconnectedAt: string | null
+  forgottenAt: string | null
+}
+
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
 export interface CreateKeyRequest {
+  id?: string
   name: string
   role: Role
 }
@@ -24,6 +41,32 @@ export interface CreateProjectRequest {
 /** github.com/govengers/builder/pkg/api.HousekeepingItem */
 export interface HousekeepingItem {
   jobId: string
+}
+
+/** github.com/govengers/builder/pkg/api.InsightsItem */
+export interface InsightsItem {
+  id: string
+  timeZone: string
+  days: InsightsTotal[] | null
+  weeks: InsightsTotal[] | null
+}
+
+/** github.com/govengers/builder/pkg/api.InsightsTotal */
+export interface InsightsTotal {
+  day: string
+  runs: number
+  green: number
+  red: number
+  errored: number
+  replayed: number
+  savedSeconds: number
+  timeToVerdictMedianMs: number | null
+  timeToVerdictPercentile90Ms: number | null
+  stages: StageTotal[] | null
+  fixLoops: number
+  fixLoopSeconds: number
+  fixLoopMedianSeconds: number | null
+  abandonedLoops: number
 }
 
 /** github.com/govengers/builder/pkg/api.IssuedKeyItem */
@@ -89,7 +132,7 @@ export interface RequestedRunItem {
 }
 
 /** github.com/govengers/builder/pkg/api.Role */
-export type Role = 'admin' | 'member'
+export type Role = 'admin' | 'member' | 'agent'
 
 /** github.com/govengers/builder/pkg/api.RunFiguresItem */
 export interface RunFiguresItem {
@@ -129,6 +172,7 @@ export interface RunItem {
   exitCode: number | null
   summary: string
   requestedBy: string
+  requestedByName: string
   cancelledBy: string | null
   createdAt: string
   queuedAt: string | null
@@ -143,6 +187,8 @@ export interface RunItem {
   sourceRun: string | null
   savedSeconds: number | null
   filesPrunedAt: string | null
+  maintenanceUntil: string | null
+  agentId: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */
@@ -165,18 +211,27 @@ export interface RunStages {
   commandEndedAt: string | null
   sandboxRemovedAt: string | null
   logBytes: number | null
+  deliveredAt: string | null
+  reportedAt: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunState */
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
 
 /** github.com/govengers/builder/pkg/api.Stage */
-export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'record' | 'verdict'
+export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'assign' | 'deliver' | 'report' | 'record' | 'verdict'
 
 /** github.com/govengers/builder/pkg/api.StageDuration */
 export interface StageDuration {
   stage: Stage
   milliseconds: number
+}
+
+/** github.com/govengers/builder/pkg/api.StageTotal */
+export interface StageTotal {
+  stage: Stage
+  milliseconds: number
+  runs: number
 }
 
 /** github.com/govengers/builder/pkg/api.UpdateProjectRequest */
@@ -186,8 +241,8 @@ export interface UpdateProjectRequest {
   clearOriginUrl?: boolean
   recipes?: Recipe[]
   defaultBranch?: string
-  protectedBranches?: string[]
-  warmRecipes?: string[]
+  protectedBranches?: string[] | null
+  warmRecipes?: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.Verdict */

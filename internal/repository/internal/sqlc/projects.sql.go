@@ -81,6 +81,17 @@ func (q *Queries) GetProjectOriginGeneration(ctx context.Context, id uuid.UUID) 
 	return origin_generation, err
 }
 
+const getProjectOriginGenerationSettled = `-- name: GetProjectOriginGenerationSettled :one
+SELECT origin_generation FROM projects WHERE id = $1 FOR SHARE
+`
+
+func (q *Queries) GetProjectOriginGenerationSettled(ctx context.Context, id uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getProjectOriginGenerationSettled, id)
+	var origin_generation int64
+	err := row.Scan(&origin_generation)
+	return origin_generation, err
+}
+
 const insertProject = `-- name: InsertProject :one
 INSERT INTO projects (name, image, origin_url, default_branch, protected_branches, warm_recipes, created_by, updated_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)

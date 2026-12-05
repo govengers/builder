@@ -15,7 +15,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha1" //nolint:gosec // G505: git's object format, not a protection
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -71,6 +74,8 @@ type Options struct {
 	// LimitExecutable is the server's own binary, whose `limit-exec` sets the limits of a fetch's
 	// git processes (B111). Empty runs them without limits: the tests on hosts other than Linux.
 	LimitExecutable string
+	// HoldMetrics measure the holds of the repositories' objects (B117); nil for none.
+	HoldMetrics *HoldMetrics
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -89,6 +94,9 @@ type Repositories struct {
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
+	// windows are the ends of the collection windows this server runs, by project (B117).
+	windows     sync.Map // uuid.UUID -> time.Time
+	holdMetrics *HoldMetrics
 }
 
 // New checks the options; Prepare creates the directories.
@@ -98,7 +106,7 @@ func New(options *Options) (*Repositories, error) {
 	}
 	return &Repositories{
 		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes,
-		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs),
+		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs), holdMetrics: options.HoldMetrics,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
 		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory),
@@ -182,7 +190,7 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldPush)
 	if err != nil {
 		return err
 	}
@@ -227,7 +235,7 @@ func (r *Repositories) Snapshot(ctx context.Context, project, run uuid.UUID) (mo
 	if err := r.Ensure(ctx, project); err != nil {
 		return model.Snapshot{}, err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return model.Snapshot{}, err
 	}
@@ -257,6 +265,25 @@ func BaseCommit(tree string) []byte {
 		"committer builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n")
 }
 
+// SnapshotCommitID is the id of P(T) for tree, the commit BaseCommit is, without writing it or
+// starting git: git's object id of its bytes, "commit <size>\x00" and the content, in the object
+// format tree's id is in (SHA-1 for 40 hex digits, SHA-256 for 64). It is the id SnapshotCommit
+// answers once it wrote the commit (B67).
+func (r *Repositories) SnapshotCommitID(tree string) (string, error) {
+	content := BaseCommit(tree)
+	object := append([]byte("commit "+strconv.Itoa(len(content))+"\x00"), content...)
+	switch len(tree) {
+	case sha1.Size * 2:
+		sum := sha1.Sum(object) //nolint:gosec // G401: git's object format, not a protection
+		return hex.EncodeToString(sum[:]), nil
+	case sha256.Size * 2:
+		sum := sha256.Sum256(object)
+		return hex.EncodeToString(sum[:]), nil
+	default:
+		return "", fmt.Errorf("the id of P(T) of %q: no object id of git", tree)
+	}
+}
+
 // Accept moves an accepted push out of the advertisement into refs/accepted, where receive-pack
 // hides it, and, when base is true, writes P(T) of its tree and makes it the run's base ref (B68);
 // RetireBases keeps their number bounded. A base is never the pushed commit, so no base chains to
@@ -272,7 +299,7 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		return fmt.Errorf("accept the push of run %s: %w", run, err)
 	}
 	defer unlock()
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return err
 	}
@@ -380,7 +407,7 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 	}
 	commands.WriteString("prepare\ncommit\n")
 	// The hold covers the ref transaction alone, never the record's answer (B117: git work only).
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return err
 	}
@@ -418,7 +445,7 @@ func (r *Repositories) TreeOf(ctx context.Context, project uuid.UUID, commit str
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
 	if err != nil {
 		return "", err
 	}
@@ -443,7 +470,7 @@ func (r *Repositories) SnapshotCommit(ctx context.Context, project uuid.UUID, tr
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldCheckout)
 	if err != nil {
 		return "", err
 	}
@@ -475,7 +502,7 @@ func (r *Repositories) Checkout(ctx context.Context, project uuid.UUID, commit, 
 	if err := r.Ensure(ctx, project); err != nil {
 		return "", err
 	}
-	ctx, release, err := r.Hold(ctx, project)
+	ctx, release, err := r.Hold(ctx, project, model.HoldCheckout)
 	if err != nil {
 		return "", err
 	}
@@ -527,7 +554,12 @@ type gitCall struct {
 	extraFiles []*os.File
 	// limits run git through limit-exec (B111), when the Repositories have its executable.
 	limits *model.FetchLimits
+	// interrupt ends git with SIGTERM when ctx ends, so a ref transaction removes its lock files.
+	interrupt bool
 }
+
+// mirrorStderrBytes is the bound of a mirror's git process's standard error (B111).
+const mirrorStderrBytes = 64 << 10
 
 // git runs one git process in directory with an empty configuration (package comment), no
 // hooks unless the configuration names them, no submodules and no prompts.
@@ -541,9 +573,15 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 	}
 	invocation := process.Invocation{
 		Program: r.program, Arguments: append(arguments, call.arguments...), Environment: append(isolatedEnvironment(r.home), call.environment...),
-		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
+		Stdin: call.stdin, Stdout: call.stdout, OwnGroup: call.ownGroup, Interrupt: call.interrupt, ExtraFiles: append(heldFiles(ctx), call.extraFiles...),
+	}
+	if call.limits != nil {
+		invocation.StderrBound = mirrorStderrBytes // a step's git: its text carries the origin's (B111)
 	}
 	if call.limits != nil && r.limitExecutable != "" {
+		// A group of its own, killed whole when ctx ends: killing limit-exec alone would leave git,
+		// its child, running (B111: a pause kills the fetch's process groups).
+		invocation.OwnGroup = true
 		invocation = process.Limits{
 			FileBytes: call.limits.PackBytes, CPU: call.limits.CPU, AddressBytes: call.limits.AddressBytes, Descriptors: call.limits.Descriptors,
 		}.Wrap(r.limitExecutable, invocation)

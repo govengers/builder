@@ -59,11 +59,19 @@ type Application struct {
 	Audit    *postgresadapter.AuditStore
 	Figures  *service.FiguresService
 	Facts    *service.FactService
+	Insights *service.InsightsService
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
+	// Identities sign a browser in with a key and hold its session (docs/ui.md).
+	Identities *authentication.Authentication
 	// Leader leads the database of an application of NewLeading; nil for the others.
 	Leader *leadership.Leader
+	// Agents is the agent hub, AgentSockets its socket (B82).
+	Agents       *service.AgentHub
+	AgentSockets *controller.AgentSocketController
+	// AgentMetrics is the hub's registry.
+	AgentMetrics *prometheus.Registry
 
 	stop func() // stops what run started, once
 }
@@ -83,6 +91,8 @@ type Repositories struct {
 	Housekeeping *repository.HousekeepingRepository
 	Jobs         *jobspostgres.Store
 	Facts        *repository.FactRepository
+	Rollups      *repository.RollupRepository
+	Agents       *repository.AgentRepository
 	Audit        *postgresadapter.AuditStore
 }
 
@@ -105,11 +115,15 @@ func newRepositories(t *testing.T, pool *pgxpool.Pool) *Repositories {
 	require.NoError(t, err)
 	facts, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
 	require.NoError(t, err)
+	rollups, err := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
 	jobStore, err := jobspostgres.New(&jobspostgres.Options{Pool: pool, Propagators: []jobs.Propagator{jobsauth.Identity()}})
 	require.NoError(t, err)
 	housekeeping, err := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: audit, JobStore: jobStore})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Audit: audit}
+	agents, err := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: audit})
+	require.NoError(t, err)
+	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Rollups: rollups, Agents: agents, Audit: audit}
 }
 
 // Option changes the router of a test application.
@@ -153,26 +167,23 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 		CountTimeout: options.CountTimeout, ServerVersion: "test",
 	})
 	require.NoError(t, err)
-	application.Facts, err = service.NewFactService(&service.FactServiceOptions{FactRepository: repositories.Facts, Emitter: application.Events, RetentionDays: 30})
-	require.NoError(t, err)
-	_, err = application.Facts.Maintain(t.Context())
-	require.NoError(t, err)
-	application.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
-		RunRepository: repositories.Runs, Emitter: application.Events, TimeZone: time.UTC,
-		Slots: func() (int, int) { return application.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
+	application.newRecords(t, repositories, prepared.registerer(options))
+	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
+	identities, err := authentication.New(&authentication.Options{
+		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
 	})
 	require.NoError(t, err)
-	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
-	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
-	require.NoError(t, err)
+	application.Identities = identities
+	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
 	application.Engine = newEngine(t, application, identities)
+	identities.AttachSockets(application.Engine)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
 	require.NoError(t, err)
 	routerOptions := &server.Options{
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
-		Public: application.Execution.Git.Register, Authenticated: application.Execution.LogStream.Register,
+		Public: application.Execution.Git.Register, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	if leader != nil {
 		routerOptions.Available, routerOptions.Fence = leader.Available, leader.FenceContext
@@ -188,15 +199,37 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	return application
 }
 
+// newRecords builds the services of the fact records (B41), their rollups (B118) and the live
+// figures (B43), in UTC days, with their metrics on metrics, and keeps the fact partitions of
+// today and the days ahead.
+func (a *Application) newRecords(t *testing.T, repositories *Repositories, metrics prometheus.Registerer) {
+	t.Helper()
+	var err error
+	a.Facts, err = service.NewFactService(&service.FactServiceOptions{
+		FactRepository: repositories.Facts, Emitter: a.Events, RetentionDays: 30, RollupRepository: repositories.Rollups, TimeZone: time.UTC,
+		Registerer: metrics, Namespace: server.Namespace,
+	})
+	require.NoError(t, err)
+	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: time.UTC})
+	require.NoError(t, err)
+	_, err = a.Facts.Maintain(t.Context())
+	require.NoError(t, err)
+	a.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
+		RunRepository: repositories.Runs, Emitter: a.Events, TimeZone: time.UTC,
+		Slots: func() (int, int) { return a.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
+	})
+	require.NoError(t, err)
+}
+
 func newEngine(t *testing.T, application *Application, identities *authentication.Authentication) *livewire.Engine {
 	t.Helper()
 	pool := application.Pool
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
 	require.NoError(t, err)
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures,
+		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
 		HousekeepingService: application.Execution.Housekeeping,
-		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
+		Observer:            server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
 	require.NoError(t, err)
 	livewireTransactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
@@ -237,6 +270,8 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	} else {
 		led <- nil
 	}
+	hubbed := make(chan error, 1)
+	go func() { hubbed <- application.Agents.Run(ctx) }()
 	figured, recorded := make(chan error, 1), make(chan error, 1)
 	go func() { figured <- application.whileLeading(ctx, application.Figures.Run) }()
 	go func() { recorded <- application.whileLeading(ctx, application.Facts.Run) }()
@@ -248,6 +283,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 	application.stop = sync.OnceFunc(func() {
 		require.NoError(t, application.Engine.Close(context.Background()))
 		require.NoError(t, application.Execution.LogStream.Close(context.Background()))
+		require.NoError(t, application.AgentSockets.Close(context.Background()))
 		application.Server.Close()
 		cancel()
 		require.NoError(t, <-stopped)
@@ -255,6 +291,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 		require.NoError(t, <-led)
 		require.NoError(t, <-figured)
 		require.NoError(t, <-recorded)
+		require.NoError(t, <-hubbed)
 	})
 	t.Cleanup(application.stop)
 }

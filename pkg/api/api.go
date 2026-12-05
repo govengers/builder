@@ -16,10 +16,11 @@ type Role string
 const (
 	RoleAdmin  Role = "admin"
 	RoleMember Role = "member"
+	RoleAgent  Role = "agent"
 )
 
 // Roles are every role, in the order the generated clients list them.
-func Roles() []Role { return []Role{RoleAdmin, RoleMember} }
+func Roles() []Role { return []Role{RoleAdmin, RoleMember, RoleAgent} }
 
 // RecipeKind says how much a recipe runs (design B13).
 type RecipeKind string
@@ -104,16 +105,18 @@ type CreateProjectRequest struct {
 }
 
 // UpdateProjectRequest changes the fields it carries; clearOriginUrl removes the origin with its
-// default branch, protected branches and warm recipes; recipes, protectedBranches and warmRecipes
-// replace their lists (an empty list clears it).
+// default branch, protected branches and warm recipes; an empty defaultBranch clears it (refused
+// while the origin is https); recipes replaces the recipes; protectedBranches and warmRecipes,
+// when present, replace their lists, and an empty list clears one: in Go &[]string{}, while a
+// pointer to a nil slice is sent as null, which leaves the list.
 type UpdateProjectRequest struct {
-	Image             *string  `json:"image,omitempty"`
-	OriginURL         *string  `json:"originUrl,omitempty"`
-	ClearOriginURL    bool     `json:"clearOriginUrl,omitempty"`
-	Recipes           []Recipe `json:"recipes,omitempty" validate:"omitempty,dive"`
-	DefaultBranch     *string  `json:"defaultBranch,omitempty"`
-	ProtectedBranches []string `json:"protectedBranches,omitempty"`
-	WarmRecipes       []string `json:"warmRecipes,omitempty"`
+	Image             *string   `json:"image,omitempty"`
+	OriginURL         *string   `json:"originUrl,omitempty"`
+	ClearOriginURL    bool      `json:"clearOriginUrl,omitempty"`
+	Recipes           []Recipe  `json:"recipes,omitempty" validate:"omitempty,dive"`
+	DefaultBranch     *string   `json:"defaultBranch,omitempty"`
+	ProtectedBranches *[]string `json:"protectedBranches,omitempty"`
+	WarmRecipes       *[]string `json:"warmRecipes,omitempty"`
 }
 
 // ProjectParameters name one project.
@@ -141,13 +144,15 @@ type RunItem struct {
 	ExitCode       *int       `json:"exitCode"`
 	Summary        string     `json:"summary"`
 	RequestedBy    uuid.UUID  `json:"requestedBy"`
-	CancelledBy    *uuid.UUID `json:"cancelledBy"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	QueuedAt       *time.Time `json:"queuedAt"`
-	StartedAt      *time.Time `json:"startedAt"`
-	FinishedAt     *time.Time `json:"finishedAt"`
-	CancelledAt    *time.Time `json:"cancelledAt"`
-	ServerVersion  *string    `json:"serverVersion"`
+	// RequestedByName is the name of the key that requested the run.
+	RequestedByName string     `json:"requestedByName"`
+	CancelledBy     *uuid.UUID `json:"cancelledBy"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	QueuedAt        *time.Time `json:"queuedAt"`
+	StartedAt       *time.Time `json:"startedAt"`
+	FinishedAt      *time.Time `json:"finishedAt"`
+	CancelledAt     *time.Time `json:"cancelledAt"`
+	ServerVersion   *string    `json:"serverVersion"`
 	// Stages are the boundaries the run passed between its states and what was measured on the
 	// way; stageDurations how long it spent in each stage both of whose ends it reached (design
 	// B8), in the order a run passes them.
@@ -162,6 +167,12 @@ type RunItem struct {
 	// FilesPrunedAt is when housekeeping took the run's log and its accepted ref (design B75); the
 	// run's record stays, its log is gone.
 	FilesPrunedAt *time.Time `json:"filesPrunedAt"`
+	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
+	// a push of the run while it waited (design B117): its waiting deadline lies past it.
+	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
+	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
+	// agent took (it waits, was answered from the record, or the server executed it itself).
+	AgentID *uuid.UUID `json:"agentId"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.
@@ -190,15 +201,21 @@ const (
 	StageLaunch    Stage = "launch"
 	StageCommand   Stage = "command"
 	StageRemove    Stage = "remove"
-	StageRecord    Stage = "record"
-	StageVerdict   Stage = "verdict"
+	// an agent's run (B99): to the assignment's commit, to the agent's receipt of its assign, to
+	// the leader's receipt of its verdict
+	StageAssign  Stage = "assign"
+	StageDeliver Stage = "deliver"
+	StageReport  Stage = "report"
+	StageRecord  Stage = "record"
+	StageVerdict Stage = "verdict"
 )
 
 // Stages are every stage, in the order a run passes them.
 func Stages() []Stage {
 	return []Stage{
 		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
-		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageRecord, StageVerdict,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageReport,
+		StageRecord, StageVerdict,
 	}
 }
 
@@ -226,6 +243,8 @@ type RunStages struct {
 	CommandEndedAt     *time.Time `json:"commandEndedAt"`
 	SandboxRemovedAt   *time.Time `json:"sandboxRemovedAt"`
 	LogBytes           *int64     `json:"logBytes"`
+	DeliveredAt        *time.Time `json:"deliveredAt"` // an agent's run: its agent received the assign (B99)
+	ReportedAt         *time.Time `json:"reportedAt"`  // an agent's run: the leader received its verdict (B99)
 }
 
 // StageDuration is how long a run spent in one stage, in milliseconds.
@@ -267,6 +286,53 @@ type RunFiguresParameters struct {
 	Project *string `query:"project"`
 }
 
+// InsightsParameters narrow the Insights read to one project and to the last weeks, the current
+// week counted, 1 to 26, 8 unless given.
+type InsightsParameters struct {
+	Project *string `query:"project"`
+	Weeks   *int    `query:"weeks" validate:"omitempty,min=1,max=26"`
+}
+
+// InsightsItem is the Insights page's read (design B118): one scope's rollups of every day of the
+// last weeks in the server's timeZone (a day without runs empty, today last) and of every week,
+// Monday to Sunday, which adds up the counts and sums of its days and carries no percentile.
+type InsightsItem struct {
+	ID       string          `json:"id"` // the scope: a project's name, or "all"
+	TimeZone string          `json:"timeZone"`
+	Days     []InsightsTotal `json:"days"`
+	Weeks    []InsightsTotal `json:"weeks"`
+}
+
+// InsightsTotal is what the fact records of one day or week of a scope add up to (B118): the runs
+// that ended by verdict, how many were replayed and the seconds that saved (B74); the time from
+// request to verdict (a day's median and 90th percentile, by the nearest rank, of every run); the
+// time in each stage of the executed runs only (a replayed run executed nothing, B8); and the fix
+// loops that ended (count, seconds, a day's median) and those abandoned.
+type InsightsTotal struct {
+	Day                         string       `json:"day"` // YYYY-MM-DD, the day or the week's Monday
+	Runs                        int          `json:"runs"`
+	Green                       int          `json:"green"`
+	Red                         int          `json:"red"`
+	Errored                     int          `json:"errored"`
+	Replayed                    int          `json:"replayed"`
+	SavedSeconds                int64        `json:"savedSeconds"`
+	TimeToVerdictMedianMs       *int64       `json:"timeToVerdictMedianMs"`
+	TimeToVerdictPercentile90Ms *int64       `json:"timeToVerdictPercentile90Ms"`
+	Stages                      []StageTotal `json:"stages"`
+	FixLoops                    int          `json:"fixLoops"`
+	FixLoopSeconds              int64        `json:"fixLoopSeconds"`
+	FixLoopMedianSeconds        *int64       `json:"fixLoopMedianSeconds"`
+	AbandonedLoops              int          `json:"abandonedLoops"`
+}
+
+// StageTotal is the time the executed runs of a day or week spent in one stage, and how many runs
+// ended it.
+type StageTotal struct {
+	Stage        Stage `json:"stage"`
+	Milliseconds int64 `json:"milliseconds"`
+	Runs         int   `json:"runs"`
+}
+
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's
 // origin, which queues the run at once (design B11). Fresh executes the run even when the record
 // could answer it (design B74).
@@ -301,10 +367,37 @@ type KeyItem struct {
 	RevokedAt *time.Time `json:"revokedAt"`
 }
 
+// AgentItem is an agent as the record knows it (design B82): its key, the session and version
+// of its process, the limits and slots its hello declared, the generation of its current
+// connection and when that connected and, once it ended, disconnected.
+type AgentItem struct {
+	ID             uuid.UUID  `json:"id"` // the agent's key
+	Name           string     `json:"name"`
+	Session        uuid.UUID  `json:"session"`
+	Version        string     `json:"version"`
+	CPUs           float64    `json:"cpus"`
+	MemoryBytes    int64      `json:"memoryBytes"`
+	Processes      int        `json:"processes"`
+	Capacity       int        `json:"capacity"`
+	Generation     int64      `json:"generation"`
+	ConnectedAt    time.Time  `json:"connectedAt"`
+	DisconnectedAt *time.Time `json:"disconnectedAt"`
+	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
+}
+
+// AgentParameters name one agent by its key.
+type AgentParameters struct {
+	ID uuid.UUID `path:"id"`
+}
+
 // CreateKeyRequest issues an API key.
 type CreateKeyRequest struct {
-	Name string `json:"name" validate:"required"`
-	Role Role   `json:"role" validate:"required,oneof=admin member"`
+	// ID is the key's id, chosen by the caller (a UUIDv7, design D18 of livewire), so a caller
+	// whose answer was lost knows which key it made: the answer carries the secret only once
+	// (D91), and its repeat is a 409 not_replayable without it. Without one the server picks it.
+	ID   *uuid.UUID `json:"id,omitempty"`
+	Name string     `json:"name" validate:"required"`
+	Role Role       `json:"role" validate:"required,oneof=admin member agent"`
 }
 
 // IssuedKeyItem is a key just issued; Key is shown this once.

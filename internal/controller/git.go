@@ -3,9 +3,13 @@ package controller
 import (
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/govengers/auth"
@@ -109,13 +113,9 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	body := &countingReader{reader: http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, c.maximumBytes)}
 	input := io.Reader(body)
 	if ginContext.GetHeader("Content-Encoding") == "gzip" {
-		decompressed, err := gzip.NewReader(body)
-		if err != nil {
-			writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
-			return
-		}
-		defer func() { _ = decompressed.Close() }() // a read error already reached receive-pack
-		input = decompressed
+		// The gzip header is read with the body's first read, by receive-pack once the push holds
+		// the repository: a push a collection's window refuses reads no byte (B117).
+		input = &lazyGzip{source: body}
 	}
 	header := ginContext.Writer.Header()
 	header.Set("Content-Type", resultContentType)
@@ -126,9 +126,31 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	// worked on (docs/cli.md); a buffer would hold them back.
 	err := c.intake.Receive(ctx, push, input, flushingWriter{ginContext.Writer})
 	we.Int64("git.request_bytes", body.count)
-	if err != nil {
+	var maintenance *model.MaintenanceError
+	switch {
+	case errors.As(err, &maintenance) && !ginContext.Writer.Written():
+		writeMaintenance(ginContext, maintenance.Until)
+	case errors.Is(err, model.ErrInvalid) && !ginContext.Writer.Written():
+		we.Err("git.body_error", err)
+		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
+	case err != nil:
 		we.Failure(err)
 	}
+}
+
+// MaintenanceUntilHeader names, on a push refused by an object collection's window, that window's
+// end at the latest (B117).
+const MaintenanceUntilHeader = "Builder-Maintenance-Until"
+
+// writeMaintenance answers a push refused by a collection's window before receive-pack read a
+// byte: 503 with Retry-After and the window's end (B117). The status set before the receive is
+// not sent yet: gin sends it with the first byte.
+func writeMaintenance(ginContext *gin.Context, until time.Time) {
+	header := ginContext.Writer.Header()
+	header.Set("Content-Type", "text/plain; charset=utf-8")
+	header.Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(time.Until(until).Seconds())))))
+	header.Set(MaintenanceUntilHeader, until.UTC().Format(time.RFC3339))
+	ginContext.String(http.StatusServiceUnavailable, "%s\n", (&model.MaintenanceError{Until: until}).Error())
 }
 
 // authenticate checks the push's basic authentication and answers 404 for a path that names
@@ -179,6 +201,33 @@ func (f flushingWriter) Write(data []byte) (int, error) {
 		f.writer.Flush()
 	}
 	return written, err
+}
+
+// lazyGzip decompresses source once its header is read (service.HeaderReader), by the intake once
+// the push holds the repository: until then no byte of it is read.
+type lazyGzip struct {
+	source  io.Reader
+	decoder *gzip.Reader
+}
+
+// ReadHeader reads the gzip header: an error for a source that is no gzip stream.
+func (l *lazyGzip) ReadHeader() error {
+	if l.decoder != nil {
+		return nil
+	}
+	decoder, err := gzip.NewReader(l.source)
+	if err != nil {
+		return fmt.Errorf("the request body is no gzip stream: %w", err)
+	}
+	l.decoder = decoder
+	return nil
+}
+
+func (l *lazyGzip) Read(data []byte) (int, error) {
+	if err := l.ReadHeader(); err != nil {
+		return 0, err
+	}
+	return l.decoder.Read(data)
 }
 
 // countingReader counts the bytes read through it, for the push's wide event.

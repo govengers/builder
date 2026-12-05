@@ -40,6 +40,10 @@ type Target struct {
 	RunID     string
 	// PushToken is the run's push token (B64), the password of HTTP basic authentication.
 	PushToken string
+	// Refused, when set, says whether the server refused an attempt that failed: its object
+	// collection keeps the project's repository for a time (B117), so the attempt is not tried
+	// again blindly and its caller decides. git may report that 503 only as a broken connection.
+	Refused func(ctx context.Context) bool
 }
 
 const redacted = "[redacted]"
@@ -140,7 +144,7 @@ func (s pushSession) prepare(ctx context.Context) (string, error) {
 		var err error
 		offered, err = advertisedBases(ctx, s.remote, s.scratch, s.target)
 		return err
-	})
+	}, nil)
 	if err != nil {
 		return "", fmt.Errorf("push to run %s: read the server's references: %w", s.target.RunID, redact(err, s.target))
 	}
@@ -159,7 +163,7 @@ func (s pushSession) send(ctx context.Context, commit string) error {
 	return s.pusher.retrying(ctx, func() error {
 		_, err := git.Run(ctx, invocation)
 		return err
-	})
+	}, s.target.Refused)
 }
 
 // ErrObjectFormat is a repository whose hash algorithm the server's repositories do not use; git
@@ -217,8 +221,9 @@ func commitToPush(ctx context.Context, scratch string, taken snapshot.Snapshot, 
 	return strings.TrimSpace(string(output)), nil
 }
 
-// retrying runs attempt, again after a transient failure, up to MaximumAttempts times.
-func (p *Pusher) retrying(ctx context.Context, attempt func() error) error {
+// retrying runs attempt, again after a transient failure, up to MaximumAttempts times, unless
+// refused says the server refused it for a time (B117).
+func (p *Pusher) retrying(ctx context.Context, attempt func() error, refused func(ctx context.Context) bool) error {
 	var err error
 	for number := range p.options.MaximumAttempts {
 		if number > 0 {
@@ -227,7 +232,7 @@ func (p *Pusher) retrying(ctx context.Context, attempt func() error) error {
 			}
 		}
 		err = attempt()
-		if err == nil || !transient(err) || ctx.Err() != nil {
+		if err == nil || !transient(err) || ctx.Err() != nil || (refused != nil && refused(ctx)) {
 			return err
 		}
 	}

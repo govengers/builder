@@ -36,13 +36,16 @@ type AnswerService struct {
 	emitter    wideevent.Emitter
 	maximumAge time.Duration
 	now        func() time.Time
+	disabled   bool
 	answered   prometheus.Counter
 	saved      prometheus.Counter
 }
 
 // AnswerServiceOptions are the dependencies of an AnswerService; all are required but Now (nil:
 // time.Now). MaximumAge is how old a source may be, so an answer never outlives its evidence;
-// ExecutionPolicy is the fingerprint the runs execute under now, the ExecutionService's.
+// ExecutionPolicy is the fingerprint the runs execute under now, the ExecutionService's. Disabled
+// answers nothing: under EXECUTION=agent the image digest and the limits a run executes under are
+// the agent's, unknown to the server until the agents report them (B74, B83).
 type AnswerServiceOptions struct {
 	RunService      *RunService
 	RunRepository   *repository.RunRepository
@@ -52,6 +55,7 @@ type AnswerServiceOptions struct {
 	ExecutionPolicy string
 	Emitter         wideevent.Emitter
 	MaximumAge      time.Duration
+	Disabled        bool
 	Now             func() time.Time
 	Registerer      prometheus.Registerer
 	Namespace       string
@@ -66,7 +70,7 @@ func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
 	service := &AnswerService{
 		runs: options.RunService, records: options.RunRepository, remote: options.Remote, images: options.Images, logs: options.Logs,
 		policy:  options.ExecutionPolicy,
-		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now,
+		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now, disabled: options.Disabled,
 		answered: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: options.Namespace, Subsystem: "runs", Name: "answered_total",
 			Help: "Runs answered from the record (design B74), against runs_finished_total of the runs executed.",
@@ -116,9 +120,13 @@ func (s *AnswerService) Answer(ctx context.Context, run model.Run, claim func() 
 }
 
 func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() bool) (*model.Run, error) {
+	if s.disabled {
+		return nil, fmt.Errorf("%w: the agents execute the runs, under a digest and limits not known yet", errNoAnswer)
+	}
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
+	timed := stepTimer(ctx)
 	if _, pending := loadOutcome(s.logs.Directory(run.ID)); pending {
 		// An earlier attempt decided this run and the record has yet to get it (B66): that
 		// verdict stands, and the execution records it.
@@ -132,12 +140,14 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	key, err := s.keyOf(ctx, run)
+	timed("files")
+	key, err := s.keyOf(ctx, run, timed)
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
 	source, err := s.records.NewestJudgedRun(ctx, key, s.maximumAge)
+	timed("record")
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
 	}
@@ -153,16 +163,30 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	} else if err != nil {
 		return nil, err
 	}
+	timed("source_log")
 	if !claim() {
 		return nil, fmt.Errorf("%w: the lookup's deadline gave the run to the executor", errNoAnswer)
 	}
+	defer timed("finish")
 	return s.finish(ctx, run, *source, key, now)
+}
+
+// stepTimer answers a function that puts the time since its previous call (or since stepTimer)
+// on the lookup's event as answer.time.<step>: the split of the lookup's duration (B99).
+func stepTimer(ctx context.Context) func(step string) {
+	we := wideevent.FromContext(ctx)
+	last := time.Now()
+	return func(step string) {
+		now := time.Now()
+		we.Duration("answer.time."+step, now.Sub(last))
+		last = now
+	}
 }
 
 // keyOf is the run's key (B74): its tree, read from the repository for a run requested with a
 // commit; the commit its workspace would sit at; its image's digest as the runtime holds it now;
 // and the execution policy.
-func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerKey, error) {
+func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(step string)) (model.AnswerKey, error) {
 	tree := run.Tree
 	if tree == "" {
 		read, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
@@ -173,12 +197,21 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 			return model.AnswerKey{}, err
 		}
 		tree = read
+		timed("tree")
 	}
-	commit, err := workspaceCommitOf(ctx, s.remote, run)
-	if err != nil {
-		return model.AnswerKey{}, err
+	// A pushed snapshot's workspace commit is P(T), a function of its tree: its id is computed,
+	// no git process on the way to the slot (B99).
+	commit := run.Commit
+	if run.Pushed {
+		var err error
+		commit, err = s.remote.SnapshotCommitID(tree)
+		if err != nil {
+			return model.AnswerKey{}, err
+		}
 	}
+	timed("commit")
 	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
+	timed("digest")
 	if err != nil {
 		return model.AnswerKey{}, err
 	}

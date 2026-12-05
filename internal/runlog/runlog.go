@@ -30,11 +30,13 @@ const (
 )
 
 // Options configures the Logs; DataDirectory is required and absolute. Head and Tail override
-// HeadBytes and TailBytes, for tests.
+// HeadBytes and TailBytes, for tests. Sync, nil outside tests, replaces the file's sync of a
+// durable close (Writer.CloseDurably) and sees the file it syncs.
 type Options struct {
 	DataDirectory string
 	Head          int
 	Tail          int
+	Sync          func(file *os.File) error
 }
 
 // Logs are the logs of the runs under <data>/runs.
@@ -42,6 +44,7 @@ type Logs struct {
 	directory string
 	head      int
 	tail      int
+	sync      func(file *os.File) error
 	mutex     sync.Mutex
 	entries   map[uuid.UUID]*entry
 	// pruning are the runs whose prune housekeeping announced and whose mark has not committed
@@ -77,6 +80,10 @@ func New(options *Options) (*Logs, error) {
 	if options.Tail > 0 {
 		logs.tail = options.Tail
 	}
+	logs.sync = options.Sync
+	if logs.sync == nil {
+		logs.sync = (*os.File).Sync
+	}
 	return logs, nil
 }
 
@@ -96,25 +103,36 @@ func (l *Logs) Path(run uuid.UUID) string {
 // Create opens the run's log for its one writer: ErrWriting while another writer has it open. A
 // run executes once; a log left by an earlier attempt is appended to.
 func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
+	file, size, err := l.open(run)
+	if err != nil {
+		return nil, err
+	}
+	writer := &Writer{logs: l, run: run, file: file, head: l.head, tail: newWindow(l.tail)}
+	writer.written.Store(size)
+	return writer, nil
+}
+
+// open opens the run's log for its one writer and answers its size.
+func (l *Logs) open(run uuid.UUID) (*os.File, int64, error) {
 	if err := os.MkdirAll(l.Directory(run), 0o750); err != nil {
-		return nil, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
+		return nil, 0, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
 	}
 	file, err := os.OpenFile(l.Path(run), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
 	if err != nil {
-		return nil, fmt.Errorf("runlog: open the log of run %s: %w", run, err)
+		return nil, 0, fmt.Errorf("runlog: open the log of run %s: %w", run, err)
 	}
 	information, err := file.Stat()
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("runlog: open the log of run %s: %w", run, err), file.Close())
+		return nil, 0, errors.Join(fmt.Errorf("runlog: open the log of run %s: %w", run, err), file.Close())
 	}
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 	current := l.entryOf(run)
 	if current.writing {
-		return nil, errors.Join(fmt.Errorf("runlog: the log of run %s has a writer already: %w", run, ErrWriting), file.Close())
+		return nil, 0, errors.Join(fmt.Errorf("runlog: the log of run %s has a writer already: %w", run, ErrWriting), file.Close())
 	}
 	current.writing, current.size = true, information.Size()
-	return &Writer{logs: l, run: run, file: file, written: information.Size(), head: l.head, tail: newWindow(l.tail)}, nil
+	return file, information.Size(), nil
 }
 
 // End says the run reached a state it never leaves: its followers finish once its writer, if it

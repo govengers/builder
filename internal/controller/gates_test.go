@@ -2,8 +2,12 @@ package controller_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/govengers/livewire/livewiretest"
 	"github.com/stretchr/testify/require"
@@ -88,6 +92,30 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 				_, err := admin.CreateKey(ctx, api.CreateKeyRequest{Name: "ci", Role: api.Role(model.RoleMember)}, nil)
 				return err
 			}},
+			// An agent's hello writes its row (B82).
+			{Table: "agents", Commit: func(context.Context) error {
+				_, key := application.IssueAgentKey(t, "agent-"+uuid.NewString())
+				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
+				return nil
+			}},
+			// The rollups change after the facts' batch of a run that ended (B118): a run with a
+			// commit the server lacks ends errored at its intake.
+			{Table: "run_rollups", Commit: func(ctx context.Context) error {
+				project, err := admin.GetProjectsItem(ctx, apiclient.ProjectsItemParameters{Name: "builder"}) // the recipes write may have run
+				if err != nil {
+					return err
+				}
+				before, err := admin.GetInsights(ctx, apiclient.InsightsParameters{})
+				if err != nil {
+					return err
+				}
+				if _, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: project.Recipes[0].Name, Ref: new(commitHash)}, nil); err != nil {
+					return err
+				}
+				// the write is done once the rollup holds the run: the intake, the verdict, the
+				// fact and its rollup happen after the request, and Stale reads after the write
+				return awaitRolledUp(ctx, admin, todaysRuns(before)+1)
+			}},
 			// The figures change when a run does: a request adds a waiting run (B43).
 			{Table: service.FiguresTable, Commit: func(ctx context.Context) error {
 				_, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "full"}, nil)
@@ -95,4 +123,27 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			}},
 		},
 	})
+}
+
+// todaysRuns is how many runs the rollup of every project holds today.
+func todaysRuns(insights *api.InsightsItem) int {
+	return insights.Days[len(insights.Days)-1].Runs
+}
+
+// awaitRolledUp waits, bounded, until today's rollup of every project holds runs runs.
+func awaitRolledUp(ctx context.Context, admin *apiclient.Client, runs int) error {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		insights, err := admin.GetInsights(ctx, apiclient.InsightsParameters{})
+		if err != nil {
+			return err
+		}
+		if todaysRuns(insights) >= runs {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("today's rollup holds %d runs, not %d", todaysRuns(insights), runs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

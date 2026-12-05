@@ -146,7 +146,7 @@ func (r *HousekeepingRepository) OldestRetainedAge(ctx context.Context) (time.Du
 func (r *HousekeepingRepository) RequestPass(ctx context.Context) (uuid.UUID, error) {
 	var id uuid.UUID
 	err := r.transactions.write(ctx, Change{Operation: "runHousekeeping"}, func(ctx context.Context, _ *sqlc.Queries) error {
-		job := model.HousekeepingPassKind.New(struct{}{}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey})
+		job := model.HousekeepingPassKind.New(model.HousekeepingPass{}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingPassKey})
 		ids, err := r.jobs.Enqueue(ctx, r.transactions.database(ctx), job)
 		if err != nil {
 			return err
@@ -198,6 +198,21 @@ func (r *HousekeepingRepository) RequestConsolidation(ctx context.Context, proje
 		})
 	if err != nil {
 		return fmt.Errorf("request the consolidation of project %s: %w", project, err)
+	}
+	return nil
+}
+
+// RequestCollection enqueues a collection's window of its own for the project's repository (B117);
+// one that waits to start already takes the request.
+func (r *HousekeepingRepository) RequestCollection(ctx context.Context, project uuid.UUID, eventual bool) error {
+	err := r.transactions.write(ctx, Change{Operation: "collectRepository", Parameters: map[string]string{"project": project.String()}},
+		func(ctx context.Context, _ *sqlc.Queries) error {
+			job := model.CollectionKind.New(model.CollectionPayload{ProjectID: project, Eventual: eventual}, &jobs.EnqueueOptions{UniqueKey: model.CollectionKey(project)})
+			_, err := r.jobs.Enqueue(ctx, r.transactions.database(ctx), job)
+			return err
+		})
+	if err != nil {
+		return fmt.Errorf("request the collection of project %s: %w", project, err)
 	}
 	return nil
 }

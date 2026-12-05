@@ -51,6 +51,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/web"
 )
 
 // version is set at build time with -ldflags "-X main.version=<version>" (DEP-005).
@@ -82,10 +83,13 @@ type configuration struct {
 	allowedOrigins        []string
 	developmentLogs       bool
 	readinessDelaySeconds int
-	execution             executionConfiguration
-	figures               figuresConfiguration
-	housekeeping          housekeepingConfiguration
-	origin                originConfiguration
+	insecureSessionCookie bool
+	// agentGraceSeconds is B85's grace, at least minimumAgentGraceSeconds.
+	agentGraceSeconds int
+	execution         executionConfiguration
+	figures           figuresConfiguration
+	housekeeping      housekeepingConfiguration
+	origin            originConfiguration
 }
 
 // figuresConfiguration is what the live figures and the fact records read (docs/deployment.md).
@@ -95,14 +99,23 @@ type figuresConfiguration struct {
 	factRetentionDays int
 }
 
+// minimumAgentGraceSeconds is B85's lower bound of AGENT_GRACE_SECONDS: below it an agent may
+// still run a run the leader gave away.
+const minimumAgentGraceSeconds = 75
+
 // maximumFactRetentionDays bounds FACT_RETENTION_DAYS: ten years of daily partitions.
 const maximumFactRetentionDays = 3650
 
 // executionConfiguration is what the git remote and the executor read (docs/deployment.md).
 type executionConfiguration struct {
-	dataDirectory             string
-	dockerProgram             string
-	runsAtOnce                int
+	dataDirectory string
+	dockerProgram string
+	// dockerEngineAPI asks the runtime's Engine API, on the socket the command line's environment
+	// names, for an answer lookup's image digest (B74).
+	dockerEngineAPI bool
+	runsAtOnce      int
+	// executionMode is EXECUTION: server (M1's executor) or agent (the agents' hub, B80).
+	executionMode             string
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
 	sandboxProcesses          int
@@ -193,12 +206,16 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
 		config.String("METRICS_ADDRESS").Default(":9090").Into(&values.metricsAddress), // the internal listener (MET-001)
 		config.String("BOOTSTRAP_ADMIN_KEY").Default("").Sensitive().Into(&values.bootstrapAdminKey),
-		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // empty: the socket's own host only
+		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // sockets and cookie writes from these origins too; empty: the own origin only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
 		config.Int("READINESS_DELAY_SECONDS").Default(5).Into(&values.readinessDelaySeconds),
+		// plain HTTP on a host other than localhost only: a browser drops a Secure cookie there
+		config.Bool("SESSION_INSECURE_COOKIE").Default(false).Into(&values.insecureSessionCookie),
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.execution.dataDirectory),
 		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
+		config.Bool("DOCKER_ENGINE_API").Default(false).Into(&values.execution.dockerEngineAPI),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
+		config.String("EXECUTION").Default("server").Into(&values.execution.executionMode), // B80: server until W8g, or agent
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
@@ -206,6 +223,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
+		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds),          // B85
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
@@ -227,6 +245,9 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	// the seconds against the bound before they become a duration, which a large value overflows
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
+	}
+	if values.agentGraceSeconds < minimumAgentGraceSeconds {
+		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at least %d (design B85)", minimumAgentGraceSeconds)
 	}
 	if values.figures.factRetentionDays < 1 || values.figures.factRetentionDays > maximumFactRetentionDays {
 		return nil, fmt.Errorf("FACT_RETENTION_DAYS must be 1 to %d", maximumFactRetentionDays)
@@ -326,9 +347,13 @@ type applicationOptions struct {
 	AllowedOrigins []string
 	Version        string
 	Execution      executionConfiguration
-	Figures        figuresConfiguration
-	Housekeeping   housekeepingConfiguration
-	Origin         originConfiguration
+	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
+	InsecureSessionCookie bool
+	Figures               figuresConfiguration
+	Housekeeping          housekeepingConfiguration
+	// AgentGrace is B85's grace, which welcome tells the agents.
+	AgentGrace time.Duration
+	Origin     originConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
@@ -350,6 +375,8 @@ type application struct {
 	figures      *service.FiguresService
 	facts        *service.FactService
 	origins      *service.OriginService
+	agents       *service.AgentHub
+	agentSockets *controller.AgentSocketController
 }
 
 // stores are livewire's Postgres adapters.
@@ -373,6 +400,10 @@ type services struct {
 	housekeepingRecords *repository.HousekeepingRepository
 	facts               *service.FactService
 	figures             *service.FiguresService
+	insights            *service.InsightsService
+	agents              *service.AgentHub
+	agentRecords        *repository.AgentRepository
+	keyRecords          *repository.KeyRepository
 	// slots is the dispatcher's, which the figures read; newExecution sets it (dispatcherSlots).
 	slots *dispatcherSlots
 	// The origin mirror's: the project service resets the mirror and requests fetches through
@@ -414,7 +445,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}
 	// The clients before the services that use them (LAY-002): the run service pins commits and
 	// counts trees in the git repositories (B75, B92).
-	reached, err := newClients(options.Execution, options.Installation)
+	reached, err := newClients(options.Execution, options.Installation, options.Metrics)
 	if err != nil {
 		return nil, err
 	}
@@ -422,11 +453,18 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	identities, err := authentication.New(&authentication.Options{KeyService: businessServices.keys, Observer: authginadapter.Observe})
+	identities, err := authentication.New(&authentication.Options{
+		KeyService: businessServices.keys, Observer: authginadapter.Observe, InsecureCookie: options.InsecureSessionCookie,
+	})
 	if err != nil {
 		return nil, err
 	}
-	executing, err := newExecution(options, businessServices, reached, feedErrors)
+
+	agents, err := newAgents(options, businessServices, feedErrors) // before the dispatcher: EXECUTION=agent dispatches on the hub
+	if err != nil {
+		return nil, err
+	}
+	executing, err := newExecution(options, businessServices, reached, feedErrors, identities) // a revoked key or a signed-out session ends its log streams
 	if err != nil {
 		return nil, err
 	}
@@ -435,6 +473,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 		return nil, err
 	}
 	engine, err := newEngine(options, livewireStores, identities, businessServices, executing.housekeeping)
+	identities.AttachSockets(engine) // a revocation and a sign-out close their sockets at once
 	if err != nil {
 		return nil, err
 	}
@@ -442,9 +481,14 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
+	ui, err := web.Handler()
+	if err != nil {
+		return nil, err
+	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Public: executing.git.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Engine: engine, Public: executing.git.Register, Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
+		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
 	if err != nil {
 		return nil, err
@@ -454,13 +498,13 @@ func newApplication(options *applicationOptions) (*application, error) {
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: options.Health,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 		figures: businessServices.figures, facts: businessServices.facts,
-		housekeeping: executing.housekeeping, origins: origins,
+		housekeeping: executing.housekeeping, origins: origins, agents: businessServices.agents, agentSockets: agents.sockets,
 	}, nil
 }
 
 func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(err error)) (*stores, error) {
 	var created stores
-	var failures [5]error
+	var failures [6]error
 	var transactor *postgresadapter.Transactor
 	transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
 	created.transactor = database.NewTransactor(transactor) // commits on database.CommitContext (B81)
@@ -487,18 +531,20 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	runRepository, runFailure := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: auditor})
 	housekeepingRepository, housekeepingFailure := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: auditor, JobStore: jobStore})
 	factRepository, factFailure := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
-	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure); err != nil {
+	agentRepository, agentFailure := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: auditor})
+	rollupRepository, rollupFailure := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: pool})
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure, rollupFailure); err != nil {
 		return nil, err
 	}
 	created := services{
-		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, slots: &dispatcherSlots{},
-		origins: &originRequests{},
+		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
+		keyRecords: keyRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
 	}
 	var err error
 	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository); err != nil {
 		return nil, err
 	}
-	var failures [5]error
+	var failures [6]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{
 		ProjectRepository: projectRepository, Mirror: created.publisher, Fetches: created.origins,
@@ -508,9 +554,13 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
+		RollupRepository: rollupRepository, TimeZone: options.Figures.timeZone, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	created.figures, failures[4] = service.NewFiguresService(&service.FiguresServiceOptions{
 		RunRepository: runRepository, Slots: created.slots.slots, TimeZone: options.Figures.timeZone, Emitter: options.Emitter,
+	})
+	created.insights, failures[5] = service.NewInsightsService(&service.InsightsServiceOptions{
+		RollupRepository: rollupRepository, TimeZone: options.Figures.timeZone,
 	})
 	return &created, errors.Join(failures[:]...)
 }
@@ -526,8 +576,8 @@ func newEngine(
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
-		FiguresService: businessServices.figures,
-		Observer:       server.NewObserver(metrics), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
+		FiguresService: businessServices.figures, InsightsService: businessServices.insights, AgentHub: businessServices.agents,
+		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
 	})
 	if err != nil {
 		return nil, err
@@ -639,6 +689,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		}
 		group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
 		group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
+		group.Go(recovering(func() error { return application.agents.Run(groupContext) }))
 		// The figures read and the facts write only while the server leads (B81); a resume runs
 		// them again, and the feed's resynchronisation brings them up to date.
 		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.figures.Run) }))

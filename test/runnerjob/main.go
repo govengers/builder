@@ -140,7 +140,9 @@ func threadsOfPIDOne() []int {
 
 // orphanIsReaped leaves an orphan to PID 1 and waits until it is gone from /proc: the orphan
 // ends only once its parent has ended and PID 1 has adopted it, so only PID 1 can reap it, and
-// a zombie stays in /proc until it is reaped.
+// a zombie stays in /proc until it is reaped. The adoption's mark is read only once the orphan is
+// gone: the orphan writes it before it ends, so read before, it could miss an orphan that was
+// adopted, marked it and was reaped between the two reads.
 func orphanIsReaped() error {
 	output, err := exec.CommandContext(context.Background(), os.Args[0], "orphan").Output() //nolint:gosec // G204: this program itself
 	if err != nil {
@@ -149,9 +151,8 @@ func orphanIsReaped() error {
 	pid := strings.TrimSpace(string(output))
 	deadline := time.Now().Add(reapDeadline)
 	for time.Now().Before(deadline) {
-		_, adoptedErr := os.Stat("adopted-" + pid)                                          //nolint:gosec // G703: a pid this program printed
 		if _, err := os.Stat(filepath.Join("/proc", pid)); errors.Is(err, os.ErrNotExist) { //nolint:gosec // G703: a pid this program printed
-			if adoptedErr != nil {
+			if _, err := os.Stat("adopted-" + pid); err != nil { //nolint:gosec // G703: a pid this program printed
 				return fmt.Errorf("the orphan %s ended before PID 1 adopted it", pid)
 			}
 			return nil

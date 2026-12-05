@@ -117,19 +117,3 @@ func TestOnlyNoArgumentOrProbeIsAValidCommandLine(t *testing.T) {
 		require.EqualError(t, err, usage, invalid)
 	}
 }
-
-func TestTheReadinessURLIsOnLoopbackForEveryInterface(t *testing.T) {
-	t.Parallel()
-	for listenAddress, want := range map[string]string{ // listen address: readiness URL
-		":8080":                "http://127.0.0.1:8080/api/ready",
-		"0.0.0.0:8080":         "http://127.0.0.1:8080/api/ready",
-		"[::]:8080":            "http://127.0.0.1:8080/api/ready",
-		"[::1]:8080":           "http://[::1]:8080/api/ready",
-		"192.0.2.7:8080":       "http://192.0.2.7:8080/api/ready",
-		"api.example.com:9000": "http://api.example.com:9000/api/ready",
-	} {
-		url, err := readinessURL(listenAddress)
-		require.NoError(t, err, listenAddress)
-		require.Equal(t, want, url, listenAddress)
-	}
-}

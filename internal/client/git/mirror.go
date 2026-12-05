@@ -87,11 +87,14 @@ type MirrorFetched struct {
 
 // CheckMirrorPrerequisite answers nil when the server's git can mirror: 2.50 or later, whose
 // `git version --build-options` carries the line `SHA-1: SHA1_DC` (B111); model.ErrMirrorUnavailable
-// with the reason otherwise.
+// with the reason otherwise, a failure of the git call or of limit-exec included.
 func (r *Repositories) CheckMirrorPrerequisite(ctx context.Context) error {
-	output, err := r.git(ctx, "", gitCall{arguments: []string{"version", "--build-options"}})
+	// Through limit-exec with the smallest fetch's limits, when the server has it: the start proves
+	// the path of every fetch, the subcommand and the image's sh with its `ulimit -v` included.
+	limits := model.NewFetchLimits(1)
+	output, err := r.git(ctx, "", gitCall{arguments: []string{"version", "--build-options"}, limits: &limits})
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", model.ErrMirrorUnavailable, err)
 	}
 	return mirrorPrerequisite(string(output))
 }
@@ -338,10 +341,12 @@ func diedOfSignal(signal syscall.Signal) string {
 }
 
 // gitSays answers whether one of git's own lines of text holds the phrase: the lines the origin
-// sends through the sideband begin with "remote:" and say nothing of this server's processes.
+// sends through the sideband begin with "remote:", its error packets come out as "fatal: remote
+// error: <the origin's text>", and neither says anything of this server's processes.
 func gitSays(text, phrase string) bool {
 	for line := range strings.Lines(text) {
-		if !strings.HasPrefix(strings.TrimLeft(line, " \r"), "remote:") && strings.Contains(line, phrase) {
+		trimmed := strings.TrimLeft(line, " \r")
+		if !strings.HasPrefix(trimmed, "remote:") && !strings.Contains(line, "remote error:") && strings.Contains(line, phrase) {
 			return true
 		}
 	}

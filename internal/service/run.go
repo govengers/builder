@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,6 +37,9 @@ type RunService struct {
 	// the first and takes its answer (B92).
 	mutex   sync.Mutex
 	flights map[flightKey]*flight
+	// windowWaits counts the counts waiting, without a slot, for a collection's window to end
+	// (B117).
+	windowWaits atomic.Int32
 }
 
 // flightKey names the count of one tree of one project.
@@ -72,8 +76,8 @@ type Trees interface {
 	Difference(ctx context.Context, project uuid.UUID, base, tree string, bounds model.TreeBounds) (model.TreeTotals, error)
 	// Hold takes a shared hold of the project's objects for a count's git work (B117); TryHold
 	// takes it only when no collection holds them, else answers model.ErrObjectsCollected.
-	Hold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
-	TryHold(ctx context.Context, project uuid.UUID) (context.Context, func(), error)
+	Hold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error)
+	TryHold(ctx context.Context, project uuid.UUID, kind model.HoldKind) (context.Context, func(), error)
 }
 
 // The bounds of the counts at intake (B92): at most countsAtOnce of them, each within the count
@@ -114,6 +118,11 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 
 // Fields are the fields a run read filters, sorts and searches by.
 func (s *RunService) Fields() query.Fields { return repository.RunFields() }
+
+// RunningOnAgents narrows a read of runs to the running runs that agents hold (the Fleet page).
+func (s *RunService) RunningOnAgents(context.Context) (query.Predicate, error) {
+	return repository.RunningOnAgents, nil
+}
 
 // List reads one page of runs.
 func (s *RunService) List(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
@@ -371,7 +380,7 @@ func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree st
 			free()
 			return countSlot{stored: &counted}, err
 		}
-		held, release, err := s.trees.TryHold(ctx, project)
+		held, release, err := s.trees.TryHold(ctx, project, model.HoldIntake)
 		if err == nil {
 			return countSlot{ctx: held, release: func() { release(); free() }}, nil
 		}
@@ -380,8 +389,12 @@ func (s *RunService) slotAndHold(ctx context.Context, project uuid.UUID, tree st
 			return countSlot{}, holdFailure(tree, err)
 		}
 		// The window's end, waited for without a slot; the hold is given back at once and taken
-		// again with the slot.
-		_, waited, err := s.trees.Hold(ctx, project)
+		// again with the slot. There is no fairness: a gate closed again before the slot is
+		// retaken sends the count round once more, so windows back to back could keep it waiting
+		// until its context ends; B117 gives a repository one window per pass, so they never are.
+		s.windowWaits.Add(1)
+		_, waited, err := s.trees.Hold(ctx, project, model.HoldIntake)
+		s.windowWaits.Add(-1)
 		if err != nil {
 			return countSlot{}, holdFailure(tree, err)
 		}
@@ -464,6 +477,11 @@ func recordTotals(ctx context.Context, totals model.TreeTotals, method string) {
 // ByID answers one run, or model.ErrNotFound.
 func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error) {
 	return s.runs.ByID(ctx, id)
+}
+
+// ByIDAt answers one run, or model.ErrNotFound, and the database's clock at the read.
+func (s *RunService) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
+	return s.runs.ByIDAt(ctx, id)
 }
 
 // InStates answers the runs in the states, oldest first.
@@ -554,6 +572,49 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 	})
 }
 
+// Assign moves a queued run to running on the agent of key and session, with its fence raised
+// (B83): one guarded move.
+func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID, taken time.Time) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
+		assigned, err := current.Assigned(agent, session, taken)
+		assigned.ServerVersion = s.version
+		return assigned, err
+	})
+}
+
+// FinishOnAgent records the verdict an agent reported for its assignment (B83, B86): the
+// run's own agent and fence only, the digest of the image the agent ran.
+func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+		finished, err := current.FinishedOn(verdict)
+		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return finished, err
+	})
+}
+
+// GiveUpOnAgent finishes the run of agent's assignment of fence errored with summary (B85, B86):
+// guarded by state, agent and fence.
+func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "giveUpRun", func(current model.Run) (model.Run, error) {
+		given, err := current.GivenUpOn(agent, fence, summary)
+		given.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return given, err
+	})
+}
+
+// EndedOnAgentsSince answers every agent's run that ended since a time (B89).
+func (s *RunService) EndedOnAgentsSince(ctx context.Context, since time.Time) ([]model.Run, error) {
+	return s.runs.EndedOnAgentsSince(ctx, since, endedPage)
+}
+
+// endedPage is the page in which EndedOnAgentsSince reads.
+const endedPage = 1000
+
+// RunningOfAgent answers the running runs of an agent, oldest first (B83, B86).
+func (s *RunService) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
+	return s.runs.RunningOfAgent(ctx, agent)
+}
+
 // Abort cancels a run for the server itself, with the reason as its summary: a run still waiting
 // for its push ten minutes after its request ("no push received", B66).
 func (s *RunService) Abort(ctx context.Context, id uuid.UUID, reason string) (*model.Run, error) {
@@ -624,6 +685,65 @@ func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Out
 		current.Stages = current.Stages.With(stages)
 		return s.finishedBy(current, outcome)
 	})
+}
+
+// RecordMaintenance moves the waiting deadline of a run whose push a collection's window refused
+// past until, that window's end (B66, B117); a run that waits no more, or whose recorded end is
+// later, is left alone (B62).
+func (s *RunService) RecordMaintenance(ctx context.Context, id uuid.UUID, until time.Time) error {
+	_, err := s.runs.RecordMaintenance(ctx, id, until)
+	return err
+}
+
+// ErrDeadlineMoved is a waiting run's deadline end that a collection's window moved past since the
+// deadline was armed (B66, B117): the run waits on, for the moved deadline. It is a
+// model.ErrConflict.
+var ErrDeadlineMoved = fmt.Errorf("the run's waiting deadline moved: %w", model.ErrConflict)
+
+// ExpireWaiting cancels a waiting run whose deadline passed, the one armed for maintenanceUntil
+// (nil: no window moved it), with the reason as its summary (B66): a window that moved the
+// deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
+func (s *RunService) ExpireWaiting(ctx context.Context, id uuid.UUID, reason string, maintenanceUntil *time.Time) (*model.Run, error) {
+	return s.runs.MoveAtDeadline(ctx, id, "abortRun", maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
+		if err := deadlineStands(current, maintenanceUntil); err != nil {
+			return model.Run{}, err
+		}
+		return current.Aborted(reason)
+	})
+}
+
+// ExpireUnderMaintenance finishes errored a waiting run whose deadline a collection's window
+// moved past maintenanceUntil and that got no push by it (B66, B117). A window that moved the
+// deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
+func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID, maintenanceUntil time.Time) (*model.Run, error) {
+	return s.runs.MoveAtDeadline(ctx, id, "expireRunUnderMaintenance", &maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
+		if err := deadlineStands(current, &maintenanceUntil); err != nil {
+			return model.Run{}, err
+		}
+		expired, err := current.ExpiredUnderMaintenance()
+		if err != nil {
+			return model.Run{}, err
+		}
+		expired.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return expired, nil
+	})
+}
+
+// deadlineStands checks that a waiting run's maintenance end is still maintenanceUntil, the one
+// its expired deadline was armed for; its caller checked that the run waits.
+func deadlineStands(current model.Run, maintenanceUntil *time.Time) error {
+	same := (current.MaintenanceUntil == nil) == (maintenanceUntil == nil) &&
+		(maintenanceUntil == nil || current.MaintenanceUntil.Equal(*maintenanceUntil))
+	if !same {
+		return fmt.Errorf("run %s: %w", current.ID, ErrDeadlineMoved)
+	}
+	return nil
 }
 
 // RecordCancelledStages writes the stages a cancelled run's execution passed before it stopped
