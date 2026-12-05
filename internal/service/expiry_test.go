@@ -108,7 +108,9 @@ const triedAgain = "its intake failed for a moment; tried again"
 
 // awaitExpiry waits for the expiry of run that ends with summary and answers its event. A try
 // that failed for a moment on a loaded host (a git read or a count its window cut) is no failure
-// of the test: its next try is fired, up to ten.
+// of the test: its next try is fired, up to ten. The retry was armed before its event; other timers
+// of the same clock may have been armed after it (a failed read's retry on a loaded host), so every
+// timer not fired yet is fired, not the last one, which hurries those retries and nothing else.
 func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
 	t.Helper()
 	seen := 0
@@ -133,8 +135,7 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 		case summary:
 			return latest
 		case triedAgain:
-			awaitArmed(t, timer)
-			timer.fireLast()
+			timer.fireUnfired()
 		}
 	}
 	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
@@ -185,13 +186,13 @@ func TestAnExhaustedRunWithRefUnderARecordedWindowIsNotTaken(t *testing.T) {
 	t.Parallel()
 	rig := newExpiryRig(t, true)
 	require.NoError(t, rig.application.Runs.RecordMaintenance(t.Context(), rig.run, time.Now()))
-	timer := newClock()
+	timer := newClock(t)
 	var offset atomic.Int64
 	rig.restart(t, func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }, timer.AfterFunc)
 	awaitArmed(t, timer)
 
 	offset.Store(int64(10*time.Minute + time.Hour + time.Minute)) // past the deadline's hour
-	timer.fireLast()
+	timer.fireUnfired()
 	ended := rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": model.SummaryNotTaken})
 	require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
 	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
@@ -241,12 +242,12 @@ func TestARetryArmedBeforeItsExpirysHandleWasStoredIsStopped(t *testing.T) {
 func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
 	t.Parallel()
 	rig := newExpiryRig(t, false)
-	timer := newClock()
+	timer := newClock(t)
 	later := 2 * time.Hour // the outage: the run's deadline lies 1 h 50 min in the past
 	rig.restart(t, func() time.Time { return time.Now().Add(later) }, timer.AfterFunc)
 	require.Zero(t, awaitArmed(t, timer), "a deadline in the past fires at once")
 
-	timer.fireLast()
+	timer.fireUnfired()
 	rig.application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": rig.run.String(), "run.expire": triedAgain})
 	run, err := rig.application.Runs.ByID(t.Context(), rig.run)
 	require.NoError(t, err)
@@ -258,13 +259,13 @@ func TestTheRetryBoundCountsFromTheServersStartAfterALongOutage(t *testing.T) {
 func TestATakeoverTheStopEndsIsNoFailure(t *testing.T) {
 	t.Parallel()
 	rig := newExpiryRig(t, false)
-	timer := newClock()
+	timer := newClock(t)
 	registry, stop := rig.restart(t, nil, timer.AfterFunc)
 	awaitArmed(t, timer)
 	rig.fail.Store(false)
 	rig.stuck.Store(true)
 
-	timer.fireLast()
+	timer.fireUnfired()
 	select {
 	case <-rig.entered:
 	case <-time.After(30 * time.Second):
@@ -303,14 +304,41 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	require.NoError(t, err)
 	require.NoError(t, application.Runs.RecordMaintenance(t.Context(), requested.ID, time.Now().Add(-55*time.Minute)))
 	rig := &expiryRig{application: application, run: requested.ID}
-	timer := newClock()
+	timer := newClock(t)
 	rig.restart(t, nil, timer.AfterFunc)
 	awaitArmed(t, timer)
 
-	timer.fireLast()
+	timer.fireUnfired()
 	awaitExpiry(t, timer, application, requested.ID, model.SummaryNotTaken)
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, run.State)
 	require.Equal(t, model.SummaryNotTaken, run.Summary)
+}
+
+// awaitExpiry fires a retried takeover's next try even when another timer of the clock was armed
+// after it, as a failed read's retry is on a loaded host: here every arm of the dispatcher is
+// followed by one such timer, which does nothing.
+func TestAwaitExpiryFiresTheRetryWhateverWasArmedAfterIt(t *testing.T) {
+	t.Parallel()
+	fail := &atomic.Bool{}
+	timer := newClock(t)
+	followed := func(delay time.Duration, work func()) func() bool {
+		stop := timer.AfterFunc(delay, work)
+		timer.AfterFunc(time.Second, func() {})
+		return stop
+	}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		AfterFunc:    followed,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
+	})
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	awaitArmed(t, timer)
+	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken
+	fail.Store(true)                                           // the deadline's takeover fails once
+
+	timer.fireAll()
+	awaitExpiry(t, timer, application, requested.ID, "its push had arrived; queued")
 }

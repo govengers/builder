@@ -1,6 +1,6 @@
 // The journeys' helpers: the admin's API calls (the key in a header of a request context of its
 // own, never the browser's) and a browser session signed in through POST /auth/login.
-import { expect, request as playwrightRequest, type APIRequestContext, type Page } from '@playwright/test'
+import { expect, request as playwrightRequest, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
@@ -108,4 +108,54 @@ export async function connectAgent(key: string): Promise<{ stop: () => Promise<v
       await new Promise((done) => agent.once('exit', done))
     },
   }
+}
+
+export interface Frame { id: string; op?: string; target?: string; params?: Record<string, unknown>; body?: { id?: string }; idempotencyKey?: string }
+
+/**
+ * Routes the live socket through the test: `sent` sees every frame the page sends and may answer it
+ * itself (returning true keeps it from the server); `answered` sees every answer of the server
+ * to a frame the page sent and may hold it back (returning true), with the page's socket; `pushed`
+ * sees every push of a subscription after its answer, with the subscribe frame, and may delay it
+ * (pushes reach the page in their order, a delayed one holding back those after it).
+ */
+export async function hookSocket(page: Page, hooks: {
+  sent?: (frame: Frame, page: WebSocketRoute) => boolean
+  answered?: (request: Frame, answer: { id: string }, page: WebSocketRoute) => boolean | Promise<boolean>
+  pushed?: (subscribe: Frame) => Promise<void>
+}): Promise<void> {
+  await page.routeWebSocket(/\/api\/v1\/socket/, (socket) => {
+    const server = socket.connectToServer()
+    const requests = new Map<string, Frame>()
+    const subscriptions = new Map<string, Frame>()
+    let delivered = Promise.resolve()
+    socket.onMessage((message) => {
+      const frame = typeof message === 'string' ? (JSON.parse(message) as Frame) : undefined
+      if (frame !== undefined) {
+        requests.set(frame.id, frame)
+        if (hooks.sent?.(frame, socket) === true) return
+      }
+      server.send(message)
+    })
+    server.onMessage(async (message) => {
+      if (typeof message === 'string') {
+        // an answer carries the id of its request (a subscribe's, its subscription too); a push, its subscription as sub
+        const answer = JSON.parse(message) as { id?: string; subscription?: string; sub?: string }
+        const request = answer.id === undefined ? undefined : requests.get(answer.id)
+        if (request?.op === 'subscribe' && answer.subscription !== undefined) subscriptions.set(answer.subscription, request)
+        const subscribe = answer.sub === undefined ? undefined : subscriptions.get(answer.sub)
+        if (subscribe !== undefined && hooks.pushed !== undefined) {
+          const before = delivered
+          delivered = (async () => {
+            await before
+            await hooks.pushed!(subscribe)
+            socket.send(message)
+          })()
+          return
+        }
+        if (request !== undefined && hooks.answered !== undefined && (await hooks.answered(request, answer as { id: string }, socket))) return
+      }
+      socket.send(message)
+    })
+  })
 }

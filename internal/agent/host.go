@@ -25,9 +25,10 @@ import (
 // Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
 // DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
-// client (W8f's executor, ExecutionsOf), Store keeps their outcomes and releases (FileStore).
-// Relay, nil until W8f-2b, builds the log relay (B89) once the agent's socket exists, the one it
-// sends through.
+// client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
+// stop is done (B86): the bound of every sandbox's removal. Store keeps their outcomes and
+// releases (FileStore). Relay, nil until W8f-2b, builds the log relay (B89) once the agent's
+// socket exists, the one it sends through.
 type HostOptions struct {
 	ServerURL    string
 	Key          string
@@ -42,7 +43,7 @@ type HostOptions struct {
 	Rhythm socket.Rhythm
 	// StopBound bounds the agent's stop, zero for B86's 25 s.
 	StopBound  time.Duration
-	Executions func(identity Identity, runtime *engine.Engine) (Executions, error)
+	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
 	Relay      func(sender *socket.Socket) Relay
 }
@@ -51,13 +52,17 @@ type HostOptions struct {
 // reads the log lengths a welcome names, sends once a connection delivers, and learns from the
 // state machine which pairs' logs to follow and when the leader wants no more of one (runs.Options
 // Follow and Settled). Nothing is sent while the agent is fenced: no connection delivers then.
-// Close ends its copies; the Host calls it once its tasks ended, before the state machine ends.
+// Flush, at the agent's stop, waits until the copies sent what their logs hold, and logEnd where a
+// log is complete, on the delivering connection, or until ctx ends: nil at once without one; what
+// it could not send the next start sends (B86, B89). Close ends its copies; the Host calls it once
+// its tasks ended, before the state machine ends.
 type Relay interface {
 	Resend(data []byte) error
 	Welcomed(welcome protocol.Welcome)
 	Deliver()
 	Follow(pair runs.Pair, restored bool)
 	Settled(pair runs.Pair, why runs.Ending)
+	Flush(ctx context.Context) error
 	Close()
 }
 
@@ -136,10 +141,13 @@ func (h *Host) Checks() map[string]health.Check {
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
 // then the socket closes. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
-	runtime, executions, err := h.executions(identity)
+	shutdown, shut := context.WithCancel(context.Background()) // ends once the stop is done, or at any failed start
+	defer shut()
+	side, err := h.executions(shutdown, identity)
 	if err != nil {
 		return err
 	}
+	runtime, executions, opened := side.runtime, side.executions, side.opened
 	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
@@ -158,6 +166,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	}
 	defer func() { // whatever ended the agent: nothing executes on and no worker of the machine outlives Start
 		machine.Fence()
+		shut() // the removals still running end; what they left is the next start's leftover (B86)
 		machine.Close()
 		machine.Wait()
 	}()
@@ -183,16 +192,28 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	h.engine.Store(runtime)
 	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
 	// go out on it; the stop's task ends them all once it is done.
-	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
-		func(running context.Context) error { return h.removeLeftovers(running, executions, machine) },
+	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
+	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
+	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
+		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
 		runtime.Watch,
 	})
 }
 
 // executions builds the runtime's client, whose events of the agent's containers go to the
 // executions, and the executions on it.
-func (h *Host) executions(identity Identity) (*engine.Engine, Executions, error) {
+// runtimeSide is the agent's runtime client, the executions on it, and the first opening of its
+// event stream.
+type runtimeSide struct {
+	runtime    *engine.Engine
+	executions Executions
+	opened     <-chan struct{}
+}
+
+func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
 	var executions Executions // set before the event stream opens, behind socket.Greeted
+	opened := make(chan struct{})
+	var once sync.Once
 	runtime, err := engine.New(&engine.Options{
 		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
 		ContainerEvent: func(event events.Message) { routeEvent(executions, event) },
@@ -202,21 +223,22 @@ func (h *Host) executions(identity Identity) (*engine.Engine, Executions, error)
 				defer cancel()
 				executions.Resync(resyncing)
 			}
+			once.Do(func() { close(opened) })
 		},
 	})
 	if err != nil {
-		return nil, nil, err
+		return runtimeSide{}, err
 	}
-	executions, err = h.options.Executions(identity, runtime)
+	executions, err = h.options.Executions(shutdown, identity, runtime)
 	if err != nil {
 		_ = runtime.Close()
-		return nil, nil, err
+		return runtimeSide{}, err
 	}
-	return runtime, executions, nil
+	return runtimeSide{runtime: runtime, executions: executions, opened: opened}, nil
 }
 
 // stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
-func (h *Host) stop(ctx context.Context, machine *runs.Machine) task {
+func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) task {
 	return func(running context.Context) error {
 		select {
 		case <-ctx.Done():
@@ -231,6 +253,7 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine) task {
 		defer cancel()
 		machine.Stop(bounded)
 		machine.Flush(bounded)
+		relay.flush(bounded) // the runs' last output and logEnd, after their final frames
 		return errStopDone
 	}
 }
@@ -289,6 +312,14 @@ func (r *relayed) follow(pair runs.Pair, restored bool) {
 	}
 }
 
+// flush flushes the relay at the agent's stop, nothing without one; what it could not send the
+// next start sends.
+func (r *relayed) flush(ctx context.Context) {
+	if r.relay != nil {
+		_ = r.relay.Flush(ctx) // best effort within the stop's bound (B86)
+	}
+}
+
 // settled is the machine's Settled for the relay.
 func (r *relayed) settled(pair runs.Pair, why runs.Ending) {
 	if r.relay != nil {
@@ -303,10 +334,30 @@ const stopBound = 25 * time.Second
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
 
+// prepare readies the agent for its first assignment once its hello went out, while it reports no
+// free slot and is not ready: what an earlier process left removed (B86), the runtime's cgroups
+// proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
+// created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
+func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
+	if err := h.removeLeftovers(ctx, executions); err != nil {
+		return err
+	}
+	if err := executions.ProveCgroups(ctx); err != nil {
+		return fmt.Errorf("agent: the start check of the runtime's cgroups: %w", err)
+	}
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	h.cleaned.Store(true)
+	machine.Cleaned()
+	return nil
+}
+
 // removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
-// with backoff while something is left; until it is done the agent is not ready and reports no
-// free slot, so no assignment prepares beside the removal. It ends with ctx.
-func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machine *runs.Machine) error {
+// with backoff while something is left. It ends with ctx.
+func (h *Host) removeLeftovers(ctx context.Context, executions Executions) error {
 	began := time.Now()
 	attempts := 0
 	wait := 500 * time.Millisecond
@@ -318,8 +369,6 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 		if err == nil {
 			we.Success()
 			we.Emit()
-			h.cleaned.Store(true)
-			machine.Cleaned()
 			return nil
 		}
 		we.Bool("degraded", true).Failure(err)
@@ -346,11 +395,12 @@ func (h *Host) fence() {
 type task func(ctx context.Context) error
 
 // runTasks runs first, and behind once gate is closed, until one of them fails or panics, which
-// ends the others; it returns once every one ended, with their errors (a cancellation and the
-// stop's end are none).
-func runTasks(ctx context.Context, gate <-chan struct{}, first, behind []task) error {
+// ends the others and calls ended at once, before they are joined; it returns once every one
+// ended, with their errors (a cancellation and the stop's end are none).
+func runTasks(ctx context.Context, ended func(), gate <-chan struct{}, first, behind []task) error {
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer context.AfterFunc(running, ended)() // a bare cancel: it cannot fail
 	var (
 		group sync.WaitGroup
 		mutex sync.Mutex

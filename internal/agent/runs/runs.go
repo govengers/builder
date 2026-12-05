@@ -193,6 +193,7 @@ type pair struct {
 	occupies  bool // from its assignment until its sandbox's release (B84)
 	executing bool // from its start until its sandbox's release
 	held      *protocol.Held
+	told      bool // Settled learned the pair: once, whatever its state then
 }
 
 // removal is a durable removal of the store, done outside the machine's lock.
@@ -315,7 +316,9 @@ func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.seenSeq = 0
 	for _, key := range m.hello {
 		delete(m.abandoned, key)
-		m.tellSettled(key, EndAbandoned)
+		if kept, found := m.pairs[key]; found {
+			m.tellSettled(key, kept, EndAbandoned)
+		}
 	}
 	m.hello = nil
 	m.fenced = false
@@ -398,9 +401,7 @@ func (m *Machine) assign(assign protocol.Assign, report bool) {
 // its slot; one that executes stops; a decided one's outcome goes, never reported again. Every
 // one that occupies its slot keeps it until its release. The lock is held.
 func (m *Machine) retire(key Pair, kept *pair) {
-	if kept.state != Settled && kept.state != Stopping && kept.state != Abandoned {
-		m.tellSettled(key, EndRetired)
-	}
+	m.tellSettled(key, kept, EndRetired)
 	switch kept.state {
 	case Received:
 		kept.state, kept.occupies = Settled, false
@@ -440,9 +441,9 @@ func (m *Machine) settle(settled protocol.Settled) {
 			kept.state = Settled
 			m.removeOutcome(key)
 		case Settled, Stopping, Abandoned:
-			continue // already ended
+			// already ended: Settled learns it all the same, if it has not yet
 		}
-		m.tellSettled(key, EndSettled)
+		m.tellSettled(key, kept, EndSettled)
 	}
 	m.signalChanged()
 }
@@ -454,12 +455,16 @@ func (m *Machine) tellFollow(key Pair, restored bool) {
 	}
 }
 
-// tellSettled queues Settled's call for a pair whose log the leader wants no more of; the lock is
-// held.
-func (m *Machine) tellSettled(key Pair, why Ending) {
-	if settled := m.options.Settled; settled != nil {
-		m.tell("runs.settled", key, func() { settled(key, why) })
+// tellSettled queues Settled's call for a pair whose log the leader wants no more of (its settled,
+// a higher fence taking over, a welcome that took its abandonment), once per pair, whatever its
+// state then; the lock is held.
+func (m *Machine) tellSettled(key Pair, kept *pair, why Ending) {
+	settled := m.options.Settled
+	if settled == nil || kept.told {
+		return
 	}
+	kept.told = true
+	m.tell("runs.settled", key, func() { settled(key, why) })
 }
 
 // tell queues hook on the worker of the store's removals, in order with them; a panic of hook is
