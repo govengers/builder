@@ -28,9 +28,9 @@ type ProjectLocks struct {
 }
 
 // generationNote is what this server knows of a project's origin generation: the one a change
-// committed, or that a change's outcome is unknown (its commit was attempted and no answer came).
-// version orders the notes: a publication that read the row after a note of unknown was written
-// read what the commit left.
+// committed or a locking read found, or that a change's outcome is unknown (its commit was
+// attempted, no answer came and no locking read settled it). version orders the notes: only a
+// publication that observed a note of unknown and then read the row with a lock may settle it.
 type generationNote struct {
 	generation int64
 	unknown    bool
@@ -56,37 +56,46 @@ func (l *ProjectLocks) Committed(project uuid.UUID, originGeneration int64) {
 	l.generations.Store(project, generationNote{generation: originGeneration, version: l.versions.Add(1)})
 }
 
-// Unknown notes that the outcome of a change of the project is unknown: from before its commit is
-// attempted until its answer, and after an answer that never came. Under the project's lock.
+// Unknown notes that the outcome of a change of the project is unknown: its commit was attempted,
+// no answer came, and no locking read of the row settled it since. Under the project's lock.
 func (l *ProjectLocks) Unknown(project uuid.UUID) {
 	l.generations.Store(project, generationNote{unknown: true, version: l.versions.Add(1)})
 }
 
-// Observe answers the version of the project's note now, which a publication takes before it reads
-// the project's row (its fence).
-func (l *ProjectLocks) Observe(project uuid.UUID) uint64 {
+// Observe answers the version of the project's note now and whether it is unknown, which a
+// publication takes before it reads the project's row (its fence): with an unknown note it reads
+// the row with a lock (generationFence.SettledOriginGeneration).
+func (l *ProjectLocks) Observe(project uuid.UUID) (version uint64, unknown bool) {
 	if note, found := l.note(project); found {
-		return note.version
+		return note.version, note.unknown
 	}
-	return 0
+	return 0, false
+}
+
+// FenceRead is a publication's read of the project's origin generation: the version of the note
+// it observed before, and whether it read with a lock, which waits for a change in flight.
+type FenceRead struct {
+	Observed   uint64
+	Generation int64
+	Settled    bool
 }
 
 // CheckGeneration compares a fetch's origin generation with the one the project's last change
 // left, under the project's lock: model.ErrMirrorGenerationMoved when they differ, or when a
-// change's outcome is unknown and the publication's own read of the row (fenceGeneration, read
-// after it observed version) may have come before it. A note of unknown that the publication
-// observed before its read is settled by that read: the row is as the change left it.
-func (l *ProjectLocks) CheckGeneration(project uuid.UUID, observed uint64, fenceGeneration, fetchGeneration int64) error {
+// change's outcome is unknown and the publication's read of the row does not settle it. Only a
+// locking read taken after the note (one that observed it) settles it, never a plain read, which may
+// answer the row from before a commit still in flight.
+func (l *ProjectLocks) CheckGeneration(project uuid.UUID, read FenceRead, fetchGeneration int64) error {
 	note, found := l.note(project)
 	if !found {
 		return nil // no change on this server since its start: the fence's read decides
 	}
 	if note.unknown {
-		if note.version != observed {
+		if !read.Settled || note.version != read.Observed {
 			return model.ErrMirrorGenerationMoved
 		}
-		l.Committed(project, fenceGeneration)
-		note.generation = fenceGeneration
+		l.Committed(project, read.Generation)
+		note.generation = read.Generation
 	}
 	if note.generation != fetchGeneration {
 		return model.ErrMirrorGenerationMoved

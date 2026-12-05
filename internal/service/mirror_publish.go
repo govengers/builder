@@ -35,9 +35,11 @@ type TrustWithdrawal interface {
 }
 
 // generationFence answers a project's origin generation now (B110), which a fetch must still have
-// when it publishes.
+// when it publishes: with a plain read, or with a shared row lock that waits for a change in
+// flight (repository.ProjectRepository).
 type generationFence interface {
 	OriginGeneration(ctx context.Context, project uuid.UUID) (int64, error)
+	SettledOriginGeneration(ctx context.Context, project uuid.UUID) (int64, error)
 }
 
 // MirrorPublisher imports and publishes the steps of a fetch (B111), one project at a time.
@@ -135,12 +137,10 @@ func (p *MirrorPublisher) PublishDeletions(ctx context.Context, publication Mirr
 // plan that went stale meanwhile. An import's request for a consolidation, a database write, comes
 // after the hold: a hold covers git work only.
 func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublication) (*MirrorPublished, error) {
-	observed := p.locks.Observe(publication.Project)
-	fenceGeneration, err := p.checkFence(ctx, publication)
+	fence, err := p.checkFence(ctx, publication)
 	if err != nil {
 		return nil, err
 	}
-	fence := generationFenceRead{observed: observed, generation: fenceGeneration}
 	heads, err := p.repositories.MirrorHeads(ctx, publication.Project)
 	if err != nil {
 		return nil, err
@@ -164,7 +164,7 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 
 // publish holds the objects for a step with a fetch, imports its pack and publishes the plan under
 // the project's lock.
-func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublication, plan *publicationPlan, fence generationFenceRead, published *MirrorPublished) error {
+func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublication, plan *publicationPlan, fence FenceRead, published *MirrorPublished) error {
 	if publication.Fetched != nil {
 		held, release, err := p.repositories.Hold(ctx, publication.Project, model.HoldFetch)
 		if err != nil {
@@ -183,7 +183,7 @@ func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublica
 	}
 	// A change of the default branch or the patterns that committed while this waited moved the
 	// origin generation without touching the refs' verify: its selection is no longer this one's.
-	if err := p.locks.CheckGeneration(publication.Project, fence.observed, fence.generation, publication.OriginGeneration); err != nil {
+	if err := p.locks.CheckGeneration(publication.Project, fence, publication.OriginGeneration); err != nil {
 		return err
 	}
 	if p.trust != nil {
@@ -229,26 +229,30 @@ func (p *MirrorPublisher) consolidateIfNeeded(ctx context.Context, project uuid.
 	return p.consolidations.RequestConsolidation(ctx, project)
 }
 
-// generationFenceRead is the publication's read of the project's origin generation, with the
-// version of the project's generation note it observed before.
-type generationFenceRead struct {
-	observed   uint64
-	generation int64
-}
-
-// checkFence: still leading, still the origin the fetch began with. It answers the generation read.
-func (p *MirrorPublisher) checkFence(ctx context.Context, publication MirrorPublication) (int64, error) {
+// checkFence: still leading, still the origin the fetch began with. The project's generation note
+// is observed before the row is read; while it says a change's outcome is unknown, the row is read
+// with a lock, which waits for the change's transaction to end (ProjectLocks.CheckGeneration).
+func (p *MirrorPublisher) checkFence(ctx context.Context, publication MirrorPublication) (FenceRead, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("mirror: publish: %w", err)
+		return FenceRead{}, fmt.Errorf("mirror: publish: %w", err)
 	}
-	generation, err := p.fence.OriginGeneration(ctx, publication.Project)
+	read := FenceRead{}
+	var unknown bool
+	read.Observed, unknown = p.locks.Observe(publication.Project)
+	var err error
+	if unknown {
+		read.Generation, err = p.fence.SettledOriginGeneration(ctx, publication.Project)
+		read.Settled = true
+	} else {
+		read.Generation, err = p.fence.OriginGeneration(ctx, publication.Project)
+	}
 	if err != nil {
-		return 0, err
+		return FenceRead{}, err
 	}
-	if generation != publication.OriginGeneration {
-		return 0, model.ErrMirrorGenerationMoved
+	if read.Generation != publication.OriginGeneration {
+		return FenceRead{}, model.ErrMirrorGenerationMoved
 	}
-	return generation, nil
+	return read, nil
 }
 
 // checkRoom: the repository's present pack bytes and the new pack stay within the bound, and the

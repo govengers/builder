@@ -112,9 +112,24 @@ func (s *mirrorStore) FirstParentForward(_ context.Context, _, old, new string, 
 	return !s.rewrites[old+new], nil
 }
 
-type fence struct{ generation int64 }
+type fence struct {
+	generation int64
+	reading    func(settled bool) // runs inside a read, when set
+}
 
-func (f fence) OriginGeneration(context.Context, uuid.UUID) (int64, error) { return f.generation, nil }
+func (f fence) OriginGeneration(context.Context, uuid.UUID) (int64, error) {
+	if f.reading != nil {
+		f.reading(false)
+	}
+	return f.generation, nil
+}
+
+func (f fence) SettledOriginGeneration(context.Context, uuid.UUID) (int64, error) {
+	if f.reading != nil {
+		f.reading(true)
+	}
+	return f.generation, nil
+}
 
 type withdrawals struct {
 	store    *mirrorStore

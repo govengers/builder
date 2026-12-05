@@ -14,6 +14,9 @@ RETURNING *;
 -- name: GetProjectOriginGeneration :one
 SELECT origin_generation FROM projects WHERE id = @id;
 
+-- name: GetProjectOriginGenerationSettled :one
+SELECT origin_generation FROM projects WHERE id = @id FOR SHARE;
+
 -- name: LockProjectByName :one
 SELECT * FROM projects WHERE name = @name FOR UPDATE;
 
