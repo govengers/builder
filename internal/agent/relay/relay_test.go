@@ -373,3 +373,28 @@ func TestCloseEndsCopiesBetweenFrames(t *testing.T) {
 	require.LessOrEqual(t, len(held), 64<<10, "at most the frame in flight went after Close")
 	require.Empty(t, ends)
 }
+
+// A retire's Settled returns at once even while the copy is stuck in a send: the run's next pair
+// waits for it (B89). The log is gone when it returns.
+func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
+	t.Parallel()
+	agentDirectory := filepath.Join(t.TempDir(), "agent")
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory})
+	require.NoError(t, err)
+	stuck := &gatedSender{sender: &sender{}, gate: make(chan struct{})}
+	copying, err := relay.New(relay.Options{Logs: logs, Sender: stuck})
+	require.NoError(t, err)
+	fixture := &fixture{logs: logs, sender: stuck.sender, relay: copying}
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	copying.Follow(pair, false)
+	fixture.write(t, pair.Run, pattern(100<<10))
+	fixture.connect(1, nil)
+	time.Sleep(20 * time.Millisecond) // the copy is in its send, held at the gate
+	began := time.Now()
+	copying.Settled(pair, runs.EndRetired)
+	require.Less(t, time.Since(began), time.Second, "the next pair does not wait for a stuck send")
+	_, err = os.Stat(logs.Directory(pair.Run))
+	require.True(t, os.IsNotExist(err))
+	close(stuck.gate)
+	copying.Close()
+}

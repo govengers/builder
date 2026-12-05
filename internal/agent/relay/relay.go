@@ -108,7 +108,7 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 		_ = follower.Close()
 		return
 	}
-	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1, done: make(chan struct{})}
+	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1}
 	r.copies[pair] = copying
 	r.wait.Add(1)
 	go copying.run()
@@ -141,7 +141,9 @@ func (r *Relay) Settled(pair runs.Pair, why runs.Ending) {
 	close(r.progressed) // Flush no longer waits for it
 	r.progressed = make(chan struct{})
 	r.mutex.Unlock()
-	<-copying.done // the copy no longer reads the log
+	// Short, since the run's next pair waits for it: the copy is told to stop, never awaited (a send
+	// it is in may take the socket's write bound); it no longer touches the log's path, and bytes it
+	// still sends are an older fence's, which the leader drops (B89).
 	_ = execute.RemoveLog(r.options.Logs.Directory(pair.Run))
 }
 
@@ -253,8 +255,6 @@ type copier struct {
 	pair     runs.Pair
 	follower *runlog.Follower
 
-	done chan struct{} // closed when run returned
-
 	// under the relay's mutex
 	sent      int64 // how far the copy has sent on its generation, for Flush
 	sentEnd   bool  // whether its logEnd went out on its generation, for Flush
@@ -293,7 +293,6 @@ func (c *copier) state() state {
 // run copies until the log is complete at the leader and settled, or the relay closes.
 func (c *copier) run() {
 	defer c.relay.wait.Done()
-	defer close(c.done)
 	defer func() { _ = c.follower.Close() }()
 	defer func() { // a panic ends this copy, never the agent (CON-001); the log stays for the next process
 		_ = recover()
