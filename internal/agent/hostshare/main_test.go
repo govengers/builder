@@ -42,7 +42,7 @@ func playAgent(data string) int {
 		fmt.Println(err)
 		return 2
 	}
-	hostshare.AnnounceStart(store, func() { fmt.Println(announcedStarted) })
+	hostshare.AnnounceStart(store, func(supervisor int) { fmt.Println(announcedStarted, supervisor) })
 	_, err = store.Fetch(context.Background(), uuid.MustParse(os.Getenv(variableProject)), "played", os.Getenv(variableCommit))
 	fmt.Println(err)
 	return 1

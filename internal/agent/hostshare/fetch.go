@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,8 +20,8 @@ import (
 // waitDelay bounds how long a fetch's end waits for its output once its process group was killed.
 const waitDelay = 5 * time.Second
 
-// Fetch implements Objects (B80 (1), B92, B117 (6)): it creates the store once, takes the server's
-// hold, and starts one `git fetch` at depth 1 of the commits from the server's repository by path,
+// Fetch implements Objects (B80 (1), B92, B117 (6)): it creates the store once, owns it (takeStore),
+// takes the server's hold, and starts one `git fetch` at depth 1 of the commits from the server's repository by path,
 // writing refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that
 // kills it after Options.Timeout. The lock's descriptor goes to that process group and the agent
 // closes its own right after the start, so the hold ends with the fetch. A canceled ctx kills the
@@ -43,21 +44,27 @@ func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commit
 	if err := s.requireServerRepository(project); err != nil {
 		return "", err
 	}
+	store := s.GitDirectory(project)
+	owned, err := takeStore(ctx, store)
+	if err != nil {
+		return "", err
+	}
 	if err := s.removeStaleLocks(project); err != nil {
+		_ = owned.Close()
 		return "", err
 	}
 	repository := s.serverRepository(project)
 	lock, err := takeHold(ctx, repository)
 	if err != nil {
+		_ = owned.Close()
 		return "", err
 	}
-	store := s.GitDirectory(project)
 	arguments := append(baseArguments(), "-c", "protocol.file.allow=always", "-c", "uploadpack.allowAnySHA1InWant=true",
 		"--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", repository)
 	for _, commit := range commits {
 		arguments = append(arguments, "+"+commit+":refs/pins/"+pin+"/"+commit)
 	}
-	if err := s.runFetch(ctx, lock, arguments); err != nil {
+	if err := s.runFetch(ctx, []*os.File{lock, owned}, arguments); err != nil {
 		return "", fmt.Errorf("hostshare: fetch %d commits of %s for %s: %w", len(commits), project, pin, err)
 	}
 	s.measure(ctx, project)
@@ -79,15 +86,24 @@ func (s *Store) admit(ctx context.Context, project uuid.UUID) (func(), error) {
 }
 
 // runFetch runs the fetch under its supervisor (Supervise, B117 (6)): a process of its own that
-// gets the lock's descriptor as its descriptor 3 and the read end of a pipe as its standard
-// input, starts git in a process group of its own and kills that group at the deadline or when the
-// pipe's end tells it the agent went. The agent closes its own lock right after the start; it ends
-// a fetch early (ctx) by closing its end of the pipe, never by killing the supervisor, which would
-// leave git's group without its keeper.
-func (s *Store) runFetch(ctx context.Context, lock *os.File, arguments []string) error {
+// gets the held files (the server's lock and the store's, its descriptors 3 and 4) and the read
+// end of a pipe as its standard input, starts git in a process group of its own with them and
+// kills that group at the deadline or when the agent goes. The agent closes its own copies right
+// after the start, so both are held exactly as long as the fetch's processes live; it ends a fetch
+// early (ctx) by closing its end of the pipe, never by killing the supervisor, which would leave
+// git's group without its keeper. The forking thread is locked until the supervisor ended: the
+// supervisor's parent-death signal (Linux) follows that thread, not the agent's process.
+func (s *Store) runFetch(ctx context.Context, held []*os.File, arguments []string) error {
+	closeHeld := func() error {
+		var failures []error
+		for _, file := range held {
+			failures = append(failures, file.Close())
+		}
+		return errors.Join(failures...)
+	}
 	pipes, err := openPipe()
 	if err != nil {
-		_ = lock.Close()
+		_ = closeHeld()
 		return err
 	}
 	seconds := strconv.Itoa(max(1, int(s.options.Timeout.Seconds())))
@@ -95,14 +111,16 @@ func (s *Store) runFetch(ctx context.Context, lock *os.File, arguments []string)
 	command := exec.CommandContext(ctx, s.options.Supervisor[0], supervision...) //nolint:gosec // G204: the agent's own executable and arguments
 	command.Env = s.environment()
 	command.Stdin = pipes.reader
-	command.ExtraFiles = []*os.File{lock}
+	command.ExtraFiles = held
 	command.Cancel = pipes.writer.Close // the supervisor kills git's group and ends
 	command.WaitDelay = waitDelay
 	var stderr bytes.Buffer
 	command.Stderr = &limitedBuffer{buffer: &stderr, limit: stderrLimit}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	started := command.Start()
-	// The supervisor holds the lock and the pipe's read end now, the agent no longer.
-	closeError := errors.Join(lock.Close(), pipes.reader.Close())
+	// The supervisor holds the files and the pipe's read end now, the agent no longer.
+	closeError := errors.Join(closeHeld(), pipes.reader.Close())
 	if started != nil {
 		_ = pipes.writer.Close()
 		return fmt.Errorf("start the fetch's supervisor: %w", started)
@@ -114,12 +132,12 @@ func (s *Store) runFetch(ctx context.Context, lock *os.File, arguments []string)
 			_ = command.Wait()
 		}
 	}()
-	s.afterStart()
+	s.afterStart(command.Process.Pid)
 	err = command.Wait()
 	waited = true
 	_ = pipes.writer.Close() // the supervisor has ended; its stdin's end says nothing more
 	if closeError != nil {
-		return errors.Join(err, fmt.Errorf("hand the lock to the supervisor: %w", closeError))
+		return errors.Join(err, fmt.Errorf("hand the held files to the supervisor: %w", closeError))
 	}
 	return classify(ctx, command, err, stderr.String())
 }
@@ -182,12 +200,17 @@ func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error 
 		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
 	}
 	defer release() // held across the listing and the deletion
-	if err := s.removeStaleLocks(project); err != nil {
-		return err
-	}
 	store := s.GitDirectory(project)
 	if _, err := os.Stat(store); errors.Is(err, os.ErrNotExist) {
 		return nil // nothing was fetched, nothing is pinned
+	}
+	owned, err := takeStore(ctx, store)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = owned.Close() }() // its git processes are this call's and ended
+	if err := s.removeStaleLocks(project); err != nil {
+		return err
 	}
 	refs, err := s.git(ctx, store, "for-each-ref", "--format=%(refname)", "refs/pins/"+pin+"/")
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -149,44 +150,47 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 	server.requireLockFree(t)
 }
 
-// A fetch that hangs is killed by its timeout process; a canceled one by its context; a panic
-// kills it before it goes on. In each case no process of it holds the server's lock afterwards.
+// A fetch that hangs is killed by its supervisor at the deadline, a canceled one by its context, a
+// panicking one before the panic goes on. Its git has descendants that hold the locks too, so only
+// a kill of the whole group frees them (review of #97).
 func TestAFetchThatDoesNotEndLeavesNoProcess(t *testing.T) {
 	t.Parallel()
-	hanging := hangingGit(t)
-
-	t.Run("the timeout", func(t *testing.T) {
+	t.Run("the deadline", func(t *testing.T) {
 		t.Parallel()
 		server := newServer(t, "sha1")
 		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		store := server.storeWith(t, func(options *hostshare.Options) { options.Git, options.Timeout = hanging, time.Second })
+		hanging := hangingGit(t)
+		store := server.storeWith(t, func(options *hostshare.Options) { options.Git, options.Timeout = hanging.path, time.Second })
 
 		_, err := store.Fetch(t.Context(), server.project, "run", commit)
 
 		require.ErrorIs(t, err, hostshare.ErrTimedOut)
-		server.requireLockFree(t)
+		hanging.requireStarted(t)
+		server.requireLocksFree(t, store)
 	})
 	t.Run("a cancellation", func(t *testing.T) {
 		t.Parallel()
 		server := newServer(t, "sha1")
 		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging })
-		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
+		hanging := hangingGit(t)
+		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging.path })
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { hanging.awaitStarted(); cancel() }()
 		began := time.Now()
 
 		_, err := store.Fetch(ctx, server.project, "run", commit)
 
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Less(t, time.Since(began), 5*time.Second)
-		server.requireLockFree(t)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Less(t, time.Since(began), 10*time.Second)
+		server.requireLocksFree(t, store)
 	})
 	t.Run("a panic", func(t *testing.T) {
 		t.Parallel()
 		server := newServer(t, "sha1")
 		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging })
-		hostshare.PanicAfterStart(store)
+		hanging := hangingGit(t)
+		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging.path })
+		hostshare.AnnounceStart(store, func(int) { hanging.awaitStarted(); panic("an injected panic after the fetch started") })
 
 		panicked := func() (recovered any) {
 			defer func() { recovered = recover() }()
@@ -195,28 +199,30 @@ func TestAFetchThatDoesNotEndLeavesNoProcess(t *testing.T) {
 		}()
 
 		require.NotNil(t, panicked)
-		server.requireLockFree(t)
+		server.requireLocksFree(t, store)
 	})
 }
 
 // The supervisor kills git's whole group when the agent goes, whether the agent's end of the pipe
-// closes or the agent is killed: the server's lock is free at once, not at the deadline (B117
-// (6)).
+// closes or the agent is killed: the locks are free at once, not at the deadline (B117 (6)).
 func TestTheSupervisorEndsTheFetchWhenTheAgentGoes(t *testing.T) {
 	t.Parallel()
-	hanging := hangingGit(t)
 	t.Run("the pipe's end", func(t *testing.T) {
 		t.Parallel()
 		server := newServer(t, "sha1")
+		hanging := hangingGit(t)
 		lock, err := os.Open(filepath.Join(server.repository, "builder-collection.lock"))
 		require.NoError(t, err)
 		require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_SH))
 		reader, writer, err := os.Pipe()
 		require.NoError(t, err)
-		supervisor := exec.CommandContext(t.Context(), os.Args[0], "agent", hostshare.SupervisorCommand, "--deadline", "60", "--", hanging, "fetch") //nolint:gosec // G204: this test binary
-		supervisor.Stdin, supervisor.ExtraFiles = reader, []*os.File{lock}
+		owned, err := os.Create(filepath.Join(t.TempDir(), "builder-store.lock"))
+		require.NoError(t, err)
+		supervisor := exec.CommandContext(t.Context(), os.Args[0], "agent", hostshare.SupervisorCommand, "--deadline", "60", "--", hanging.path, "fetch") //nolint:gosec // G204: this test binary
+		supervisor.Stdin, supervisor.ExtraFiles = reader, []*os.File{lock, owned}
 		require.NoError(t, supervisor.Start())
-		require.NoError(t, errors.Join(lock.Close(), reader.Close()))
+		require.NoError(t, errors.Join(lock.Close(), owned.Close(), reader.Close()))
+		hanging.requireStarted(t)
 		requireLockHeld(t, server)
 
 		require.NoError(t, writer.Close())
@@ -230,21 +236,65 @@ func TestTheSupervisorEndsTheFetchWhenTheAgentGoes(t *testing.T) {
 		t.Parallel()
 		server := newServer(t, "sha1")
 		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		agent := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // G204: this test binary, playing an agent
-		agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableCommit+"="+commit, variableGit+"="+hanging)
-		output, err := agent.StdoutPipe()
-		require.NoError(t, err)
-		require.NoError(t, agent.Start())
-		announced, err := bufio.NewReader(output).ReadString('\n')
-		require.NoError(t, err)
-		require.Equal(t, announcedStarted+"\n", announced)
+		hanging := hangingGit(t)
+		agent, _ := playAgentFetching(t, server, commit, hanging)
 		requireLockHeld(t, server)
 
 		require.NoError(t, agent.Process.Kill())
 		_ = agent.Wait()
 
-		server.requireLockFree(t)
+		server.requireLocksFree(t, server.store(t))
 	})
+}
+
+// A new agent never clears the store under a fetch of an agent before it whose processes still
+// live: it owns the store only once the last of them is gone (review of #97: with the old
+// supervisor stopped and the old agent killed, the new one deleted shallow.lock under the old git).
+func TestANewAgentWaitsForTheLastProcessOfAnOldFetch(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	hanging := hangingGit(t)
+	agent, supervisor := playAgentFetching(t, server, commit, hanging)
+	require.NoError(t, syscall.Kill(supervisor, syscall.SIGSTOP))
+	require.NoError(t, agent.Process.Kill())
+	_ = agent.Wait()
+	next := server.store(t)
+	shallowLock := filepath.Join(next.GitDirectory(server.project), "shallow.lock")
+	require.NoError(t, os.WriteFile(shallowLock, nil, 0o600)) // the old git's, as far as the new agent knows
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, err := next.Fetch(ctx, server.project, "next", commit)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "own the store")
+	require.FileExists(t, shallowLock, "nothing is cleared while the old fetch's processes live")
+
+	require.NoError(t, syscall.Kill(supervisor, syscall.SIGCONT)) // it sees the old agent gone and ends its group
+	_, err = next.Fetch(t.Context(), server.project, "next", commit)
+	require.NoError(t, err)
+	require.NoFileExists(t, shallowLock)
+}
+
+// playAgentFetching starts this test binary as an agent that fetches commit with the hanging git
+// and answers it and the fetch's supervisor's pid once the git's descendants started.
+func playAgentFetching(t *testing.T, server *server, commit string, hanging *hanging) (*exec.Cmd, int) {
+	t.Helper()
+	agent := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // G204: this test binary, playing an agent
+	agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableCommit+"="+commit, variableGit+"="+hanging.path)
+	output, err := agent.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, agent.Start())
+	t.Cleanup(func() { _ = agent.Process.Kill(); _ = agent.Wait() })
+	announced, err := bufio.NewReader(output).ReadString('\n')
+	require.NoError(t, err)
+	fields := strings.Fields(strings.TrimPrefix(announced, announcedStarted))
+	require.Len(t, fields, 1, "announced %q", announced)
+	supervisor, err := strconv.Atoi(fields[0])
+	require.NoError(t, err)
+	hanging.requireStarted(t)
+	return agent, supervisor
 }
 
 // requireLockHeld requires the repository's lock held by a fetch: a collection cannot take it.
@@ -256,8 +306,8 @@ func requireLockHeld(t *testing.T, server *server) {
 	require.ErrorIs(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), syscall.EWOULDBLOCK, "the fetch holds the server's lock")
 }
 
-// The stores' size and packs are unlabelled gauges kept as running totals: a store is read whole
-// at its first fetch, every later fetch adds its new pack (B92: one pack per fetch until W9b
+// The stores' size and packs are unlabelled gauges kept as running totals: every store is read
+// whole at the agent's start (a new one at its first fetch), every later fetch adds its new pack (B92: one pack per fetch until W9b
 // compacts the store).
 func TestTheStoresSizeAndPacksAreMeasured(t *testing.T) {
 	t.Parallel()
@@ -282,10 +332,14 @@ func TestTheStoresSizeAndPacksAreMeasured(t *testing.T) {
 	stores := directoryBytes(t, store.GitDirectory(server.project)) + directoryBytes(t, store.GitDirectory(other.project))
 	require.InDelta(t, float64(stores), gauges["builder_agent_store_bytes"], 0, "the running total equals the stores' objects")
 
-	restarted := server.storeWith(t, func(options *hostshare.Options) { options.Registerer = prometheus.NewRegistry() })
-	_, err := restarted.Fetch(t.Context(), server.project, "after", first)
-	require.NoError(t, err)
-	require.Equal(t, directoryBytes(t, store.GitDirectory(server.project)), directoryBytes(t, restarted.GitDirectory(server.project)))
+	require.NoError(t, store.Unpin(t.Context(), server.project, "pin"))
+	// An agent started again reads every store once: its totals equal the disk's before any fetch,
+	// the stores it does not fetch again included (the other project).
+	restartedRegistry := prometheus.NewRegistry()
+	server.storeWith(t, func(options *hostshare.Options) { options.Registerer = restartedRegistry })
+	restarted := gather(t, restartedRegistry)
+	require.InDelta(t, float64(stores), restarted["builder_agent_store_bytes"], 0, "every store, read at the start")
+	require.InDelta(t, 3, restarted["builder_agent_store_packs"], 0)
 }
 
 // gather answers each unlabelled gauge's value by its name.
@@ -322,29 +376,34 @@ func TestStaleLocksOfADeadFetchAreRemovedAtTheNextTurn(t *testing.T) {
 	t.Parallel()
 	hanging := hangingGit(t)
 	for name, change := range map[string]func(options *hostshare.Options){
-		"a cancellation": func(options *hostshare.Options) { options.Git = hanging },
-		"a timeout":      func(options *hostshare.Options) { options.Git, options.Timeout = hanging, time.Second },
+		"a cancellation": func(options *hostshare.Options) { options.Git = hanging.path },
+		"a timeout":      func(options *hostshare.Options) { options.Git, options.Timeout = hanging.path, time.Second },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			server := newServer(t, "sha1")
 			commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+			_, err := server.store(t).Fetch(t.Context(), server.project, "first", commit) // the store exists
+			require.NoError(t, err)
 			dying := server.storeWith(t, change)
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			_, err := dying.Fetch(ctx, server.project, "run", commit)
+			_, err = dying.Fetch(ctx, server.project, "run", commit)
 			require.Error(t, err)
 			store := dying.GitDirectory(server.project)
 			// what a git fetch killed mid-way leaves behind
 			require.NoError(t, os.WriteFile(filepath.Join(store, "shallow.lock"), nil, 0o600))
 			require.NoError(t, os.MkdirAll(filepath.Join(store, "refs", "pins", "run"), 0o750))
 			require.NoError(t, os.WriteFile(filepath.Join(store, "refs", "pins", "run", commit+".lock"), nil, 0o600))
+			temporary := filepath.Join(store, "objects", "pack", "tmp_pack_left")
+			require.NoError(t, os.WriteFile(temporary, make([]byte, 4096), 0o600))
 
 			for _, next := range []*hostshare.Store{server.store(t), server.store(t)} {
 				_, err = next.Fetch(t.Context(), server.project, "run", commit)
 				require.NoError(t, err, "the dead fetch's locks are gone")
 			}
 			require.NoFileExists(t, filepath.Join(store, "shallow.lock"))
+			require.NoFileExists(t, temporary, "a killed fetch's temporary pack goes too")
 		})
 	}
 }
@@ -406,13 +465,35 @@ func TestAKillBeforeTheTimeoutIsNoTimeout(t *testing.T) {
 	require.NotErrorIs(t, err, hostshare.ErrTimedOut)
 }
 
-// hangingGit is a git whose fetch never ends.
-func hangingGit(t *testing.T) string {
+// hanging is a git whose fetch never ends: it starts two descendants that hold every file it
+// was handed (the locks), says so in a file, and waits for them.
+type hanging struct {
+	path    string
+	started string
+}
+
+func hangingGit(t *testing.T) *hanging {
 	t.Helper()
-	hanging := filepath.Join(t.TempDir(), "git")
-	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) exec sleep 60;; esac\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(hanging, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
-	return hanging
+	directory := t.TempDir()
+	created := &hanging{path: filepath.Join(directory, "git"), started: filepath.Join(directory, "started")}
+	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) sleep 60 & sleep 60 & echo started > '" + created.started + "'; wait; exit 0;; esac\nexec git \"$@\"\n"
+	require.NoError(t, os.WriteFile(created.path, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	return created
+}
+
+// awaitStarted waits until the fetch's descendants run, at most 30 s.
+func (h *hanging) awaitStarted() {
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(h.started); err == nil {
+			return
+		}
+	}
+}
+
+func (h *hanging) requireStarted(t *testing.T) {
+	t.Helper()
+	h.awaitStarted()
+	require.FileExists(t, h.started, "the fetch's descendants started")
 }
 
 // server is a test's data directory with one project's bare repository, as the server keeps it.
@@ -465,6 +546,20 @@ func (s *server) lockExclusively(t *testing.T) *os.File {
 	require.NoError(t, err)
 	require.NoError(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
 	return file
+}
+
+// requireLocksFree requires the server's lock and the store's free within moments.
+func (s *server) requireLocksFree(t *testing.T, store *hostshare.Store) {
+	t.Helper()
+	s.requireLockFree(t)
+	require.Eventually(t, func() bool {
+		file, err := os.OpenFile(filepath.Join(store.GitDirectory(s.project), "builder-store.lock"), os.O_RDWR, 0)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = file.Close() }()
+		return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil
+	}, 2*time.Second, 10*time.Millisecond, "no process of the fetch owns the store")
 }
 
 // requireLockFree requires the repository's lock free within moments: every process of a fetch

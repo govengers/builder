@@ -72,12 +72,13 @@ type Store struct {
 	// writes a shallow store's `shallow` file under a lock of its own, which a second fetch at once
 	// fails on, and every lock file found at the start of a turn is stale.
 	fetching sync.Map // uuid.UUID -> chan struct{} of capacity 1
-	// accounts are the stores' sizes, kept as running totals: a store is read whole once, at its
-	// first fetch in this process, and every later fetch adds the files of its new pack.
+	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at New
+	// (a new one at its first fetch), and every later fetch adds the files of its new pack.
 	accountsMutex sync.Mutex
 	accounts      map[uuid.UUID]*account
-	// afterStart is a test's seam (export_test.go): it runs once a fetch's process started.
-	afterStart func()
+	// afterStart is a test's seam (export_test.go): it runs once a fetch's supervisor started, with
+	// its pid.
+	afterStart func(supervisor int)
 }
 
 // account is one store's size: its bytes, its packs, and the files of its packs directory known.
@@ -108,7 +109,7 @@ func New(options *Options) (*Store, error) {
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout
 	}
-	store := &Store{options: resolved, afterStart: func() {}, accounts: map[uuid.UUID]*account{}}
+	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[uuid.UUID]*account{}}
 	store.bytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
 		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. It only grows until W9b prunes and compacts the stores (design B92).",
@@ -121,6 +122,9 @@ func New(options *Options) (*Store, error) {
 		if err := resolved.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("hostshare: register metrics: %w", err)
 		}
+	}
+	if err := store.readAll(); err != nil {
+		return nil, err
 	}
 	return store, nil
 }

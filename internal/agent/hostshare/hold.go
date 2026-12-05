@@ -40,14 +40,14 @@ func takeHold(ctx context.Context, repository string) (*os.File, error) {
 		_ = syscall.Flock(int(gate.Fd()), syscall.LOCK_UN) // before the close: a process forked meanwhile holds no gate
 		_ = gate.Close()
 	}()
-	if err := waitForLock(ctx, gate); err != nil {
+	if err := waitForLock(ctx, gate, syscall.LOCK_SH); err != nil {
 		return nil, fmt.Errorf("hostshare: hold the objects of %s: the gate: %w", repository, err)
 	}
 	lock, err := openLockFile(filepath.Join(repository, collectionLock))
 	if err != nil {
 		return nil, err
 	}
-	if err := waitForLock(ctx, lock); err != nil {
+	if err := waitForLock(ctx, lock, syscall.LOCK_SH); err != nil {
 		_ = lock.Close()
 		return nil, fmt.Errorf("hostshare: hold the objects of %s: the lock: %w", repository, err)
 	}
@@ -64,16 +64,16 @@ func openLockFile(path string) (*os.File, error) {
 	return file, nil
 }
 
-// waitForLock takes a shared flock on file, trying again with backoff until ctx ends; a wait that
-// ends while a collection holds the lock says so besides ctx's error.
-func waitForLock(ctx context.Context, file *os.File) error {
+// waitForLock takes flock how on file, trying again with backoff until ctx ends; a wait that ends
+// while another holds the lock says so besides ctx's error.
+func waitForLock(ctx context.Context, file *os.File, how int) error {
 	wait := lockWaitFirst
 	held := func(err error) error { return err }
 	for {
 		if err := ctx.Err(); err != nil {
 			return held(err)
 		}
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB)
 		if err == nil {
 			return nil
 		}
@@ -90,4 +90,24 @@ func waitForLock(ctx context.Context, file *os.File) error {
 		}
 		wait = min(2*wait, lockWaitCap)
 	}
+}
+
+// storeLock is the file of a store's ownership: Fetch and Unpin take it exclusively before they
+// touch the store, and a fetch's supervisor and every process of its git group inherit it, so it
+// stays held until the last process of that fetch exits. A turn that holds it knows no git process
+// of an earlier fetch, of this agent or of one before it, still writes the store.
+const storeLock = "builder-store.lock"
+
+// takeStore takes the store's ownership, waiting with backoff until ctx ends while an earlier
+// fetch's processes live.
+func takeStore(ctx context.Context, store string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(store, storeLock), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: the store's own lock file
+	if err != nil {
+		return nil, fmt.Errorf("hostshare: open the store's lock: %w", err)
+	}
+	if err := waitForLock(ctx, file, syscall.LOCK_EX); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("hostshare: own the store %s: %w", store, err)
+	}
+	return file, nil
 }

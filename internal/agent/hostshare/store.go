@@ -127,8 +127,8 @@ func (s *Store) environment() []string {
 	}
 }
 
-// account answers the project's store's size after a fetch: read whole at the store's first
-// fetch in this process, then by its packs directory's new files alone (each fetch writes one
+// account answers the project's store's size after a fetch: read whole at New or at the store's
+// first fetch, then by its packs directory's new files alone (each fetch writes one
 // pack, B92), stat'ing only those. The caller holds the store's turn. The stores' totals are the
 // gauges.
 func (s *Store) account(project uuid.UUID) (account, error) {
@@ -151,7 +151,7 @@ func (s *Store) account(project uuid.UUID) (account, error) {
 		return account{}, err
 	}
 	for _, entry := range entries {
-		if current.known[entry.Name()] || !entry.Type().IsRegular() {
+		if current.known[entry.Name()] || !entry.Type().IsRegular() || strings.HasPrefix(entry.Name(), "tmp_") {
 			continue
 		}
 		information, err := entry.Info()
@@ -169,12 +169,37 @@ func (s *Store) account(project uuid.UUID) (account, error) {
 	return *current, nil
 }
 
+// readAll reads every store of the data directory once, at New: the gauges are every store's
+// totals from the agent's start, not only those fetched since.
+func (s *Store) readAll() error {
+	stores, err := filepath.Glob(filepath.Join(s.options.DataDirectory, "agent", "git", "*.git"))
+	if err != nil {
+		return err
+	}
+	s.accountsMutex.Lock()
+	defer s.accountsMutex.Unlock()
+	for _, store := range stores {
+		project, err := uuid.Parse(strings.TrimSuffix(filepath.Base(store), ".git"))
+		if err != nil {
+			continue // not a project's store
+		}
+		read, err := s.readWhole(project)
+		if err != nil {
+			return fmt.Errorf("hostshare: read the store of %s: %w", project, err)
+		}
+		s.accounts[project] = read
+		s.bytes.Add(float64(read.bytes))
+		s.packs.Add(float64(read.packs))
+	}
+	return nil
+}
+
 // readWhole reads the size of every file of the store's objects once.
 func (s *Store) readWhole(project uuid.UUID) (*account, error) {
 	read := &account{known: map[string]bool{}}
 	packs := filepath.Join(s.GitDirectory(project), "objects", "pack")
 	err := filepath.WalkDir(filepath.Join(s.GitDirectory(project), "objects"), func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.Type().IsRegular() {
+		if err != nil || !entry.Type().IsRegular() || strings.HasPrefix(entry.Name(), "tmp_") {
 			return err
 		}
 		information, err := entry.Info()
@@ -203,24 +228,48 @@ var staleLocks = []string{
 	filepath.Join("objects", "info", "commit-graph.lock"),
 }
 
-// removeStaleLocks removes the store's stale lock files: those of staleLocks and every *.lock
-// below refs/. The caller holds the store's turn.
+// removeStaleLocks removes what a fetch killed mid-way left: the lock files of staleLocks, every
+// *.lock below refs/, and the temporary packs objects/pack/tmp_* (up to a pack's size each). The
+// caller owns the store (takeStore), so no git process of an earlier fetch still runs in it.
 func (s *Store) removeStaleLocks(project uuid.UUID) error {
 	store := s.GitDirectory(project)
-	var failures []error
+	stale := make([]string, 0, len(staleLocks))
 	for _, name := range staleLocks {
-		if err := os.Remove(filepath.Join(store, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		stale = append(stale, filepath.Join(store, name))
+	}
+	temporaries, err := filepath.Glob(filepath.Join(store, "objects", "pack", "tmp_*"))
+	if err != nil {
+		return fmt.Errorf("hostshare: list the temporary packs of %s: %w", project, err)
+	}
+	failures := []error{removeEach(append(stale, temporaries...)), removeRefLocks(store)}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("hostshare: remove the stale locks of %s: %w", project, err)
+	}
+	return nil
+}
+
+// removeEach removes every path that exists.
+func removeEach(paths []string) error {
+	var failures []error
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			failures = append(failures, err)
 		}
 	}
+	return errors.Join(failures...)
+}
+
+// removeRefLocks removes every *.lock below the store's refs/, through os.Root.
+func removeRefLocks(store string) error {
 	root, err := os.OpenRoot(store)
 	if errors.Is(err, fs.ErrNotExist) {
-		return errors.Join(failures...)
+		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("hostshare: open the store of %s: %w", project, err)
+		return err
 	}
 	defer func() { _ = root.Close() }() // read and removals done
+	var failures []error
 	err = fs.WalkDir(root.FS(), "refs", func(path string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -235,10 +284,7 @@ func (s *Store) removeStaleLocks(project uuid.UUID) error {
 		}
 		return nil
 	})
-	if err := errors.Join(append(failures, err)...); err != nil {
-		return fmt.Errorf("hostshare: remove the stale locks of %s: %w", project, err)
-	}
-	return nil
+	return errors.Join(append(failures, err)...)
 }
 
 // stderrLimit bounds what a git process's standard error keeps: enough to classify its failure.
