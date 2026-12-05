@@ -698,31 +698,58 @@ func orphans(pids string) int {
 }
 
 // A git that would write a project repository's refs without its refs lock is refused, never
-// run, and so is one with limits beside it (limit-exec would drop the lock's descriptor); a git
-// outside the project repositories, a reader and receive-pack's advertisement run (B75).
+// run, whatever its spelling (every known ref writer, -C and --git-dir in its arguments, a path
+// through a link), and so is one with limits beside it (limit-exec would drop the lock's
+// descriptor); a reader, receive-pack's advertisement, a git outside the project repositories and
+// a writer under its lock run (B75).
 func TestARefWriterWithoutItsRefsLockIsRefused(t *testing.T) {
 	t.Parallel()
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	path := repositories.Path(project)
-	commit := gitInput(t, path, "", "hash-object", "-w", "--stdin")
-	_, err := repositories.GitCall(t.Context(), git.TestCall{Directory: path}, "update-ref", "refs/other/a", commit)
-	require.ErrorIs(t, err, git.ErrUnfencedRefWriter, "update-ref without the lock")
-	_, err = repositories.GitCall(t.Context(), git.TestCall{Stdin: strings.NewReader("")}, "receive-pack", "--stateless-rpc", path)
-	require.ErrorIs(t, err, git.ErrUnfencedRefWriter, "receive-pack without the lock")
-	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: path, Refs: path, Limited: true}, "update-ref", "refs/other/a", commit)
-	require.ErrorIs(t, err, git.ErrUnfencedRefWriter, "the lock with limits")
-	require.Empty(t, gitOutput(t, path, "for-each-ref", "refs/other/"), "nothing ran")
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	commit := caller.snapshot()
+	caller.git("push", "--quiet", path, commit+":refs/seed/main")
+	linked := filepath.Join(t.TempDir(), "linked.git")
+	require.NoError(t, os.Symlink(path, linked))
+	other := t.TempDir()
+	gitOutput(t, other, "init", "--quiet", "--bare")
 
-	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: path}, "for-each-ref")
+	for name, call := range map[string]struct {
+		call      git.TestCall
+		arguments []string
+	}{
+		"update-ref":                 {git.TestCall{Directory: path}, []string{"update-ref", "refs/other/a", commit}},
+		"receive-pack":               {git.TestCall{Stdin: strings.NewReader("")}, []string{"receive-pack", "--stateless-rpc", path}},
+		"fetch":                      {git.TestCall{Directory: path}, []string{"fetch", other, "+refs/heads/*:refs/fetched/*"}},
+		"branch":                     {git.TestCall{Directory: path}, []string{"branch", "made", commit}},
+		"tag":                        {git.TestCall{Directory: path}, []string{"tag", "made", commit}},
+		"symbolic-ref":               {git.TestCall{Directory: path}, []string{"symbolic-ref", "refs/other/link", "refs/other/a"}},
+		"pack-refs":                  {git.TestCall{Directory: path}, []string{"pack-refs", "--all"}},
+		"gc":                         {git.TestCall{Directory: path}, []string{"gc"}},
+		"reflog":                     {git.TestCall{Directory: path}, []string{"reflog", "expire", "--all"}},
+		"--git-dir= first":           {git.TestCall{}, []string{"--git-dir=" + path, "update-ref", "refs/other/a", commit}},
+		"--git-dir first":            {git.TestCall{}, []string{"--git-dir", path, "branch", "made", commit}},
+		"-C first":                   {git.TestCall{}, []string{"-C", path, "tag", "made", commit}},
+		"-c first":                   {git.TestCall{Directory: path}, []string{"-c", "core.logAllRefUpdates=false", "update-ref", "refs/other/a", commit}},
+		"through a link":             {git.TestCall{Directory: linked}, []string{"update-ref", "refs/other/a", commit}},
+		"under its lock with limits": {git.TestCall{Directory: path, Refs: path, Limited: true}, []string{"update-ref", "refs/other/a", commit}},
+	} {
+		_, err := repositories.GitCall(t.Context(), call.call, call.arguments...)
+		require.ErrorIs(t, err, git.ErrUnfencedRefWriter, name)
+	}
+	require.Equal(t, "refs/seed/main", gitOutput(t, path, "for-each-ref", "--format=%(refname)"), "nothing ran")
+	require.NoFileExists(t, filepath.Join(path, "packed-refs"))
+
+	_, err := repositories.GitCall(t.Context(), git.TestCall{Directory: path}, "for-each-ref")
 	require.NoError(t, err, "a reader")
 	_, err = repositories.GitCall(t.Context(), git.TestCall{}, "receive-pack", "--stateless-rpc", "--advertise-refs", path)
 	require.NoError(t, err, "the advertisement")
-	scratch := t.TempDir()
-	gitOutput(t, scratch, "init", "--quiet", "--bare")
-	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: scratch}, "update-ref", "-d", "refs/none")
-	require.NoError(t, err, "a repository outside the project repositories")
+	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: other}, "update-ref", "refs/heads/x", commit)
+	require.Error(t, err, "git's own failure (the object is not there), not a refusal")
+	require.NotErrorIs(t, err, git.ErrUnfencedRefWriter, "a repository outside the project repositories")
 	_, err = repositories.GitCall(t.Context(), git.TestCall{Directory: path, Refs: path}, "update-ref", "refs/other/a", commit)
 	require.NoError(t, err, "under its lock")
 }
@@ -758,4 +785,89 @@ func TestAFailureOfItsOwnBesideALivePackedRefsLockAnswersAtOnce(t *testing.T) {
 	began := time.Now()
 	require.ErrorIs(t, repositories.Pin(t.Context(), project, uuid.Must(uuid.NewV7()), strings.Repeat("e", 40)), model.ErrCommitNotFound)
 	require.Less(t, time.Since(began), 5*time.Second, "no wait for the refs lock")
+}
+
+// A push recovers only a run's ref that a stale lock kept out: the ref missing and its lock there
+// recovers (the client's next push passes); the ref there beside its lock, or the ref missing
+// without its lock (a refusal of the hook), removes nothing, though another stale lock is there
+// (B75).
+func TestAPushRecoversOnlyARefAStaleLockKeptOut(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	path := repositories.Path(project)
+	caller := newCheckout(t)
+	// push pushes a commit of content to ref (forced with a leading +) as the run's push, and
+	// answers once the server's side of it ended: a server of its own per push, closed after it,
+	// waits for its handler.
+	push := func(run uuid.UUID, ref, content string) error {
+		server := runsServer(t, repositories, project)
+		caller.write("main.go", content)
+		destination, forced := strings.CutPrefix(ref, "+")
+		refspec := caller.snapshot() + ":" + destination
+		if forced {
+			refspec = "+" + refspec
+		}
+		_, err := caller.push(server.URL+"/git/"+run.String()+".git", refspec)
+		server.Close()
+		return err
+	}
+	runs := filepath.Join(path, "refs", "runs")
+	require.NoError(t, os.MkdirAll(runs, 0o750))
+
+	kept := uuid.Must(uuid.NewV7())
+	keptLock := filepath.Join(runs, kept.String()+".lock")
+	require.NoError(t, os.WriteFile(keptLock, nil, 0o600))
+	require.Error(t, push(kept, "refs/runs/"+kept.String(), "package one\n"), "the stale lock keeps the push out")
+	require.NoFileExists(t, keptLock, "recovered")
+	require.NoError(t, push(kept, "refs/runs/"+kept.String(), "package one\n"), "the next push passes")
+
+	other := filepath.Join(path, "refs", "pins", "other.lock")
+	require.NoError(t, os.MkdirAll(filepath.Dir(other), 0o750))
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+	require.NoError(t, os.WriteFile(keptLock, nil, 0o600))
+	require.Error(t, push(kept, "+refs/runs/"+kept.String(), "package two\n"), "the ref is there already: the hook refuses a forced push")
+	require.FileExists(t, keptLock, "the ref is there: nothing recovered")
+	require.FileExists(t, other)
+	require.NoError(t, os.Remove(keptLock))
+
+	refused := uuid.Must(uuid.NewV7())
+	require.Error(t, push(refused, "refs/runs/"+uuid.NewString(), "package three\n"), "the hook refuses another run's ref")
+	require.FileExists(t, other, "the run's ref missing without its lock: nothing recovered")
+}
+
+// preparedTransaction starts git update-ref --stdin on the repository with commands, holding the
+// repository's refs lock shared and handing it on as the server does, and waits until git
+// prepared the transaction: a live writer that holds its ref locks. commit lets it commit and
+// answers how it ended.
+func preparedTransaction(t *testing.T, repository, commands string) (commit func() error) {
+	t.Helper()
+	shared, err := os.OpenFile(filepath.Join(repository, "builder-refs.lock"), os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // G302, G304: the test's repository
+	require.NoError(t, err)
+	require.NoError(t, syscall.Flock(int(shared.Fd()), syscall.LOCK_SH))
+	command := exec.CommandContext(t.Context(), "git", "-C", repository, "update-ref", "--stdin")
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "LANG=C")
+	command.ExtraFiles = []*os.File{shared}
+	input, err := command.StdinPipe()
+	require.NoError(t, err)
+	output, err := command.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, command.Start())
+	require.NoError(t, shared.Close()) // git holds it now
+	_, err = io.WriteString(input, "start\n"+commands+"prepare\n")
+	require.NoError(t, err)
+	lines := bufio.NewScanner(output)
+	for lines.Scan() && lines.Text() != "prepare: ok" {
+	}
+	require.Equal(t, "prepare: ok", lines.Text(), "git prepared the transaction")
+	return func() error {
+		if _, err := io.WriteString(input, "commit\n"); err != nil {
+			return err
+		}
+		_ = input.Close()
+		for lines.Scan() {
+		}
+		return command.Wait()
+	}
 }

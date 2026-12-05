@@ -199,11 +199,10 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 		refs: r.Path(project), configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
 	})
-	if ctx.Err() == nil {
-		// The push's answer is written: a recovery that fails is on the event only
-		// (recoverRefLocks), and the next push or pass tries again.
-		r.recoverPush(ctx, project, run)
-	}
+	// The push's answer is written, and the client may have gone with it, ending the request's
+	// context: the recovery runs on its own, bounded by recoveryWait. One that fails is on the
+	// event only (recoverRefLocks), and the next push or pass tries again.
+	r.recoverPush(context.WithoutCancel(ctx), project, run)
 	return err
 }
 
@@ -599,8 +598,8 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 var errUnfencedRefWriter = errors.New("git: a ref writer of a project repository runs under its refs lock, without limits")
 
 // run runs one git process as git says. It refuses a git that writes a project repository's refs
-// (update-ref, receive-pack but its advertisement) without call.refs, and call.refs together with
-// limits: limit-exec hands its child descriptors 0 to 2 only, so the refs lock would be lost.
+// (writesProjectRefs) without call.refs, and call.refs together with limits: limit-exec hands its
+// child descriptors 0 to 2 only, so the refs lock would be lost.
 func (r *Repositories) run(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	if repository, writes := r.writesProjectRefs(directory, call.arguments); writes && call.refs == "" {
 		return nil, fmt.Errorf("%w: %s in %s without its refs lock", errUnfencedRefWriter, call.arguments[0], repository)
@@ -637,23 +636,72 @@ func (r *Repositories) run(ctx context.Context, directory string, call gitCall) 
 	return result.Stdout, nil
 }
 
-// writesProjectRefs answers the project repository whose refs the git writes, if it writes any:
-// update-ref in its directory, receive-pack (but its advertisement) in the repository it names.
-// A git in a repository outside <data>/git (a fetch's scratch repository) is none.
+// refWriters are the git subcommands known to write a repository's refs (B75): run on a project
+// repository, each needs its refs lock. receive-pack's advertisement writes none.
+var refWriters = []string{"update-ref", "receive-pack", "fetch", "branch", "tag", "symbolic-ref", "pack-refs", "gc", "reflog"}
+
+// writesProjectRefs answers the project repository whose refs the git writes, if it writes any: a
+// subcommand of refWriters, in its directory as -C and --git-dir in arguments place it (receive-pack
+// in the repository it names), compared with <data>/git after both are resolved through their
+// links. A git in a repository outside <data>/git (a fetch's scratch repository, a workspace) is
+// none.
 func (r *Repositories) writesProjectRefs(directory string, arguments []string) (string, bool) {
-	repository := ""
-	switch {
-	case len(arguments) == 0:
-		return "", false
-	case arguments[0] == "update-ref":
-		repository = directory
-	case arguments[0] == "receive-pack" && !slices.Contains(arguments, "--advertise-refs"):
-		repository = arguments[len(arguments)-1]
-	default:
+	repository, gitDirectory := directory, ""
+	index := 0
+	for index < len(arguments) && strings.HasPrefix(arguments[index], "-") {
+		switch option := arguments[index]; {
+		case option == "-C" && index+1 < len(arguments):
+			repository = joinPath(repository, arguments[index+1])
+			index++
+		case option == "--git-dir" && index+1 < len(arguments):
+			gitDirectory = arguments[index+1]
+			index++
+		case strings.HasPrefix(option, "--git-dir="):
+			gitDirectory = strings.TrimPrefix(option, "--git-dir=")
+		case option == "-c" && index+1 < len(arguments):
+			index++
+		}
+		index++
+	}
+	if index == len(arguments) || !slices.Contains(refWriters, arguments[index]) {
 		return "", false
 	}
-	inside, err := filepath.Rel(r.repositories, repository)
+	command := arguments[index:]
+	switch {
+	case command[0] == "receive-pack" && slices.Contains(command, "--advertise-refs"):
+		return "", false
+	case command[0] == "receive-pack":
+		repository = joinPath(repository, command[len(command)-1])
+	case gitDirectory != "":
+		repository = joinPath(repository, gitDirectory)
+	}
+	resolved, base := resolvedPath(repository), resolvedPath(r.repositories)
+	inside, err := filepath.Rel(base, resolved)
 	return repository, err == nil && inside != ".." && !strings.HasPrefix(inside, ".."+string(filepath.Separator))
+}
+
+// joinPath is path taken from directory, as git takes -C: an absolute path stands alone.
+func joinPath(directory, path string) string {
+	if filepath.IsAbs(path) || directory == "" {
+		return path
+	}
+	return filepath.Join(directory, path)
+}
+
+// resolvedPath is path absolute and through its links, as far as it exists (a repository not
+// created yet is compared by its parent).
+func resolvedPath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+		return resolved
+	}
+	if filepath.Dir(absolute) == absolute {
+		return absolute
+	}
+	return filepath.Join(resolvedPath(filepath.Dir(absolute)), filepath.Base(absolute))
 }
 
 // isolatedEnvironment is built from nothing (B111): the path, an empty home of the server's own,

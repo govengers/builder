@@ -110,44 +110,14 @@ func (r *Repositories) ResetMirror(ctx context.Context, project uuid.UUID, urlGe
 	return r.mirrorTransaction(ctx, project, commands.String())
 }
 
-// mirrorTransaction runs one `git update-ref --stdin` transaction of the mirror's refs. The caller
-// holds the project's lock (B114), under which the server alone writes refs/origin/: a lock file
-// there is one a transaction left when it was killed, and it is removed first, else every later
-// transaction naming its ref would fail. git is ended with SIGTERM, never a kill mid-transaction,
-// so it removes its own lock files.
+// mirrorTransaction runs one `git update-ref --stdin` transaction of the mirror's refs, under the
+// repository's refs lock like every ref write (B75): a lock file a killed transaction left fails
+// it with git's "File exists", and the write removes the stale locks under that lock held
+// exclusive and runs once more. git is ended with SIGTERM, never a kill mid-transaction, so it
+// removes its own lock files.
 func (r *Repositories) mirrorTransaction(ctx context.Context, project uuid.UUID, commands string) error {
-	if err := removeMirrorLocks(r.Path(project)); err != nil {
-		return err
-	}
 	_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands), interrupt: true})
 	return err
-}
-
-// removeMirrorLocks removes the lock files below a repository's refs/origin/ (B111), through
-// os.Root, so no link leads the removal out of the repository.
-func removeMirrorLocks(repository string) error {
-	root, err := os.OpenRoot(repository)
-	if err != nil {
-		return fmt.Errorf("git: remove the mirror's lock files: %w", err)
-	}
-	defer func() { _ = root.Close() }()
-	err = fs.WalkDir(root.FS(), "refs/origin", func(path string, entry fs.DirEntry, err error) error {
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return nil
-		case err != nil:
-			return err
-		case !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lock"):
-			if err := root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("git: remove the mirror's lock files: %w", err)
-	}
-	return nil
 }
 
 // PublishMirror changes mirror refs in one `git update-ref --stdin` transaction, every old value
