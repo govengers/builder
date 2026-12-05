@@ -614,7 +614,9 @@ func (m *Machine) Fence() {
 // Stop is the agent's stop (B86): it reports no free slot, starts nothing more, stops every
 // executing pair, which reports `finished` errored "the agent stopped", removes and releases its
 // sandbox, and returns once every execution ended and the leader settled every verdict (one it had
-// not written would be dropped with the connection), or ctx ended.
+// not written would be dropped with the connection), or ctx ended. Its frames are queued with
+// its transitions; its return, at ctx's end too, queues none, so a Flush on the same deadline
+// loses nothing to it.
 func (m *Machine) Stop(ctx context.Context) {
 	m.mutex.Lock()
 	m.stopped = true

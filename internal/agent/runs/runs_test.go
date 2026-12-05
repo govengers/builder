@@ -941,3 +941,32 @@ func TestManyRemovalsLeaveNothingBehind(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).Free == 100 }, 10*time.Second, 5*time.Millisecond)
 }
+
+// A stop that reaches its bound with a verdict the leader never settles queues no frame on its
+// return: the frames it caused were queued while it waited, so a Flush on the same deadline
+// writes everything (B86).
+func TestAStopAtItsBoundQueuesNothingOnItsReturn(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	bounded, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		agent.Stop(bounded) // the leader never settles: it returns at its bound
+	}()
+	agent.wire.await(t, func(frame any) bool { // the stop's last capacity, while it still waits
+		capacity, ok := frame.(protocol.CapacityReport)
+		return ok && capacity.Free == 0 && len(capacity.Occupied) == 0
+	})
+	require.Positive(t, count(agent.wire.sent(), finishedOf(run)))
+	require.Positive(t, count(agent.wire.sent(), releasedOf(run)))
+	before := len(agent.wire.sent())
+	<-stopped
+	require.Error(t, bounded.Err(), "the stop waited to its bound")
+	agent.Flush(context.Background())
+	require.Len(t, agent.wire.sent(), before, "the stop's return queued a frame")
+}

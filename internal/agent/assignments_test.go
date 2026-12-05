@@ -414,7 +414,7 @@ func TestAnUnreadableStoreEndsTheStartWithoutALeak(t *testing.T) {
 }
 
 // leaderFake is a leader of one connection: it welcomes the agent, assigns run, settles every
-// finished and records the agent's frames until the connection ends.
+// finished if settles says so, and records the agent's frames until the connection ends.
 type leaderFake struct {
 	server *httptest.Server
 	mutex  sync.Mutex
@@ -422,7 +422,7 @@ type leaderFake struct {
 	closed chan struct{}
 }
 
-func newLeaderFake(t *testing.T, run uuid.UUID) *leaderFake {
+func newLeaderFake(t *testing.T, run uuid.UUID, settles bool) *leaderFake {
 	t.Helper()
 	fake := &leaderFake{closed: make(chan struct{})}
 	var once sync.Once
@@ -452,7 +452,7 @@ func newLeaderFake(t *testing.T, run uuid.UUID) *leaderFake {
 			fake.mutex.Lock()
 			fake.frames = append(fake.frames, data)
 			fake.mutex.Unlock()
-			if frameType, _ := protocol.TypeOf(data); frameType == protocol.TypeFinished {
+			if frameType, _ := protocol.TypeOf(data); settles && frameType == protocol.TypeFinished {
 				_ = conn.WriteJSON(protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"})
 			}
 		}
@@ -485,17 +485,28 @@ func (f *leaderFake) received(t *testing.T) []any {
 }
 
 // The agent's stop writes its run's released and its last capacity, with no slot occupied, before
-// its socket closes: the leader's view of its slots is right without a restart (B84, B86).
+// its socket closes: the leader's view of its slots is right without a restart (B84, B86); also
+// when the leader never settles the verdict and the stop runs to its bound.
 func TestTheStopsLastFramesReachTheLeader(t *testing.T) {
 	t.Parallel()
+	for name, settles := range map[string]bool{"settled": true, "never settled": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stopsLastFramesReachTheLeader(t, settles)
+		})
+	}
+}
+
+func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
+	t.Helper()
 	run := uuid.New()
-	leader := newLeaderFake(t, run)
+	leader := newLeaderFake(t, run, settles)
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executor: executor, Store: newMemoryStore(), StopBound: 2 * time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)

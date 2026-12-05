@@ -172,13 +172,13 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		case <-running.Done():
 			return nil // another task ended the agent
 		}
-		bound := cmp.Or(h.options.StopBound, stopBound)
-		flushing, cancelFlush := context.WithTimeout(context.Background(), bound)
-		defer cancelFlush()
-		stopping, cancelStop := context.WithTimeout(flushing, bound-time.Duration(float64(bound)*float64(flushShare)/float64(stopBound)))
-		defer cancelStop()
-		machine.Stop(stopping)
-		machine.Flush(flushing)
+		// One deadline for both: the machine queues the stop's frames with its transitions and its
+		// sender writes them while Stop waits; Stop's return, at its bound too, queues nothing, so
+		// Flush needs no time of its own after it.
+		bounded, cancel := context.WithTimeout(context.Background(), cmp.Or(h.options.StopBound, stopBound))
+		defer cancel()
+		machine.Stop(bounded)
+		machine.Flush(bounded)
 		return errStopDone
 	}
 	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, stop}, []task{
@@ -188,13 +188,8 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 }
 
 // stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
-// container's usual termination grace; of it, flushShare is kept for the last frames, so a stop
-// that waits on a verdict the leader never settles still writes its last capacity. A shorter
-// StopBound keeps the same share.
-const (
-	stopBound  = 25 * time.Second
-	flushShare = 3 * time.Second
-)
+// container's usual termination grace.
+const stopBound = 25 * time.Second
 
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
