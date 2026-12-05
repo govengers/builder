@@ -130,11 +130,14 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 	server := newServer(t, "sha1")
 	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
 	store := server.store(t)
+	_, err := store.Fetch(t.Context(), server.project, "first", commit) // the store exists: the wait below is the lock's alone
+	require.NoError(t, err)
+	server.requireLockFree(t)
 	collection := server.lockExclusively(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	_, err := store.Fetch(ctx, server.project, "run", commit)
+	_, err = store.Fetch(ctx, server.project, "run", commit)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "the lock was held")
