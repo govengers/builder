@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/model"
@@ -91,6 +92,9 @@ type Options struct {
 	Logs          *runlog.Logs
 	Checkout      Checkout
 	Labels        map[string]string
+	// Registerer and Namespace, optional together, take the executor's metrics.
+	Registerer prometheus.Registerer
+	Namespace  string
 
 	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
 	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
@@ -103,6 +107,7 @@ type Options struct {
 // Executor executes assignments in cold sandboxes (B86 to B90).
 type Executor struct {
 	options Options
+	metrics *metrics
 
 	mutex   sync.Mutex
 	writers map[uuid.UUID]logFile // by run: the logs being written
@@ -122,7 +127,11 @@ func New(options Options) (*Executor, error) {
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
-	return &Executor{options: options, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+	metrics, err := newMetrics(options.Registerer, options.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return &Executor{options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
 }
 
 // logFile is a run's log as the executor writes it: runlog's Writer.
@@ -316,6 +325,8 @@ func (r Result) Release(ctx context.Context) error {
 // sent, the evidence of its end read. A sandbox that could not be prepared is `errored`. The
 // caller saves the outcome, sends `finished`, then calls Result.Release.
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
+	e.metrics.executing.Inc()
+	defer e.metrics.executing.Dec()
 	writer, err := e.options.openLog(assignment.Run)
 	if err != nil {
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
@@ -336,6 +347,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		evidence, follow := e.supervise(ctx, box, assignment, writer)
 		collected := time.Now()
 		result.Outcome = Verdict(evidence)
+		e.metrics.observe(evidence)
 		if follow != nil {
 			result.Stages.Handoff = between(box.claimed, follow.startedAt)
 			result.Stages.Command = between(follow.startedAt, follow.exitedAt)
@@ -351,6 +363,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	if closeErr == nil {
 		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
 	}
+	e.options.Logs.End(assignment.Run) // the log is complete: its followers (the relay) learn so
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
@@ -949,6 +962,7 @@ func (e *Executor) echoes(session *Session) bool {
 // slowPath kills the container, waits for its end and adds the runtime's word on memory (B88):
 // the counter read before the kill stays decisive above 0.
 func (e *Executor) slowPath(ctx context.Context, box *sandbox, evidence Evidence) Evidence {
+	evidence.SlowPath = true
 	_ = e.options.Runtime.KillContainer(ctx, box.container)
 	bound := time.NewTimer(endTimeout)
 	defer bound.Stop()

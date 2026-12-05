@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/engine"
@@ -837,4 +839,57 @@ func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:parall
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, "the run's log could not be written: the directory's sync failed", result.Outcome.Summary)
 	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
+}
+
+// The executor counts the evidence of every run's end by kind, every kind at 0 from the start,
+// and the runs it executes (B88).
+func TestTheEvidenceIsCountedByKind(t *testing.T) {
+	t.Parallel()
+	registry := prometheus.NewRegistry()
+	registered := func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Registerer, options.Namespace = registry, "builder"
+			return options
+		}
+	}
+	executesOn(t, time.Minute, greenScript, registered)
+	value := func(kind string) float64 {
+		families, err := registry.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != "builder_agent_evidence_total" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				if metric.GetLabel()[0].GetValue() == kind {
+					return metric.GetCounter().GetValue()
+				}
+			}
+		}
+		return -1
+	}
+	require.InDelta(t, 1, value("fast"), 0)
+	for _, kind := range []string{"slow", "events_lost", "memory_gone", "memory_missing", "no_report", "no_start", "stopped"} {
+		require.InDelta(t, 0, value(kind), 0, "%s registered at 0", kind)
+	}
+	problems, err := testutil.GatherAndLint(registry)
+	require.NoError(t, err)
+	require.Empty(t, problems)
+	require.InDelta(t, 0, testutil.ToFloat64(gaugeOf(t, registry, "builder_agent_runs_executing")), 0, "none executes after the run")
+}
+
+// gaugeOf is the registry's one gauge of that name.
+func gaugeOf(t *testing.T, registry *prometheus.Registry, name string) prometheus.Gauge {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == name {
+			gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "copy"})
+			gauge.Set(family.GetMetric()[0].GetGauge().GetValue())
+			return gauge
+		}
+	}
+	t.Fatalf("no gauge %s", name)
+	return nil
 }

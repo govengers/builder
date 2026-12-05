@@ -17,6 +17,7 @@ import (
 const (
 	outcomeFile  = "outcome.json"
 	releasedFile = "released"
+	logName      = "log" // runlog's, rooted at the agent's directory
 )
 
 // RunDirectory is the run's directory in the agent's directory.
@@ -129,6 +130,12 @@ func RemoveOutcome(directory string) error {
 // is no error.
 func RemoveReleased(directory string) error {
 	return removeDurably(directory, releasedFile)
+}
+
+// RemoveLog removes the run's log once the leader wants no more of it (B89): the relay's, after
+// the pair was settled and its log copied; none is no error.
+func RemoveLog(directory string) error {
+	return removeDurably(directory, logName)
 }
 
 // removeDurably removes name from directory and syncs the directory, so a restart does not find it
