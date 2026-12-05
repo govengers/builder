@@ -139,6 +139,7 @@ export interface RunItem {
   exitCode: number | null
   summary: string
   requestedBy: string
+  requestedByName: string
   cancelledBy: string | null
   createdAt: string
   queuedAt: string | null

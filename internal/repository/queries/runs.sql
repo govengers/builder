@@ -5,13 +5,15 @@ VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @s
 RETURNING id;
 
 -- name: ListRunsByIDs :many
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
-FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
-FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = @id;
 
 -- name: GetRunAt :one
@@ -63,8 +65,9 @@ SELECT push_token_hash FROM runs WHERE id = @id;
 -- name: ListRunsInStates :many
 -- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
 -- oldest first, one page after the run (after_created_at, after_id).
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
-FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;

@@ -270,7 +270,7 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 
 // newExecution wires, on the clients, the services that take a push, execute a run and dispatch
 // runs, and their controllers, in this order (LAY-002).
-func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*execution, error) {
+func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error), streams controller.StreamHolder) (*execution, error) {
 	values := options.Execution
 	if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
 		return nil, err
@@ -303,7 +303,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins})
+	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins, Holder: streams})
 	if err != nil {
 		return nil, err
 	}

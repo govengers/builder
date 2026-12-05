@@ -128,13 +128,15 @@ type RunItem struct {
 	ExitCode       *int       `json:"exitCode"`
 	Summary        string     `json:"summary"`
 	RequestedBy    uuid.UUID  `json:"requestedBy"`
-	CancelledBy    *uuid.UUID `json:"cancelledBy"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	QueuedAt       *time.Time `json:"queuedAt"`
-	StartedAt      *time.Time `json:"startedAt"`
-	FinishedAt     *time.Time `json:"finishedAt"`
-	CancelledAt    *time.Time `json:"cancelledAt"`
-	ServerVersion  *string    `json:"serverVersion"`
+	// RequestedByName is the name of the key that requested the run.
+	RequestedByName string     `json:"requestedByName"`
+	CancelledBy     *uuid.UUID `json:"cancelledBy"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	QueuedAt        *time.Time `json:"queuedAt"`
+	StartedAt       *time.Time `json:"startedAt"`
+	FinishedAt      *time.Time `json:"finishedAt"`
+	CancelledAt     *time.Time `json:"cancelledAt"`
+	ServerVersion   *string    `json:"serverVersion"`
 	// Stages are the boundaries the run passed between its states and what was measured on the
 	// way; stageDurations how long it spent in each stage both of whose ends it reached (design
 	// B8), in the order a run passes them.
