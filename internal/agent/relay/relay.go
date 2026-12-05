@@ -1,0 +1,331 @@
+// Package relay copies the agent's run logs to the leader (design B89): the agent's file is the
+// original, each pair the machine hands it is followed from the leader's offset and sent as binary
+// frames on the connection that delivers, `resend` restarts a run's copy at an offset, a welcome
+// names where the leader's copies end, `logEnd` goes once the file is complete, and the log is
+// removed once the leader wants no more of it. Nothing is queued but what a follower reads: a slow
+// server stalls the copy, never the runner.
+package relay
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// The bounds of a copy (B89).
+const (
+	// chunkBytes is the most one binary frame carries.
+	chunkBytes = 64 << 10
+	// settledBound is how long a settled pair's copy may still run to its logEnd: the leader takes
+	// frames of a terminal run that long (B89's 60 s), then the log goes either way.
+	settledBound = 60 * time.Second
+)
+
+// Sender is the agent's socket as the relay uses it.
+type Sender interface {
+	Send(generation int64, frame any) error
+	SendBinary(generation int64, data []byte) error
+}
+
+// Options are a Relay's dependencies; Logs and Sender are required. Logs is the executor's, rooted
+// at the agent's directory, so a follower wakes on the writer's growth; Registerer and Namespace,
+// optional together, take its metric.
+type Options struct {
+	Logs       *runlog.Logs
+	Sender     Sender
+	Registerer prometheus.Registerer
+	Namespace  string
+	// settledBound is settledBound's value; the tests shorten it.
+	settledBound time.Duration
+}
+
+// Relay copies the logs of the pairs the machine hands it.
+type Relay struct {
+	options Options
+	sent    prometheus.Counter
+	closing chan struct{} // closed by Close: every copy ends
+	close   sync.Once
+	wait    sync.WaitGroup
+
+	mutex      sync.Mutex
+	welcomed   int64               // the generation of the last welcome, delivering or about to
+	delivering int64               // the generation that delivers, 0 while none does
+	offsets    map[uuid.UUID]int64 // by run: where the leader's copy ends, as the last welcome named it
+	copies     map[runs.Pair]*copier
+	changed    chan struct{} // closed and replaced at every change a copy waits for
+}
+
+// New checks the options; the relay copies until Close.
+func New(options Options) (*Relay, error) {
+	if options.Logs == nil || options.Sender == nil {
+		return nil, errors.New("relay: Logs and Sender are required")
+	}
+	if options.settledBound == 0 {
+		options.settledBound = settledBound
+	}
+	sent := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: options.Namespace, Subsystem: "agent", Name: "log_bytes_total",
+		Help: "Bytes of the runs' logs the agent sent to the leader (design B89), resends included.",
+	})
+	if options.Registerer != nil {
+		if err := options.Registerer.Register(sent); err != nil {
+			return nil, fmt.Errorf("relay: %w", err)
+		}
+	}
+	return &Relay{
+		options: options, sent: sent, closing: make(chan struct{}),
+		offsets: map[uuid.UUID]int64{}, copies: map[runs.Pair]*copier{}, changed: make(chan struct{}),
+	}, nil
+}
+
+// Follow makes the pair's log the relay's to copy until Settled (the machine's Follow). decided
+// says its execution ended before: a pair the agent restored with its kept outcome, whose log no
+// writer will touch again, so the relay marks it complete itself; a pair handed to the executor
+// now is complete once the executor ended it. The log need not exist yet.
+func (r *Relay) Follow(pair runs.Pair, decided bool) {
+	follower, err := r.options.Logs.Follow(pair.Run)
+	if err != nil {
+		return // housekeeping took it: nothing to copy
+	}
+	if decided {
+		r.options.Logs.End(pair.Run)
+	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.copies[pair] != nil || r.closed() {
+		_ = follower.Close()
+		return
+	}
+	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1}
+	r.copies[pair] = copying
+	r.wait.Add(1)
+	go copying.run()
+}
+
+// Settled says the leader wants no more of the pair's log once it is complete (the machine's
+// Settled): its copy runs on to its logEnd, within settledBound, then its log is removed.
+func (r *Relay) Settled(pair runs.Pair) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if copying := r.copies[pair]; copying != nil && copying.settledAt.IsZero() {
+		copying.settledAt = time.Now()
+		r.changeLocked()
+	}
+}
+
+// Welcomed reads where the leader's copies end (`welcome.assignments[].logBytes`); nothing is sent
+// before the connection delivers.
+func (r *Relay) Welcomed(welcome protocol.Welcome) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.welcomed, r.delivering = welcome.Generation, 0
+	r.offsets = map[uuid.UUID]int64{}
+	for _, assignment := range welcome.Assignments {
+		r.offsets[assignment.Run] = assignment.LogBytes
+	}
+	r.changeLocked()
+}
+
+// Deliver says the welcomed connection delivers: every copy sends from where the leader's ends.
+func (r *Relay) Deliver() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.delivering = r.welcomed
+	r.changeLocked()
+}
+
+// Resend restarts a run's copy at the offset the leader names (`resend`, a gap in its copy).
+func (r *Relay) Resend(data []byte) error {
+	var resend protocol.Resend
+	if err := protocol.Decode(data, &resend); err != nil {
+		return err
+	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	for pair, copying := range r.copies {
+		if pair.Run == resend.Run {
+			copying.resend = &resend.Offset
+		}
+	}
+	r.changeLocked()
+	return nil
+}
+
+// Close ends every copy and waits for them; a log not removed yet stays for the next process.
+func (r *Relay) Close() {
+	r.close.Do(func() { close(r.closing) })
+	r.wait.Wait()
+}
+
+func (r *Relay) closed() bool {
+	select {
+	case <-r.closing:
+		return true
+	default:
+		return false
+	}
+}
+
+// context is a context that ends when the relay closes.
+func (r *Relay) context() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-r.closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// changeLocked wakes every copy that waits for a change.
+func (r *Relay) changeLocked() {
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+// copier copies one pair's log.
+type copier struct {
+	relay    *Relay
+	pair     runs.Pair
+	follower *runlog.Follower
+
+	// under the relay's mutex
+	resend    *int64
+	settledAt time.Time
+
+	// the copy's own
+	sentGeneration int64 // the generation offset counts for
+	offset         int64 // the next byte to send
+	ended          bool  // logEnd went out on sentGeneration
+}
+
+// state is what a copy reads of the relay for one step.
+type state struct {
+	generation int64
+	resend     *int64
+	settledAt  time.Time
+	changed    <-chan struct{}
+}
+
+func (c *copier) state() state {
+	c.relay.mutex.Lock()
+	defer c.relay.mutex.Unlock()
+	current := state{generation: c.relay.delivering, resend: c.resend, settledAt: c.settledAt, changed: c.relay.changed}
+	c.resend = nil
+	if current.generation != 0 && current.generation != c.sentGeneration {
+		c.sentGeneration, c.offset, c.ended = current.generation, c.relay.offsets[c.pair.Run], false
+	}
+	return current
+}
+
+// run copies until the log is complete at the leader and settled, or the relay closes.
+func (c *copier) run() {
+	defer c.relay.wait.Done()
+	defer func() { _ = c.follower.Close() }()
+	defer func() { // a panic ends this copy, never the agent (CON-001); the log stays for the next process
+		_ = recover()
+	}()
+	for {
+		current := c.state()
+		if current.resend != nil && current.generation == c.sentGeneration {
+			c.offset, c.ended = *current.resend, false
+		}
+		if !current.settledAt.IsZero() && (c.ended || time.Since(current.settledAt) >= c.relay.options.settledBound) {
+			c.remove()
+			return
+		}
+		next := waitChange
+		if current.generation != 0 {
+			next = c.step(current.generation)
+		}
+		if next == sendMore {
+			continue
+		}
+		if !c.wait(current, next) {
+			return
+		}
+	}
+}
+
+// What a step leaves the copy to do next.
+const (
+	sendMore   = iota // it sent: send on at once
+	waitGrowth        // all sent of a log still written: wait for it to grow or complete
+	waitChange        // nothing to send, or a send failed: wait for the relay to change
+)
+
+// step sends what the log holds beyond the offset, or its logEnd once it is complete.
+func (c *copier) step(generation int64) int {
+	size, complete, err := c.follower.Wait(context.Background(), -1) // answers at once: every log holds more than -1 bytes
+	switch {
+	case err != nil:
+		return waitChange
+	case size > c.offset:
+		data := make([]byte, min(size-c.offset, chunkBytes))
+		read, err := c.follower.ReadAt(data, c.offset)
+		if err != nil || read == 0 {
+			return waitChange
+		}
+		frame := protocol.EncodeLog(protocol.LogBytes{Run: c.pair.Run, Fence: c.pair.Fence, Offset: c.offset, Data: data[:read]})
+		if c.relay.options.Sender.SendBinary(generation, frame) != nil {
+			return waitChange // the connection changed: the next welcome says where to go on
+		}
+		c.offset += int64(read)
+		c.relay.sent.Add(float64(read))
+		return sendMore
+	case !complete:
+		return waitGrowth
+	case c.ended:
+		return waitChange
+	}
+	end := protocol.LogEnd{Type: protocol.TypeLogEnd, Run: c.pair.Run, Fence: c.pair.Fence, Bytes: size}
+	if c.relay.options.Sender.Send(generation, end) != nil {
+		return waitChange
+	}
+	c.ended = true
+	return sendMore // a settled pair goes now
+}
+
+// wait blocks until the relay changes, a settled bound passes, the relay closes or, for
+// waitGrowth, the log grows past the offset or completes; it answers false once the relay closed.
+func (c *copier) wait(current state, next int) bool {
+	ctx, cancel := c.relay.context()
+	defer cancel()
+	go func() {
+		select {
+		case <-current.changed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	if !current.settledAt.IsZero() {
+		timer := time.AfterFunc(time.Until(current.settledAt.Add(c.relay.options.settledBound)), cancel)
+		defer timer.Stop()
+	}
+	if next == waitGrowth {
+		_, _, _ = c.follower.Wait(ctx, c.offset)
+	} else {
+		<-ctx.Done()
+	}
+	return !c.relay.closed()
+}
+
+// remove removes the pair's log and forgets the copy.
+func (c *copier) remove() {
+	_ = execute.RemoveLog(c.relay.options.Logs.Directory(c.pair.Run)) // a failure leaves it for the next process
+	c.relay.mutex.Lock()
+	defer c.relay.mutex.Unlock()
+	delete(c.relay.copies, c.pair)
+}

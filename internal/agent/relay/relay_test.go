@@ -1,0 +1,261 @@
+package relay_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/relay"
+	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+// sender is a socket that keeps what it was sent, delivering only its generation.
+type sender struct {
+	mutex      sync.Mutex
+	generation int64
+	logs       []protocol.LogBytes
+	ends       []protocol.LogEnd
+}
+
+func (s *sender) Send(generation int64, frame any) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if generation != s.generation {
+		return socket.ErrOtherGeneration
+	}
+	s.ends = append(s.ends, frame.(protocol.LogEnd))
+	return nil
+}
+
+func (s *sender) SendBinary(generation int64, data []byte) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if generation != s.generation {
+		return socket.ErrOtherGeneration
+	}
+	decoded, err := protocol.DecodeLog(data)
+	if err != nil {
+		return err
+	}
+	decoded.Data = bytes.Clone(decoded.Data)
+	s.logs = append(s.logs, decoded)
+	return nil
+}
+
+func (s *sender) deliver(generation int64) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.generation = generation
+}
+
+// copied is what the leader's copy would hold from offset, applying the frames in order, and the
+// logEnds it was sent.
+func (s *sender) copied(from int64) ([]byte, []protocol.LogEnd) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	var held []byte
+	for _, frame := range s.logs {
+		if frame.Offset == from+int64(len(held)) {
+			held = append(held, frame.Data...)
+		}
+	}
+	return held, append([]protocol.LogEnd(nil), s.ends...)
+}
+
+// fixture is a relay over a data directory's logs.
+type fixture struct {
+	logs     *runlog.Logs
+	sender   *sender
+	relay    *relay.Relay
+	registry *prometheus.Registry
+	agent    string
+}
+
+func newFixture(t *testing.T, settled time.Duration) *fixture {
+	t.Helper()
+	agent := filepath.Join(t.TempDir(), "agent")
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agent})
+	require.NoError(t, err)
+	registry := prometheus.NewRegistry()
+	fake := &sender{}
+	copying, err := relay.New(relay.WithSettledBound(relay.Options{Logs: logs, Sender: fake, Registerer: registry, Namespace: "builder"}, settled))
+	require.NoError(t, err)
+	t.Cleanup(copying.Close)
+	return &fixture{logs: logs, sender: fake, relay: copying, registry: registry, agent: agent}
+}
+
+// connect welcomes the relay with generation and the leader's offsets, then delivers.
+func (f *fixture) connect(generation int64, offsets map[uuid.UUID]int64) {
+	welcome := protocol.Welcome{Type: protocol.TypeWelcome, Generation: generation}
+	for run, offset := range offsets {
+		welcome.Assignments = append(welcome.Assignments, protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, LogBytes: offset})
+	}
+	f.relay.Welcomed(welcome)
+	f.sender.deliver(generation)
+	f.relay.Deliver()
+}
+
+// write writes a whole log for run as the executor does, and ends it.
+func (f *fixture) write(t *testing.T, run uuid.UUID, data []byte) {
+	t.Helper()
+	writer, err := f.logs.Create(run)
+	require.NoError(t, err)
+	_, err = writer.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, writer.CloseDurably())
+	f.logs.End(run)
+}
+
+func (f *fixture) awaitCopy(t *testing.T, from int64, want []byte, ends int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		held, sentEnds := f.sender.copied(from)
+		return bytes.Equal(held, want) && len(sentEnds) >= ends
+	}, 5*time.Second, time.Millisecond)
+}
+
+func pattern(size int) []byte {
+	data := make([]byte, size)
+	for index := range data {
+		data[index] = byte('a' + index%26)
+	}
+	return data
+}
+
+// A log is copied in order, in frames of at most 64 KiB, from the start once a connection
+// delivers, and its logEnd names its length once it is complete; nothing goes out before (B89).
+func TestALogIsCopiedInOrderAndEnded(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(pair, false)
+	data := pattern(150 << 10)
+	fixture.write(t, pair.Run, data)
+	time.Sleep(20 * time.Millisecond)
+	held, ends := fixture.sender.copied(0)
+	require.Empty(t, held, "no connection delivers yet")
+	require.Empty(t, ends)
+
+	fixture.connect(1, nil)
+	fixture.awaitCopy(t, 0, data, 1)
+	_, ends = fixture.sender.copied(0)
+	require.Equal(t, []protocol.LogEnd{{Type: protocol.TypeLogEnd, Run: pair.Run, Fence: 1, Bytes: int64(len(data))}}, ends)
+	for _, frame := range fixture.sender.logs {
+		require.LessOrEqual(t, len(frame.Data), 64<<10)
+	}
+	require.InDelta(t, float64(len(data)), testutil.ToFloat64(counter(t, fixture.registry)), 0)
+}
+
+func counter(t *testing.T, registry *prometheus.Registry) prometheus.Collector {
+	t.Helper()
+	return collectorOf{registry: registry, name: "builder_agent_log_bytes_total"}
+}
+
+// collectorOf exposes one family of a registry to testutil.
+type collectorOf struct {
+	registry *prometheus.Registry
+	name     string
+}
+
+func (c collectorOf) Describe(chan<- *prometheus.Desc) {}
+func (c collectorOf) Collect(metrics chan<- prometheus.Metric) {
+	families, _ := c.registry.Gather()
+	for _, family := range families {
+		if family.GetName() == c.name {
+			metrics <- prometheus.MustNewConstMetric(prometheus.NewDesc(c.name, "", nil, nil), prometheus.CounterValue, family.GetMetric()[0].GetCounter().GetValue())
+		}
+	}
+}
+
+// A live log is sent as it grows, a `resend` restarts the copy at its offset, and a reconnect
+// resumes at the offset its welcome names, each with its logEnd again (B89).
+func TestResendAndReconnectResumeAtTheLeadersOffset(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 3}
+	fixture.relay.Follow(pair, false)
+	fixture.connect(1, nil)
+	writer, err := fixture.logs.Create(pair.Run)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("first "))
+	require.NoError(t, err)
+	fixture.awaitCopy(t, 0, []byte("first "), 0)
+	_, err = writer.Write([]byte("second"))
+	require.NoError(t, err)
+	require.NoError(t, writer.CloseDurably())
+	fixture.logs.End(pair.Run)
+	fixture.awaitCopy(t, 0, []byte("first second"), 1)
+
+	resend, err := json.Marshal(protocol.Resend{Type: protocol.TypeResend, Run: pair.Run, Offset: 6})
+	require.NoError(t, err)
+	fixture.sender.mutex.Lock()
+	fixture.sender.logs, fixture.sender.ends = nil, nil
+	fixture.sender.mutex.Unlock()
+	require.NoError(t, fixture.relay.Resend(resend))
+	fixture.awaitCopy(t, 6, []byte("second"), 1)
+
+	fixture.sender.mutex.Lock()
+	fixture.sender.logs, fixture.sender.ends = nil, nil
+	fixture.sender.mutex.Unlock()
+	fixture.connect(2, map[uuid.UUID]int64{pair.Run: 3})
+	fixture.awaitCopy(t, 3, []byte("st second"), 1)
+}
+
+// A pair restored with its decided outcome has a log no writer touches again: the relay copies it
+// and ends it, then removes it once settled (B86, B89).
+func TestARestoredLogIsCopiedEndedAndRemovedOnceSettled(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	writer, err := fixture.logs.Create(pair.Run)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("from before the restart"))
+	require.NoError(t, err)
+	require.NoError(t, writer.CloseDurably())
+	fixture.relay.Follow(pair, true)
+	fixture.connect(1, nil)
+	fixture.awaitCopy(t, 0, []byte("from before the restart"), 1)
+	fixture.relay.Settled(pair)
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(fixture.logs.Directory(pair.Run))
+		return os.IsNotExist(err)
+	}, 5*time.Second, time.Millisecond, "the log goes once settled and ended, and its empty directory with it")
+}
+
+// A settled pair whose log never reaches a connection is removed after the bound (B89's 60 s);
+// a send to a replaced connection waits for the next welcome without spinning.
+func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, 100*time.Millisecond)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(pair, false)
+	fixture.write(t, pair.Run, []byte("never copied"))
+	fixture.relay.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1})
+	fixture.relay.Deliver() // the sender delivers generation 0: every send fails
+	time.Sleep(50 * time.Millisecond)
+	fixture.relay.Settled(pair)
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(fixture.logs.Path(pair.Run))
+		return os.IsNotExist(err)
+	}, 5*time.Second, time.Millisecond)
+	held, ends := fixture.sender.copied(0)
+	require.Empty(t, held)
+	require.Empty(t, ends)
+}
