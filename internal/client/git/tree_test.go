@@ -442,6 +442,23 @@ func TestALongPathIsRefused(t *testing.T) {
 	totals, err := repositories.Walk(t.Context(), project, within, bounds)
 	require.NoError(t, err)
 	require.Equal(t, model.TreeTotals{Files: 1, Bytes: 1}, totals, "a path within the bound is counted")
+
+	// A directory on both sides whose id changes: the difference descends into it with its name's
+	// bytes, so 16 levels (4 095 bytes, within the bound at the root) pass it below "shared/".
+	sixteen := nest(within, "40000", name)
+	totals, err = repositories.Walk(t.Context(), project, sixteen, bounds)
+	require.NoError(t, err, "16 levels fit at the root")
+	before := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "shared", nest(strings.TrimSpace(blob), "100644", "x"))
+	})
+	after := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "shared", rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+			add("40000", name, within)
+			add("100644", "x", strings.TrimSpace(blob))
+		}))
+	})
+	_, err = repositories.Difference(t.Context(), project, before, after, bounds)
+	require.EqualError(t, err, model.CutPath().Error(), "a changed directory's name counts in the paths below it")
 }
 
 // A count whose context ends while git answers ends at once, with every git process and every
