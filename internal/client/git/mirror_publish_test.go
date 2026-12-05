@@ -260,3 +260,19 @@ func TestFirstParentForwardTellsAForwardMoveFromARewrite(t *testing.T) {
 		require.Equal(t, test.forward, forward, "%s -> %s", test.old, test.new)
 	}
 }
+
+func TestAFailedTransactionsTextIsBounded(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	main := served.commitFile("README", "first\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	long := strings.Repeat(strings.Repeat("x", 250)+"/", 3) + strings.Repeat("y", 200)
+
+	err = repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: long, Old: main}})
+
+	require.Error(t, err, "a deletion of a ref that does not exist")
+	require.NotContains(t, err.Error(), long, "the origin chose the name: its text is bounded (B111)")
+	require.Less(t, len(err.Error()), 700)
+}

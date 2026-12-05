@@ -304,6 +304,9 @@ func (r *Repositories) RepositoryBytes(project uuid.UUID) (int64, error) {
 			return nil
 		}
 		information, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // gone since the listing: a push's quarantine that landed, a consolidated pack
+		}
 		if err != nil {
 			return err
 		}
