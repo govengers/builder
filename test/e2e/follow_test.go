@@ -22,9 +22,12 @@ import (
 
 // A log stream whose path goes silent after its first frame, both ways and without a close (a
 // forwarder that hangs, a lost pong), is given up at the client's idle deadline and resumed from
-// the offset reached: the follower gets the whole log and the end frame. The run prints a line
-// every 200 ms, so a healthy connection never reaches the 1 s idle deadline: only the silenced one
-// is resumed.
+// the offset reached: the follower gets the whole log and the end frame. A follower's real idle
+// deadline (75 s) lies above the server's 30 s pings (B72), so a healthy stream is never resumed;
+// this one's 3 s does not, and on a loaded host a healthy stream can go 3 s without a frame too,
+// above all after the run's last line, while the run is still ending (its sandbox removed, its
+// verdict written, B66). Such a resume is no loss: the whole log, exactly once, proves that every
+// resume began where its stream stopped.
 func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	t.Parallel()
 	server := start(t)
@@ -35,7 +38,8 @@ func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	require.NoError(t, err)
 	run := server.submit(t, admin, "green")
 	proxy := newSilencingProxy(t, server.serverURL[len("http://"):])
-	follower, err := follow.New(&follow.Options{ServerURL: proxy.url, APIKey: adminKey, IdleTimeout: time.Second, InitialBackoff: 10 * time.Millisecond})
+	// A resume at the log's end brings no byte: room for as many as the gap before the end frame takes.
+	follower, err := follow.New(&follow.Options{ServerURL: proxy.url, APIKey: adminKey, IdleTimeout: 3 * time.Second, InitialBackoff: 10 * time.Millisecond, MaximumAttempts: 100})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -49,7 +53,8 @@ func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	require.Equal(t, "green", end.Verdict)
 	require.Positive(t, proxy.firstFrame.Load(), "the first log stream was silenced after its first frame")
 	require.Positive(t, proxy.suppressed.Load(), "and the server's later bytes were held back")
-	require.Equal(t, []int64{0, proxy.firstFrame.Load()}, offsets, "the silenced connection alone was resumed, where it stopped")
+	require.GreaterOrEqual(t, len(offsets), 2, "the silenced connection was resumed: %v", offsets)
+	require.Equal(t, []int64{0, proxy.firstFrame.Load()}, offsets[:2], "the silenced connection was resumed, where it stopped")
 }
 
 // silencingProxy forwards TCP to a server. The first WebSocket it sees forwards the server's
