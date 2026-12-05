@@ -1,5 +1,5 @@
 -- +goose Up
--- Validates the checks of 00021 (DAT-006) under a SHARE UPDATE EXCLUSIVE lock, which blocks no
+-- Validates the checks of 00025 (DAT-006) under a SHARE UPDATE EXCLUSIVE lock, which blocks no
 -- read and no write of a project. Every row holds the columns' defaults or values the server wrote.
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = 0;
