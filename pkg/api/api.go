@@ -154,6 +154,9 @@ type RunItem struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117): its waiting deadline lies past it.
 	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
+	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
+	// agent took (it waits, was answered from the record, or the server executed it itself).
+	AgentID *uuid.UUID `json:"agentId"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.
@@ -182,15 +185,21 @@ const (
 	StageLaunch    Stage = "launch"
 	StageCommand   Stage = "command"
 	StageRemove    Stage = "remove"
-	StageRecord    Stage = "record"
-	StageVerdict   Stage = "verdict"
+	// an agent's run (B99): to the assignment's commit, to the agent's receipt of its assign, to
+	// the leader's receipt of its verdict
+	StageAssign  Stage = "assign"
+	StageDeliver Stage = "deliver"
+	StageReport  Stage = "report"
+	StageRecord  Stage = "record"
+	StageVerdict Stage = "verdict"
 )
 
 // Stages are every stage, in the order a run passes them.
 func Stages() []Stage {
 	return []Stage{
 		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
-		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageRecord, StageVerdict,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageReport,
+		StageRecord, StageVerdict,
 	}
 }
 
@@ -320,8 +329,12 @@ type AgentParameters struct {
 
 // CreateKeyRequest issues an API key.
 type CreateKeyRequest struct {
-	Name string `json:"name" validate:"required"`
-	Role Role   `json:"role" validate:"required,oneof=admin member agent"`
+	// ID is the key's id, chosen by the caller (a UUIDv7, design D18 of livewire), so a caller
+	// whose answer was lost knows which key it made: the answer carries the secret only once
+	// (D91), and its repeat is a 409 not_replayable without it. Without one the server picks it.
+	ID   *uuid.UUID `json:"id,omitempty"`
+	Name string     `json:"name" validate:"required"`
+	Role Role       `json:"role" validate:"required,oneof=admin member agent"`
 }
 
 // IssuedKeyItem is a key just issued; Key is shown this once.

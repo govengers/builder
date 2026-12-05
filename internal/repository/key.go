@@ -68,7 +68,7 @@ func (r *KeyRepository) Create(ctx context.Context, key model.NewAPIKey, keyHash
 	var created *model.APIKey
 	change := Change{Operation: "createKey", Parameters: map[string]string{"name": key.Name, "role": string(key.Role)}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
+		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{ID: key.ID, Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
 		created = toAPIKey(row)
 		return err
 	})

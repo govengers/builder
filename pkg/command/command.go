@@ -100,6 +100,9 @@ func Command() *cli.Command {
 				readCommand("list", "GET /api/v1/runs, the socket target runs", "/runs", runsListQuery()),
 				readCommand("item", "GET /api/v1/runs/{id}, the socket target runs.item", "/runs/{id}", runsItemParameters()),
 			}},
+			{Name: "agent-runs", Usage: "the reads of agentRuns", Commands: []*cli.Command{
+				readCommand("list", "GET /api/v1/agent-runs, the socket target agentRuns", "/agent-runs", agentRunsListQuery()),
+			}},
 			{Name: "run-figures", Usage: "the reads of runFigures", Commands: []*cli.Command{
 				readCommand("get", "GET /api/v1/run-figures, the socket target runFigures", "/run-figures", runFiguresParameters()),
 			}},
@@ -118,7 +121,7 @@ func Command() *cli.Command {
 			callCommand("create-key", "POST /api/v1/keys, answering 201", "POST", "/keys", true, nil),
 			callCommand("revoke-key", "DELETE /api/v1/keys/{id}, answering 200", "DELETE", "/keys/{id}", false, revokeKeyParameters()),
 			batchCommand(),
-			filtersCommand([]string{"projects", "runs"}),
+			filtersCommand([]string{"projects", "runs", "agentRuns"}),
 			{Name: "subscribe", Usage: "streams a live read as NDJSON, one push per line, until interrupted", Commands: []*cli.Command{
 				{Name: "projects", Usage: "the live reads of projects", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to projects (GET /api/v1/projects)", "projects", projectsListQuery()),
@@ -127,6 +130,9 @@ func Command() *cli.Command {
 				{Name: "runs", Usage: "the live reads of runs", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to runs (GET /api/v1/runs)", "runs", runsListQuery()),
 					subscribeCommand("item", "subscribes to runs.item (GET /api/v1/runs/{id})", "runs.item", runsItemParameters()),
+				}},
+				{Name: "agent-runs", Usage: "the live reads of agentRuns", Commands: []*cli.Command{
+					subscribeCommand("list", "subscribes to agentRuns (GET /api/v1/agent-runs)", "agentRuns", agentRunsListQuery()),
 				}},
 				{Name: "run-figures", Usage: "the live reads of runFigures", Commands: []*cli.Command{
 					subscribeCommand("get", "subscribes to runFigures (GET /api/v1/run-figures)", "runFigures", runFiguresParameters()),
@@ -663,6 +669,17 @@ func runsListQuery() []parameter {
 func runsItemParameters() []parameter {
 	return []parameter{
 		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func agentRunsListQuery() []parameter {
+	return []parameter{
+		{flag: "filter", wire: "filter", kind: kindDocument, usage: "an inline filter document (JSON, D12)"},
+		{flag: "filter-id", wire: "filterId", kind: kindString, usage: "the id of a stored filter (D13)"},
+		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt", "endedAt", "-endedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt)"},
+		{flag: "limit", wire: "limit", kind: kindInteger, usage: "the page size, clamped to the maximum (D14)"},
+		{flag: "offset", wire: "offset", kind: kindInteger, usage: "the rows to skip"},
+		{flag: "after", wire: "after", kind: kindString, usage: "the next of the previous page (cursor mode, D38)"},
 	}
 }
 

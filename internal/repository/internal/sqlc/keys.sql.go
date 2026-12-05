@@ -86,20 +86,23 @@ func (q *Queries) GetActiveAPIKeyByID(ctx context.Context, id uuid.UUID) (ApiKey
 }
 
 const insertAPIKey = `-- name: InsertAPIKey :one
-INSERT INTO api_keys (name, role, key_hash, created_by)
-VALUES ($1, $2, $3, $4)
+INSERT INTO api_keys (id, name, role, key_hash, created_by)
+VALUES (coalesce($1::uuid, uuidv7()), $2, $3, $4, $5)
 RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at
 `
 
 type InsertAPIKeyParams struct {
+	ID        *uuid.UUID
 	Name      string
 	Role      string
 	KeyHash   []byte
 	CreatedBy *uuid.UUID
 }
 
+// The key's id is its creator's when it chose one (a client id, D18), else the database's.
 func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) (ApiKey, error) {
 	row := q.db.QueryRow(ctx, insertAPIKey,
+		arg.ID,
 		arg.Name,
 		arg.Role,
 		arg.KeyHash,
