@@ -488,3 +488,21 @@ func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T
 	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "its read came before the change: the note of unknown refuses it")
 	require.Empty(t, store.transactions)
 }
+
+func TestAnUnchangedStepSettlesAnUnknownOutcome(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	fixture.locks.Unknown(fixture.created.ID)
+	generation := fixture.created.OriginGeneration
+	publication := fixture.publication(generation)
+	publication.Fetched.Pack, publication.Listed, publication.Fetched.Heads = "", map[string]string{"main": "a"}, map[string]string{"main": "a"}
+	store := &mirrorStore{heads: map[string]string{"main": "a"}}
+
+	published, err := newFencedPublisher(t, fixture, store).Publish(t.Context(), publication)
+
+	require.NoError(t, err)
+	require.Empty(t, store.transactions, "nothing to publish")
+	require.False(t, published.Imported)
+	_, unknown := fixture.locks.Observe(fixture.created.ID)
+	require.False(t, unknown, "its locking read settled the note: the next poll reads plainly")
+}

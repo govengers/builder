@@ -151,7 +151,15 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 	}
 	published := &MirrorPublished{}
 	if plan.empty() && (publication.Fetched == nil || publication.Fetched.Pack == "") {
-		return published, nil // unchanged: no hold, no lock, no wait for a window
+		// Unchanged: no hold and no wait for a window. Its locking read still settles an unknown
+		// note, under the lock for a moment, so a quiet origin's polls do not each read with a lock.
+		if fence.Settled {
+			unlock := p.locks.Lock(publication.Project)
+			err := p.locks.CheckGeneration(publication.Project, fence, publication.OriginGeneration)
+			unlock()
+			return published, err
+		}
+		return published, nil
 	}
 	if err := p.publish(ctx, publication, plan, fence, published); err != nil {
 		return published, err
