@@ -91,7 +91,10 @@ func (r *ProjectRepository) Create(ctx context.Context, project model.NewProject
 	var created *model.Project
 	change := Change{Operation: "createProject", Parameters: map[string]string{"name": project.Name}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.InsertProject(ctx, sqlc.InsertProjectParams{Name: project.Name, Image: project.Image, OriginUrl: project.OriginURL, Actor: actor.KeyID(ctx)})
+		row, err := queries.InsertProject(ctx, sqlc.InsertProjectParams{
+			Name: project.Name, Image: project.Image, OriginUrl: project.OriginURL, DefaultBranch: project.DefaultBranch,
+			ProtectedBranches: orEmpty(project.ProtectedBranches), WarmRecipes: orEmpty(project.WarmRecipes), Actor: actor.KeyID(ctx),
+		})
 		if err != nil {
 			return err
 		}
@@ -131,7 +134,7 @@ func (r *ProjectRepository) Update(ctx context.Context, name string, change func
 			updated = current
 			return errNoChange
 		}
-		if updated, err = saveProject(ctx, queries, changed); err != nil {
+		if updated, err = saveProject(ctx, queries, changed.WithGenerations(*current)); err != nil {
 			return err
 		}
 		return r.transactions.record(ctx, projectChangedOperation, projectChanged{Name: name, Changes: toAuditedFields(changes)})
@@ -188,7 +191,11 @@ func auditedValue(value any) any {
 }
 
 func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Project) (*model.Project, error) {
-	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, Actor: actor.KeyID(ctx)})
+	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{
+		ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, DefaultBranch: project.DefaultBranch,
+		ProtectedBranches: orEmpty(project.ProtectedBranches), WarmRecipes: orEmpty(project.WarmRecipes),
+		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration, Actor: actor.KeyID(ctx),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -264,6 +271,40 @@ func toProject(row sqlc.Project, recipes []model.Recipe) *model.Project {
 	}
 	return &model.Project{
 		ID: row.ID, Name: row.Name, Image: row.Image, OriginURL: row.OriginUrl, Recipes: recipes,
+		OriginSettings: model.OriginSettings{
+			DefaultBranch: row.DefaultBranch, ProtectedBranches: orEmpty(row.ProtectedBranches), WarmRecipes: orEmpty(row.WarmRecipes),
+		},
+		OriginGeneration: row.OriginGeneration, OriginURLGeneration: row.OriginUrlGeneration,
 		CreatedBy: row.CreatedBy, UpdatedBy: row.UpdatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
+}
+
+// orEmpty stores and answers an absent list as an empty one.
+func orEmpty(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+// SettledOriginGeneration is OriginGeneration read with a shared row lock: it waits for a
+// transaction that changes the row to end and answers what that left, where a plain read may
+// answer the row from before a commit still in flight (B110: settling a change whose answer was
+// lost).
+func (r *ProjectRepository) SettledOriginGeneration(ctx context.Context, project uuid.UUID) (int64, error) {
+	generation, err := sqlc.New(r.transactions.database(ctx)).GetProjectOriginGenerationSettled(ctx, project)
+	if err != nil {
+		return 0, fmt.Errorf("origin generation of %s: %w", project, mapError(err))
+	}
+	return generation, nil
+}
+
+// OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
+// publication.
+func (r *ProjectRepository) OriginGeneration(ctx context.Context, project uuid.UUID) (int64, error) {
+	generation, err := sqlc.New(r.transactions.database(ctx)).GetProjectOriginGeneration(ctx, project)
+	if err != nil {
+		return 0, fmt.Errorf("origin generation of %s: %w", project, mapError(err))
+	}
+	return generation, nil
 }

@@ -42,3 +42,8 @@ func (g *Group) Kill() {
 
 // AwaitExit has nothing to wait for here.
 func (*Group) AwaitExit() error { return nil }
+
+// interrupt ends the program: no gentler signal than a kill here.
+func interrupt(program *os.Process) error {
+	return program.Kill()
+}

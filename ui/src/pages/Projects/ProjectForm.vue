@@ -1,8 +1,10 @@
 <script setup lang="ts">
 // Create or edit a project in a dialog (an admin's, design "API of M1"): name (a slug, only at
-// creation: it never changes, B60), image, origin URL and the recipes. A recipe's command is its
-// argument list, one field per argument, kept exactly (draft.ts, B70); an edit sends only what
-// changed. The server validates; a refused field shows its sentence under the field.
+// creation: it never changes, B60), image, origin URL with its settings (B110: the default branch,
+// the protected patterns, the warm recipes) and the recipes. A recipe's command is its argument
+// list, one field per argument, kept exactly (draft.ts, B70); an edit sends only what changed. The
+// server validates; a refused field shows its sentence under the field, an entry of a list with
+// its line.
 import { computed, ref, watch } from 'vue'
 import { calls } from '@/api/api'
 import { isPaused, pausedSentence } from '@/errors'
@@ -17,7 +19,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
-import { createRequest, draftOf, type ProjectDraft, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, type ProjectDraft, updateRequest } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
@@ -39,6 +41,17 @@ watch(open, (now) => {
 }, { immediate: true })
 
 const fieldError = (key: string): string | undefined => fields.value[key]
+
+/** The error of a one-per-line list: its own, or the first of its entries with the line it is on
+ * as typed (empty lines count, though they send nothing). */
+function listError(key: 'protectedBranches' | 'warmRecipes'): string | undefined {
+  if (fields.value[key] !== undefined) return fields.value[key]
+  const entry = Object.keys(fields.value).map((field) => new RegExp(`^${key}\\[(\\d+)\\]$`).exec(field)).find((match) => match !== null)
+  if (!entry) return undefined
+  return `Line ${lineOfEntry(draft.value[key], Number(entry[1]))}: ${fields.value[entry[0]]}`
+}
+
+const hasOrigin = computed(() => draft.value.origin.trim() !== '')
 
 async function save(): Promise<void> {
   saving.value = true
@@ -78,6 +91,17 @@ async function save(): Promise<void> {
       <Field label="Origin URL" hint="Optional: the repository a run with a ref fetches from. Without credentials." :error="fieldError('originUrl')">
         <Input v-model="draft.origin" name="originUrl" type="url" autocomplete="off" />
       </Field>
+      <template v-if="hasOrigin">
+        <Field label="Default branch" hint="The origin's branch the pool's base and the warm recipes follow, e.g. main. Required with an https origin; emptied, it is cleared." :error="fieldError('defaultBranch')">
+          <Input v-model="draft.defaultBranch" name="defaultBranch" autocomplete="off" />
+        </Field>
+        <Field label="Protected branches" hint="Optional, one pattern per line, without refs/heads/; a * matches within one path component (release/*). Empty: the default branch alone." :error="listError('protectedBranches')">
+          <Textarea v-model="draft.protectedBranches" :rows="2" name="protectedBranches" />
+        </Field>
+        <Field label="Warm recipes" hint="Optional, one recipe's name per line, at most 5: run ahead on every new head of the default branch, while it is protected." :error="listError('warmRecipes')">
+          <Textarea v-model="draft.warmRecipes" :rows="2" name="warmRecipes" />
+        </Field>
+      </template>
       <fieldset class="recipes">
         <legend>Recipes</legend>
         <div v-for="(recipe, index) in draft.recipes" :key="index" class="recipe">

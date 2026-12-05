@@ -37,7 +37,7 @@ const commitHash = "0123456789abcdef0123456789abcdef01234567"
 
 func projectRequest(name string) api.CreateProjectRequest {
 	return api.CreateProjectRequest{
-		Name: name, Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/" + name + ".git"),
+		Name: name, Image: "ghcr.io/example/sandbox:1", OriginURL: new("https://example.com/" + name + ".git"), DefaultBranch: new("main"),
 		Recipes: []api.Recipe{{Name: "check", Command: []string{"just", "check"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
 	}
 }
@@ -108,6 +108,30 @@ func TestUpdateProject(t *testing.T) {
 
 	_, err = admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "missing"}, api.UpdateProjectRequest{Image: new("x")}, nil)
 	requireRefusal(t, err, http.StatusNotFound)
+}
+
+func TestAClientClearsAListWithAnEmptyOneAndLeavesItWithNone(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx := t.Context()
+	request := projectRequest("builder")
+	request.ProtectedBranches = []string{"main", "release/*"}
+	_, err := admin.CreateProject(ctx, request, nil)
+	require.NoError(t, err)
+	parameters := apiclient.UpdateProjectParameters{Name: "builder"}
+
+	kept, err := admin.UpdateProject(ctx, parameters, api.UpdateProjectRequest{Image: new("sandbox:2")}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"main", "release/*"}, kept.ProtectedBranches, "no list in the request: the list stays")
+
+	cleared, err := admin.UpdateProject(ctx, parameters, api.UpdateProjectRequest{ProtectedBranches: &[]string{}}, nil)
+	require.NoError(t, err)
+	require.Empty(t, cleared.ProtectedBranches, "an empty list from Go clears it")
+
+	emptied, err := admin.UpdateProject(ctx, parameters, api.UpdateProjectRequest{DefaultBranch: new("")}, nil)
+	requireRefusal(t, err, http.StatusBadRequest)
+	require.Nil(t, emptied, "an https origin keeps its default branch")
 }
 
 func TestRequestAndCancelRuns(t *testing.T) {
