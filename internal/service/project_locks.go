@@ -74,12 +74,13 @@ func (l *ProjectLocks) Unknown(project uuid.UUID) {
 
 // Observe answers the version of the project's note now and whether it is unknown, which a
 // publication takes before it reads the project's row (its fence): with an unknown note it reads
-// the row with a lock (generationFence.SettledOriginGeneration).
+// the row with a lock (generationFence.SettledOriginGeneration). No note is unknown too: a change
+// before this server's start, or on another server, may still be in flight.
 func (l *ProjectLocks) Observe(project uuid.UUID) (version uint64, unknown bool) {
 	if note, found := l.note(project); found {
 		return note.version, note.unknown
 	}
-	return 0, false
+	return 0, true
 }
 
 // FenceRead is a publication's read of the project's origin generation: the version of the note
@@ -98,7 +99,10 @@ type FenceRead struct {
 func (l *ProjectLocks) CheckGeneration(project uuid.UUID, read FenceRead, fetchGeneration int64) error {
 	note, found := l.note(project)
 	if !found {
-		return nil // no change on this server since its start: the fence's read decides
+		if read.Settled && read.Observed == 0 { // a locking read observed no note: it decides
+			l.Committed(project, read.Generation)
+		}
+		return nil // the fence's read compared the generation
 	}
 	if note.unknown {
 		if !read.Settled || note.version != read.Observed {

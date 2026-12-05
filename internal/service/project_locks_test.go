@@ -47,6 +47,19 @@ func TestACommittedGenerationRefusesAFetchOfAnother(t *testing.T) {
 	require.NoError(t, locks.CheckGeneration(project, service.FenceRead{Generation: 4}, 4))
 }
 
+func TestWithoutANoteAPublicationReadsWithALockAndNotesWhatItRead(t *testing.T) {
+	locks := service.NewProjectLocks()
+	project := uuid.New()
+	version, unknown := locks.Observe(project)
+	require.True(t, unknown, "a change before the start, or on another server, may still be in flight")
+
+	require.NoError(t, locks.CheckGeneration(project, service.FenceRead{Observed: version, Generation: 5, Settled: true}, 5))
+
+	_, unknown = locks.Observe(project)
+	require.False(t, unknown, "the locking read settled it: the next publication reads plainly")
+	require.ErrorIs(t, locks.CheckGeneration(project, service.FenceRead{Generation: 4}, 4), model.ErrMirrorGenerationMoved)
+}
+
 // mustLock takes a project's lock in a test, without a bound.
 func mustLock(locks *service.ProjectLocks, project uuid.UUID) func() {
 	unlock, err := locks.Lock(context.Background(), project)
