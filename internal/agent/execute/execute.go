@@ -93,6 +93,7 @@ type Executor struct {
 
 	mutex sync.Mutex
 	boxes map[string]*sandbox // by container id: where the agent's one event stream routes
+	held  map[string]bool     // by sandbox id, from the start of prepare to a complete release
 }
 
 // New checks the options.
@@ -106,7 +107,7 @@ func New(options Options) (*Executor, error) {
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
-	return &Executor{options: options, boxes: map[string]*sandbox{}}, nil
+	return &Executor{options: options, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
 }
 
 // ContainerDied hands a die event of a container the agent watches to its execution; the agent's
@@ -158,45 +159,76 @@ func (e *Executor) Resync(ctx context.Context) {
 
 // RemoveLeftovers removes every container and network of the agent's instance and every sandbox
 // directory that no execution of this executor holds: what an agent that crashed or was killed
-// left behind (B86). The agent calls it after its first welcome; an error leaves the rest for the
-// next call.
+// left behind (B86). The agent calls it before its first execution, once its hello was written
+// (the socket's Greeted); a sandbox is held from the start of its prepare. Each leftover sandbox
+// goes in the release's order, its container, then its network, then its directory, and a step
+// that fails keeps the ones after it for the next call.
 func (e *Executor) RemoveLeftovers(ctx context.Context) error {
-	e.mutex.Lock()
-	held := map[string]bool{}
-	for _, box := range e.boxes {
-		held[box.container], held[filepath.Base(box.directory)] = true, true
-	}
-	e.mutex.Unlock()
 	containers, err := e.options.Runtime.ListOwnContainers(ctx)
 	if err != nil {
 		return fmt.Errorf("list the leftover containers: %w", err)
 	}
-	var errs []error
-	for _, container := range containers {
-		if !held[container.ID] && !held[container.Labels["builder.sandbox"]] {
-			errs = append(errs, e.options.Runtime.RemoveContainer(ctx, container.ID))
-		}
-	}
 	networks, err := e.options.Runtime.ListOwnNetworks(ctx)
 	if err != nil {
-		return errors.Join(append(errs, fmt.Errorf("list the leftover networks: %w", err))...)
-	}
-	for _, network := range networks {
-		if !held[network.Labels["builder.sandbox"]] {
-			errs = append(errs, e.options.Runtime.RemoveNetwork(ctx, network.Name))
-		}
+		return fmt.Errorf("list the leftover networks: %w", err)
 	}
 	directory := filepath.Join(e.options.DataDirectory, "agent", "sandboxes")
 	entries, err := os.ReadDir(directory)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, err)
+		return fmt.Errorf("list the leftover sandbox directories: %w", err)
+	}
+	leftovers := map[string]*leftover{} // by sandbox id; "" for a resource without the label
+	leftoverOf := func(sandboxID string) *leftover {
+		if leftovers[sandboxID] == nil {
+			leftovers[sandboxID] = &leftover{}
+		}
+		return leftovers[sandboxID]
+	}
+	for _, container := range containers {
+		leftoverOf(container.Labels["builder.sandbox"]).containers = append(leftoverOf(container.Labels["builder.sandbox"]).containers, container.ID)
+	}
+	for _, network := range networks {
+		leftoverOf(network.Labels["builder.sandbox"]).networks = append(leftoverOf(network.Labels["builder.sandbox"]).networks, network.Name)
 	}
 	for _, entry := range entries {
-		if !held[entry.Name()] {
-			errs = append(errs, os.RemoveAll(filepath.Join(directory, entry.Name())))
-		}
+		leftoverOf(entry.Name()).directory = filepath.Join(directory, entry.Name())
+	}
+	e.mutex.Lock()
+	for sandboxID := range e.held {
+		delete(leftovers, sandboxID)
+	}
+	e.mutex.Unlock()
+	var errs []error
+	for _, left := range leftovers {
+		errs = append(errs, e.removeLeftover(ctx, left))
 	}
 	return errors.Join(errs...)
+}
+
+// leftover is what a sandbox of an earlier agent left.
+type leftover struct {
+	containers []string
+	networks   []string
+	directory  string
+}
+
+func (e *Executor) removeLeftover(ctx context.Context, left *leftover) error {
+	for _, container := range left.containers {
+		if err := e.options.Runtime.RemoveContainer(ctx, container); err != nil {
+			return fmt.Errorf("remove the leftover container %s: %w", container, err)
+		}
+	}
+	for _, network := range left.networks {
+		if err := e.options.Runtime.RemoveNetwork(ctx, network); err != nil {
+			return fmt.Errorf("remove the leftover network %s: %w", network, err)
+		}
+	}
+	if left.directory != "" {
+		if err := removeTree(left.directory); err != nil {
+			return fmt.Errorf("remove the leftover sandbox directory: %w", err)
+		}
+	}
+	return nil
 }
 
 // Result is an execution's end: its outcome by B88, and when the runner acknowledged the
@@ -257,25 +289,37 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	return result
 }
 
-// sandbox is one prepared sandbox.
+// sandbox is one prepared sandbox. Its names and its container's id are set while it is
+// prepared, before the event stream can route to it, and never change; what its release removed
+// is recorded apart, under releasing.
 type sandbox struct {
+	id        string
 	directory string
 	// network and containerName are recorded before their create: a create whose answer was lost
 	// may still have made them, so the release removes them by name (B90); container is the id.
 	network       string
 	containerName string
 	container     string
-	removed       bool // the directory too: nothing left
 	session       *Session
 	claimed       time.Time
+
+	releasing                                          sync.Mutex
+	containerRemoved, networkRemoved, directoryRemoved bool
 
 	died    chan struct{} // closed at the container's end as the runtime told it
 	dieOnce sync.Once
 	oom     atomic.Bool // the runtime's oom event came
 }
 
-func newSandbox(directory string) *sandbox {
-	return &sandbox{directory: directory, died: make(chan struct{})}
+// newSandbox holds the sandbox from now on: RemoveLeftovers leaves it alone until its release
+// removed everything.
+func (e *Executor) newSandbox(id uuid.UUID) *sandbox {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.held[id.String()] = true
+	return &sandbox{
+		id: id.String(), directory: filepath.Join(e.options.DataDirectory, "agent", "sandboxes", id.String()), died: make(chan struct{}),
+	}
 }
 
 func (s *sandbox) end() { s.dieOnce.Do(func() { close(s.died) }) }
@@ -286,7 +330,7 @@ func sandboxName(id uuid.UUID) string { return "builder-sandbox-" + id.String() 
 // prepare lays out the sandbox's directory, listens for its runner, checks out its workspace and
 // creates and starts its network and container.
 func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox, error) {
-	box := newSandbox(filepath.Join(e.options.DataDirectory, "agent", "sandboxes", assignment.Sandbox.String()))
+	box := e.newSandbox(assignment.Sandbox)
 	for _, directory := range []string{"socket", "workspace"} {
 		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
 			return box, err
@@ -363,8 +407,12 @@ func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
 }
 
 // release lets the runner go, ends its session and removes the sandbox, retried (Result.Release).
+// The removals run on a context the caller's end does not cut (B86: the stopping agent removes);
+// the caller's end only ends the wait between attempts.
 func (e *Executor) release(ctx context.Context, box *sandbox) error {
-	ctx = context.WithoutCancel(ctx) // the stopping agent's cancelled context still removes (B86)
+	box.releasing.Lock()
+	defer box.releasing.Unlock()
+	removing := context.WithoutCancel(ctx)
 	if box.session != nil {
 		_ = box.session.Send(protocol.Release{}, time.Now().Add(sendTimeout)) // the runner may be gone already
 		_ = box.session.Close()
@@ -372,9 +420,15 @@ func (e *Executor) release(ctx context.Context, box *sandbox) error {
 	var err error
 	for attempt := range releaseAttempts {
 		if attempt > 0 {
-			time.Sleep(e.options.releaseBackoff << (attempt - 1))
+			backoff := time.NewTimer(e.options.releaseBackoff << (attempt - 1))
+			select {
+			case <-backoff.C:
+			case <-ctx.Done():
+				backoff.Stop()
+				return err // the caller retries later, or the next agent's RemoveLeftovers
+			}
 		}
-		if err = e.remove(ctx, box); err == nil {
+		if err = e.remove(removing, box); err == nil {
 			return nil
 		}
 	}
@@ -385,26 +439,69 @@ func (e *Executor) release(ctx context.Context, box *sandbox) error {
 // create's answer was lost), then its network, then its directory; each is forgotten only once
 // it is gone.
 func (e *Executor) remove(ctx context.Context, box *sandbox) error {
-	if target := cmp.Or(box.container, box.containerName); target != "" {
+	if target := cmp.Or(box.container, box.containerName); target != "" && !box.containerRemoved {
 		if err := e.options.Runtime.RemoveContainer(ctx, target); err != nil {
 			return fmt.Errorf("remove the sandbox's container: %w", err)
 		}
 		e.mutex.Lock()
 		delete(e.boxes, box.container)
 		e.mutex.Unlock()
-		box.container, box.containerName = "", ""
+		box.containerRemoved = true
 	}
-	if box.network != "" {
+	if box.network != "" && !box.networkRemoved {
 		if err := e.options.Runtime.RemoveNetwork(ctx, box.network); err != nil {
 			return fmt.Errorf("remove the sandbox's network: %w", err)
 		}
-		box.network = ""
+		box.networkRemoved = true
 	}
-	if !box.removed {
-		if err := os.RemoveAll(box.directory); err != nil {
+	if !box.directoryRemoved {
+		if err := removeTree(box.directory); err != nil {
 			return fmt.Errorf("remove the sandbox's directory: %w", err)
 		}
-		box.removed = true
+		box.directoryRemoved = true
+	}
+	e.mutex.Lock()
+	delete(e.held, box.id)
+	e.mutex.Unlock()
+	return nil
+}
+
+// removeTree removes a sandbox's directory whatever modes its job left on the directories in it
+// (B90: the job runs as the agent's uid 1000, so `chmod 000` or `chmod -R a-w` in the workspace,
+// or a Go module cache there, makes a plain RemoveAll fail): each directory is made u+rwx first.
+// Symbolic links are removed, never followed.
+func removeTree(root string) error {
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		if err := openUp(root); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(root)
+}
+
+// openUp gives the directory and every directory below it u+rwx, so their entries can be listed
+// and removed.
+func openUp(directory string) error {
+	if err := os.Chmod(directory, 0o700); err != nil { //nolint:gosec // G302: the agent's own directory, about to be removed
+		return err
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() { // a symbolic link is no directory here: not followed
+			if err := openUp(filepath.Join(directory, entry.Name())); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -495,15 +592,7 @@ func (f *following) run(ctx context.Context) Evidence {
 			evidence.NoStart = true
 			return evidence
 		case <-f.box.died:
-			// The container ended before `exited` (B88): what the runner sent up to its end still
-			// counts, so its connection's end is awaited, bounded, and the frames drained.
-			drain := time.NewTimer(drainBound)
-			select {
-			case <-session.Ended():
-			case <-drain.C:
-			}
-			drain.Stop()
-			return f.executor.drained(ctx, f)
+			return f.executor.untilEnded(ctx, f)
 		case <-session.Ended():
 			return f.executor.drained(ctx, f)
 		case <-ctx.Done():
@@ -512,20 +601,50 @@ func (f *following) run(ctx context.Context) Evidence {
 	}
 }
 
+// untilEnded follows a runner whose container ended before `exited` (B88): what it sent up to its
+// end still counts, so its frames are consumed, an `exited` among them collected, until its
+// connection ended or drainBound passed; the reader never stalls on a full queue meanwhile.
+func (e *Executor) untilEnded(ctx context.Context, follow *following) Evidence {
+	bound := time.NewTimer(drainBound)
+	defer bound.Stop()
+	for {
+		select {
+		case message := <-follow.box.session.Messages():
+			if evidence, done := e.take(ctx, follow, message); done {
+				return evidence
+			}
+		case <-follow.box.session.Ended():
+			return e.drained(ctx, follow)
+		case <-bound.C:
+			return e.drained(ctx, follow)
+		case <-ctx.Done():
+			return Evidence{Stopped: true}
+		}
+	}
+}
+
+// take handles one frame after the runner's end: `exited` is collected, output handed on.
+func (e *Executor) take(ctx context.Context, follow *following, message protocol.Message) (Evidence, bool) {
+	switch typed := message.(type) {
+	case protocol.Exited:
+		follow.exitedAt = typed.At
+		evidence := e.collect(ctx, follow.box, typed)
+		evidence.TimedOut, evidence.Timeout = follow.timedOut, follow.assignment.Timeout
+		return evidence, true
+	case protocol.Output:
+		follow.output(typed)
+	}
+	return Evidence{}, false
+}
+
 // drained reads what the runner sent before its connection ended: an `exited` already in the
 // queue still counts (B88's order), else the runner ended.
 func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 	for {
 		select {
 		case message := <-follow.box.session.Messages():
-			if exited, isExited := message.(protocol.Exited); isExited {
-				follow.exitedAt = exited.At
-				evidence := e.collect(ctx, follow.box, exited)
-				evidence.TimedOut, evidence.Timeout = follow.timedOut, follow.assignment.Timeout
+			if evidence, done := e.take(ctx, follow, message); done {
 				return evidence
-			}
-			if output, isOutput := message.(protocol.Output); isOutput {
-				follow.output(output)
 			}
 		default:
 			return e.ended(ctx, follow.box)
@@ -546,9 +665,11 @@ func (e *Executor) collect(ctx context.Context, box *sandbox, exited protocol.Ex
 	case errors.Is(killsErr, ErrCgroupGone):
 		evidence.Memory = MemoryRead{Gone: true}
 	}
-	evidence.RuntimeOOM = box.oom.Load() // the runtime's oom event decides on either path (B88)
 	if processesErr == nil && processes == 1 && e.echoes(box.session) {
-		return evidence // the one entry was PID 1, alive after the reads
+		// the one entry was PID 1, alive after the reads; the runtime's oom event, read now, just
+		// before the verdict, decides on this path too (B88)
+		evidence.RuntimeOOM = box.oom.Load()
+		return evidence
 	}
 	return e.slowPath(ctx, box, evidence)
 }

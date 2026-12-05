@@ -34,7 +34,7 @@ func (e *Executor) ProveCgroups(ctx context.Context, image string) (err error) {
 			driver, version, provenDriver, provenVersion)
 	}
 	id := uuid.New()
-	box := newSandbox(filepath.Join(e.options.DataDirectory, "agent", "sandboxes", id.String()))
+	box := e.newSandbox(id)
 	defer func() { err = errors.Join(err, e.release(ctx, box)) }() // the probe is never left behind
 	labels := e.labels(Assignment{Sandbox: id})
 	delete(labels, "builder.project")                                                  // of no project
