@@ -316,6 +316,16 @@ func (r *Repositories) collect(ctx context.Context, path string, bound time.Dura
 // stops when ctx ends, the end the window promised (what stays goes with the next window), and
 // reads no file that could block it: a `.keep` that is no regular file stays.
 func removeLeftovers(ctx context.Context, path string) error {
+	return leftoverRemover{open: openDirectory}.remove(ctx, path)
+}
+
+// leftoverRemover removes a repository's leftovers, opening each directory it reads with open
+// (openDirectory; a test's own opener for a file system that reorders a directory).
+type leftoverRemover struct {
+	open func(path string) (directoryReader, error)
+}
+
+func (l leftoverRemover) remove(ctx context.Context, path string) error {
 	objects := filepath.Join(path, "objects")
 	quarantines, err := filepath.Glob(filepath.Join(objects, "tmp_objdir-incoming-*"))
 	if err != nil {
@@ -343,7 +353,7 @@ func removeLeftovers(ctx context.Context, path string) error {
 	}
 	var failures []error
 	for _, entry := range append(quarantines, temporaries...) {
-		if err := removeTree(ctx, entry); err != nil {
+		if err := l.removeTree(ctx, entry); err != nil {
 			if ctx.Err() != nil {
 				return errors.Join(append(failures, err)...)
 			}
@@ -355,7 +365,7 @@ func removeLeftovers(ctx context.Context, path string) error {
 
 // removeTree removes path and everything below it, checking ctx before each entry: a quarantine
 // of many files stops at the end the window promised, what is left goes with the next window.
-func removeTree(ctx context.Context, path string) error {
+func (l leftoverRemover) removeTree(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -367,7 +377,7 @@ func removeTree(ctx context.Context, path string) error {
 		return err
 	}
 	if info.IsDir() {
-		if err := removeEntries(ctx, path); err != nil {
+		if err := l.removeEntries(ctx, path); err != nil {
 			return err
 		}
 	}
@@ -388,8 +398,8 @@ type directoryReader interface {
 	Close() error
 }
 
-// openDirectory opens a directory for removeEntries; a test replaces it.
-var openDirectory = func(path string) (directoryReader, error) {
+// openDirectory opens a directory for removeEntries.
+func openDirectory(path string) (directoryReader, error) {
 	return os.Open(path) //nolint:gosec // G304: a leftover of the repository's own object directory
 }
 
@@ -397,12 +407,12 @@ var openDirectory = func(path string) (directoryReader, error) {
 // The directory is opened again for every batch, as os.RemoveAll does: a file system may reorder
 // a directory whose entries are removed, so reading on with the same descriptor can skip some,
 // and the directory's own removal would then fail as not empty (golang/go#20841).
-func removeEntries(ctx context.Context, path string) error {
+func (l leftoverRemover) removeEntries(ctx context.Context, path string) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries, err := readBatch(path)
+		entries, err := l.readBatch(path)
 		if err != nil {
 			return err
 		}
@@ -410,7 +420,7 @@ func removeEntries(ctx context.Context, path string) error {
 			return nil
 		}
 		for _, entry := range entries {
-			if err := removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
+			if err := l.removeTree(ctx, filepath.Join(path, entry.Name())); err != nil {
 				return err
 			}
 		}
@@ -418,8 +428,8 @@ func removeEntries(ctx context.Context, path string) error {
 }
 
 // readBatch reads up to removeBatch entries of the directory path from its start, none at its end.
-func readBatch(path string) ([]os.DirEntry, error) {
-	directory, err := openDirectory(path)
+func (l leftoverRemover) readBatch(path string) ([]os.DirEntry, error) {
+	directory, err := l.open(path)
 	if err != nil {
 		return nil, err
 	}
