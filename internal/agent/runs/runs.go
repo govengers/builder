@@ -659,6 +659,7 @@ func (m *Machine) enqueueReleases() {
 // Once it is written on a delivering connection, the releases it reflects are dropped.
 func (m *Machine) enqueueCapacity() {
 	occupied := m.occupied()
+	// occupied reports the truth and may exceed Runs when the leader over-assigns; free clamps at 0
 	free := max(0, m.options.Runs-len(occupied))
 	if m.stopped {
 		free = 0
