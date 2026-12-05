@@ -161,7 +161,10 @@ e2e-build:
     go build -trimpath -buildvcs=false -o sandbox/e2e-build/builder ./cmd/builder
 
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
-test-e2e-all *flags: e2e-build
+test-e2e-all *flags: e2e-build (_e2e-suite flags)
+
+# The end-to-end suite against the server e2e-build built: test-e2e-all and test-e2e build once, then run it
+_e2e-suite flags="":
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
     E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
     go tool covdata percent -i=sandbox/coverage
@@ -178,7 +181,7 @@ test-e2e: e2e-build
         cp "$passed/e2e.json" sandbox/e2e.json
         exit 0
     fi
-    "{{just_executable()}}" test-e2e-all
+    "{{just_executable()}}" _e2e-suite
     mkdir -p "$passed"
     cp sandbox/e2e.json "$passed/e2e.json"
 
@@ -219,7 +222,10 @@ ui-install:
     cd ui && bun install --frozen-lockfile
 
 # The frontend's production build, which the server embeds (DEP-001)
-ui-build: ui-install
+ui-build: ui-install _ui-bundle
+
+# The production build on installed dependencies
+_ui-bundle:
     cd ui && bun run build
 
 # The frontend's type checks and unit tests, without the build: the edit loop
@@ -228,7 +234,7 @@ ui-check: ui-install
     cd ui && bun test src
 
 # The frontend's type checks, unit tests and build; CI's TypeScript job (bun-version in ci.yml)
-test-typescript: ui-check && ui-build
+test-typescript: ui-check _ui-bundle
 
 # Changed paths: the arguments, one each, or else git's: with BASE_SHA (CI) its diff against the checkout, without it
 # the merge base with origin/${BASE_REF:-main} against the working tree plus untracked files. A spec selects itself and
