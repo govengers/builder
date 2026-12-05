@@ -32,6 +32,12 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 
+// liveness bounds a wait for what must come, not how soon: an agent's start publishes its
+// instance id with an fsync of the file and of its directory, which took 30 s and more on a CI
+// runner whose disk the other packages' PostgreSQL servers loaded (the server's same id took 40 s
+// in that run).
+const liveness = 2 * time.Minute
+
 // events keeps the wide events of an agent by name.
 type events struct {
 	mutex  sync.Mutex
@@ -53,7 +59,7 @@ func (e *events) emitter() wideevent.Emitter {
 // await answers the first event named name, waiting for it.
 func (e *events) await(t *testing.T, name string) map[string]any {
 	t.Helper()
-	deadline := time.After(10 * time.Second)
+	deadline := time.After(liveness)
 	for {
 		e.mutex.Lock()
 		for _, fields := range e.fields {
@@ -209,7 +215,7 @@ func TestAnAgentWithoutItsListenerEndsAndReleasesTheLock(t *testing.T) {
 	select {
 	case <-running.done:
 		require.ErrorContains(t, *running.err, "the internal listener")
-	case <-time.After(10 * time.Second):
+	case <-time.After(liveness):
 		require.FailNow(t, "an agent without its listener kept running")
 	}
 	lock, err := os.OpenFile(filepath.Join(data, "agent", "lock"), os.O_RDWR, 0) //nolint:gosec // G304: the test's own directory
@@ -231,7 +237,7 @@ func TestAStandbyWithoutItsListenerEnds(t *testing.T) {
 	select {
 	case <-standby.done:
 		require.ErrorContains(t, *standby.err, "the internal listener")
-	case <-time.After(10 * time.Second):
+	case <-time.After(liveness):
 		require.FailNow(t, "a standby without its listener kept waiting")
 	}
 	failed := standby.events.await(t, "startup.agent")

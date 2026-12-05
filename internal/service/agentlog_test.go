@@ -152,9 +152,8 @@ func TestNoLogIsAskedForAForeignReportAndAGapIsAskedForOnce(t *testing.T) {
 	var resend protocol.Resend
 	agent.Read(protocol.TypeResend, &resend)
 	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Run: assign.Run, Offset: 0}, resend, "the gap, not the foreign report")
-	require.NoError(t, agent.Connection.SetReadDeadline(time.Now().Add(700*time.Millisecond)))
-	_, data, err := agent.Connection.ReadMessage()
-	require.Error(t, err, "no second frame: %s", data)
+	data, err := agent.Next(700 * time.Millisecond)
+	require.ErrorIs(t, err, testapplication.ErrNoFrame, "no second frame: %s", data)
 }
 
 // A run cancelled while the server was paused, found ended at the resume, has its log completed:
