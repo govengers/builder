@@ -383,14 +383,14 @@ func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond) // the publication waits for its hold
 	free := make(chan struct{})
-	go func() { locks.Lock(publication.Project)(); close(free) }()
+	go func() { mustLock(locks, publication.Project)(); close(free) }()
 	select {
 	case <-free:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the publication holds the project's lock while it waits for its hold")
 	}
 
-	unlock := locks.Lock(publication.Project)
+	unlock := mustLock(locks, publication.Project)
 	close(store.holdUntil)
 	<-store.importing
 	time.Sleep(50 * time.Millisecond)
@@ -405,7 +405,7 @@ func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *
 	store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
 	publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
 	ctx, cancel := context.WithCancel(t.Context())
-	unlock := locks.Lock(publication.Project)
+	unlock := mustLock(locks, publication.Project)
 	done := make(chan error, 1)
 	go func() {
 		_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
@@ -460,11 +460,11 @@ func TestAnUnchangedStepTakesNoHold(t *testing.T) {
 func TestProjectLocksSerialiseAProjectOnly(t *testing.T) {
 	locks := service.NewProjectLocks()
 	project, other := uuid.New(), uuid.New()
-	unlock := locks.Lock(project)
-	locks.Lock(other)() // another project's lock is free
+	unlock := mustLock(locks, project)
+	mustLock(locks, other)() // another project's lock is free
 
 	taken := make(chan struct{})
-	go func() { locks.Lock(project)(); close(taken) }()
+	go func() { mustLock(locks, project)(); close(taken) }()
 	select {
 	case <-taken:
 		t.Fatal("the project's lock was taken twice")

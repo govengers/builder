@@ -120,7 +120,10 @@ func (p *MirrorPublisher) ResetMirror(ctx context.Context, project uuid.UUID, ur
 // under the project's lock: a mark that empties the mirror is a transaction of its refs, which
 // runs under the lock as every one does (git.Repositories.MarkMirror).
 func (p *MirrorPublisher) Mark(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error) {
-	unlock := p.locks.Lock(project)
+	unlock, err := p.locks.Lock(ctx, project)
+	if err != nil {
+		return false, err
+	}
 	defer unlock()
 	return p.repositories.MarkMirror(ctx, project, urlGeneration)
 }
@@ -164,8 +167,11 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 		// Unchanged: no hold and no wait for a window. Its locking read still settles an unknown
 		// note, under the lock for a moment, so a quiet origin's polls do not each read with a lock.
 		if fence.Settled {
-			unlock := p.locks.Lock(publication.Project)
-			err := p.locks.CheckGeneration(publication.Project, fence, publication.OriginGeneration)
+			unlock, err := p.locks.Lock(ctx, publication.Project)
+			if err != nil {
+				return published, err
+			}
+			err = p.locks.CheckGeneration(publication.Project, fence, publication.OriginGeneration)
 			unlock()
 			return published, err
 		}
@@ -194,7 +200,10 @@ func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublica
 			return err
 		}
 	}
-	unlock := p.locks.Lock(publication.Project)
+	unlock, err := p.locks.Lock(ctx, publication.Project)
+	if err != nil {
+		return fmt.Errorf("mirror: publish: %w", err)
+	}
 	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("mirror: publish: %w", err)

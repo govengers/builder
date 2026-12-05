@@ -30,7 +30,7 @@ type mirrorResets struct {
 
 func (m *mirrorResets) ResetMirror(_ context.Context, project uuid.UUID, urlGeneration int64) error {
 	free := make(chan struct{})
-	go func() { m.locks.Lock(project)(); close(free) }()
+	go func() { mustLock(m.locks, project)(); close(free) }()
 	select {
 	case <-free:
 		return errors.New("reset outside the project's lock")
@@ -92,7 +92,7 @@ func TestAChangeThatKeepsTheGenerationsTakesNoLock(t *testing.T) {
 		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
 	})
 	require.NoError(t, err)
-	unlock := mirror.locks.Lock(created.ID) // a publication's transactions, say
+	unlock := mustLock(mirror.locks, created.ID) // a publication's transactions, say
 
 	_, err = projects.Update(ctx, "mirrored", model.ProjectChange{Image: new("sandbox:2")})
 
@@ -553,4 +553,43 @@ func TestAPublicationsLockingReadEndsWithTheFetchsContext(t *testing.T) {
 
 	require.Error(t, err)
 	require.Less(t, time.Since(began), 5*time.Second, "the read ends with the fetch's bound (the origin service's budget), not the row's holder")
+}
+
+func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.RowLockTimeout = 300 * time.Millisecond })
+	batch, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = batch.Rollback(context.WithoutCancel(t.Context())) }()
+	inBatch := livewire.WithTransaction(fixture.ctx, batch)
+	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{Image: new("sandbox:2")}) // its first call holds the row
+	require.NoError(t, err)
+	other := make(chan error, 1)
+	began := time.Now()
+	go func() { // another change of the origin takes the project's lock and waits for the row
+		_, err := fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+		other <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}}) // its second call asks for the lock
+
+	require.NoError(t, err, "the other change gave the lock back at its bound")
+	require.ErrorIs(t, <-other, model.ErrConflict, "the project is busy, try again (409)")
+	require.Less(t, time.Since(began), 3*time.Second, "nothing waits past the bound")
+	require.NoError(t, batch.Commit(t.Context()))
+}
+
+func TestAWaitForTheProjectsLockEndsWithTheRequest(t *testing.T) {
+	t.Parallel()
+	locks := service.NewProjectLocks()
+	project := uuid.New()
+	unlock := mustLock(locks, project)
+	defer unlock()
+	request, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := locks.Lock(request, project)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

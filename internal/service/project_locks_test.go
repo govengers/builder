@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -44,4 +45,13 @@ func TestACommittedGenerationRefusesAFetchOfAnother(t *testing.T) {
 	locks.Committed(project, 4)
 	require.ErrorIs(t, locks.CheckGeneration(project, service.FenceRead{Generation: 3}, 3), model.ErrMirrorGenerationMoved)
 	require.NoError(t, locks.CheckGeneration(project, service.FenceRead{Generation: 4}, 4))
+}
+
+// mustLock takes a project's lock in a test, without a bound.
+func mustLock(locks *service.ProjectLocks, project uuid.UUID) func() {
+	unlock, err := locks.Lock(context.Background(), project)
+	if err != nil {
+		panic(err)
+	}
+	return unlock
 }
