@@ -2,6 +2,8 @@ package service_test
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -106,52 +108,84 @@ func (r *expiryRig) restart(t *testing.T, now func() time.Time, afterFunc func(t
 // triedAgain is the event of an expiry whose takeover failed for a moment and armed its next try.
 const triedAgain = "its intake failed for a moment; tried again"
 
+// expiryTest is the test awaitExpiry fails: a *testing.T, or a recorder of its failure.
+type expiryTest interface {
+	testing.TB
+	Deadline() (deadline time.Time, ok bool)
+}
+
 // awaitExpiry waits for the expiry of run that ends with summary and answers its event. A try
 // that failed for a moment on a loaded host (a git read or a count its window cut) is no failure
 // of the test: its next try is fired, up to ten. While it waits it fires every timer the clock
 // armed and nothing fired yet: a retry's next try, and a deadline armed late. On a loaded host the
 // dispatcher's read of a new run can fail; its retry is then the arm a test took for the deadline,
 // and the deadline is armed only once that retry ran, after the test fired what it had armed.
-func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
-	t.Helper()
+func awaitExpiry(test expiryTest, timer *clock, application *testapplication.Application, run uuid.UUID, summary string) map[string]any {
+	test.Helper()
 	started := time.Now()
-	seen := 0
-	// next fires every unfired timer and looks for an expiry of run after the seen ones, every
-	// 10 ms, until bound; nil when none came.
-	next := func(bound <-chan time.Time) map[string]any {
-		for {
-			timer.fireUnfired()
-			var expiries []map[string]any
-			for _, event := range application.Events.Matching("name", "run.expire") {
-				if event["run"].(map[string]any)["id"] == run.String() {
-					expiries = append(expiries, event)
-				}
-			}
-			if len(expiries) > seen {
-				seen = len(expiries)
-				return expiries[len(expiries)-1]
-			}
-			select {
-			case <-bound:
-				return nil
-			case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the test's clock arms timers without an event of its own
-			}
-		}
-	}
+	watch := &expiryWatch{timer: timer, application: application, run: run}
 	for range 10 {
-		deadline, bounded := t.Deadline()
+		deadline, bounded := test.Deadline()
 		wait := expiryEventWait(deadline, bounded, time.Now()) // what is left of the test, at each event
-		latest := next(time.After(wait))
+		latest := watch.next(time.After(wait))
 		if latest == nil {
-			// Every event of the test, so a stuck expiry shows where it stopped: an expiry never
+			// The events of the wait, so a stuck expiry shows where it stopped: an expiry never
 			// armed, one that never ended, a pause, a read that failed for good.
-			t.Fatalf("no further expiry of run %s within %s; the events since the wait began:\n%s", run, wait, application.Events.Report(started))
+			test.Fatalf("no further expiry of run %s within %s; the events since the wait began:\n%s", run, wait, application.Events.Report(started))
+			return nil
 		}
 		if latest["run"].(map[string]any)["expire"] == summary {
 			return latest
 		}
 	}
-	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
+	test.Fatalf("the expiry of run %s never ended with %q; the events since the wait began:\n%s", run, summary, application.Events.Report(started))
+	return nil
+}
+
+// expiryWatch looks for the expiries of a run, firing the clock's timers at each look.
+type expiryWatch struct {
+	timer       *clock
+	application *testapplication.Application
+	run         uuid.UUID
+	seen        int
+}
+
+// next looks every 10 ms until an expiry of the run after the seen ones came, or bound; nil at the
+// bound. Each look runs in a goroutine of its own, one at a time, so a look whose fired work
+// blocks (a deadlocked dispatcher) still ends at the bound.
+func (w *expiryWatch) next(bound <-chan time.Time) map[string]any {
+	for {
+		answered := make(chan map[string]any, 1)
+		go func() { answered <- w.look() }()
+		select {
+		case latest := <-answered:
+			if latest != nil {
+				return latest
+			}
+		case <-bound:
+			return nil // a look still blocked stays behind; the test fails now
+		}
+		select {
+		case <-bound:
+			return nil
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// look fires every unfired timer and answers the newest expiry of the run after the seen ones.
+func (w *expiryWatch) look() map[string]any {
+	w.timer.fireUnfired()
+	var expiries []map[string]any
+	for _, event := range w.application.Events.Matching("name", "run.expire") {
+		if event["run"].(map[string]any)["id"] == w.run.String() {
+			expiries = append(expiries, event)
+		}
+	}
+	if len(expiries) > w.seen {
+		w.seen = len(expiries)
+		return expiries[len(expiries)-1]
+	}
 	return nil
 }
 
@@ -171,6 +205,8 @@ func expiryEventWait(deadline time.Time, bounded bool, now time.Time) time.Durat
 }
 
 // expiryReportMargin is what awaitExpiry leaves of the test's deadline for its failure report.
+// Under just test (gotestsum reads go test's JSON) the line streams at once; without -v, go test
+// prints a test's lines only once it completes, so its cleanups must also end within the margin.
 const expiryReportMargin = 5 * time.Second
 
 // Each event's wait is cut to what is left before the test's deadline, less the report's margin,
@@ -335,6 +371,45 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	require.Equal(t, model.SummaryNotTaken, run.Summary)
 }
 
+// expiryFailure records awaitExpiry's failure instead of failing the test, and gives it a
+// deadline of its own.
+type expiryFailure struct {
+	*testing.T
+	deadline time.Time
+	failed   chan string
+}
+
+func (f *expiryFailure) Deadline() (time.Time, bool) { return f.deadline, true }
+
+func (f *expiryFailure) Fatalf(format string, arguments ...any) {
+	f.failed <- fmt.Sprintf(format, arguments...)
+	runtime.Goexit()
+}
+
+// A look whose fired work blocks, as a deadlocked dispatcher's would, still ends awaitExpiry at its
+// bound with the report, not at go test's alarm (review of #120).
+func TestAwaitExpiryEndsAtItsBoundWhenALookBlocks(t *testing.T) {
+	t.Parallel()
+	timer := newClock(t)
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	blocked := make(chan struct{})
+	t.Cleanup(func() { close(blocked) }) // after the test, so the blocked look ends before the leak check
+	timer.AfterFunc(0, func() { <-blocked })
+
+	recorder := &expiryFailure{T: t, deadline: time.Now().Add(expiryReportMargin + time.Second), failed: make(chan string, 1)}
+	go func() { awaitExpiry(recorder, timer, application, requested.ID, model.SummaryNoPush) }()
+	select {
+	case failed := <-recorder.failed:
+		require.Contains(t, failed, "no further expiry of run "+requested.ID.String())
+		require.Contains(t, failed, "the events since the wait began")
+	case <-time.After(30 * time.Second):
+		t.Fatal("awaitExpiry did not end at its bound while a look blocked")
+	}
+}
+
 // awaitExpiry fires a deadline armed only after the test fired what was armed, as on a loaded host
 // whose dispatcher read the new run only at the retry of a failed read: here every arm of the
 // dispatcher reaches the clock only once the test fired the clock.
@@ -360,6 +435,9 @@ func TestAwaitExpiryFiresADeadlineArmedAfterTheTestFired(t *testing.T) {
 			defer mutex.Unlock()
 			if stop != nil {
 				return stop()
+			}
+			if stopped {
+				return false // a real timer's second stop
 			}
 			stopped = true
 			return true
