@@ -1,10 +1,19 @@
-# builder-server, from the govengers service template (govengers/standards templates/service) without the UI stage:
-# there is no UI in M1.
+# builder-server, from the govengers service template (govengers/standards templates/service), with the UI built
+# first and embedded from internal/web/html/dist (DEP-001, docs/ui.md).
 # Build context is the repository root: docker build -f docker/server.Dockerfile .
 # One Dockerfile per executable, named after it (DEP-006). Base images are pinned by digest with a readable
 # tag (DEP-004); Dependabot proposes the bumps. Both come from Amazon's mirror of the Docker library, as
 # go-service.yml's BusyBox does: the same digests, without Docker Hub's pull limit, which the self-hosted runners
 # share and which held one CI build for over two minutes resolving and pulling the two bases.
+
+# The UI: static files, so it builds once on the build platform for every image platform. It carries no version
+# stamp, so equal sources give an equal bundle. Bun's image is not in Amazon's mirror of the Docker library.
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS ui
+WORKDIR /src/ui
+COPY ui/package.json ui/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY ui/ ./
+RUN bunx vue-tsc --noEmit -p tsconfig.json && bunx vite build --outDir /out/dist --emptyOutDir
 
 # The builder runs on the build platform and cross-compiles, so another platform needs no emulation for the Go
 # build. The Alpine variant: CI's builder is empty at every run, so the base is pulled every time, and this one is
@@ -16,14 +25,17 @@ WORKDIR /src
 # links 47 modules (about 190 MB); and CI's builder starts without layers, so neither layer ever hit there, while
 # each cost seconds of snapshotting on the runners' disks (38 s for the download, 10 to 40 s for four COPYs). The
 # source is bound read-only into the one RUN, and `go build` fetches only what the server needs, into a cache
-# mount that keeps it between local builds. The context is the repository root minus .dockerignore.
+# mount that keeps it between local builds. The context is the repository root minus .dockerignore. The source is
+# bound writable (the writes are discarded with the step) so the UI's build goes where the binary embeds it.
 ARG VERSION=dev
 ARG TARGETOS
 ARG TARGETARCH
 # The compile cache mount speeds up local rebuilds; CI carries it between runs (go-service.yml).
-RUN --mount=type=bind,target=/src \
+RUN --mount=type=bind,target=/src,rw \
+    --mount=type=bind,from=ui,source=/out/dist,target=/ui-dist \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
+    cp -R /ui-dist internal/web/html/dist && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/server ./cmd/server
 

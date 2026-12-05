@@ -20,61 +20,34 @@ import (
 	"github.com/govengers/builder/internal/process"
 )
 
-func TestTheInstallationIdIsWrittenOnceAndReadByEverySpellingOfItsDirectory(t *testing.T) {
+// The installation's id and the data directory's lock are internal/datadir's (tested there); the
+// server says on its wide events when it replaces a broken id and when it waits as a standby.
+func TestTheServerSaysWhenItReplacesItsIDAndWhenItWaits(t *testing.T) {
 	t.Parallel()
-	directory := t.TempDir()
-	first, err := installationOf(directory, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: io.Discard}))
+	broken := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(broken, installationFile), []byte("not an id\n"), 0o600))
+	var events bytes.Buffer
+	replaced, err := installationOf(broken, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}))
 	require.NoError(t, err)
-	require.NotEqual(t, uuid.Nil, first)
-	again, err := installationOf(filepath.Join(directory, ".", "sub", ".."), wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: io.Discard}))
-	require.NoError(t, err)
-	require.Equal(t, first, again, "another spelling of the same directory, the same installation")
+	require.NotEqual(t, uuid.Nil, replaced)
+	require.Contains(t, events.String(), "startup.installation", "loudly")
 
-	for _, content := range []string{"", "not an id\n"} {
-		broken := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(broken, installationFile), []byte(content), 0o600))
-		var events bytes.Buffer
-		replaced, err := installationOf(broken, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}))
-		require.NoError(t, err, "an id that never was is replaced")
-		require.NotEqual(t, uuid.Nil, replaced)
-		require.Contains(t, events.String(), "startup.installation", "loudly")
-		kept, err := installationOf(broken, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: io.Discard}))
-		require.NoError(t, err)
-		require.Equal(t, replaced, kept)
-	}
-}
-
-func TestASecondServerOnTheDataDirectoryWaitsForTheFirstOne(t *testing.T) {
-	t.Parallel()
 	directory := t.TempDir()
 	first, err := lockDataDirectory(t.Context(), directory, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: io.Discard}))
 	require.NoError(t, err)
 	waiting := make(chan string, 1)
 	emitter := wideevent.EmitterFunc(func(event *wideevent.Event) { waiting <- fmt.Sprint(event.FieldsMap()["name"]) })
 	second := make(chan error, 1)
-	var secondLock *os.File
 	go func() {
-		var err error
-		secondLock, err = lockDataDirectory(t.Context(), directory, emitter)
+		lock, err := lockDataDirectory(t.Context(), directory, emitter)
+		if err == nil {
+			err = lock.Close()
+		}
 		second <- err
 	}()
 	require.Equal(t, "startup.data_lock", <-waiting, "the second server says it waits, a standby (B81)")
-	select {
-	case err := <-second:
-		t.Fatalf("the second server took the data directory while the first held it: %v", err)
-	default:
-	}
-	require.NoError(t, first.Close(), "the first server ends")
-	require.NoError(t, <-second, "the lock goes with the server that held it, to the one that waited")
-	require.NoError(t, secondLock.Close())
-
-	stopping, stop := context.WithCancel(t.Context())
-	held, err := lockDataDirectory(t.Context(), directory, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: io.Discard}))
-	require.NoError(t, err)
-	stop()
-	_, err = lockDataDirectory(stopping, directory, wideevent.EmitterFunc(func(*wideevent.Event) {}))
-	require.ErrorIs(t, err, context.Canceled, "a standby stopped while it waits ends its start")
-	require.NoError(t, held.Close())
+	require.NoError(t, first.Close())
+	require.NoError(t, <-second)
 }
 
 // engineRunner answers `docker version` with its version, or fails.
@@ -167,4 +140,24 @@ func TestTheStartSaysWhetherTheServerCanMirror(t *testing.T) {
 		require.Equal(t, !available, event["degraded"] == true)
 		require.Equal(t, available, err == nil)
 	}
+}
+
+// DOCKER_ENGINE_API with an engine the Engine API cannot pin refuses the start: a host that is no
+// unix socket, or a command line other than Docker's, which DOCKER_HOST does not pin (B74).
+// Without DOCKER_ENGINE_API the command line alone is asked, whatever it is configured to.
+func TestTheEngineAPIRefusesAnEngineItCannotPin(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DOCKER_HOST", "tcp://engine.example.com:2376")
+	_, err := engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "docker"})
+	require.ErrorIs(t, err, docker.ErrEngineUnreachable)
+	require.ErrorContains(t, err, "DOCKER_ENGINE_API")
+	socket, err := engineSocket(executionConfiguration{dockerProgram: "docker"})
+	require.NoError(t, err)
+	require.Empty(t, socket, "the command line only")
+
+	t.Setenv("DOCKER_HOST", "unix:///run/builder-test.sock")
+	_, err = engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "/usr/bin/podman"})
+	require.ErrorIs(t, err, docker.ErrEngineUnreachable, "podman follows its own connections")
+	socket, err = engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "/usr/local/bin/docker"})
+	require.NoError(t, err)
+	require.Equal(t, "/run/builder-test.sock", socket)
 }

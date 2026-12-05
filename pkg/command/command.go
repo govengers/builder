@@ -114,6 +114,7 @@ func Command() *cli.Command {
 			callCommand("request-run", "POST /api/v1/runs, answering 201", "POST", "/runs", true, nil),
 			callCommand("cancel-run", "POST /api/v1/runs/{id}/cancel, answering 200", "POST", "/runs/{id}/cancel", false, cancelRunParameters()),
 			callCommand("run-housekeeping", "POST /api/v1/housekeeping, answering 202", "POST", "/housekeeping", false, nil),
+			callCommand("forget-agent", "POST /api/v1/agents/{id}/forget, answering 200", "POST", "/agents/{id}/forget", false, forgetAgentParameters()),
 			callCommand("create-key", "POST /api/v1/keys, answering 201", "POST", "/keys", true, nil),
 			callCommand("revoke-key", "DELETE /api/v1/keys/{id}, answering 200", "DELETE", "/keys/{id}", false, revokeKeyParameters()),
 			batchCommand(),
@@ -652,7 +653,7 @@ func runsListQuery() []parameter {
 	return []parameter{
 		{flag: "filter", wire: "filter", kind: kindDocument, usage: "an inline filter document (JSON, D12)"},
 		{flag: "filter-id", wire: "filterId", kind: kindString, usage: "the id of a stored filter (D13)"},
-		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt)"},
+		{flag: "sort", wire: "sort", kind: kindList, values: []string{"id", "-id", "project", "-project", "recipe", "-recipe", "kind", "-kind", "state", "-state", "verdict", "-verdict", "createdAt", "-createdAt", "finishedAt", "-finishedAt", "endedAt", "-endedAt"}, usage: "sort terms, a leading - descending (id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt)"},
 		{flag: "limit", wire: "limit", kind: kindInteger, usage: "the page size, clamped to the maximum (D14)"},
 		{flag: "offset", wire: "offset", kind: kindInteger, usage: "the rows to skip"},
 		{flag: "after", wire: "after", kind: kindString, usage: "the next of the previous page (cursor mode, D38)"},
@@ -678,6 +679,12 @@ func updateProjectParameters() []parameter {
 }
 
 func cancelRunParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func forgetAgentParameters() []parameter {
 	return []parameter{
 		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
 	}

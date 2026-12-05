@@ -286,10 +286,15 @@ type Execution struct {
 // deadlines and the log stream's write timeout, zero for the real ones. Idle keeps the dispatcher
 // from running, so a requested run stays as the test left it.
 type ExecutionOptions struct {
+	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
+	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
+	SessionRefresh   time.Duration
+	SessionAge       time.Duration
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
+	DispatcherNow    func() time.Time // the dispatcher's clock, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
 	LookupDeadline   time.Duration    // zero for the dispatcher's own
 	ExecutionPolicy  string           // a fingerprint other than the test application's own
@@ -318,6 +323,9 @@ type ExecutionOptions struct {
 	BeforeOpen func(name string)
 	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
 	RecordAttemptTimeout time.Duration
+	// AgentVerdictBackoff is the wait before an agent's verdict is written again, nil for the
+	// server's backoff.
+	AgentVerdictBackoff func(attempt int) time.Duration
 	// DataDirectory is the data directory of a test that starts a second server on the first
 	// one's (a restart); empty for one of the test's own.
 	DataDirectory string
@@ -448,7 +456,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
-		Registerer: metrics, Namespace: server.Namespace, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options),
+		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution, metrics),
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
 			application.Figures.SlotsChanged()
 			if options.SlotsChanged != nil {
@@ -460,7 +468,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})
 	require.NoError(t, err)
-	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout})
+	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
 	require.NoError(t, err)
 	retention := options.Retention
 	if retention == 0 {

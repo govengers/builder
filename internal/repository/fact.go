@@ -280,7 +280,8 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 		model.StagePrepare: &fact.PrepareMilliseconds, model.StageImage: &fact.ImageMilliseconds, model.StageNetwork: &fact.NetworkMilliseconds,
 		model.StageContainer: &fact.ContainerMilliseconds, model.StageEvents: &fact.EventsMilliseconds, model.StageStart: &fact.StartMilliseconds,
 		model.StageLaunch: &fact.LaunchMilliseconds, model.StageCommand: &fact.CommandMilliseconds, model.StageRemove: &fact.RemoveMilliseconds,
-		model.StageRecord: &fact.RecordMilliseconds,
+		model.StageRecord: &fact.RecordMilliseconds, model.StageAssign: &fact.AssignMilliseconds,
+		model.StageDeliver: &fact.DeliverMilliseconds, model.StageReport: &fact.ReportMilliseconds,
 	}
 	for _, stage := range run.StageDurations() {
 		if stage.Stage == model.StageTimeToVerdict {

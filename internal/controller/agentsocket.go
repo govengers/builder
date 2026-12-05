@@ -26,7 +26,7 @@ import (
 // AgentSocketRoute is the agents' WebSocket (design B82), outside the livewire registry and the
 // OpenAPI document: an agent key authenticates it, and the protocol is versioned by its
 // subprotocol.
-const AgentSocketRoute = BasePath + "/agents/socket"
+const AgentSocketRoute = protocol.Route
 
 // The rhythm of an agent socket (B82, RT-005): a ping every 5 s from both sides, a connection
 // without any frame for 15 s ends, a hello within 10 s.
@@ -214,7 +214,7 @@ func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
 		entry := model.HeldRun{Run: run.Run, Fence: run.Fence}
 		if run.Outcome != nil {
 			entry.Verdict = &model.AgentVerdict{
-				Agent: key, Fence: run.Fence, Digest: run.Digest,
+				Agent: key, Fence: run.Fence, Digest: run.Digest, LogBytes: run.LogBytes, AgentStages: run.Stages,
 				Outcome: model.Outcome{Verdict: model.Verdict(run.Outcome.Verdict), ExitCode: run.Outcome.ExitCode, Summary: run.Outcome.Summary},
 			}
 		}
@@ -295,7 +295,11 @@ func (c *AgentSocketController) follow(socket *agentSocket, key uuid.UUID, gener
 		}
 		alive()
 		if kind != websocket.TextMessage {
-			continue // log bytes (B89) arrive with the assignments
+			if err := c.hub.ReceiveLog(key, generation, data); err != nil { // log bytes (B89)
+				socket.Close(websocket.CloseInvalidFramePayloadData, "a malformed frame")
+				return service.DisconnectMalformed
+			}
+			continue
 		}
 		frameType, err := protocol.TypeOf(data)
 		if err != nil {

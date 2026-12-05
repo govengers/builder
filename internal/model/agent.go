@@ -20,6 +20,9 @@ type Agent struct {
 	Generation     int64
 	ConnectedAt    time.Time
 	DisconnectedAt *time.Time
+	// ForgottenAt is when an admin declared the agent gone (B85), ForgottenSession its session then.
+	ForgottenSession *uuid.UUID
+	ForgottenAt      *time.Time
 }
 
 // Connected says whether the agent's current connection has not ended.
@@ -42,6 +45,9 @@ type AgentConnection struct {
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun
 	Abandoned []HeldRun
+	// Forgotten is the forget (its time) whose session this hello is (B85); nil for an ordinary
+	// hello.
+	Forgotten *time.Time
 }
 
 // AgentGeneration is one connection of an agent in the record: its key and generation.

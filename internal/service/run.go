@@ -474,6 +474,11 @@ func (s *RunService) ByID(ctx context.Context, id uuid.UUID) (*model.Run, error)
 	return s.runs.ByID(ctx, id)
 }
 
+// ByIDAt answers one run, or model.ErrNotFound, and the database's clock at the read.
+func (s *RunService) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
+	return s.runs.ByIDAt(ctx, id)
+}
+
 // InStates answers the runs in the states, oldest first.
 func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
 	return s.runs.InStates(ctx, states...)
@@ -564,9 +569,9 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 
 // Assign moves a queued run to running on the agent of key and session, with its fence raised
 // (B83): one guarded move.
-func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID) (*model.Run, error) {
+func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID, taken time.Time) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
-		assigned, err := current.Assigned(agent, session)
+		assigned, err := current.Assigned(agent, session, taken)
 		assigned.ServerVersion = s.version
 		return assigned, err
 	})
@@ -591,6 +596,14 @@ func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fen
 		return given, err
 	})
 }
+
+// EndedOnAgentsSince answers every agent's run that ended since a time (B89).
+func (s *RunService) EndedOnAgentsSince(ctx context.Context, since time.Time) ([]model.Run, error) {
+	return s.runs.EndedOnAgentsSince(ctx, since, endedPage)
+}
+
+// endedPage is the page in which EndedOnAgentsSince reads.
+const endedPage = 1000
 
 // RunningOfAgent answers the running runs of an agent, oldest first (B83, B86).
 func (s *RunService) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {

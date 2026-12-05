@@ -4,10 +4,12 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/prometheusadapter"
 	wideevent "github.com/govengers/wide-event-logger"
 
+	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -54,10 +56,16 @@ func NewUnitStarter(emitter wideevent.Emitter, fence func(ctx context.Context) (
 
 // NewObserver is the registry's Observer: every outcome feeds the metrics; an outcome of a unit
 // NewUnitStarter began is recorded on the unit's event. A REST outcome is on the request's
-// event already, which the REST adapter recorded.
-func NewObserver(metrics *prometheusadapter.Metrics) livewire.Observer {
+// event already, which the REST adapter recorded. keyRevoked, when given, learns of every
+// committed revokeKey on REST and the socket (design B1: the revocation is pushed, not polled).
+func NewObserver(metrics *prometheusadapter.Metrics, keyRevoked func(id uuid.UUID)) livewire.Observer {
 	return func(ctx context.Context, outcome livewire.Outcome) {
 		metrics.Observe(ctx, outcome)
+		if keyRevoked != nil && outcome.Kind == livewire.OutcomeAfterCommit && outcome.Target == controller.MutationRevokeKey {
+			if parameters, ok := outcome.Parameters.(*api.KeyParameters); ok {
+				keyRevoked(parameters.ID)
+			}
+		}
 		event, ok := ctx.Value(unitEventKey{}).(*unitEvent)
 		if !ok || outcome.Kind == livewire.OutcomeAfterCommit {
 			return

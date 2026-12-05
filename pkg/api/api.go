@@ -128,13 +128,15 @@ type RunItem struct {
 	ExitCode       *int       `json:"exitCode"`
 	Summary        string     `json:"summary"`
 	RequestedBy    uuid.UUID  `json:"requestedBy"`
-	CancelledBy    *uuid.UUID `json:"cancelledBy"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	QueuedAt       *time.Time `json:"queuedAt"`
-	StartedAt      *time.Time `json:"startedAt"`
-	FinishedAt     *time.Time `json:"finishedAt"`
-	CancelledAt    *time.Time `json:"cancelledAt"`
-	ServerVersion  *string    `json:"serverVersion"`
+	// RequestedByName is the name of the key that requested the run.
+	RequestedByName string     `json:"requestedByName"`
+	CancelledBy     *uuid.UUID `json:"cancelledBy"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	QueuedAt        *time.Time `json:"queuedAt"`
+	StartedAt       *time.Time `json:"startedAt"`
+	FinishedAt      *time.Time `json:"finishedAt"`
+	CancelledAt     *time.Time `json:"cancelledAt"`
+	ServerVersion   *string    `json:"serverVersion"`
 	// Stages are the boundaries the run passed between its states and what was measured on the
 	// way; stageDurations how long it spent in each stage both of whose ends it reached (design
 	// B8), in the order a run passes them.
@@ -216,6 +218,8 @@ type RunStages struct {
 	CommandEndedAt     *time.Time `json:"commandEndedAt"`
 	SandboxRemovedAt   *time.Time `json:"sandboxRemovedAt"`
 	LogBytes           *int64     `json:"logBytes"`
+	DeliveredAt        *time.Time `json:"deliveredAt"` // an agent's run: its agent received the assign (B99)
+	ReportedAt         *time.Time `json:"reportedAt"`  // an agent's run: the leader received its verdict (B99)
 }
 
 // StageDuration is how long a run spent in one stage, in milliseconds.
@@ -306,6 +310,12 @@ type AgentItem struct {
 	Generation     int64      `json:"generation"`
 	ConnectedAt    time.Time  `json:"connectedAt"`
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
+	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
+}
+
+// AgentParameters name one agent by its key.
+type AgentParameters struct {
+	ID uuid.UUID `path:"id"`
 }
 
 // CreateKeyRequest issues an API key.

@@ -33,6 +33,11 @@
             "nullable": true,
             "type": "string"
           },
+          "forgottenAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "generation": {
             "format": "int64",
             "type": "integer"
@@ -71,7 +76,8 @@
           "capacity",
           "generation",
           "connectedAt",
-          "disconnectedAt"
+          "disconnectedAt",
+          "forgottenAt"
         ],
         "type": "object"
       },
@@ -1355,6 +1361,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "requestedByName": {
+            "type": "string"
+          },
           "savedSeconds": {
             "format": "int64",
             "nullable": true,
@@ -1424,6 +1433,7 @@
           "exitCode",
           "summary",
           "requestedBy",
+          "requestedByName",
           "cancelledBy",
           "createdAt",
           "queuedAt",
@@ -1512,6 +1522,11 @@
             "nullable": true,
             "type": "string"
           },
+          "deliveredAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "imageReadyAt": {
             "format": "date-time",
             "nullable": true,
@@ -1543,6 +1558,11 @@
             "type": "string"
           },
           "pushReceivedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "reportedAt": {
             "format": "date-time",
             "nullable": true,
             "type": "string"
@@ -1586,7 +1606,9 @@
           "commandStartedAt",
           "commandEndedAt",
           "sandboxRemovedAt",
-          "logBytes"
+          "logBytes",
+          "deliveredAt",
+          "reportedAt"
         ],
         "type": "object"
       },
@@ -2545,6 +2567,111 @@
             "properties": {
               "field": {
                 "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
                   "filesPrunedAt"
                 ],
                 "type": "string"
@@ -2835,6 +2962,71 @@
             "subscribe"
           ],
           "target": "agents"
+        }
+      }
+    },
+    "/api/v1/agents/{id}/forget": {
+      "post": {
+        "description": "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",
+        "operationId": "forgetAgent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "forgetAgent"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "forgetAgent"
         }
       }
     },
@@ -3205,7 +3397,7 @@
     },
     "/api/v1/keys/{id}": {
       "delete": {
-        "description": "Revokes an API key; the last active admin key cannot be revoked.",
+        "description": "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
         "operationId": "revokeKey",
         "parameters": [
           {
@@ -3633,7 +3825,7 @@
             }
           },
           {
-            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, kind, state, verdict, createdAt, finishedAt.",
+            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt.",
             "in": "query",
             "name": "sort",
             "required": false,

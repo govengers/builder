@@ -62,6 +62,8 @@ type Application struct {
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
+	// Identities sign a browser in with a key and hold its session (docs/ui.md).
+	Identities *authentication.Authentication
 	// Leader leads the database of an application of NewLeading; nil for the others.
 	Leader *leadership.Leader
 	// Agents is the agent hub, AgentSockets its socket (B82).
@@ -171,11 +173,15 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	})
 	require.NoError(t, err)
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
-	identities, err := authentication.New(&authentication.Options{KeyService: application.Keys})
+	identities, err := authentication.New(&authentication.Options{
+		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
+	})
 	require.NoError(t, err)
+	application.Identities = identities
 	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
 	application.Engine = newEngine(t, application, identities)
+	identities.AttachSockets(application.Engine)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
 	require.NoError(t, err)
@@ -205,7 +211,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, AgentHub: application.Agents,
 		HousekeepingService: application.Execution.Housekeeping,
-		Observer:            server.NewObserver(metrics), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
+		Observer:            server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
 	require.NoError(t, err)
 	livewireTransactor, transactorError := postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})

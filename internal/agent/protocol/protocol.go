@@ -5,6 +5,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,9 @@ import (
 // Subprotocol is the WebSocket subprotocol of version 1; another version is refused with
 // CloseVersion.
 const Subprotocol = "builder-agent.1"
+
+// Route is the path of the agents' socket on the server (B82), which the agent dials.
+const Route = "/api/v1/agents/socket"
 
 // The close codes of the agent socket (B82); a malformed frame closes with 1007
 // (websocket.CloseInvalidFramePayloadData).
@@ -42,6 +46,8 @@ const (
 	TypeFinished = "finished"
 	TypeReleased = "released"
 	TypeSettled  = "settled"
+	TypeResend   = "resend"
+	TypeLogEnd   = "logEnd"
 )
 
 // ErrMalformed is a text frame that is not a JSON object with a type, or a known frame whose
@@ -117,10 +123,12 @@ type Hello struct {
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
 // its outcome, the outcome and the digest of the image it ran.
 type Held struct {
-	Run     uuid.UUID `json:"run"`
-	Fence   int64     `json:"fence"`
-	Outcome *Outcome  `json:"outcome"`
-	Digest  string    `json:"digest"`
+	Run      uuid.UUID       `json:"run"`
+	Fence    int64           `json:"fence"`
+	Outcome  *Outcome        `json:"outcome"`
+	Digest   string          `json:"digest"`
+	LogBytes int64           `json:"logBytes"`
+	Stages   json.RawMessage `json:"stages"`
 }
 
 // HeldRuns are the entries of the hello's holding list (B86).
@@ -149,6 +157,17 @@ func (h *Hello) validate() error {
 		return errors.New("capacity.runs below 0")
 	case h.Capacity.Free != 0:
 		return errors.New("capacity.free is 0 in a hello: the leader learns the free slots from capacity")
+	}
+	for _, raw := range h.Holding {
+		var held Held
+		switch err := json.Unmarshal(raw, &held); {
+		case err != nil:
+			return fmt.Errorf("holding: %w", err)
+		case held.Run == uuid.Nil || held.Fence <= 0:
+			return errors.New("holding: each entry names a run and its fence")
+		case held.LogBytes < 0 || held.LogBytes > MaximumLogBytes:
+			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Run, MaximumLogBytes)
+		}
 	}
 	return nil
 }
@@ -239,8 +258,9 @@ type RunEvent struct {
 }
 
 func (e *RunEvent) validate() error {
-	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Run == uuid.Nil || e.Fence <= 0 {
-		return errors.New("an accepted or started frame names a run and its fence")
+	// a zero at would record delivered_at 0001-01-01 and observe a launch of 0 s
+	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Run == uuid.Nil || e.Fence <= 0 || e.At.IsZero() {
+		return errors.New("an accepted or started frame names a run, its fence and when it happened")
 	}
 	return nil
 }
@@ -265,11 +285,15 @@ type Finished struct {
 }
 
 func (f *Finished) validate() error {
-	if f.Type != TypeFinished || f.Run == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 {
-		return errors.New("finished: a run, its fence and its log's length")
+	if f.Type != TypeFinished || f.Run == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
+		return fmt.Errorf("finished: a run, its fence and its log's length, 0 to %d", MaximumLogBytes)
 	}
 	return nil
 }
+
+// MaximumLogBytes is the longest a run's log is (B71): its first 15 MiB, the line that says how
+// much was cut and its last mebibyte. The agent's file and the leader's copy share it.
+const MaximumLogBytes = 15<<20 + 1<<20 + 4096
 
 // Released says an agent removed the sandbox of an assignment (B84): its slot is free.
 type Released struct {
@@ -301,4 +325,72 @@ func (s *Settled) validate() error {
 		return errors.New("settled: a run")
 	}
 	return nil
+}
+
+// Resend asks the agent for a run's log from offset on: the leader's copy ends there (B89).
+type Resend struct {
+	Type   string    `json:"type"`
+	Run    uuid.UUID `json:"run"`
+	Offset int64     `json:"offset"`
+}
+
+func (r *Resend) validate() error {
+	if r.Type != TypeResend || r.Run == uuid.Nil || r.Offset < 0 {
+		return errors.New("resend: a run and an offset")
+	}
+	return nil
+}
+
+// LogEnd is the agent's word that a run's log file is closed at bytes (B89): the leader's copy is
+// complete once it has them.
+type LogEnd struct {
+	Type  string    `json:"type"`
+	Run   uuid.UUID `json:"run"`
+	Fence int64     `json:"fence"`
+	Bytes int64     `json:"bytes"`
+}
+
+func (l *LogEnd) validate() error {
+	if l.Type != TypeLogEnd || l.Run == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 || l.Bytes > MaximumLogBytes {
+		return errors.New("logEnd: a run, its fence and the log's length")
+	}
+	return nil
+}
+
+// LogHeader is the length of a log frame's header: 16 bytes run id, 8 bytes fence, 8 bytes
+// offset, big-endian (B89).
+const LogHeader = 32
+
+// LogBytes is one binary frame of a run's log (B89): the bytes of the run's log of fence that
+// begin at offset.
+type LogBytes struct {
+	Run    uuid.UUID
+	Fence  int64
+	Offset int64
+	Data   []byte
+}
+
+// DecodeLog parses a binary frame; a frame shorter than its header, or with a fence or offset
+// below its range, is ErrMalformed.
+func DecodeLog(frame []byte) (LogBytes, error) {
+	if len(frame) < LogHeader {
+		return LogBytes{}, fmt.Errorf("%w: a log frame of %d bytes, shorter than its header", ErrMalformed, len(frame))
+	}
+	decoded := LogBytes{
+		Fence: int64(binary.BigEndian.Uint64(frame[16:24])), Offset: int64(binary.BigEndian.Uint64(frame[24:32])), Data: frame[LogHeader:], //nolint:gosec // G115: a value above the range is refused below
+	}
+	copy(decoded.Run[:], frame[:16])
+	if decoded.Run == uuid.Nil || decoded.Fence <= 0 || decoded.Offset < 0 {
+		return LogBytes{}, fmt.Errorf("%w: a log frame needs a run, a fence and an offset", ErrMalformed)
+	}
+	return decoded, nil
+}
+
+// EncodeLog is the binary frame of log bytes.
+func EncodeLog(log LogBytes) []byte {
+	frame := make([]byte, LogHeader, LogHeader+len(log.Data))
+	copy(frame, log.Run[:])
+	binary.BigEndian.PutUint64(frame[16:24], uint64(log.Fence))  //nolint:gosec // G115: a fence is positive
+	binary.BigEndian.PutUint64(frame[24:32], uint64(log.Offset)) //nolint:gosec // G115: an offset is not negative
+	return append(frame, log.Data...)
 }

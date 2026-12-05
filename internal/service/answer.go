@@ -126,6 +126,7 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
+	timed := stepTimer(ctx)
 	if _, pending := loadOutcome(s.logs.Directory(run.ID)); pending {
 		// An earlier attempt decided this run and the record has yet to get it (B66): that
 		// verdict stands, and the execution records it.
@@ -139,12 +140,14 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	key, err := s.keyOf(ctx, run)
+	timed("files")
+	key, err := s.keyOf(ctx, run, timed)
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
 	source, err := s.records.NewestJudgedRun(ctx, key, s.maximumAge)
+	timed("record")
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
 	}
@@ -160,16 +163,30 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	} else if err != nil {
 		return nil, err
 	}
+	timed("source_log")
 	if !claim() {
 		return nil, fmt.Errorf("%w: the lookup's deadline gave the run to the executor", errNoAnswer)
 	}
+	defer timed("finish")
 	return s.finish(ctx, run, *source, key, now)
+}
+
+// stepTimer answers a function that puts the time since its previous call (or since stepTimer)
+// on the lookup's event as answer.time.<step>: the split of the lookup's duration (B99).
+func stepTimer(ctx context.Context) func(step string) {
+	we := wideevent.FromContext(ctx)
+	last := time.Now()
+	return func(step string) {
+		now := time.Now()
+		we.Duration("answer.time."+step, now.Sub(last))
+		last = now
+	}
 }
 
 // keyOf is the run's key (B74): its tree, read from the repository for a run requested with a
 // commit; the commit its workspace would sit at; its image's digest as the runtime holds it now;
 // and the execution policy.
-func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerKey, error) {
+func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(step string)) (model.AnswerKey, error) {
 	tree := run.Tree
 	if tree == "" {
 		read, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
@@ -180,12 +197,21 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run) (model.AnswerK
 			return model.AnswerKey{}, err
 		}
 		tree = read
+		timed("tree")
 	}
-	commit, err := workspaceCommitOf(ctx, s.remote, run)
-	if err != nil {
-		return model.AnswerKey{}, err
+	// A pushed snapshot's workspace commit is P(T), a function of its tree: its id is computed,
+	// no git process on the way to the slot (B99).
+	commit := run.Commit
+	if run.Pushed {
+		var err error
+		commit, err = s.remote.SnapshotCommitID(tree)
+		if err != nil {
+			return model.AnswerKey{}, err
+		}
 	}
+	timed("commit")
 	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
+	timed("digest")
 	if err != nil {
 		return model.AnswerKey{}, err
 	}

@@ -67,3 +67,14 @@ func GitSays(text, phrase string) bool { return gitSays(text, phrase) }
 
 // RemoveLeftovers is the cleanup before and after a window's work, for a test that bounds it.
 func RemoveLeftovers(ctx context.Context, path string) error { return removeLeftovers(ctx, path) }
+
+// DirectoryReader is an open directory as the leftovers' removal reads it.
+type DirectoryReader = directoryReader
+
+// SetDirectoryOpener replaces how the leftovers' removal opens a directory until the test ends.
+// Not for parallel tests: it changes the package's state.
+func SetDirectoryOpener(test interface{ Cleanup(func()) }, open func(path string) (DirectoryReader, error)) {
+	previous := openDirectory
+	openDirectory = open
+	test.Cleanup(func() { openDirectory = previous })
+}

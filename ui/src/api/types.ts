@@ -17,6 +17,7 @@ export interface AgentItem {
   generation: number
   connectedAt: string
   disconnectedAt: string | null
+  forgottenAt: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
@@ -138,6 +139,7 @@ export interface RunItem {
   exitCode: number | null
   summary: string
   requestedBy: string
+  requestedByName: string
   cancelledBy: string | null
   createdAt: string
   queuedAt: string | null
@@ -175,6 +177,8 @@ export interface RunStages {
   commandEndedAt: string | null
   sandboxRemovedAt: string | null
   logBytes: number | null
+  deliveredAt: string | null
+  reportedAt: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunState */
