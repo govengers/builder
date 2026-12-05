@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -335,7 +336,7 @@ func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, t
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
-	return toRun(row.Run, row.Project, "", row.FilesPrunedAt), row.ReadAt, nil // the dispatcher's read: no requester's name
+	return toRun(row.Run, row.Project, row.FilesPrunedAt), row.ReadAt, nil
 }
 
 // openRunsPage is how many open runs one query reads.
@@ -364,7 +365,7 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
 		for _, row := range rows {
-			runs = append(runs, *toRun(row.Run, row.Project, row.RequestedByName, row.FilesPrunedAt))
+			runs = append(runs, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
 		}
 		if len(rows) < openRunsPage {
 			return runs, nil
@@ -401,7 +402,7 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
 	}
 	// the answering run serves its key and verdict only: its requester's name is not read here
-	return toRun(row.Run, row.Project, "", nil), nil
+	return toRun(row.Run, row.Project, nil), nil
 }
 
 // Answer moves a queued run to its answer from the record (B74) in the one guarded statement
@@ -477,7 +478,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	if err != nil {
 		return nil, err
 	}
-	return toRun(row.Run, row.Project, row.RequestedByName, row.FilesPrunedAt), nil
+	return withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName), nil
 }
 
 func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
@@ -517,18 +518,25 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 	}
 	runs := make(map[uuid.UUID]model.Run, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *toRun(row.Run, row.Project, row.RequestedByName, row.FilesPrunedAt)
+		runs[row.Run.ID] = *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
 	}
 	return runs, nil
 }
 
-func toRun(row sqlc.Run, project, requestedByName string, filesPrunedAt *time.Time) *model.Run {
+// withRequester sets the name of the key that requested the run, which only the API's reads join
+// (the UI shows it); the server's own reads leave it empty.
+func withRequester(run *model.Run, requestedByName string) *model.Run {
+	run.RequestedByName = requestedByName
+	return run
+}
+
+func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
 			Name: row.Recipe, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},
-		Summary: row.Summary, RequestedBy: row.RequestedBy, RequestedByName: requestedByName, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
+		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
 		MaintenanceUntil: row.MaintenanceUntil,
@@ -611,7 +619,7 @@ func (r *RunRepository) ForFigures(ctx context.Context, endedSince, slotSince ti
 			}
 			runs := make([]model.Run, 0, len(rows))
 			for _, row := range rows {
-				runs = append(runs, *toRun(row.Run, row.Project, "", nil)) // the requester's name and the files' state matter to neither facts nor figures
+				runs = append(runs, *toRun(row.Run, row.Project, nil)) // the files' state matters to neither facts nor figures
 			}
 			if len(runs) > 0 {
 				if err := each(runs); err != nil {
@@ -685,6 +693,29 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 	return written, nil
 }
 
+// EndedOnAgentsSince answers every agent's run that ended since a time, the oldest ends first
+// (B89), read perPage at a time.
+func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time, perPage int) ([]model.Run, error) {
+	var runs []model.Run
+	after, afterID := since, uuid.Nil
+	for {
+		rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, sqlc.ListAgentRunsEndedSinceParams{
+			Since: since, AfterEndedAt: after, AfterID: afterID, Maximum: int32(perPage), //nolint:gosec // G115: a page's size
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
+		}
+		for _, row := range rows {
+			run := toRun(row.Run, row.Project, row.FilesPrunedAt)
+			runs = append(runs, *run)
+			after, afterID = *cmp.Or(run.FinishedAt, run.CancelledAt), run.ID
+		}
+		if len(rows) < perPage {
+			return runs, nil
+		}
+	}
+}
+
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
 func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
 	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunningOfAgent(ctx, &agent)
@@ -693,7 +724,7 @@ func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]
 	}
 	runs := make([]model.Run, 0, len(rows))
 	for _, row := range rows {
-		runs = append(runs, *toRun(row.Run, row.Project, "", row.FilesPrunedAt)) // an agent's runs need no requester's name
+		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
 	}
 	return runs, nil
 }

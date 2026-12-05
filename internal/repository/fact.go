@@ -84,7 +84,7 @@ func (r *FactRepository) Missing(ctx context.Context, since time.Time, after mod
 	}
 	runs := make([]model.Run, 0, len(rows))
 	for _, row := range rows {
-		runs = append(runs, *toRun(row.Run, row.Project, "", nil)) // the requester's name and the files' state matter to neither facts nor figures
+		runs = append(runs, *toRun(row.Run, row.Project, nil)) // the files' state matters to neither facts nor figures
 	}
 	return runs, nil
 }

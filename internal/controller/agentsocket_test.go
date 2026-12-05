@@ -132,11 +132,27 @@ func TestAnAgentWithoutAFrameForTheIdleBoundIsDisconnected(t *testing.T) {
 	t.Parallel()
 	application := agentApplication(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
-	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, Silent: true})
 	agent.Hello(testapplication.NewHello())
-	// The fake agent reads nothing, so it answers no ping: the server hears nothing.
+	// The silent agent answers no ping: the server hears nothing.
 	require.Eventually(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 10*time.Second, 50*time.Millisecond)
 	require.Equal(t, float64(1), testutil.ToFloat64(application.Agents.Disconnects().WithLabelValues("idle")))
+}
+
+// A fake agent answers the server's pings while its test does something else, as a real agent
+// does: a test step longer than the idle bound (a loaded runner) is no idle disconnect. Before,
+// the fake agent answered pings only inside a read, and the agent-socket tests failed under load
+// with "close 1006 (abnormal closure): unexpected EOF".
+func TestAFakeAgentAnswersPingsBetweenItsTestsReads(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	require.Never(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 3*time.Second, 50*time.Millisecond,
+		"connected past the 2 s idle bound without a read of its test")
+	agent.Capacity(2, 2, 0) // the connection still carries frames
+	require.Nil(t, agents(t, application)[0].DisconnectedAt)
 }
 
 func TestARevokedKeyClosesItsAgentsConnection(t *testing.T) {
