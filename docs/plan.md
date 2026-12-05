@@ -106,5 +106,6 @@ Done when, measured on the deployed host:
 
 | Package | Scope | Status |
 |---------|-------|--------|
-| W15 | Tests, Cache, Fleet and Insights pages. | open |
+| W15a | The admin pages for the merged server: Keys (create with role, the secret once, revoke; S1), Fleet on the live `agents` resource with `forgetAgent` and each agent's running runs (`agentId` on runs; S2), the Run page's agent and agent stages, a test that names every stage, slots of the connected agents on Live, housekeeping on demand (S3). Three pull requests. | in progress |
+| W15b | Tests, Cache and Insights pages, and the rest of Fleet. | open |
 | W16 | Agents on other hosts: registration, routing by architecture and capacity, remote cache access (B50). | open |

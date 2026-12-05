@@ -114,6 +114,1310 @@
         ],
         "type": "object"
       },
+      "AgentRunsCondition": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "id"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "id"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "id"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "project"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "contains",
+                  "startsWith"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "maxLength": 1024,
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "project"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "project"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "recipe"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "contains",
+                  "startsWith"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "maxLength": 1024,
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "recipe"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "recipe"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "kind"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "enum": [
+                  "check",
+                  "full"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "kind"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "enum": [
+                    "check",
+                    "full"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "kind"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "state"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "enum": [
+                  "waiting",
+                  "queued",
+                  "running",
+                  "finished",
+                  "cancelled"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "state"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "enum": [
+                    "waiting",
+                    "queued",
+                    "running",
+                    "finished",
+                    "cancelled"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "state"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "verdict"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "enum": [
+                  "green",
+                  "red",
+                  "errored"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "verdict"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "enum": [
+                    "green",
+                    "red",
+                    "errored"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "verdict"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "commit"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "contains",
+                  "startsWith"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "maxLength": 1024,
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "commit"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "commit"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "requestedBy"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "requestedBy"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "requestedBy"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "createdAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "createdAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "createdAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "finishedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "finishedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "finishedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "endedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne",
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RelativeTime"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RelativeTime"
+                    }
+                  ]
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "filesPrunedAt"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "agentId"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "agentId"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "in",
+                  "notIn"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 500,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "enum": [
+                  "agentId"
+                ],
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "isNull"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "field",
+              "op",
+              "value"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AgentRunsFilter": {
+        "additionalProperties": false,
+        "description": "A filter document (D12) of AgentRuns: at most 8 levels and 200 nodes.",
+        "properties": {
+          "search": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "where": {
+            "$ref": "#/components/schemas/AgentRunsFilterNode"
+          }
+        },
+        "type": "object"
+      },
+      "AgentRunsFilterNode": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AgentRunsCondition"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "and": {
+                "items": {
+                  "$ref": "#/components/schemas/AgentRunsFilterNode"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "and"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "or": {
+                "items": {
+                  "$ref": "#/components/schemas/AgentRunsFilterNode"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "or"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "not": {
+                "$ref": "#/components/schemas/AgentRunsFilterNode"
+              }
+            },
+            "required": [
+              "not"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "BatchCall": {
         "properties": {
           "body": {},
@@ -155,6 +1459,10 @@
       },
       "CreateKeyRequest": {
         "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -3017,6 +4325,110 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/api/v1/agent-runs": {
+      "get": {
+        "description": "The running runs that agents hold (design B82, B83), oldest first; filter by agent.",
+        "operationId": "getAgentRuns",
+        "parameters": [
+          {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentRunsFilter"
+                }
+              }
+            },
+            "description": "An inline filter document; registered as a stored filter on subscribe (D13).",
+            "in": "query",
+            "name": "filter",
+            "required": false
+          },
+          {
+            "description": "A stored filter's id; excludes filter.",
+            "in": "query",
+            "name": "filterId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated fields, \"-\" for descending, of: id, project, recipe, kind, state, verdict, createdAt, finishedAt, endedAt.",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Clamped to the resource's MaximumLimit (D14).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of the previous page (cursor mode, D38).",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunItemListResponse"
+                }
+              }
+            },
+            "description": "The list (D14)."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "agentRuns"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "agentRuns"
+        }
+      }
+    },
     "/api/v1/agents": {
       "get": {
         "description": "The agents that connected (design B82), the most recently connected first, at most 1000: each key's session, version, limits, slots and the generation of its current connection.",
@@ -3208,7 +4620,8 @@
             "schema": {
               "enum": [
                 "projects",
-                "runs"
+                "runs",
+                "agentRuns"
               ],
               "type": "string"
             }
@@ -3427,7 +4840,7 @@
         }
       },
       "post": {
-        "description": "Issues an API key; the answer shows the key once.",
+        "description": "Issues an API key; the answer shows the key once. The caller may choose the key's id (a UUIDv7), so it knows the key it made when the answer is lost.",
         "operationId": "createKey",
         "parameters": [
           {

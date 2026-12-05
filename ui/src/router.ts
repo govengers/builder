@@ -1,6 +1,6 @@
 // The routes and the sign-in guard. Only pages that exist are routed and in the navigation
-// (Tests, Flakiness, Cache and Insights come with their packages, docs/plan.md); the Fleet page is
-// an admin's, in the navigation for admins only.
+// (Tests, Flakiness, Cache and Insights come with their packages, docs/plan.md); the Keys and Fleet
+// pages are an admin's, in the navigation for admins only.
 import { createRouter, createWebHistory, type RouteRecordRaw, type Router } from 'vue-router'
 import { identity } from './session'
 
@@ -17,6 +17,7 @@ export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'live', component: () => import('./pages/Live/LivePage.vue'), meta: { page: 'live', title: 'Live' } },
   { path: '/runs/:id', name: 'run', component: () => import('./pages/Run/RunPage.vue'), props: true, meta: { page: 'run', title: 'Run' } },
   { path: '/projects', name: 'projects', component: () => import('./pages/Projects/ProjectsPage.vue'), meta: { page: 'projects', title: 'Projects' } },
+  { path: '/keys', name: 'keys', component: () => import('./pages/Keys/KeysPage.vue'), meta: { page: 'keys', title: 'API keys' } },
   { path: '/fleet', name: 'fleet', component: () => import('./pages/Fleet/FleetPage.vue'), meta: { page: 'fleet', title: 'Fleet' } },
   { path: '/projects/:name', name: 'project', component: () => import('./pages/Projects/ProjectPage.vue'), props: true, meta: { page: 'project', title: 'Project' } },
   { path: '/:unknown(.*)*', name: 'notFound', component: () => import('./pages/NotFound.vue'), meta: { page: 'notFound', title: 'Not found' } },
