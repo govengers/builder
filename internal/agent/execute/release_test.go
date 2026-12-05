@@ -98,7 +98,7 @@ func TestAReleaseRemovesTreesDeeperThanAPathCanName(t *testing.T) {
 	require.NoError(t, os.MkdirAll(left, 0o750))
 	deepTree(t, left, "d", pathMaximum()/2+100)
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestLeftoversGoInOrder(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(left, "workspace"), 0o750))
 	lockDown(t, filepath.Join(left, "workspace"), data)
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -164,7 +164,7 @@ func TestASandboxBeingPreparedIsNoLeftover(t *testing.T) {
 	var executor *execute.Executor
 	var during error
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(_ context.Context, _ execute.Assignment, workspace string) error {
 			during = executor.RemoveLeftovers(t.Context())
 			_, err := os.Stat(workspace)
@@ -189,7 +189,7 @@ func TestTheCallersEndEndsAReleasesBackoff(t *testing.T) {
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript}
 	executor, err := execute.New(execute.Shortened(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	}, time.Second, time.Hour))
 	require.NoError(t, err)

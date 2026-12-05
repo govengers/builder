@@ -307,7 +307,7 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: play}
 	shape(runtime)
 	options := execute.Shortened(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
 		Cgroups: runtime.cgroups, Logs: boundedLogs(t, data, runtime.head, runtime.tail, runtime.sync), Checkout: runtime.checkout,
 	}, time.Second, time.Millisecond)
 	if runtime.options != nil {
@@ -591,7 +591,7 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
 	require.NoError(t, os.MkdirAll(left, 0o750))
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -622,7 +622,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		return file.Sync()
 	}
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Logs: boundedLogs(t, data, 0, 0, sync), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime,
+		DataDirectory: data, Shutdown: context.Background(), Logs: boundedLogs(t, data, 0, 0, sync), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime,
 		Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -870,11 +870,23 @@ func TestAShutdownEndsARemovalAndTheNextStartTakesTheLeftover(t *testing.T) {
 	run.runtime.leftovers = []engine.ContainerSummary{{ID: container, Labels: map[string]string{"builder.sandbox": run.sandbox.String()}}}
 	run.runtime.mutex.Unlock()
 	next, err := execute.New(execute.Options{
-		DataDirectory: run.data, Instance: "instance-1", RunnerBinary: "builder", Runtime: run.runtime, Cgroups: run.runtime.cgroups,
+		DataDirectory: run.data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: "builder", Runtime: run.runtime, Cgroups: run.runtime.cgroups,
 		Logs: logsOf(t, run.data), Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
 	require.NoError(t, next.RemoveLeftovers(t.Context()))
 	require.Contains(t, run.runtime.removed, container, "the next start removed the leftover")
 	require.NoDirExists(t, filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String()))
+}
+
+// An executor without the agent's shutdown context is refused: production cannot forget the bound
+// of its removals (B86).
+func TestAnExecutorNeedsTheShutdownContext(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	_, err := execute.New(execute.Options{
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: &fakeRuntime{t: t},
+		Cgroups: execute.Cgroups{Root: data}, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.ErrorContains(t, err, "Shutdown")
 }

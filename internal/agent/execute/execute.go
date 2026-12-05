@@ -93,8 +93,9 @@ type Options struct {
 	Logs          *runlog.Logs
 	Checkout      Checkout
 	Labels        map[string]string
-	// Shutdown, optional, ends with the agent's shutdown: a release's removals run on it, detached
-	// from the caller's cancel; nil detaches them from the caller only (B86).
+	// Shutdown ends with the agent's shutdown: a release's removals run on it, detached from the
+	// caller's cancel (B86). Required, so production cannot forget the bound; a test that wants no
+	// bound passes context.Background() explicitly.
 	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
 
 	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
@@ -118,8 +119,8 @@ type Executor struct {
 // New checks the options.
 func New(options Options) (*Executor, error) {
 	if options.DataDirectory == "" || options.Instance == "" || options.RunnerBinary == "" || options.Runtime == nil ||
-		options.Cgroups == nil || options.Logs == nil || options.Checkout == nil {
-		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups, Logs and Checkout are required")
+		options.Cgroups == nil || options.Logs == nil || options.Checkout == nil || options.Shutdown == nil {
+		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups, Logs, Checkout and Shutdown are required")
 	}
 	if options.openLog == nil {
 		logs := options.Logs
@@ -557,10 +558,7 @@ func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
 func (e *Executor) release(ctx context.Context, box *sandbox) error {
 	box.releasing.Lock()
 	defer box.releasing.Unlock()
-	removing := context.WithoutCancel(ctx)
-	if e.options.Shutdown != nil {
-		removing = e.options.Shutdown
-	}
+	removing := e.options.Shutdown
 	if box.session != nil {
 		_ = box.session.Send(protocol.Release{}, time.Now().Add(sendTimeout)) // the runner may be gone already
 		_ = box.session.Close()

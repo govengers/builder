@@ -204,6 +204,7 @@ func hosted(t *testing.T, application *testapplication.Application, key string, 
 // hosting is how a test's Host runs: its session, its store and its removal of an earlier
 // process's leftovers (none when nil).
 type hosting struct {
+	runtime         string // the runtime's socket, runtimeAnswering's if empty
 	session         uuid.UUID
 	store           runs.Store
 	removeLeftovers func(context.Context) error
@@ -222,7 +223,10 @@ func hostedAs(t *testing.T, application *testapplication.Application, key string
 // startHost starts a Host as hosts says; cancel stops it and ended answers its Start.
 func startHost(t *testing.T, application *testapplication.Application, key string, hosts hosting) (cancel func(), ended <-chan error) {
 	t.Helper()
-	runtimeSocket, _ := runtimeAnswering(t)
+	runtimeSocket := hosts.runtime
+	if runtimeSocket == "" {
+		runtimeSocket, _ = runtimeAnswering(t)
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -706,4 +710,20 @@ func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
 	err = host.Start(context.WithoutCancel(t.Context()), agent.Identity{Instance: uuid.New(), Session: uuid.New()})
 	require.ErrorContains(t, err, "cgroupfs")
 	require.Error(t, host.Checks()["leftovers"](t.Context()), "never ready")
+}
+
+// No slot counts before the runtime's event stream first opened, whatever else is ready: a sandbox
+// is never created before the stream that tells its end (B88, B91).
+func TestNoAssignmentBeforeTheEventStreamOpened(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	commit := project(t, application)
+	host := hosting{runtime: runtimeWithoutEvents(t), session: uuid.New(), store: newMemoryStore()}
+	hostedAs(t, application, key, host)
+	run := requestRef(t, application, commit)
+	time.Sleep(time.Second) //nolint:forbidigo // nothing happens is what the test shows
+	current, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, current.State, "no free slot before the event stream opened")
 }
