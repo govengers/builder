@@ -388,6 +388,7 @@ type services struct {
 	housekeepingRecords *repository.HousekeepingRepository
 	facts               *service.FactService
 	figures             *service.FiguresService
+	insights            *service.InsightsService
 	agents              *service.AgentHub
 	agentRecords        *repository.AgentRepository
 	keyRecords          *repository.KeyRepository
@@ -482,7 +483,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 
 func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(err error)) (*stores, error) {
 	var created stores
-	var failures [5]error
+	var failures [6]error
 	var transactor *postgresadapter.Transactor
 	transactor, failures[0] = postgresadapter.NewTransactor(&postgresadapter.TransactorOptions{Pool: pool})
 	created.transactor = database.NewTransactor(transactor) // commits on database.CommitContext (B81)
@@ -510,14 +511,15 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	housekeepingRepository, housekeepingFailure := repository.NewHousekeepingRepository(&repository.HousekeepingRepositoryOptions{Pool: pool, Auditor: auditor, JobStore: jobStore})
 	factRepository, factFailure := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
 	agentRepository, agentFailure := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: auditor})
-	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure); err != nil {
+	rollupRepository, rollupFailure := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: pool})
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure, rollupFailure); err != nil {
 		return nil, err
 	}
 	created := services{
 		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
 		keyRecords: keyRepository, slots: &dispatcherSlots{},
 	}
-	var failures [5]error
+	var failures [6]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
@@ -525,9 +527,13 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
+		RollupRepository: rollupRepository, TimeZone: options.Figures.timeZone, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	created.figures, failures[4] = service.NewFiguresService(&service.FiguresServiceOptions{
 		RunRepository: runRepository, Slots: created.slots.slots, TimeZone: options.Figures.timeZone, Emitter: options.Emitter,
+	})
+	created.insights, failures[5] = service.NewInsightsService(&service.InsightsServiceOptions{
+		RollupRepository: rollupRepository, TimeZone: options.Figures.timeZone,
 	})
 	return &created, errors.Join(failures[:]...)
 }
@@ -543,7 +549,7 @@ func newEngine(
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
-		FiguresService: businessServices.figures, AgentHub: businessServices.agents,
+		FiguresService: businessServices.figures, InsightsService: businessServices.insights, AgentHub: businessServices.agents,
 		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
 	})
 	if err != nil {

@@ -270,6 +270,53 @@ type RunFiguresParameters struct {
 	Project *string `query:"project"`
 }
 
+// InsightsParameters narrow the Insights read to one project and to the last weeks, the current
+// week counted, 1 to 26, 8 unless given.
+type InsightsParameters struct {
+	Project *string `query:"project"`
+	Weeks   *int    `query:"weeks" validate:"omitempty,min=1,max=26"`
+}
+
+// InsightsItem is the Insights page's read (design B118): one scope's rollups of every day of the
+// last weeks in the server's timeZone (a day without runs empty, today last) and of every week,
+// Monday to Sunday, which adds up the counts and sums of its days and carries no percentile.
+type InsightsItem struct {
+	ID       string          `json:"id"` // the scope: a project's name, or "all"
+	TimeZone string          `json:"timeZone"`
+	Days     []InsightsTotal `json:"days"`
+	Weeks    []InsightsTotal `json:"weeks"`
+}
+
+// InsightsTotal is what the fact records of one day or week of a scope add up to (B118): the runs
+// that ended by verdict, how many were replayed and the seconds that saved (B74); the time from
+// request to verdict (a day's median and 90th percentile, by the nearest rank, of every run); the
+// time in each stage of the executed runs only (a replayed run executed nothing, B8); and the fix
+// loops that ended (count, seconds, a day's median) and those abandoned.
+type InsightsTotal struct {
+	Day                         string       `json:"day"` // YYYY-MM-DD, the day or the week's Monday
+	Runs                        int          `json:"runs"`
+	Green                       int          `json:"green"`
+	Red                         int          `json:"red"`
+	Errored                     int          `json:"errored"`
+	Replayed                    int          `json:"replayed"`
+	SavedSeconds                int64        `json:"savedSeconds"`
+	TimeToVerdictMedianMs       *int64       `json:"timeToVerdictMedianMs"`
+	TimeToVerdictPercentile90Ms *int64       `json:"timeToVerdictPercentile90Ms"`
+	Stages                      []StageTotal `json:"stages"`
+	FixLoops                    int          `json:"fixLoops"`
+	FixLoopSeconds              int64        `json:"fixLoopSeconds"`
+	FixLoopMedianSeconds        *int64       `json:"fixLoopMedianSeconds"`
+	AbandonedLoops              int          `json:"abandonedLoops"`
+}
+
+// StageTotal is the time the executed runs of a day or week spent in one stage, and how many runs
+// ended it.
+type StageTotal struct {
+	Stage        Stage `json:"stage"`
+	Milliseconds int64 `json:"milliseconds"`
+	Runs         int   `json:"runs"`
+}
+
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's
 // origin, which queues the run at once (design B11). Fresh executes the run even when the record
 // could answer it (design B74).

@@ -106,6 +106,9 @@ func Command() *cli.Command {
 			{Name: "run-figures", Usage: "the reads of runFigures", Commands: []*cli.Command{
 				readCommand("get", "GET /api/v1/run-figures, the socket target runFigures", "/run-figures", runFiguresParameters()),
 			}},
+			{Name: "insights", Usage: "the reads of insights", Commands: []*cli.Command{
+				readCommand("get", "GET /api/v1/insights, the socket target insights", "/insights", insightsParameters()),
+			}},
 			{Name: "agents", Usage: "the reads of agents", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/agents, the socket target agents", "/agents", nil),
 			}},
@@ -136,6 +139,9 @@ func Command() *cli.Command {
 				}},
 				{Name: "run-figures", Usage: "the live reads of runFigures", Commands: []*cli.Command{
 					subscribeCommand("get", "subscribes to runFigures (GET /api/v1/run-figures)", "runFigures", runFiguresParameters()),
+				}},
+				{Name: "insights", Usage: "the live reads of insights", Commands: []*cli.Command{
+					subscribeCommand("get", "subscribes to insights (GET /api/v1/insights)", "insights", insightsParameters()),
 				}},
 				{Name: "agents", Usage: "the live reads of agents", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to agents (GET /api/v1/agents)", "agents", nil),
@@ -686,6 +692,13 @@ func agentRunsListQuery() []parameter {
 func runFiguresParameters() []parameter {
 	return []parameter{
 		{flag: "project", wire: "project", kind: kindString, usage: "query parameter"},
+	}
+}
+
+func insightsParameters() []parameter {
+	return []parameter{
+		{flag: "project", wire: "project", kind: kindString, usage: "query parameter"},
+		{flag: "weeks", wire: "weeks", kind: kindInteger, usage: "query parameter"},
 	}
 }
 

@@ -715,6 +715,9 @@ func TestAMutationWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *test
 		URL: url, Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
+	// the start's rollup pass commits a transaction per day of the retention (B118): the canceller
+	// is armed after it, so the commit it catches is the mutation's
+	application.Events.Await(t, "name", "facts.roll_up")
 	ctx, cancel := context.WithCancel(adminContext(t, application))
 	defer cancel()
 	canceller.arm(cancel) // the socket closes once the commit went out
@@ -743,6 +746,7 @@ func TestAReadWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *testing.T)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: canceller.wrap, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
+	application.Events.Await(t, "name", "facts.roll_up") // its day commits are not the read's (B118)
 	ctx, cancel := context.WithCancel(adminContext(t, application))
 	defer cancel()
 	canceller.arm(cancel) // the client goes once the read's commit went out
