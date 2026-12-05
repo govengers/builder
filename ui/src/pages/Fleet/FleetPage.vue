@@ -3,8 +3,9 @@
 // connected first (the server answers at most 1000), with its state, version, limits, slots and
 // connection, and each agent's running runs under it. Two live subscriptions, whatever the number
 // of agents: the agents, and the running runs that agents hold (agentRuns), grouped here
-// (runs/RunRow.vue draws each). An agent that is gone and will not come back can be forgotten behind a confirmation
-// (B85); the server refuses a connected one.
+// (runs/RunRow.vue draws each). An agent that is gone and will not come back can be forgotten
+// behind a confirmation (B85); the server refuses a connected one. An admin requests a
+// housekeeping pass here too.
 import { computed, ref, watch } from 'vue'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
@@ -12,14 +13,16 @@ import type { AgentItem } from '@/api/types'
 import { useLiveList, useLivePair } from '@/api/vue'
 import { useNow } from '@/clock'
 import { formatDateTime } from '@/datetime'
-import { describeError } from '@/errors'
+import { describeError, isPaused, pausedSentence } from '@/errors'
 import RunRow from '@/runs/RunRow.vue'
+import { shortID } from '@/runs/status'
 import { isAdmin } from '@/session'
 import Badge from '@/ui/Badge/Badge.vue'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
 import Dialog from '@/ui/Dialog/Dialog.vue'
 import EmptyState from '@/ui/EmptyState/EmptyState.vue'
+import Icon from '@/ui/Icon/Icon.vue'
 import { formatBytes } from '@/ui/format'
 import Page from '@/ui/Page/Page.vue'
 import PageHeader from '@/ui/PageHeader/PageHeader.vue'
@@ -66,6 +69,21 @@ async function forget(): Promise<void> {
   }
 }
 
+// Housekeeping on demand (B75): the server queues a pass, which a worker starts within a minute; a
+// pass already waiting takes the request.
+const housekeeping = ref(false)
+async function runHousekeeping(): Promise<void> {
+  housekeeping.value = true
+  try {
+    const requested = await pair.value.connection.call(calls.runHousekeeping, {}, undefined)
+    toast({ message: `Housekeeping requested (job ${shortID(requested.jobId)}): a worker starts it within a minute.`, variant: 'success' })
+  } catch (failure) {
+    toast({ message: isPaused(failure) ? `Housekeeping was not requested: ${pausedSentence}.` : 'Housekeeping was not requested.', variant: 'danger' })
+  } finally {
+    housekeeping.value = false
+  }
+}
+
 function retry(): void {
   agents.retry()
   running.retry()
@@ -75,7 +93,11 @@ function retry(): void {
 <template>
   <Page width="full" data-page="fleet">
     <PageHeader title="Fleet" :subtitle="agents.loading.value ? 'The agents that run the sandboxes.'
-      : `${connected.length} of ${agents.items.value.length} agents connected · ${runningTotal} running of ${slots} slots`" />
+      : `${connected.length} of ${agents.items.value.length} agents connected · ${runningTotal} running of ${slots} slots`">
+      <template v-if="isAdmin()" #actions>
+        <Button :loading="housekeeping" data-action="runHousekeeping" @click="runHousekeeping"><template #icon><Icon name="refresh" /></template>Run housekeeping now</Button>
+      </template>
+    </PageHeader>
     <Banner v-if="forbidden" variant="info">Only an admin key may see the fleet.</Banner>
     <Banner v-else-if="error" variant="danger">
       The fleet could not be read ({{ describeError(error) }}).
