@@ -191,16 +191,23 @@ func dockerAfterTheTest(t *testing.T, arguments ...string) string {
 	return strings.TrimSpace(string(output))
 }
 
-// awaitDied waits for the die event of a container to reach the executor through the Host: a
-// killed sandbox ends through its runner's connection first, its die comes up to 21 s later (B88).
-func awaitDied(t *testing.T, seen *eventsSeen) string {
+// sandboxOf is the container of the agent's one sandbox of a project (the start check's probe
+// carries no project), running or not.
+func sandboxOf(t *testing.T, instance string) string {
 	t.Helper()
-	var died []string
+	container := dockerCommand(t, "ps", "--all", "--quiet", "--no-trunc", "--filter", "label=builder.agent="+instance, "--filter", "label=builder.project")
+	require.NotEmpty(t, container)
+	return container
+}
+
+// awaitDied waits for the container's die event to reach the executor through the Host: a killed
+// sandbox ends through its runner's connection first, its die comes up to 21 s later (B88).
+func awaitDied(t *testing.T, seen *eventsSeen, container string) {
+	t.Helper()
 	require.Eventually(t, func() bool {
-		died, _ = seen.seen()
-		return len(died) > 0
+		died, _ := seen.seen()
+		return slices.Contains(died, container)
 	}, 30*time.Second, 50*time.Millisecond, "the Host routed the die event to the executor")
-	return died[0]
 }
 
 // A sandbox killed from the host ends its run errored, and the runtime's die event reaches the
@@ -209,12 +216,11 @@ func TestAContainerKilledFromTheHostEndsItsRunThroughTheHostsEvents(t *testing.T
 	t.Parallel()
 	var container string
 	finished, seen := hostedRun(t, protocol.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128}, "sleep 300", func(instance string) {
-		container = dockerCommand(t, "ps", "--quiet", "--no-trunc", "--filter", "label=builder.agent="+instance)
-		require.NotEmpty(t, container)
+		container = sandboxOf(t, instance)
 		dockerCommand(t, "kill", "--signal", "KILL", container)
 	})
 	require.Equal(t, "errored", finished.Outcome.Verdict, finished.Outcome.Summary)
-	require.Equal(t, container, awaitDied(t, seen))
+	awaitDied(t, seen, container)
 }
 
 // A job past its memory limit is errored "killed for memory" through the Host, and every die and
@@ -224,10 +230,13 @@ func TestAContainerKilledFromTheHostEndsItsRunThroughTheHostsEvents(t *testing.T
 func TestAJobPastItsMemoryEndsThroughTheHostsEvents(t *testing.T) {
 	t.Parallel()
 	began := time.Now()
-	finished, seen := hostedRun(t, protocol.Limits{CPUs: 1, Memory: 32 << 20, Processes: 128}, "tail /dev/zero; exit 0", nil)
+	var container string
+	finished, seen := hostedRun(t, protocol.Limits{CPUs: 1, Memory: 32 << 20, Processes: 128}, "tail /dev/zero; exit 0", func(instance string) {
+		container = sandboxOf(t, instance)
+	})
 	require.Equal(t, "errored", finished.Outcome.Verdict, finished.Outcome.Summary)
 	require.Equal(t, agentexecute.SummaryKilledForMemory, finished.Outcome.Summary)
-	container := awaitDied(t, seen)
+	awaitDied(t, seen, container)
 	sent := dockerCommand(t, "events", "--since", began.Format(time.RFC3339Nano), "--until", time.Now().Format(time.RFC3339Nano),
 		"--filter", "container="+container, "--filter", "event=oom", "--format", "{{.Actor.ID}}")
 	if sent == "" {
