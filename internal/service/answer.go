@@ -126,13 +126,18 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
+	// Every step's time is recorded before its result is judged: a lookup that ends at a step
+	// still says what it spent there.
 	timed := stepTimer(ctx)
-	if _, pending := loadOutcome(s.logs.Directory(run.ID)); pending {
+	_, pending := loadOutcome(s.logs.Directory(run.ID))
+	information, err := os.Stat(s.logs.Path(run.ID))
+	timed("files")
+	if pending {
 		// An earlier attempt decided this run and the record has yet to get it (B66): that
 		// verdict stands, and the execution records it.
 		return nil, fmt.Errorf("%w: an earlier attempt decided the run", errNoAnswer)
 	}
-	if information, err := os.Stat(s.logs.Path(run.ID)); err == nil && information.Size() > 0 {
+	if err == nil && information.Size() > 0 {
 		// An earlier attempt began the run's log: an answer would give it a second one, its
 		// line for a later reader and the bytes for an earlier one. It executes, and its log
 		// goes on (B74).
@@ -140,7 +145,6 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	timed("files")
 	key, err := s.keyOf(ctx, run, timed)
 	if err != nil {
 		return nil, err
@@ -158,13 +162,16 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 		// The newest verdict of the key stands: a red after a green is no flake the record hides.
 		return nil, fmt.Errorf("%w: the newest run of this key, %s, was %s", errNoAnswer, source.ID, source.Verdict)
 	}
-	if _, err := os.Stat(s.logs.Path(source.ID)); errors.Is(err, fs.ErrNotExist) {
+	_, err = os.Stat(s.logs.Path(source.ID))
+	timed("source_log")
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: the log of run %s is gone", errNoAnswer, source.ID)
 	} else if err != nil {
 		return nil, err
 	}
-	timed("source_log")
-	if !claim() {
+	claimed := claim()
+	timed("claim")
+	if !claimed {
 		return nil, fmt.Errorf("%w: the lookup's deadline gave the run to the executor", errNoAnswer)
 	}
 	defer timed("finish")
@@ -190,6 +197,7 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(ste
 	tree := run.Tree
 	if tree == "" {
 		read, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
+		timed("tree")
 		if errors.Is(err, model.ErrCommitNotFound) {
 			return model.AnswerKey{}, fmt.Errorf("%w: the commit is not in the project's repository", errNoAnswer)
 		}
@@ -197,19 +205,17 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(ste
 			return model.AnswerKey{}, err
 		}
 		tree = read
-		timed("tree")
 	}
 	// A pushed snapshot's workspace commit is P(T), a function of its tree: its id is computed,
 	// no git process on the way to the slot (B99).
-	commit := run.Commit
+	commit, err := run.Commit, error(nil)
 	if run.Pushed {
-		var err error
 		commit, err = s.remote.SnapshotCommitID(tree)
-		if err != nil {
-			return model.AnswerKey{}, err
-		}
 	}
 	timed("commit")
+	if err != nil {
+		return model.AnswerKey{}, err
+	}
 	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
 	timed("digest")
 	if err != nil {
