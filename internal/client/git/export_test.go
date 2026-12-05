@@ -76,3 +76,11 @@ type DirectoryReader = directoryReader
 func RemoveLeftoversOpening(ctx context.Context, path string, open func(path string) (DirectoryReader, error)) error {
 	return leftoverRemover{open: open}.remove(ctx, path)
 }
+
+// ClassifyStepFailure classifies a failed git process of a step as the step does.
+func ClassifyStepFailure(ctx context.Context, err error) error {
+	return stepProcess{subcommand: "fetch"}.failure(ctx, err)
+}
+
+// MirrorStderrBytes is the bound of a step's git's standard error.
+const MirrorStderrBytes = mirrorStderrBytes

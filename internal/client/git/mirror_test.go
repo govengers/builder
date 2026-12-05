@@ -569,3 +569,16 @@ func TestAStepsGitKeepsSixtyFourKibibytesOfItsStandardError(t *testing.T) {
 	require.Equal(t, 64<<10, bound("fetch"), "B111: the origin's text is read with a bound of 64 KiB")
 	require.Zero(t, bound("refs/origin/heads/"), "a call outside a step keeps the general bound")
 }
+
+func TestGitsLastLineIsClassifiedPastTheOriginsTextAtTheBound(t *testing.T) {
+	t.Parallel()
+	// 120 KiB of the origin's sideband, then git's own last words: the bound keeps both ends.
+	script := "i=0; while [ $i -lt 3000 ]; do echo 'remote: counting objects, a line of the origin'; i=$((i+1)); done >&2; " +
+		"echo 'fatal: Out of memory, malloc failed (tried to allocate 1 bytes)' >&2; exit 128"
+	_, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}, StderrBound: git.MirrorStderrBytes})
+	require.Error(t, err)
+
+	var bounded *model.FetchBoundedError
+	require.ErrorAs(t, git.ClassifyStepFailure(t.Context(), err), &bounded)
+	require.Equal(t, model.LimitMemory, bounded.Limit)
+}

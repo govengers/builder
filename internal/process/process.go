@@ -106,7 +106,7 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 		group.Starts(command)
 	}
 	stdout := &limitedBuffer{limit: maximumCaptured}
-	stderr := &limitedBuffer{limit: cmp.Or(invocation.StderrBound, maximumCaptured)}
+	stderr := &limitedBuffer{limit: cmp.Or(invocation.StderrBound, maximumCaptured), keepTail: true}
 	command.Stdout, command.Stderr = writerOr(invocation.Stdout, stdout), writerOr(invocation.Stderr, stderr)
 	err := run(command, group)
 	result := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
@@ -146,24 +146,51 @@ func first(arguments []string) string {
 	return arguments[0]
 }
 
-// limitedBuffer keeps the first limit bytes written to it and drops the rest. The buffer is a
-// field, not embedded: an embedded bytes.Buffer's ReadFrom would be promoted, and os/exec's
-// io.Copy of a child's output would call it, never the bounded Write.
+// limitedBuffer keeps at most limit bytes of what is written to it: the first ones, or with
+// keepTail the first and the last half each, with a line between them that says how much was cut
+// (a program's standard error: its own last words come after whatever it relayed, B111). The
+// buffer is a field, not embedded: an embedded bytes.Buffer's ReadFrom would be promoted, and
+// os/exec's io.Copy of a child's output would call it, never the bounded Write.
 type limitedBuffer struct {
-	buffer bytes.Buffer
-	limit  int
+	buffer   bytes.Buffer
+	limit    int
+	keepTail bool
+	tail     []byte // the last bytes past the head, at most twice the tail's half while written
+	past     int    // how many bytes came past the head
 }
 
 func (b *limitedBuffer) Write(data []byte) (int, error) {
-	if room := b.limit - b.buffer.Len(); room > 0 {
-		b.buffer.Write(data[:min(room, len(data))])
+	written := len(data)
+	head := b.limit
+	if b.keepTail {
+		head = b.limit / 2
 	}
-	return len(data), nil
+	if room := head - b.buffer.Len(); room > 0 {
+		taken := min(room, len(data))
+		b.buffer.Write(data[:taken])
+		data = data[taken:]
+	}
+	if !b.keepTail || len(data) == 0 {
+		return written, nil
+	}
+	b.past += len(data)
+	half := b.limit - head
+	b.tail = append(b.tail, data...)
+	if len(b.tail) > 2*half {
+		b.tail = append(b.tail[:0], b.tail[len(b.tail)-half:]...)
+	}
+	return written, nil
 }
 
 // Bytes is what the buffer kept.
 func (b *limitedBuffer) Bytes() []byte {
-	return b.buffer.Bytes()
+	half := b.limit - b.limit/2
+	if !b.keepTail || b.past <= half {
+		return append(b.buffer.Bytes(), b.tail...)
+	}
+	kept := bytes.Clone(b.buffer.Bytes())
+	kept = fmt.Appendf(kept, "\n[%d bytes cut]\n", b.past-half)
+	return append(kept, b.tail[len(b.tail)-half:]...)
 }
 
 // run runs command, in its group when it has one.

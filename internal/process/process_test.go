@@ -58,8 +58,17 @@ func TestTheCapturedOutputIsBoundedOnBothStreams(t *testing.T) {
 	var exitError *process.ExitError
 	require.ErrorAs(t, err, &exitError)
 	require.Len(t, result.Stdout, process.MaximumCaptured, "os/exec copies through Write, never a promoted ReadFrom")
-	require.Len(t, result.Stderr, process.MaximumCaptured)
-	require.Len(t, exitError.Stderr, process.MaximumCaptured)
+	requireCut(t, result.Stderr, process.MaximumCaptured)
+	require.Equal(t, string(result.Stderr), exitError.Stderr)
+}
+
+// requireCut requires a standard error kept to its bound: its first and last half, and the line
+// between them that says what was cut.
+func requireCut(t *testing.T, stderr []byte, bound int) {
+	t.Helper()
+	require.Contains(t, string(stderr), " bytes cut]\n")
+	require.LessOrEqual(t, len(stderr), bound+64)
+	require.Greater(t, len(stderr), bound)
 }
 
 func TestTheCapturingWriterHasNoReadFromThatWouldBypassItsBound(t *testing.T) {
@@ -75,8 +84,31 @@ func TestAnInvocationBoundsItsStandardErrorBelowTheGeneralBound(t *testing.T) {
 	result, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}, StderrBound: 64 << 10})
 
 	require.Error(t, err)
-	require.Len(t, result.Stderr, 64<<10)
+	requireCut(t, result.Stderr, 64<<10)
 	require.Len(t, result.Stdout, 200000, "standard output keeps the general bound")
+}
+
+func TestTheStandardErrorKeepsTheProgramsLastWordsPastTheBound(t *testing.T) {
+	t.Parallel()
+	script := "i=0; while [ $i -lt 3000 ]; do echo 'remote: counting objects, a line of the origin'; i=$((i+1)); done >&2; " +
+		"echo 'fatal: Out of memory, malloc failed' >&2; exit 128"
+
+	_, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}, StderrBound: 64 << 10})
+
+	var exitError *process.ExitError
+	require.ErrorAs(t, err, &exitError)
+	require.Contains(t, exitError.Stderr, "remote: counting objects", "the first half stays")
+	require.True(t, strings.HasSuffix(exitError.Stderr, "fatal: Out of memory, malloc failed\n"), "the last words stay")
+	require.True(t, strings.HasSuffix(exitError.Error(), "fatal: Out of memory, malloc failed"), "the error's text is the end")
+}
+
+func TestAStandardErrorWithinTheBoundIsKeptWhole(t *testing.T) {
+	t.Parallel()
+	_, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", "echo one >&2; echo two >&2; exit 1"}, StderrBound: 64 << 10})
+
+	var exitError *process.ExitError
+	require.ErrorAs(t, err, &exitError)
+	require.Equal(t, "one\ntwo\n", exitError.Stderr)
 }
 
 func TestAnExitErrorsTextCarriesTheEndOfItsStandardError(t *testing.T) {
