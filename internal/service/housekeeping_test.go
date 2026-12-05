@@ -648,7 +648,7 @@ func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 
 	timer.fireAll()
 
-	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNotAccepted})
+	awaitExpiry(t, timer, application, requested.ID, model.SummaryNotAccepted)
 	cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State, "never left waiting")

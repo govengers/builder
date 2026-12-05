@@ -555,7 +555,7 @@ func TestAStalledLeftoverKeepsNoWindowPastItsEnd(t *testing.T) {
 	select {
 	case collection := <-collected:
 		require.Equal(t, model.CollectionCollected, collection.Result, collection.Reason)
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute): // a FIFO's read blocks for good; a loaded CI runner took over 30 s for a window
 		require.FailNow(t, "the window stalled on the FIFO")
 	}
 	require.FileExists(t, fifo, "no regular file: left alone")
@@ -658,4 +658,41 @@ func TestTheCleanupOfALargeQuarantineStopsAtItsEnd(t *testing.T) {
 
 	require.NoError(t, git.RemoveLeftovers(t.Context(), repo.path))
 	require.NoDirExists(t, quarantine, "the next window removes it")
+}
+
+// reshufflingDirectory is an open directory whose reads after its first skip an entry, as a file
+// system that reorders a directory while its entries are removed may (golang/go#20841).
+type reshufflingDirectory struct {
+	*os.File
+	reads int
+}
+
+func (r *reshufflingDirectory) ReadDir(count int) ([]os.DirEntry, error) {
+	entries, err := r.File.ReadDir(count)
+	if r.reads++; r.reads > 1 && len(entries) > 0 {
+		entries = entries[1:]
+	}
+	return entries, err
+}
+
+// The removal of a leftover reads its directory from the start for every batch: on a file system
+// that reorders a directory as its entries go, reading on would skip some, and the directory
+// would not be empty when it is removed (B117). Not parallel: it replaces how directories open.
+func TestALeftoverIsRemovedWholeWhenItsDirectoryReorders(t *testing.T) {
+	repo := newCollection(t)
+	quarantine := filepath.Join(repo.path, "objects", "tmp_objdir-incoming-reordered")
+	require.NoError(t, os.MkdirAll(quarantine, 0o750))
+	for index := range 1000 { // four batches
+		require.NoError(t, os.WriteFile(filepath.Join(quarantine, fmt.Sprintf("%04d", index)), nil, 0o600))
+	}
+	git.SetDirectoryOpener(t, func(path string) (git.DirectoryReader, error) {
+		file, err := os.Open(path) //nolint:gosec // G304: the test's own repository
+		if err != nil {
+			return nil, err
+		}
+		return &reshufflingDirectory{File: file}, nil
+	})
+
+	require.NoError(t, git.RemoveLeftovers(t.Context(), repo.path))
+	require.NoDirExists(t, quarantine, "every entry went, none skipped")
 }
