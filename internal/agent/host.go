@@ -113,7 +113,8 @@ func (h *Host) Checks() map[string]health.Check {
 // removal of what an earlier process left and the runtime's event stream, whose hooks are where the
 // agent follows and cleans up its containers (W8f), begin only behind socket.Greeted. At ctx's end
 // the agent stops as B86 says while its socket still delivers: no free slot, its runs finished
-// errored "the agent stopped", their sandboxes removed and released; then the socket closes.
+// errored "the agent stopped", their sandboxes removed and released, and those frames written;
+// then the socket closes. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
 	var connection *socket.Socket
 	machine, err := runs.New(runs.Options{
@@ -123,6 +124,11 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	if err != nil {
 		return err
 	}
+	defer func() { // whatever ended the agent: nothing executes on and no worker of the machine outlives Start
+		machine.Fence()
+		machine.Close()
+		machine.Wait()
+	}()
 	if err := machine.Restore(); err != nil {
 		return err
 	}
@@ -148,47 +154,55 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	h.machine.Store(machine)
 	h.socket.Store(connection)
 	h.engine.Store(runtime)
-	// The socket outlives ctx by the stop: the stop's frames go out on it.
-	delivering, closeSocket := context.WithCancel(context.WithoutCancel(ctx))
-	defer closeSocket()
-	stopping := context.AfterFunc(ctx, func() {
+	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
+	// go out on it; the stop's task ends them all once it is done.
+	stop := func(running context.Context) error {
+		select {
+		case <-ctx.Done():
+		case <-running.Done():
+			return nil // another task ended the agent
+		}
 		bounded, cancel := context.WithTimeout(context.Background(), stopBound)
 		defer cancel()
 		machine.Stop(bounded)
-		machine.Close()
-		closeSocket()
-	})
-	defer stopping()
-	return runBoth(delivering, connection.Run, connection.Greeted(), func(running context.Context) error {
-		go h.removeLeftovers(running, machine)
-		return runtime.Watch(running)
+		machine.Flush(bounded)
+		return errStopDone
+	}
+	return runTasks(context.WithoutCancel(ctx), connection.Greeted(), []task{connection.Run, stop}, []task{
+		func(running context.Context) error { return h.removeLeftovers(running, machine) },
+		runtime.Watch,
 	})
 }
 
-// stopBound bounds the agent's stop (B86): its runs' verdicts and removals within a container's
-// usual termination grace.
+// stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
+// container's usual termination grace.
 const stopBound = 25 * time.Second
+
+// errStopDone ends the agent's tasks once its stop is done.
+var errStopDone = errors.New("the agent stopped")
 
 // removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
 // with backoff while something is left; until it is done the agent is not ready and reports no
-// free slot, so no assignment prepares beside the removal.
-func (h *Host) removeLeftovers(ctx context.Context, machine *runs.Machine) {
-	cleaned := func() {
-		h.cleaned.Store(true)
-		machine.Cleaned()
-	}
-	if h.options.RemoveLeftovers == nil {
-		cleaned()
-		return
-	}
+// free slot, so no assignment prepares beside the removal. It ends with ctx.
+func (h *Host) removeLeftovers(ctx context.Context, machine *runs.Machine) error {
+	began := time.Now()
+	attempts := 0
 	wait := 500 * time.Millisecond
 	for {
-		err := h.options.RemoveLeftovers(ctx)
-		if err == nil {
-			cleaned()
-			return
+		attempts++
+		var err error
+		if h.options.RemoveLeftovers != nil {
+			err = h.options.RemoveLeftovers(ctx)
 		}
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
+		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
+		if err == nil {
+			we.Success()
+			we.Emit()
+			h.cleaned.Store(true)
+			machine.Cleaned()
+			return nil
+		}
 		we.Bool("degraded", true).Failure(err)
 		we.Emit()
 		timer := time.NewTimer(wait)
@@ -196,7 +210,7 @@ func (h *Host) removeLeftovers(ctx context.Context, machine *runs.Machine) {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return
+			return ctx.Err()
 		}
 		wait = min(2*wait, 30*time.Second)
 	}
@@ -209,37 +223,60 @@ func (h *Host) fence() {
 	we.Emit()
 }
 
-// runBoth runs first, and second once gate is closed, until ctx ends or either fails, which ends
-// the other.
-func runBoth(ctx context.Context, first func(ctx context.Context) error, gate <-chan struct{}, second func(ctx context.Context) error) error {
+// task is one of the agent's concurrent works; it ends with its context.
+type task func(ctx context.Context) error
+
+// runTasks runs first, and behind once gate is closed, until one of them fails or panics, which
+// ends the others; it returns once every one ended, with their errors (a cancellation and the
+// stop's end are none).
+func runTasks(ctx context.Context, gate <-chan struct{}, first, behind []task) error {
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ended := make(chan error, 2)
-	var group sync.WaitGroup
-	start := func(run func(ctx context.Context) error) {
+	var (
+		group sync.WaitGroup
+		mutex sync.Mutex
+		errs  []error
+	)
+	start := func(run task) {
 		group.Go(func() {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					ended <- fmt.Errorf("panicked: %v", recovered)
-				}
-			}()
-			ended <- run(running)
+			err := protected(running, run)
+			if err == nil {
+				return
+			}
+			mutex.Lock()
+			errs = append(errs, ignoreEnded(err))
+			mutex.Unlock()
+			cancel()
 		})
 	}
-	start(first)
-	var err error
+	for _, run := range first {
+		start(run)
+	}
 	select {
 	case <-gate:
-		start(second)
-		err = <-ended
-	case err = <-ended:
+		for _, run := range behind {
+			start(run)
+		}
+	case <-running.Done():
 	}
-	cancel()
 	group.Wait()
-	close(ended)
-	errs := []error{ignoreCanceled(err)}
-	for other := range ended {
-		errs = append(errs, ignoreCanceled(other))
-	}
 	return errors.Join(errs...)
+}
+
+// protected runs run, its panic an error.
+func protected(ctx context.Context, run task) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("panicked: %v", recovered)
+		}
+	}()
+	return run(ctx)
+}
+
+// ignoreEnded drops the ends that are no failure: a cancellation and the stop's end.
+func ignoreEnded(err error) error {
+	if errors.Is(err, errStopDone) {
+		return nil
+	}
+	return ignoreCanceled(err)
 }

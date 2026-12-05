@@ -274,14 +274,22 @@ type machine struct {
 
 func newMachine(t *testing.T, slots int, kept *store) *machine {
 	t.Helper()
+	return newMachineWith(t, slots, kept, func(*runs.Options) {})
+}
+
+// newMachineWith is newMachine with its options changed by change.
+func newMachineWith(t *testing.T, slots int, kept *store, change func(options *runs.Options)) *machine {
+	t.Helper()
 	if kept == nil {
 		kept = newStore()
 	}
 	built := &machine{executions: newExecutions(), store: kept, wire: &wire{connected: true}}
-	created, err := runs.New(runs.Options{
+	options := runs.Options{
 		Runs: slots, Executor: built.executions, Store: kept, Send: built.wire.send, Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}),
 		Backoff: 20 * time.Millisecond, LogBytes: func(runs.Pair) int64 { return 33 },
-	})
+	}
+	change(&options)
+	created, err := runs.New(options)
 	require.NoError(t, err)
 	built.Machine = created
 	t.Cleanup(func() {
@@ -813,4 +821,61 @@ func TestADecidingPairsOutcomeOutlastsTheFenceAndARestart(t *testing.T) {
 	again.wire.await(t, finishedOf(run))
 	require.NoError(t, again.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
 	require.Eventually(t, func() bool { return !kept.hasOutcome(run) }, 5*time.Second, 5*time.Millisecond, "settled drops it")
+}
+
+// While the agent removes an earlier process's leftovers nothing starts, neither a welcome's
+// assignment nor an assign, and its capacity has no free slot; Cleaned starts them (B86).
+func TestNothingStartsWhileTheAgentCleans(t *testing.T) {
+	t.Parallel()
+	agent := newMachineWith(t, 2, nil, func(options *runs.Options) { options.Cleaning = true })
+	delivered, assigned := uuid.New(), uuid.New()
+	agent.welcome(1)
+	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{
+		{Type: protocol.TypeAssign, Run: delivered, Fence: 1, Project: uuid.New(), Command: []string{"true"}},
+	}})
+	agent.Deliver()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, assigned, 1, 1)))
+	time.Sleep(50 * time.Millisecond)
+	require.Empty(t, agent.executions.callsOf(), "nothing starts while the agent cleans")
+	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free)
+
+	agent.Cleaned()
+	agent.wire.await(t, startedOf(delivered, 1))
+	agent.wire.await(t, startedOf(assigned, 1))
+}
+
+// Flush returns once the stop's last frames were written: a slow sender holds it (B84, B86).
+func TestFlushWaitsForTheLastFrames(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	run := uuid.New()
+	agent.wire.holding, agent.wire.release = make(chan struct{}), make(chan struct{})
+	agent.wire.hold = releasedOf(run)
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		agent.Stop(context.Background())
+	}()
+	agent.wire.await(t, finishedOf(run))
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
+	<-agent.wire.holding
+	<-stopped
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		agent.Flush(context.Background())
+	}()
+	select {
+	case <-flushed:
+		t.Fatal("Flush returned before the released frame was written")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(agent.wire.release)
+	<-flushed
+	frames := agent.wire.sent()
+	require.Positive(t, count(frames, releasedOf(run)))
+	require.Equal(t, 0, lastCapacity(frames).Free, "the stop's capacity went out last")
+	require.Empty(t, lastCapacity(frames).Occupied)
 }

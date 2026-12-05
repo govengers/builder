@@ -146,8 +146,11 @@ type Machine struct {
 	// connection queued is dropped, and Send refuses a frame of another generation (B84).
 	outbox     []outgoing
 	outboxWake chan struct{}
+	// sending is a frame the sender took and writes now.
+	sending    bool
 	generation int64
-	// changed is closed and replaced at every settle, for a stop that waits for its verdicts.
+	// changed is closed and replaced at every settle and every frame written, for a stop that waits
+	// for its verdicts and a flush that waits for its frames.
 	changed   chan struct{}
 	leftovers int
 	closing   chan struct{}
@@ -642,6 +645,26 @@ func (m *Machine) Cleaned() {
 	m.enqueueCapacity()
 }
 
+// Flush waits until every queued frame was written or dropped with its connection, or ctx ended:
+// after a stop, the last `finished`, `released` and `capacity` reach the leader before the socket
+// closes (B84, B86).
+func (m *Machine) Flush(ctx context.Context) {
+	for {
+		m.mutex.Lock()
+		pending := len(m.outbox) > 0 || m.sending
+		changed := m.changed
+		m.mutex.Unlock()
+		if !pending {
+			return
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 // Holding says whether the agent holds a running run: it then dials at least every second (B82).
 func (m *Machine) Holding() bool {
 	m.mutex.Lock()
@@ -765,14 +788,17 @@ func (m *Machine) deliverQueue() {
 			}
 			next := m.outbox[0]
 			m.outbox = m.outbox[1:]
+			m.sending = true
 			m.mutex.Unlock()
 			err := m.options.Send(next.generation, next.frame)
 			m.mutex.Lock()
+			m.sending = false
 			if err != nil {
 				m.outbox = slices.DeleteFunc(m.outbox, func(queued outgoing) bool { return queued.generation == next.generation })
 			} else if next.sent != nil && next.generation == m.generation {
 				next.sent()
 			}
+			m.signalChanged()
 			m.mutex.Unlock()
 		}
 	}

@@ -174,6 +174,16 @@ type hosting struct {
 // hostedAs runs a Host as hosts says until the test ends, with greenRuns.
 func hostedAs(t *testing.T, application *testapplication.Application, key string, hosts hosting) {
 	t.Helper()
+	cancel, ended := startHost(t, application, key, hosts)
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-ended)
+	})
+}
+
+// startHost starts a Host as hosts says; cancel stops it and ended answers its Start.
+func startHost(t *testing.T, application *testapplication.Application, key string, hosts hosting) (cancel func(), ended <-chan error) {
+	t.Helper()
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
@@ -183,13 +193,10 @@ func hostedAs(t *testing.T, application *testapplication.Application, key string
 		Rhythm:          socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
-	ended := make(chan error, 1)
-	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: hosts.session}) }()
-	t.Cleanup(func() {
-		cancel()
-		require.NoError(t, <-ended)
-	})
+	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
+	result := make(chan error, 1)
+	go func() { result <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: hosts.session}) }()
+	return stop, result
 }
 
 // The agent takes a run the leader assigns, runs it and reports its verdict, which the record
@@ -342,4 +349,61 @@ func TestNoAssignmentPreparesBeforeTheLeftoversAreGone(t *testing.T) {
 	close(done)
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
+}
+
+// A panic in the removal of an earlier process's leftovers ends the agent's start with an error,
+// not the process (CON-001).
+func TestAPanickingCleanupEndsTheStartWithAnError(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	cancel, ended := startHost(t, application, key, hosting{session: uuid.New(), store: newMemoryStore(), removeLeftovers: func(context.Context) error {
+		panic("the runtime answered nonsense")
+	}})
+	defer cancel()
+	select {
+	case err := <-ended:
+		require.ErrorContains(t, err, "panicked: the runtime answered nonsense")
+	case <-time.After(liveness):
+		t.Fatal("the start went on after its cleanup panicked")
+	}
+}
+
+// The agent's start returns only once its cleanup ended: the data directory's lock and the
+// runtime's client outlive every removal (B82, LAY-003).
+func TestTheStartOutlivesItsCleanup(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	removing := make(chan struct{})
+	var cleanupEnded atomic.Bool
+	cancel, ended := startHost(t, application, key, hosting{session: uuid.New(), store: newMemoryStore(), removeLeftovers: func(ctx context.Context) error {
+		close(removing)
+		<-ctx.Done()
+		time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a removal that takes its time to end
+		cleanupEnded.Store(true)
+		return ctx.Err()
+	}})
+	<-removing
+	cancel()
+	require.NoError(t, <-ended)
+	require.True(t, cleanupEnded.Load(), "Start returned before its cleanup ended")
+}
+
+// unreadableStore is a store whose kept outcomes cannot be read.
+type unreadableStore struct{ *memoryStore }
+
+func (unreadableStore) Outcomes() ([]protocol.Held, error) {
+	return nil, errors.New("the disk is gone")
+}
+
+// A start whose kept outcomes cannot be read ends with that error and leaves no worker of its
+// state machine behind (goleak at the package's end).
+func TestAnUnreadableStoreEndsTheStartWithoutALeak(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	cancel, ended := startHost(t, application, key, hosting{session: uuid.New(), store: unreadableStore{newMemoryStore()}})
+	defer cancel()
+	require.ErrorContains(t, <-ended, "the disk is gone")
 }
