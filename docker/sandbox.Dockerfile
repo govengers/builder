@@ -16,7 +16,7 @@
 FROM scratch AS postgres-cache
 
 FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
 
 # The Go toolchain of go.mod: the Debian image of the same Go minor version as docker/server.Dockerfile's Alpine
 # build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
