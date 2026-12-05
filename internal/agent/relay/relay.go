@@ -106,21 +106,39 @@ func (r *Relay) Follow(pair runs.Pair, decided bool) {
 		_ = follower.Close()
 		return
 	}
-	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1}
+	copying := &copier{relay: r, pair: pair, follower: follower, sentGeneration: -1, done: make(chan struct{})}
 	r.copies[pair] = copying
 	r.wait.Add(1)
 	go copying.run()
 }
 
-// Settled says the leader wants no more of the pair's log once it is complete (the machine's
-// Settled): its copy runs on to its logEnd, within settledBound, then its log is removed.
-func (r *Relay) Settled(pair runs.Pair) {
+// Settled says the leader wants no more of the pair's log (the machine's Settled). After the
+// leader's `settled` (final false) a cancelled run's tail and logEnd are still owed: the copy runs
+// on to its logEnd, within settledBound, then its log is removed. After a retire or an abandonment
+// (final true) the leader takes nothing more: the copy stops and the log is removed before
+// Settled returns, since the run's next fence writes the same path (B89). An unknown pair is
+// ignored.
+func (r *Relay) Settled(pair runs.Pair, final bool) {
 	r.mutex.Lock()
-	defer r.mutex.Unlock()
-	if copying := r.copies[pair]; copying != nil && copying.settledAt.IsZero() {
-		copying.settledAt = time.Now()
-		r.changeLocked()
+	copying := r.copies[pair]
+	if copying == nil {
+		r.mutex.Unlock()
+		return
 	}
+	if !final {
+		if copying.settledAt.IsZero() {
+			copying.settledAt = time.Now()
+			r.changeLocked()
+		}
+		r.mutex.Unlock()
+		return
+	}
+	delete(r.copies, pair)
+	copying.stopped = true
+	r.changeLocked()
+	r.mutex.Unlock()
+	<-copying.done // the copy no longer reads the log
+	_ = execute.RemoveLog(r.options.Logs.Directory(pair.Run))
 }
 
 // Welcomed reads where the leader's copies end (`welcome.assignments[].logBytes`); nothing is sent
@@ -201,7 +219,10 @@ type copier struct {
 	pair     runs.Pair
 	follower *runlog.Follower
 
+	done chan struct{} // closed when run returned
+
 	// under the relay's mutex
+	stopped   bool // a final Settled took the copy: it ends at once and leaves the log to the caller
 	resend    *int64
 	settledAt time.Time
 
@@ -213,6 +234,7 @@ type copier struct {
 
 // state is what a copy reads of the relay for one step.
 type state struct {
+	stopped    bool
 	generation int64
 	resend     *int64
 	settledAt  time.Time
@@ -222,7 +244,7 @@ type state struct {
 func (c *copier) state() state {
 	c.relay.mutex.Lock()
 	defer c.relay.mutex.Unlock()
-	current := state{generation: c.relay.delivering, resend: c.resend, settledAt: c.settledAt, changed: c.relay.changed}
+	current := state{generation: c.relay.delivering, resend: c.resend, settledAt: c.settledAt, changed: c.relay.changed, stopped: c.stopped}
 	c.resend = nil
 	if current.generation != 0 && current.generation != c.sentGeneration {
 		c.sentGeneration, c.offset, c.ended = current.generation, c.relay.offsets[c.pair.Run], false
@@ -233,12 +255,16 @@ func (c *copier) state() state {
 // run copies until the log is complete at the leader and settled, or the relay closes.
 func (c *copier) run() {
 	defer c.relay.wait.Done()
+	defer close(c.done)
 	defer func() { _ = c.follower.Close() }()
 	defer func() { // a panic ends this copy, never the agent (CON-001); the log stays for the next process
 		_ = recover()
 	}()
 	for {
 		current := c.state()
+		if current.stopped {
+			return
+		}
 		if current.resend != nil && current.generation == c.sentGeneration {
 			c.offset, c.ended = *current.resend, false
 		}

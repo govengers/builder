@@ -232,7 +232,7 @@ func TestARestoredLogIsCopiedEndedAndRemovedOnceSettled(t *testing.T) {
 	fixture.relay.Follow(pair, true)
 	fixture.connect(1, nil)
 	fixture.awaitCopy(t, 0, []byte("from before the restart"), 1)
-	fixture.relay.Settled(pair)
+	fixture.relay.Settled(pair, false)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(fixture.logs.Directory(pair.Run))
 		return os.IsNotExist(err)
@@ -250,7 +250,7 @@ func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 	fixture.relay.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1})
 	fixture.relay.Deliver() // the sender delivers generation 0: every send fails
 	time.Sleep(50 * time.Millisecond)
-	fixture.relay.Settled(pair)
+	fixture.relay.Settled(pair, false)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(fixture.logs.Path(pair.Run))
 		return os.IsNotExist(err)
@@ -258,4 +258,22 @@ func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 	held, ends := fixture.sender.copied(0)
 	require.Empty(t, held)
 	require.Empty(t, ends)
+}
+
+// A pair a higher fence retired, or a welcome abandoned, loses its log before Settled returns:
+// the run's next fence writes the same path (B89).
+func TestAFinalSettledRemovesTheLogBeforeItReturns(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(pair, false)
+	writer, err := fixture.logs.Create(pair.Run)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("of the retired fence"))
+	require.NoError(t, err)
+	require.NoError(t, writer.CloseDurably())
+	fixture.relay.Settled(pair, true)
+	_, err = os.Stat(fixture.logs.Directory(pair.Run))
+	require.True(t, os.IsNotExist(err), "gone when Settled returned")
+	fixture.relay.Settled(runs.Pair{Run: uuid.New(), Fence: 1}, true) // an unknown pair is ignored
 }
