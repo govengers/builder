@@ -98,7 +98,7 @@ func TestAReleaseRemovesTreesDeeperThanAPathCanName(t *testing.T) {
 	require.NoError(t, os.MkdirAll(left, 0o750))
 	deepTree(t, left, "d", pathMaximum()/2+100)
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestLeftoversGoInOrder(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(left, "workspace"), 0o750))
 	lockDown(t, filepath.Join(left, "workspace"), data)
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
@@ -164,7 +164,7 @@ func TestASandboxBeingPreparedIsNoLeftover(t *testing.T) {
 	var executor *execute.Executor
 	var during error
 	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(_ context.Context, _ execute.Assignment, workspace string) error {
 			during = executor.RemoveLeftovers(t.Context())
 			_, err := os.Stat(workspace)
@@ -174,7 +174,7 @@ func TestASandboxBeingPreparedIsNoLeftover(t *testing.T) {
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: sandbox, Image: "sha256:abc", Command: []string{"true"},
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: sandbox, Image: reference, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	require.NoError(t, during)
@@ -189,13 +189,13 @@ func TestTheCallersEndEndsAReleasesBackoff(t *testing.T) {
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript}
 	executor, err := execute.New(execute.Shortened(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		DataDirectory: data, Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	}, time.Second, time.Hour))
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: "sha256:abc", Command: []string{"true"},
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	runtime.mutex.Lock()
@@ -260,6 +260,6 @@ func TestFramesAfterADieEventAreAllConsumed(t *testing.T) {
 		runner.read(protocol.TypeStop)
 	})
 	require.Len(t, output, 100*len(chunk))
-	require.False(t, result.Stages.Exited.IsZero(), "the late exited counted")
+	require.NotNil(t, result.Stages.Command, "the late exited counted")
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 }
