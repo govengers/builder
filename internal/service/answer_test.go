@@ -732,3 +732,48 @@ func TestTheLookupsEventSplitsItsDuration(t *testing.T) {
 	}
 	require.NotContains(t, steps, "finish", "no source, no answer written")
 }
+
+// answerSteps answers the step times on the lookup event of run.
+func answerSteps(t *testing.T, application *testapplication.Application, run uuid.UUID) map[string]any {
+	t.Helper()
+	looked := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": run.String()})
+	steps, ok := looked["answer"].(map[string]any)["time"].(map[string]any)
+	require.True(t, ok, "%v", looked)
+	return steps
+}
+
+// A lookup that ends at a step still says what it spent there: a run whose log an earlier attempt
+// began ends after its files, with their time and none of a later step (B99).
+func TestALookupThatEndsAtAStepRecordsThatStep(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project := newAnswerProject(t, application)
+	run, err := application.Runs.ByID(t.Context(), project.request("check", project.commit("package main\n"), false))
+	require.NoError(t, err)
+	begun, err := application.Execution.Logs.Create(run.ID)
+	require.NoError(t, err)
+	_, err = io.WriteString(begun, "pulling the image\n")
+	require.NoError(t, err)
+	require.NoError(t, begun.Close())
+
+	require.False(t, application.Execution.Answers.Answer(asAdmin(t, application), *run, claimed))
+	steps := answerSteps(t, application, run.ID)
+	require.Contains(t, steps, "files")
+	require.NotContains(t, steps, "digest", "a step it never took")
+}
+
+// An answered run's lookup records every step it took: its files, the key, the record, the
+// source's log, the claim and the answer's write (B99).
+func TestAnAnsweredLookupRecordsEveryStep(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	project.executed("check", commit)
+	answered := awaitAnswer(t, application, project.request("check", commit, false))
+
+	steps := answerSteps(t, application, answered.ID)
+	for _, step := range []string{"files", "commit", "digest", "record", "source_log", "claim", "finish"} {
+		require.Contains(t, steps, step)
+	}
+}
