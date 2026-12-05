@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,9 +20,10 @@ import (
 // ProjectService runs the projects and their recipes. Who may change them is the registry's
 // static check (admin); every key reads them.
 type ProjectService struct {
-	projects *repository.ProjectRepository
-	mirror   originChanges
-	locks    *ProjectLocks
+	projects          *repository.ProjectRepository
+	mirror            originChanges
+	locks             *ProjectLocks
+	originChangeBound time.Duration
 }
 
 // originChanges remove the former origin's mirror when a project's origin changes (B110), before
@@ -39,6 +41,9 @@ type ProjectServiceOptions struct {
 	// Locks are the projects' admission boundaries (B114), required with Mirror: the reset runs
 	// under the project's.
 	Locks *ProjectLocks
+	// OriginChangeBound bounds the commit of a change that moves the origin's generations; 0 is
+	// B110's 5 s.
+	OriginChangeBound time.Duration
 }
 
 // NewProjectService fails without the ProjectRepository, and with a Mirror but no Locks.
@@ -46,7 +51,10 @@ func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) 
 	if options == nil || options.ProjectRepository == nil || options.Mirror != nil && options.Locks == nil {
 		return nil, errors.New("project service: ProjectRepository is required, and Locks with a Mirror")
 	}
-	return &ProjectService{projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks}, nil
+	return &ProjectService{
+		projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks,
+		originChangeBound: cmp.Or(options.OriginChangeBound, defaultOriginChangeBound),
+	}, nil
 }
 
 // Fields are the fields a project read filters, sorts and searches by.
@@ -77,20 +85,25 @@ func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (
 	return s.projects.Create(ctx, project)
 }
 
-// originChangeBound bounds the transaction of a change that moves the origin's generations, which
-// holds the project's lock (B110: the commit within 5 s).
-const originChangeBound = 5 * time.Second
+// defaultOriginChangeBound bounds the transaction of a change that moves the origin's
+// generations, which holds the project's lock (B110: the commit within 5 s).
+const defaultOriginChangeBound = 5 * time.Second
 
 // errGenerationsMoved is a change read without the project's lock whose row, once locked, moves
 // the origin's generations: it is applied again under the lock.
 var errGenerationsMoved = errors.New("the change moves the origin's generations")
 
+// errOriginChangedMeanwhile is a row whose origin moved between the read under the project's lock
+// and its transaction: a change outside the lock, which none moving the generations is.
+var errOriginChangedMeanwhile = errors.New("the project's origin changed meanwhile")
+
 // Update changes a project's settings; its name never changes. A change that moves the origin's
-// generations (B110: its URL, default branch or protected patterns) runs under the project's lock
-// within 5 s: a change of the URL empties the mirror and marks it with the new URL generation
-// before it commits, so no fetch of the former origin publishes afterwards and a lost commit leaves
-// an empty mirror, never the former origin's heads under the new settings; and the generation it
-// committed is noted for the publications that wait for the lock. Every other change takes no lock.
+// generations (B110: its URL, default branch or protected patterns) runs under the project's lock:
+// a change of the URL empties the mirror and marks it with the new URL generation before the
+// change commits, so no fetch of the former origin publishes afterwards and a lost commit leaves an
+// empty mirror, never the former origin's heads under the new settings; the commit is bounded to
+// 5 s; and the generation it left is noted for the publications that wait for the lock. Every
+// other change takes no lock.
 func (s *ProjectService) Update(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", name)
 	if s.mirror == nil {
@@ -109,7 +122,11 @@ func (s *ProjectService) Update(ctx context.Context, name string, change model.P
 	return s.updateOrigin(ctx, name, change)
 }
 
-// updateOrigin applies a change that moves the origin's generations under the project's lock.
+// updateOrigin applies a change that moves the origin's generations under the project's lock: the
+// mirror's reset first, on a context no deadline of the request cuts (a ref transaction killed
+// mid-way leaves git's lock files; B110 bounds the commit, not the reset), then the row's
+// transaction within the bound. The generation's note says "unknown" from before the commit is
+// attempted until its answer; without an answer, the row is read again to settle it.
 func (s *ProjectService) updateOrigin(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	current, err := s.projects.ByName(ctx, name)
 	if err != nil {
@@ -117,25 +134,52 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 	}
 	unlock := s.locks.Lock(current.ID)
 	defer unlock()
-	bounded, cancel := context.WithTimeout(ctx, originChangeBound)
+	if current, err = s.projects.ByName(ctx, name); err != nil { // as it is under the lock
+		return nil, err
+	}
+	changed, err := change.Apply(*current)
+	if err != nil {
+		return nil, err
+	}
+	raised := changed.WithGenerations(*current)
+	if raised.OriginURLGeneration != current.OriginURLGeneration {
+		if err := s.mirror.ResetMirror(context.WithoutCancel(ctx), current.ID, raised.OriginURLGeneration); err != nil {
+			return nil, fmt.Errorf("remove the former origin's mirror: %w", err)
+		}
+	}
+	s.locks.Unknown(current.ID)
+	bounded, cancel := context.WithTimeout(ctx, s.originChangeBound)
 	defer cancel()
 	updated, err := s.projects.Update(bounded, name, func(locked model.Project) (model.Project, error) {
 		changed, err := change.Apply(locked)
 		if err != nil {
 			return changed, err
 		}
-		if raised := changed.WithGenerations(locked); raised.OriginURLGeneration != locked.OriginURLGeneration {
-			if err := s.mirror.ResetMirror(bounded, locked.ID, raised.OriginURLGeneration); err != nil {
-				return changed, fmt.Errorf("remove the former origin's mirror: %w", err)
-			}
+		if now := changed.WithGenerations(locked); now.OriginGeneration != raised.OriginGeneration || now.OriginURLGeneration != raised.OriginURLGeneration {
+			return changed, errOriginChangedMeanwhile
 		}
 		return changed, nil
 	})
 	if err != nil {
+		s.settleGeneration(ctx, name, current.ID)
 		return nil, err
 	}
 	s.locks.Committed(updated.ID, updated.OriginGeneration)
 	return updated, nil
+}
+
+// settleGeneration reads the row again after a change whose answer did not come, within the bound,
+// and notes its generation; when that read fails too, the note stays "unknown" and the next
+// publication settles it with its own read (ProjectLocks.CheckGeneration).
+func (s *ProjectService) settleGeneration(ctx context.Context, name string, project uuid.UUID) {
+	reading, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.originChangeBound)
+	defer cancel()
+	row, err := s.projects.ByName(reading, name)
+	if err != nil {
+		s.locks.Unknown(project) // after the attempt: a publication's read from now on is the row's
+		return
+	}
+	s.locks.Committed(project, row.OriginGeneration)
 }
 
 // generationsMove says whether a change raises either of the origin's generations (B110).
