@@ -134,10 +134,25 @@ var errOriginChangedMeanwhile = errors.New("the project's origin changed meanwhi
 // change commits, so no fetch of the former origin publishes afterwards and a lost commit leaves an
 // empty mirror, never the former origin's heads under the new settings. Every other change takes
 // no lock.
+//
+// Which kind a change is, is decided on a plain read: the row is locked (FOR UPDATE, until the
+// engine commits) only by the statements that write it, after the project's lock and the reset, so
+// no run request or reference to the project waits for a reset. The lock order is the row's after
+// the project's, and nothing under the project's lock waits for a row a holder of it might want. A
+// change that a concurrent one turned into a generation's move between the read and its row lock
+// is found under the row lock and goes the locked way then, holding the row across its reset: rare
+// enough to accept.
 func (s *ProjectService) Update(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", name)
 	if s.mirror == nil {
 		return s.projects.Update(ctx, name, change.Apply)
+	}
+	current, err := s.projects.ByName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if changed, err := change.Apply(*current); err == nil && generationsMove(changed, *current) {
+		return s.updateOrigin(ctx, name, change)
 	}
 	updated, err := s.projects.Update(ctx, name, func(locked model.Project) (model.Project, error) {
 		changed, err := change.Apply(locked)

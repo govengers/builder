@@ -448,3 +448,21 @@ func TestFetchOriginAsksForAFetchOfAMirroredProject(t *testing.T) {
 	_, err = projects.FetchOrigin(ctx, "missing")
 	require.ErrorIs(t, err, model.ErrNotFound)
 }
+
+func TestTheRowIsNotLockedAcrossTheReset(t *testing.T) {
+	t.Parallel()
+	mirror := &mirrorResets{}
+	fixture := newOriginFixture(t, mirror, nil)
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = engine.Rollback(context.WithoutCancel(t.Context())) }()
+	var duringReset error
+	mirror.during = func() { // a run request of the project reads its row with a share lock
+		_, duringReset = fixture.pool.Exec(t.Context(), "SELECT 1 FROM projects WHERE id = $1 FOR SHARE NOWAIT", fixture.created.ID)
+	}
+
+	_, err = fixture.projects.Update(livewire.WithTransaction(fixture.ctx, engine), "mirrored", moveOrigin)
+
+	require.NoError(t, err)
+	require.NoError(t, duringReset, "the change locks its row only after the reset")
+}
