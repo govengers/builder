@@ -190,8 +190,10 @@ The Insights page reads the live object `insights` (design B118): the rollups th
 of the fact records, per day of the server's `TIME_ZONE`, pushed after a batch of facts was rolled up
 and never per change of a run. It adds up nothing the server did not: the tiles are the sums of the
 read's weeks, and "where the time goes" groups the stages of B8 into six groups (push and intake,
-queue and slot, sandbox prepared, on the agent, command, removal and record), each with its own
-palette colour that follows the group (on the agent, added last, is s6). An agent's run records
+queue and dispatch, sandbox prepared, on the agent, command, removal and record), each with its own
+palette colour that follows the group (on the agent, added last, is s6). An agent's run's `assign`
+and `deliver` (its assignment and its delivery to the agent, B99) come before any sandbox and count
+with the queue. An agent's run records
 `report` from the agent's receipt of its assignment to the leader's receipt of its verdict, its whole
 execution until the agent records its own stages, so `report` is the group "On the agent (unsplit)",
 never Command or the removal, and the line under the title says so; `groupOfStage` is typed over
@@ -204,9 +206,11 @@ on colour alone); a chart without data says so instead of drawing an empty scale
 isolated day between gaps, which has no segment, and a duration scale takes its ticks' precision from
 its step (milliseconds under a second's step), so a fine scale never reads "0.0 s" throughout. The
 scope is a search field over the projects (the first 20 whose name starts with what it holds): taking
-a name narrows the page to the project of exactly that name, an unknown name is said so and changes
-nothing. The figures shown name the scope and weeks of the answer they come from; after a change of
-either they stay dimmed and marked as updating until the new answer arrives.
+a name narrows the page to the project of exactly that name (typed in any case; names are lower
+case), an unknown name is said so in a live region that is always there and changes nothing. The
+figures shown name the scope and weeks of the request their answer is for (a project may be named
+"all"); after a change of either, the charts' marks dim and the figures are marked as updating until
+the new answer arrives, while all text, the tables' included, keeps its full contrast.
 
 ## A paused server (W8b, design B81)
 

@@ -12,7 +12,7 @@ export type StageGroup = 'intake' | 'queue' | 'prepare' | 'agent' | 'command' | 
  */
 export const stageGroups: { key: StageGroup; label: string; colour: string }[] = [
   { key: 'intake', label: 'Push and intake', colour: 'var(--chart-s1)' },
-  { key: 'queue', label: 'Queue and slot', colour: 'var(--chart-s2)' },
+  { key: 'queue', label: 'Queue and dispatch', colour: 'var(--chart-s2)' },
   { key: 'prepare', label: 'Sandbox prepared', colour: 'var(--chart-s3)' },
   { key: 'agent', label: 'On the agent (unsplit)', colour: 'var(--chart-s6)' },
   { key: 'command', label: 'Command', colour: 'var(--chart-s4)' },
@@ -21,16 +21,17 @@ export const stageGroups: { key: StageGroup; label: string; colour: string }[] =
 
 /**
  * Which group each stage's time counts in; verdict (request to verdict) spans them all and counts in
- * none. report is an agent's run's time from the agent's receipt of its assignment to the leader's
+ * none. assign and deliver (B99) are an agent's run's assignment and its delivery to the agent,
+ * before any sandbox, so they count with the queue. report is an agent's run's time from the agent's receipt of its assignment to the leader's
  * receipt of its verdict (B8, B99): until the agent records its own stages (fetch, claim, apply,
  * handoff, command, collect), the whole execution on the agent falls into it, so it is a group of
  * its own, never Command's or the removal's.
  */
 export const groupOfStage: Record<Exclude<Stage, 'verdict'>, StageGroup> = {
   request: 'intake', push: 'intake', intake: 'intake',
-  queue: 'queue', slot: 'queue',
+  queue: 'queue', slot: 'queue', assign: 'queue', deliver: 'queue',
   checkout: 'prepare', prepare: 'prepare', image: 'prepare', network: 'prepare', container: 'prepare', events: 'prepare',
-  start: 'prepare', launch: 'prepare', assign: 'prepare', deliver: 'prepare',
+  start: 'prepare', launch: 'prepare',
   report: 'agent',
   command: 'command',
   remove: 'finish', record: 'finish',

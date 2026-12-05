@@ -75,3 +75,46 @@ test('a scope no project has is said so, and the page keeps its figures', async 
   await expect(page.locator('[data-note="unknown-scope"]')).toContainText('the page still shows Every project')
   await expect(page.locator('[data-note="answered"]')).toHaveText('Every project · 8 weeks')
 })
+
+test('a project named all is named so, not taken for every project', async ({ page }) => {
+  const admin = await api()
+  const response = await admin.post('projects', { data: { name: 'all', image: 'example.com/builder/go:1', recipes: [{ name: 'check', command: ['true'], timeoutSeconds: 600, kind: 'check' }] } })
+  expect([201, 409], await response.text()).toContain(response.status()) // another journey may have made it
+  await signIn(page)
+  await page.goto('/insights')
+  await chooseScope(page, 'ALL') // typed in upper case: names are lower case
+  await expect(page.locator('[data-note="answered"]')).toHaveText('all · 8 weeks')
+})
+
+/** A day of the read with its time to verdict, empty without. */
+const day = (offset: number, medianMs: number | null = null): Record<string, unknown> => ({
+  day: new Date(Date.UTC(2026, 9, 12 + offset)).toISOString().slice(0, 10), runs: medianMs === null ? 0 : 1, green: medianMs === null ? 0 : 1, red: 0,
+  errored: 0, replayed: 0, savedSeconds: 0, timeToVerdictMedianMs: medianMs, timeToVerdictPercentile90Ms: medianMs === null ? null : medianMs + 10,
+  stages: [], fixLoops: 0, fixLoopSeconds: 0, fixLoopMedianSeconds: null, abandonedLoops: 0,
+})
+
+test('the time to verdict marks an isolated day before the last one and labels a scale under 0.1 s in milliseconds', async ({ page }) => {
+  // the read's answer replaced by days of quick runs: the 11th day alone between gaps, then two days in a row
+  const days = Array.from({ length: 28 }, (_, index) => day(index, index === 10 ? 40 : index === 20 || index === 21 ? 30 + index : null))
+  await page.routeWebSocket(/\/api\/v1\/socket/, (socket) => {
+    const server = socket.connectToServer()
+    socket.onMessage((message) => server.send(message))
+    server.onMessage((message) => {
+      if (typeof message === 'string' && message.includes('"timeZone"')) {
+        const push = JSON.parse(message) as { payload: Record<string, unknown> }
+        socket.send(JSON.stringify({ ...push, payload: { ...push.payload, days } }))
+        return
+      }
+      socket.send(message)
+    })
+  })
+  await signIn(page)
+  await page.goto('/insights')
+  const chart = page.getByRole('region', { name: 'Time to verdict' })
+  await expect(chart.locator('circle[data-isolated]')).toHaveCount(2) // the median's and the 90th percentile's of the 11th day
+  await expect(chart.locator('polyline')).toHaveCount(2)
+  const ticks = await chart.locator('.chart__grid text').allTextContents()
+  expect(ticks.length).toBeGreaterThan(2)
+  expect(new Set(ticks).size).toBe(ticks.length)
+  expect(ticks.every((tick) => tick.endsWith(' ms'))).toBe(true)
+})

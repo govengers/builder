@@ -29,27 +29,34 @@ const weekOptions = [4, 8, 13, 26].map((count) => ({ value: count, label: `${cou
 
 // The scope is searched, not listed: the field suggests the projects whose name starts with what
 // it holds (the first 20 by name), and a change of it (a suggestion taken, Enter, the field left)
-// narrows the page to the project of exactly that name; empty is every project.
+// narrows the page to the project of exactly that name, in lower case as names are; empty is
+// every project.
 const scopeText = ref('')
 const chosen = ref('')
 const suggestions = useLiveList(live.projects, { sort: ['name'], limit: 20 })
 watch(scopeText, (text) => {
-  const prefix = text.trim()
+  const prefix = text.trim().toLowerCase()
   suggestions.filter.value = prefix === '' ? {} : { where: { field: 'name', op: 'startsWith', value: prefix } }
 })
 const project = ref('')
 watch([chosen, suggestions.items], () => {
-  const name = chosen.value.trim()
+  const name = chosen.value.trim().toLowerCase()
   if (name === '' || suggestions.items.value.some((each) => each.name === name)) project.value = name
 })
-const unknownScope = computed(() => chosen.value.trim() !== project.value && !suggestions.stale.value)
+const unknownScope = computed(() => chosen.value.trim().toLowerCase() !== project.value && !suggestions.stale.value)
 const read = useLive(live.insights, () => ({ ...(project.value === '' ? {} : { project: project.value }), weeks: weeks.value }))
 
 const insights = computed(() => read.data.value)
 // The figures shown are those of the answer, which a changed filter's next answer replaces: until
-// it arrives, the page names the answer's scope and weeks and says it is updating.
-const answeredScope = computed(() => (insights.value === undefined || insights.value.id === 'all' ? 'Every project' : insights.value.id))
-const answeredWeeks = computed(() => insights.value?.weeks?.length ?? weeks.value)
+// it arrives, the page names the scope and weeks of the request the answer is for and says it is
+// updating. An answer only ever comes for the current request (useLive drops a replaced one's), so
+// the request at an answer's arrival is the one it answers; a project may well be named "all".
+const answered = ref({ project: '', weeks: weeks.value })
+watch(() => read.data.value, () => {
+  answered.value = { project: project.value, weeks: weeks.value }
+})
+const answeredScope = computed(() => (answered.value.project === '' ? 'Every project' : answered.value.project))
+const answeredWeeks = computed(() => answered.value.weeks)
 const updating = computed(() => insights.value !== undefined && read.stale.value)
 const weekRows = computed(() => insights.value?.weeks ?? [])
 const dayRows = computed(() => insights.value?.days ?? [])
@@ -107,7 +114,7 @@ const loopFoot = (fixLoops: number, seconds: number, abandoned: number): string 
       never in the time of the stages, since it executed nothing. An agent's run counts its execution on the agent in one span until
       the agent records its own stages.<template v-if="insights"> Days of {{ insights.timeZone }}.</template>
     </p>
-    <p v-if="unknownScope" class="note" role="status" data-note="unknown-scope">No project is named “{{ chosen.trim() }}”; the page still shows {{ answeredScope }}.</p>
+    <p class="note scope-status" role="status" data-note="unknown-scope"><template v-if="unknownScope">No project is named “{{ chosen.trim() }}”; the page still shows {{ answeredScope }}.</template></p>
     <Banner v-if="read.error.value" variant="danger">
       The insights could not be read ({{ describeError(read.error.value) }}).
       <template #action><Button size="sm" @click="read.retry()">Retry</Button></template>
@@ -166,8 +173,12 @@ const loopFoot = (fixLoops: number, seconds: number, abandoned: number): string 
 .note { color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--ui-space-4); }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ui-space-4); }
-.figures { display: grid; gap: var(--ui-space-4); transition: opacity 0.15s; }
-.figures--updating { opacity: 0.55; }
+.figures { display: grid; gap: var(--ui-space-4); }
+/* while a changed choice loads only the marks dim: text keeps its contrast, the tables' included */
+.figures :deep(.chart__plot path), .figures :deep(.chart__line), .figures :deep(.chart__marker) { transition: opacity 0.15s; }
+.figures--updating :deep(.chart__plot path), .figures--updating :deep(.chart__line), .figures--updating :deep(.chart__marker) { opacity: 0.45; }
+/* the live region is always there, so a message filled in is announced; empty, it takes no room */
+.scope-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .answered { color: var(--ui-muted); font-size: var(--ui-text-xs); }
 .card { display: grid; align-content: start; gap: var(--ui-space-2); min-width: 0; padding: var(--ui-space-4) var(--ui-space-5); border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-card); background: var(--ui-surface); }
 h2 { font-size: var(--ui-text-sm); font-weight: var(--ui-weight-semibold); }

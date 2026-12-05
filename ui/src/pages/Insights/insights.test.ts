@@ -34,6 +34,8 @@ test('an agent\'s run counts its unsplit execution on the agent, not in Command 
     ],
   }))
   expect(time.agent).toBe(95_000)
+  expect(time.queue).toBe(55) // queue, assign and deliver: dispatched, before any sandbox
+  expect(time.prepare).toBe(0)
   expect(time.command).toBe(0)
   expect(time.finish).toBe(3)
 })
