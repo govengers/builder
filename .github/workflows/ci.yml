@@ -2,21 +2,21 @@ name: CI
 
 # builder's pipeline, from the govengers service template (govengers/standards templates/service).
 #
-# Every pull request and push to main is a hot path run (TST-018), in parallel jobs: lint and vulncheck, unit tests
+# A change is checked by builder itself before it is pushed for review and before it is merged (`builder run
+# check`, the recipe of the project builder; CLAUDE.md): this pipeline gates a release, not a push. It
+# runs on v* tags, nightly and on demand, in parallel jobs: lint and vulncheck, unit tests
 # of changed and affected packages (TST-014), the end-to-end suite unless server and suite are unchanged (TST-015),
 # the UI's `just test-typescript`, the browser journeys the change needs (`just ui-e2e`, TST-020), one job per recipe
 # in `recipes`, and the image, built beside them. The required check judges the run against the cap of
-# 600 s (540 s on a pull request), the one hard time limit; the warm and cold budgets only warn. A push to main then
-# tags and attests the image (:main), a v* tag :1.2.3 and the moving :1.2, :1, :latest. Nightly, on v* tags and on
+# 600 s, the one hard time limit; the warm and cold budgets only warn. A v* tag then tags and attests the image
+# :1.2.3 and the moving :1.2, :1, :latest; no :main image is published any more. Nightly, on v* tags and on
 # demand (workflow_dispatch): every test uncached and shuffled, every journey and a fresh vulnerability scan, so a
 # flaky test cannot hide in the cache for longer than a day and a release is never tested from the cache. A red
 # scheduled or dispatched run opens an issue assigned to the logins in the variable CI_ALERT_ASSIGNEES (TST-021).
-# Require the check `service / check / lint, test, e2e, vulncheck` in branch protection.
+# The check `service / check / lint, test, e2e, vulncheck` judges a release; a pull request is gated by builder.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:

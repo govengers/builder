@@ -4,6 +4,15 @@ Read `README.md`, `docs/design.md` and the row of your work package in `docs/pla
 [govengers/standards](https://github.com/govengers/standards), service profile (`.govengers.yml`);
 its `AGENTS.md` says which rule files a task loads. `just check` is green before a change is done.
 
+builder checks its own changes (GitHub CI gates a release: v* tags, nightly, on demand). Before each push for
+review, run `builder run check` from a clean worktree at exactly the commit you push (`BUILDER_URL`,
+`BUILDER_API_KEY` and `BUILDER_PROJECT` from your environment, never a file of the repository), and report the
+run id, the verdict line, the commit and the snapshot's tree id (the CLI's first line). Before a merge, run it
+on the merge result (a temporary worktree with `origin/main` merged into the head) and report that tree too.
+What builder's sandbox cannot run stays local or in CI: `just openapi-check` (it needs history), `just ui-e2e`
+when `ui/` changed (a browser), `builder run vulncheck` when `go.mod` or `go.sum` changed, and `just test-docker`
+(the Docker workflow runs it on changes of the executor, the runner and the agent).
+
 - A decision of `docs/design.md` (B1, B2, ...) is cited in code comments and pull requests by its number. A change that needs another decision edits the row in the same pull request.
 - Speed decides (B1 to B8): no polling, nothing per job that can be done ahead, PostgreSQL off the hot path.
 - Generated files (`internal/repository/internal/sqlc`, `pkg/apiclient`, `pkg/command`, `openapi.yaml`, `ui/src/api`) come from `just generate`, never by hand.

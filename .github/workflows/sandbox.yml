@@ -1,6 +1,6 @@
 name: Sandbox and compose
 
-# Proves on Linux, on every change of the images or the deployment (DEP-004):
+# Proves on Linux, for a release, nightly and on demand (DEP-004; builder's own runs check every change):
 # - sandbox: docker/sandbox.Dockerfile builds, and this repository's `just check-sandbox` passes in it the way
 #   a run executes (design B70, B73): uid 1000:1000, no capabilities, no-new-privileges, an init, a network of
 #   its own, the four caches mounted, the server's environment, a workspace that is a snapshot without history
@@ -14,37 +14,13 @@ name: Sandbox and compose
 #   without a sandbox (B74), both times in the job summary.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
-  pull_request:
-    paths:
-      - docker/**
-      - deploy/**
-      - cmd/server/**
-      - internal/client/**
-      - internal/service/**
-      - internal/cli/**
-      - cmd/builder/**
-      - justfile
-      - .github/sandbox-run.sh
-      - hack/fetch-postgres.sh
-      - hack/postgres.lock
-      - hack/jarmember.go
-      - .github/workflows/sandbox.yml
+  # builder runs check-sandbox's recipes in its own sandbox on every change (`builder run check`), so this
+  # proof of the image and the compose deployment runs for a release, nightly and on demand.
   push:
-    branches: [main]
-    paths:
-      - docker/**
-      - deploy/**
-      - cmd/server/**
-      - internal/client/**
-      - internal/service/**
-      - internal/cli/**
-      - cmd/builder/**
-      - justfile
-      - .github/sandbox-run.sh
-      - hack/fetch-postgres.sh
-      - hack/postgres.lock
-      - hack/jarmember.go
-      - .github/workflows/sandbox.yml
+    tags: ["v*"]
+  schedule:
+    - cron: "57 2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
