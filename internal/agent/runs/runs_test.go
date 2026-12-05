@@ -1205,3 +1205,59 @@ func TestSettledLearnsAbandonedAndRetiredPairsOnce(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// A run's next pair starts only once the Settled of its retired pair has returned: the relay may
+// remove the run's log in it, whose path the next pair writes (B89).
+func TestABlockedSettledHoldsTheRunsNextPair(t *testing.T) {
+	t.Parallel()
+	inSettled, letGo := make(chan struct{}), make(chan struct{})
+	agent := newMachineWith(t, 2, nil, func(options *runs.Options) {
+		options.Settled = func(_ runs.Pair, why runs.Ending) {
+			if why == runs.EndRetired {
+				close(inSettled)
+				<-letGo
+			}
+		}
+	})
+	var once sync.Once
+	release := func() { once.Do(func() { close(letGo) }) }
+	t.Cleanup(release) // before the machine's cleanup, should the test fail while Settled waits
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
+	<-inSettled
+	agent.wire.await(t, releasedOf(run)) // the older pair's execution ended and released
+	time.Sleep(50 * time.Millisecond)    //nolint:forbidigo // nothing happens is what the test shows
+	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, agent.executions.callsOf(), "the next pair waits for the Settled's return")
+	release()
+	agent.wire.await(t, startedOf(run, 2))
+}
+
+// The relay's hooks never wait behind a store removal that does not end: a later pair's Settled
+// comes while an earlier pair's outcome removal hangs.
+func TestTheHooksNeverWaitForTheStore(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	kept.holdRemovals = make(chan struct{})
+	defer close(kept.holdRemovals)
+	learned := make(chan runs.Pair, 4)
+	agent := newMachineWith(t, 2, kept, func(options *runs.Options) {
+		options.Settled = func(pair runs.Pair, _ runs.Ending) { learned <- pair }
+	})
+	first, second := uuid.New(), uuid.New()
+	for seq, run := range []uuid.UUID{first, second} {
+		require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, int64(seq+1))))
+		agent.executions.end(runs.Pair{Run: run, Fence: 1})
+		agent.wire.await(t, finishedOf(run))
+	}
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, first, 1))) // its outcome's removal hangs
+	require.Equal(t, runs.Pair{Run: first, Fence: 1}, <-learned)
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, second, 1)))
+	select {
+	case pair := <-learned:
+		require.Equal(t, runs.Pair{Run: second, Fence: 1}, pair)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Settled waited behind a store removal")
+	}
+}

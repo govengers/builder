@@ -22,6 +22,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
+	agentprotocol "github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -1065,4 +1066,27 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	}
 	close(stalled)
 	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
+}
+
+// The start's leftovers include every run's log that no kept outcome names: an agent that ended
+// between a pair's end and its relay's removal left it (B89). A kept outcome's log stays.
+func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	kept, orphan := uuid.New(), uuid.New()
+	for _, run := range []uuid.UUID{kept, orphan} {
+		directory := execute.RunDirectory(filepath.Join(data, "agent"), run)
+		require.NoError(t, os.MkdirAll(directory, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(directory, "log"), []byte("output\n"), 0o600))
+	}
+	require.NoError(t, execute.WriteOutcome(execute.RunDirectory(filepath.Join(data, "agent"), kept), agentprotocol.Held{Run: kept, Fence: 1}))
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	require.NoError(t, executor.RemoveLeftovers(t.Context()))
+	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), kept), "log"))
+	require.NoDirExists(t, execute.RunDirectory(filepath.Join(data, "agent"), orphan))
 }
