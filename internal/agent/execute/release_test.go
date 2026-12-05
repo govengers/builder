@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +33,58 @@ func lockDown(t *testing.T, workspace, outside string) {
 	for _, directory := range []string{"readonly/deep", "readonly"} { // chmod -R a-w
 		require.NoError(t, os.Chmod(filepath.Join(workspace, directory), 0o555)) //nolint:gosec // G302: what chmod -R a-w leaves
 	}
+}
+
+// deepTree builds below parent what a job can build without ever naming a long path: levels
+// directories of the name, each opened from the one above, the deepest without permission.
+func deepTree(t *testing.T, parent, name string, levels int) {
+	t.Helper()
+	root, err := os.OpenRoot(parent)
+	require.NoError(t, err)
+	for range levels {
+		require.NoError(t, root.Mkdir(name, 0o750))
+		next, err := root.OpenRoot(name)
+		require.NoError(t, err)
+		require.NoError(t, root.Close())
+		root = next
+	}
+	require.NoError(t, root.WriteFile("file", []byte("x"), 0o600))
+	require.NoError(t, root.Mkdir("closed", 0o000))
+	require.NoError(t, root.Close())
+}
+
+// pathMaximum is the platform's PATH_MAX: 4096 on Linux, 1024 on macOS, whose deep directories
+// are slow to build; a tree of short names goes just past it.
+func pathMaximum() int {
+	if runtime.GOOS == "linux" {
+		return 4096
+	}
+	return 1024
+}
+
+// Trees deeper than PATH_MAX, by many short names and by few long ones, are removed: nothing
+// is reached by a long path (B90).
+func TestAReleaseRemovesTreesDeeperThanAPathCanName(t *testing.T) {
+	t.Parallel()
+	run := unreleased(t, time.Minute, greenScript, func(*fakeRuntime) {})
+	directory := filepath.Join(run.data, "agent", "sandboxes", run.sandbox.String())
+	deepTree(t, filepath.Join(directory, "workspace"), "d", 2500)                    // 5 000 bytes of path
+	deepTree(t, filepath.Join(directory, "workspace"), strings.Repeat("n", 200), 32) // 6 432 bytes of path
+	require.NoError(t, run.result.Release(t.Context()))
+	require.NoDirExists(t, directory)
+
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	left := filepath.Join(data, "agent", "sandboxes", "s1")
+	require.NoError(t, os.MkdirAll(left, 0o750))
+	deepTree(t, left, "d", pathMaximum()/2+100)
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	require.NoError(t, executor.RemoveLeftovers(t.Context()))
+	require.NoDirExists(t, left)
 }
 
 // A job that left directories without permission in its workspace does not keep its sandbox:

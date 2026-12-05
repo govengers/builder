@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -468,44 +469,118 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) error {
 	return nil
 }
 
-// removeTree removes a sandbox's directory whatever modes its job left on the directories in it
-// (B90: the job runs as the agent's uid 1000, so `chmod 000` or `chmod -R a-w` in the workspace,
-// or a Go module cache there, makes a plain RemoveAll fail): each directory is made u+rwx first.
-// Symbolic links are removed, never followed.
-func removeTree(root string) error {
-	info, err := os.Lstat(root)
+// removeTree removes a sandbox's directory whatever its job left in it (B90). The job runs as the
+// agent's uid 1000, so it can leave directories without permission (`chmod 000`, `chmod -R a-w`,
+// a Go module cache) and a tree deeper than PATH_MAX, where every call by path fails. So nothing
+// here works by a path longer than two names: the tree is flattened into its root. Each directory
+// at the top is given u+rwx, its entries moved up into the top under fresh names (a directory
+// among them given u+rwx first, as moving it needs), and it is removed once empty; files and
+// links go at once, a link never followed. Only the top and one directory are open at a time.
+// The job is gone by then: its container was removed first.
+func removeTree(path string) error {
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		if err := openUp(root); err != nil {
-			return err
-		}
+	if !info.IsDir() {
+		return os.Remove(path)
 	}
-	return os.RemoveAll(root)
-}
-
-// openUp gives the directory and every directory below it u+rwx, so their entries can be listed
-// and removed.
-func openUp(directory string) error {
-	if err := os.Chmod(directory, 0o700); err != nil { //nolint:gosec // G302: the agent's own directory, about to be removed
+	if err := os.Chmod(path, 0o700); err != nil { //nolint:gosec // G302: the agent's own directory, about to be removed
 		return err
 	}
-	entries, err := os.ReadDir(directory)
+	root, err := os.OpenRoot(path)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() { // a symbolic link is no directory here: not followed
-			if err := openUp(filepath.Join(directory, entry.Name())); err != nil {
+	err = flatten(root)
+	err = errors.Join(err, root.Close())
+	if err != nil {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+	return os.Remove(path)
+}
+
+// flatten empties the root: see removeTree.
+func flatten(root *os.Root) error {
+	hoist := &hoister{root: root}
+	for {
+		entries, err := readNames(root, ".")
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return nil
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() { // a file or a link: the link itself goes
+				err = root.Remove(entry.Name())
+			} else {
+				err = hoist.empty(entry.Name())
+			}
+			if err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+}
+
+// hoister moves a directory's entries up into the root under fresh names.
+type hoister struct {
+	root    *os.Root
+	hoisted int
+}
+
+// empty gives the directory at the top u+rwx, moves its entries up and removes it.
+func (h *hoister) empty(directory string) error {
+	if err := h.root.Chmod(directory, 0o700); err != nil {
+		return err
+	}
+	children, err := readNames(h.root, directory)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		inner := directory + "/" + child.Name()
+		if child.IsDir() {
+			if err := h.root.Chmod(inner, 0o700); err != nil { // moving a directory rewrites its ..
+				return err
+			}
+		}
+		name, err := h.fresh()
+		if err != nil {
+			return err
+		}
+		if err := h.root.Rename(inner, name); err != nil {
+			return err
+		}
+	}
+	return h.root.Remove(directory)
+}
+
+// fresh is a name nothing at the top has.
+func (h *hoister) fresh() (string, error) {
+	for {
+		h.hoisted++
+		name := ".removing-" + strconv.Itoa(h.hoisted)
+		if _, err := h.root.Lstat(name); errors.Is(err, os.ErrNotExist) {
+			return name, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+}
+
+// readNames lists a directory of the root, never following a link.
+func readNames(root *os.Root, name string) ([]os.DirEntry, error) {
+	directory, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := directory.ReadDir(-1)
+	return entries, errors.Join(err, directory.Close())
 }
 
 // supervise gives the runner its job and follows it to the command's end, then reads the evidence
