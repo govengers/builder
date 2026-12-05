@@ -206,11 +206,6 @@ func prepared(t *testing.T, source *source, commit string) string {
 	return directory
 }
 
-func (s *source) treeOf(commit string) string {
-	s.t.Helper()
-	return s.git("rev-parse", commit+"^{tree}")
-}
-
 func readFile(t *testing.T, path string) string {
 	t.Helper()
 	content, err := os.ReadFile(path) //nolint:gosec // G304: a test's own file

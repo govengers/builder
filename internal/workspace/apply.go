@@ -2,12 +2,14 @@ package workspace
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -82,7 +84,8 @@ func (c change) entry() entry { return entry{mode: c.newMode, id: c.newID, path:
 // index, and every directory that goes is removed once the listing left it; then the added and
 // changed paths are written as a preparation writes them, each hashed at once, and every added or
 // changed directory gets its time once the listing left it. HEAD then names the commit and the
-// index must name Tree. An error wrapping ErrTree is the tree's fault, ErrMismatch a workspace that
+// index must name Tree. The workspace carries a mark in its `.git` from its first change until it
+// equals Tree, so one left half applied is never applied to again (ErrHalfApplied). An error wrapping ErrTree is the tree's fault, ErrMismatch a workspace that
 // does not match; every other failure is the pool's, and its sandbox goes cold (B91).
 func (w *Workspaces) Apply(ctx context.Context, application Application) (Applied, error) {
 	var applied Applied
@@ -90,31 +93,23 @@ func (w *Workspaces) Apply(ctx context.Context, application Application) (Applie
 		return applied, err
 	}
 	started := time.Now()
-	if err := w.requireIndexTree(ctx, application.Directory, application.Base); err != nil {
-		// The pool's failure, never ErrMismatch: the workspace is not the one the apply was given.
-		return applied, fmt.Errorf("workspace: the workspace is not at the base %s: %v", application.Base, err) //nolint:errorlint // a wrong base is no mismatch of the run's tree
+	if err := w.requireBase(ctx, application); err != nil {
+		return applied, err
 	}
-	objects := newObjectList(application.Commit, application.Tree)
-	err := w.eachChange(ctx, application, func(listed change) error {
-		if listed.writes() {
-			if err := checkEntry(listed.entry()); err != nil {
-				return err
-			}
-			objects.add(listed.newID)
-		}
-		if listed.removesBlob() || listed.writes() && !listed.isDirectory() {
-			applied.Files++
-		}
-		return nil
-	})
+	objects, files, err := w.checkNewSides(ctx, application)
 	if err != nil {
 		return applied, err
 	}
+	applied.Files = files
 	applied.Steps.Check, started = time.Since(started), time.Now()
 	if err := w.fillObjects(ctx, application, objects); err != nil {
 		return applied, err
 	}
 	applied.Steps.Objects, started = time.Since(started), time.Now()
+	marker := filepath.Join(application.Directory, ".git", applyingMarker)
+	if err := os.WriteFile(marker, []byte(application.Tree+"\n"), 0o600); err != nil {
+		return applied, fmt.Errorf("workspace: mark the apply: %w", err)
+	}
 	if err := w.removeOldSides(ctx, application); err != nil {
 		return applied, err
 	}
@@ -131,8 +126,129 @@ func (w *Workspaces) Apply(ctx context.Context, application Application) (Applie
 	if err := setRootTime(application.Directory, application.Tree); err != nil {
 		return applied, err
 	}
+	if err := os.Remove(marker); err != nil {
+		return applied, fmt.Errorf("workspace: clear the apply's mark: %w", err)
+	}
 	applied.Steps.Prove = time.Since(started)
 	return applied, nil
+}
+
+// checkNewSides reads the difference once before anything changes: every new side a workspace
+// can hold and every new link a file system holds, else ErrTree. It answers the objects `.git`
+// takes and the files the apply removes or writes.
+func (w *Workspaces) checkNewSides(ctx context.Context, application Application) (*objectList, int, error) {
+	objects := newObjectList(application.Commit, application.Tree)
+	links := newObjectList()
+	files := 0
+	err := w.eachChange(ctx, application, func(listed change) error {
+		if listed.removesBlob() || listed.writes() && !listed.isDirectory() {
+			files++
+		}
+		if !listed.writes() {
+			return nil
+		}
+		if err := checkEntry(listed.entry()); err != nil {
+			return err
+		}
+		objects.add(listed.newID)
+		if listed.newMode == modeSymlink {
+			links.add(listed.newID)
+		}
+		return nil
+	})
+	if err == nil {
+		err = w.checkLinks(ctx, application.Source, links.objects)
+	}
+	return objects, files, err
+}
+
+// applyingMarker names the file in the workspace's `.git` an apply writes before it changes the
+// workspace and removes once the workspace equals its tree: a workspace that still has it was left
+// half applied (a failure, a stop, a crash), its index may still name the base while files are
+// gone, and it is never applied to again; it is prepared cold.
+const applyingMarker = "builder-applying"
+
+// ErrHalfApplied is a workspace an earlier apply left unfinished: the pool's failure, prepared cold.
+var ErrHalfApplied = errors.New("an earlier apply of the workspace did not finish")
+
+// requireBase checks that the workspace holds the base: no earlier apply left it unfinished, and
+// its index names the base (cheap through the index's cached trees). Either failure is the
+// pool's, never ErrMismatch: the workspace is not the one the apply was given.
+func (w *Workspaces) requireBase(ctx context.Context, application Application) error {
+	if _, err := os.Lstat(filepath.Join(application.Directory, ".git", applyingMarker)); err == nil {
+		return fmt.Errorf("workspace: %w", ErrHalfApplied)
+	}
+	if err := w.requireIndexTree(ctx, application.Directory, application.Base); err != nil {
+		return fmt.Errorf("workspace: the workspace is not at the base %s: %v", application.Base, err) //nolint:errorlint // a wrong base is no mismatch of the run's tree
+	}
+	return nil
+}
+
+// checkLinks refuses, before anything changes, a new link no file system holds: a target that is
+// empty, longer than PATH_MAX or holds a NUL is the tree's fault (ErrTree). The sizes come first
+// (`cat-file --batch-check`), so no target over the bound is ever read; the others are read as
+// git streams them.
+func (w *Workspaces) checkLinks(ctx context.Context, source string, links []string) error {
+	if len(links) == 0 {
+		return nil
+	}
+	request := strings.Join(links, "\n") + "\n"
+	sizes, err := w.run(ctx, gitCall{gitDirectory: source, arguments: []string{"cat-file", "--batch-check"}, stdin: strings.NewReader(request)})
+	if err != nil {
+		return fmt.Errorf("workspace: read the links' sizes: %w", err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(sizes)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			return fmt.Errorf("workspace: cat-file answered %q for a link", line)
+		}
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size == 0 || size > maximumLinkBytes {
+			return fmt.Errorf("%w: a link has a target of %s bytes", ErrTree, fields[2])
+		}
+	}
+	pipes, err := openPipes(1)
+	if err != nil {
+		return err
+	}
+	output := pipes[0]
+	reading, stop := context.WithCancel(ctx)
+	defer stop()
+	read := w.start(reading, gitCall{gitDirectory: source, arguments: []string{"cat-file", "--batch"}, stdin: strings.NewReader(request), stdout: output.writer}, output.writer)
+	checked := checkTargets(&blobReader{reader: bufio.NewReaderSize(output.reader, 64<<10)}, len(links))
+	if checked != nil {
+		stop()
+	}
+	readError := <-read
+	_ = output.reader.Close() // git has ended; nothing more is read
+	if checked != nil {
+		return checked
+	}
+	if readError != nil {
+		return fmt.Errorf("workspace: read the links: %w", readError)
+	}
+	return nil
+}
+
+// checkTargets reads count link targets, each within the bound, and refuses one with a NUL.
+func checkTargets(blobs *blobReader, count int) error {
+	for range count {
+		_, size, err := blobs.next()
+		if err != nil {
+			return err
+		}
+		target, err := io.ReadAll(blobs.content(min(size, maximumLinkBytes)))
+		if err != nil {
+			return fmt.Errorf("workspace: read a link: %w", err)
+		}
+		if err := blobs.finish(); err != nil {
+			return err
+		}
+		if bytes.IndexByte(target, 0) >= 0 {
+			return fmt.Errorf("%w: a link has a target with a NUL", ErrTree)
+		}
+	}
+	return nil
 }
 
 func (c change) isDirectory() bool { return c.newMode == modeDirectory }
@@ -153,22 +269,22 @@ func checkApplication(application Application) error {
 // -r -t -z --no-renames` streams it, in git's order (a directory before its entries), reading each
 // record within the path bound, and stops git at the first error of visit.
 func (w *Workspaces) eachChange(ctx context.Context, application Application, visit func(change) error) error {
+	pipes, err := openPipes(1)
+	if err != nil {
+		return err
+	}
+	output := pipes[0]
 	listing, stop := context.WithCancel(ctx)
 	defer stop()
-	output, input := io.Pipe()
-	listed := goRun(func() error {
-		_, err := w.run(listing, gitCall{
-			gitDirectory: application.Source, arguments: []string{"diff-tree", "-r", "-t", "-z", "--no-renames", application.Base, application.Tree}, stdout: input,
-		})
-		_ = input.CloseWithError(endOf(err))
-		return err
-	}, func(err error) { _ = input.CloseWithError(err) })
-	visited := readChanges(bufio.NewReaderSize(output, listingBuffer), visit)
+	listed := w.start(listing, gitCall{
+		gitDirectory: application.Source, arguments: []string{"diff-tree", "-r", "-t", "-z", "--no-renames", application.Base, application.Tree}, stdout: output.writer,
+	}, output.writer)
+	visited := readChanges(bufio.NewReaderSize(output.reader, listingBuffer), visit)
 	if visited != nil {
 		stop() // git's answer no longer matters
-		_ = output.Close()
 	}
 	listError := <-listed
+	_ = output.reader.Close() // git has ended; nothing more is read
 	if visited != nil {
 		return visited
 	}
@@ -260,15 +376,15 @@ func (w *Workspaces) removeOldSides(ctx context.Context, application Application
 		return fmt.Errorf("workspace: open %s: %w", application.Directory, err)
 	}
 	defer func() { _ = root.Close() }() // nothing is written through it afterwards
+	pipes, err := openPipes(1)
+	if err != nil {
+		return err
+	}
+	indexInput := pipes[0]
 	running, stop := context.WithCancel(ctx)
 	defer stop()
-	paths, indexInput := io.Pipe()
-	dropped := goRun(func() error {
-		_, err := w.run(running, gitCall{directory: application.Directory, arguments: []string{"update-index", "--force-remove", "-z", "--stdin"}, stdin: paths})
-		_ = paths.CloseWithError(endOf(err))
-		return err
-	}, func(err error) { _ = paths.CloseWithError(err) })
-	removing := &remover{root: root, index: indexInput}
+	dropped := w.start(running, gitCall{directory: application.Directory, arguments: []string{"update-index", "--force-remove", "-z", "--stdin"}, stdin: indexInput.reader}, indexInput.reader)
+	removing := &remover{root: root, index: indexInput.writer}
 	removed := w.eachChange(ctx, application, removing.remove)
 	if removed == nil {
 		removed = removing.leave("")
@@ -276,7 +392,7 @@ func (w *Workspaces) removeOldSides(ctx context.Context, application Application
 	if removed != nil {
 		stop()
 	}
-	_ = indexInput.Close()
+	_ = indexInput.writer.Close() // update-index reads its input's end and finishes
 	droppedError := <-dropped
 	if removed != nil {
 		return removed
@@ -337,7 +453,10 @@ func (w *Workspaces) writeNewSides(ctx context.Context, application Application)
 		return fmt.Errorf("workspace: open %s: %w", application.Directory, err)
 	}
 	defer func() { _ = root.Close() }() // nothing is written through it afterwards
-	writing := w.openSession(ctx, root, target{source: application.Source, directory: application.Directory, tree: application.Tree})
+	writing, err := w.openSession(ctx, root, target{source: application.Source, directory: application.Directory, tree: application.Tree})
+	if err != nil {
+		return err
+	}
 	var touched []entry // added or changed directories, outermost first
 	leave := func(path string) error {
 		for len(touched) > 0 && !strings.HasPrefix(path, touched[len(touched)-1].path+"/") {

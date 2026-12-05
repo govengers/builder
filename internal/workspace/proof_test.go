@@ -10,6 +10,8 @@ package workspace_test
 //	PROOF_DIRECTORY=/path/on/the/data/disk ./proof-apply.test -test.run TestProofFiveApply -test.v -test.timeout 2h
 //
 // PROOF_FILES and PROOF_CHANGED (comma-separated) and PROOF_REPEATS (default 21) change the grid.
+// Both paths are measured: a default branch's base, and a snapshot base (B91), whose `.git` is
+// made again with every object of the run's tree.
 
 import (
 	"fmt"
@@ -34,25 +36,35 @@ func TestProofFiveApply(t *testing.T) {
 	if parent == "" {
 		parent = t.TempDir()
 	}
-	fmt.Printf("%8s %8s %8s %10s %10s %10s %10s %10s %10s\n", "files", "changed", "samples", "median", "worst", "check", "objects", "write", "prove")
-	for _, count := range files {
-		for _, changed := range changes {
-			if changed > count {
-				continue
+	fmt.Printf("%-9s %8s %8s %8s %10s %10s %10s %10s %10s %10s\n", "path", "files", "changed", "samples", "median", "worst", "check", "objects", "write", "prove")
+	for _, snapshotBase := range []bool{false, true} {
+		for _, count := range files {
+			for _, changed := range changes {
+				if changed > count {
+					continue
+				}
+				directory, err := os.MkdirTemp(parent, "proof-apply-")
+				require.NoError(t, err)
+				samples := measure(t, directory, grid{count: count, changed: changed, repeats: repeats, snapshotBase: snapshotBase})
+				require.NoError(t, os.RemoveAll(directory))
+				report(snapshotBase, count, changed, samples)
 			}
-			directory, err := os.MkdirTemp(parent, "proof-apply-")
-			require.NoError(t, err)
-			samples := measure(t, directory, count, changed, repeats)
-			require.NoError(t, os.RemoveAll(directory))
-			report(count, changed, samples)
 		}
 	}
 }
 
+// grid is one cell of the proof: the tree's files, the files each apply changes, the applies, and
+// the path.
+type grid struct {
+	count, changed, repeats int
+	snapshotBase            bool
+}
+
 // measure prepares a workspace at a base of count files and applies, repeats times, the tree with
 // changed files changed and the base again, alternately: every apply changes changed files.
-func measure(t *testing.T, directory string, count, changed, repeats int) []workspace.Applied {
+func measure(t *testing.T, directory string, cell grid) []workspace.Applied {
 	t.Helper()
+	count, changed, repeats := cell.count, cell.changed, cell.repeats
 	repository := filepath.Join(directory, "store")
 	require.NoError(t, os.MkdirAll(repository, 0o750))
 	runGit(t, repository, nil, "", "init", "--quiet", "--bare")
@@ -68,7 +80,7 @@ func measure(t *testing.T, directory string, count, changed, repeats int) []work
 	from, to := baseCommit, changedCommit
 	samples := make([]workspace.Applied, 0, repeats)
 	for range repeats {
-		applied, err := workspaces.Apply(t.Context(), workspace.Application{Source: repository, Directory: target, Base: tree(from), Tree: tree(to), Commit: to})
+		applied, err := workspaces.Apply(t.Context(), workspace.Application{Source: repository, Directory: target, Base: tree(from), Tree: tree(to), Commit: to, SnapshotBase: cell.snapshotBase})
 		require.NoError(t, err)
 		samples = append(samples, applied)
 		from, to = to, from
@@ -97,7 +109,11 @@ func syntheticTree(count, changed, generation int) string {
 	return stream.String()
 }
 
-func report(count, changed int, samples []workspace.Applied) {
+func report(snapshotBase bool, count, changed int, samples []workspace.Applied) {
+	path := "default"
+	if snapshotBase {
+		path = "snapshot"
+	}
 	total := func(applied workspace.Applied) time.Duration {
 		return applied.Steps.Check + applied.Steps.Objects + applied.Steps.Write + applied.Steps.Prove
 	}
@@ -116,7 +132,7 @@ func report(count, changed int, samples []workspace.Applied) {
 	milliseconds := func(duration time.Duration) string {
 		return fmt.Sprintf("%.1fms", float64(duration.Microseconds())/1000)
 	}
-	fmt.Printf("%8d %8d %8d %10s %10s %10s %10s %10s %10s\n", count, changed, len(samples),
+	fmt.Printf("%-9s %8d %8d %8d %10s %10s %10s %10s %10s %10s\n", path, count, changed, len(samples),
 		milliseconds(median(total)), milliseconds(worst),
 		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Check })),
 		milliseconds(median(func(a workspace.Applied) time.Duration { return a.Steps.Objects })),
