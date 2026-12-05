@@ -102,6 +102,10 @@ func TestARunningRunSurvivesARestartOfTheDatabase(t *testing.T) {
 // running run's log; the database stays away for absence once the leader paused. The run keeps
 // its execution and gets its verdict after the resume, the log's reader keeps waiting for its end
 // and gets it, the deadline cancels its run only after the resume (B66, B72, B81).
+// restartDeadline is the waiting deadline of restartUnderARun's application: no backoff of a
+// retry comes near it.
+const restartDeadline = time.Hour
+
 func restartUnderARun(t *testing.T, absence time.Duration) {
 	t.Helper()
 	database := testdatabase.NewRestartable(t)
@@ -109,19 +113,31 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	deadlines := make(chan func(), 4)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: database.URL(), Events: &testapplication.Events{}, Wait: resumes.wait,
-		Execution: testapplication.ExecutionOptions{AfterFunc: func(_ time.Duration, work func()) func() bool {
-			deadlines <- work
-			return func() bool { return true }
+		Execution: testapplication.ExecutionOptions{WaitingDeadline: restartDeadline, AfterFunc: func(delay time.Duration, work func()) func() bool {
+			// A waiting deadline is due within restartDeadline of its run's request, the outage and
+			// however long the test's steps take on a loaded host taken off: more than half of it is
+			// left, and the test fires it. Any other timer (a failed read's retry, at most 36 s; a
+			// leftover's removal, at most 6 min) runs as a real one.
+			if delay > restartDeadline/2 {
+				deadlines <- work
+				return func() bool { return true }
+			}
+			return time.AfterFunc(delay, work).Stop
 		}},
 	})
 	command := newHeldCommand()
 	application.Execution.Sandboxes.SetScript(command.script)
 	_, commit := project(t, application)
-	run := requestRef(t, application, commit)
-	require.Equal(t, run, <-command.started)
+	// The waiting run first: it is the only run, so the first deadline captured is its own.
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	expire := <-deadlines // the waiting run's deadline
+	run := requestRef(t, application, commit)
+	require.Equal(t, run, <-command.started)
+	select { // the run with ref's, if the dispatcher saw it waiting before its intake queued it
+	case <-deadlines:
+	default:
+	}
 	reader, err := application.Execution.LogService.Follow(t.Context(), run)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reader.Close()) }()
@@ -129,7 +145,9 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	// The database restarts under the running run: every session ends, the leader pauses.
 	database.Stop(t)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	expire()               // the deadline falls into the absence: it writes nothing (B81)
+	expire() // the deadline falls into the absence: it writes nothing (B81)
+	// Joined before the resume: its event must not be counted as the resumed expiry's.
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "ended by a pause or the server's stop"})
 	close(command.release) // the command ends and its log becomes whole while the database is away
 	whole := int64(len("before the database went\nafter the database went\n"))
 	var size int64
@@ -166,7 +184,22 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["executing"], "the reconciliation left the executing run alone")
 
-	(<-deadlines)() // the resume armed the deadline again; it is due
+	// The resume armed the waiting run's deadline again; it is due. A capture before it can only be
+	// the run with ref's, whose dispatcher armed it late: fired, it ends nothing (the run moved on).
+	for fired := 0; ; fired++ {
+		require.Less(t, fired, 3, "the waiting run's deadline was never armed again")
+		expiries := len(application.Events.Matching("name", "run.expire"))
+		select {
+		case work := <-deadlines:
+			work()
+		case <-time.After(30 * time.Second):
+			t.Fatal("the resume armed no deadline")
+		}
+		require.Eventually(t, func() bool { return len(application.Events.Matching("name", "run.expire")) > expiries }, 30*time.Second, 10*time.Millisecond)
+		if len(application.Events.Matching("run.expire", model.SummaryNoPush)) > 0 {
+			break
+		}
+	}
 	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 }
 

@@ -49,6 +49,20 @@ export function getRunsItem(client: runtime.Client, parameters: RunsItemParamete
   return client.read(reads['runs.item'], parameters, options)
 }
 
+export interface AgentRunsListQuery {
+  filter?: filters.AgentRunsFilter
+  filterId?: string
+  sort?: readonly filters.AgentRunsSortTerm[]
+  limit?: number
+  offset?: number
+  after?: string
+}
+
+/** GET /api/v1/agent-runs (socket target 'agentRuns'). */
+export function getAgentRuns(client: runtime.Client, parameters: AgentRunsListQuery = {}, options?: runtime.RequestOptions): Promise<runtime.ListResponse<types.RunItem>> {
+  return client.read(reads.agentRuns, parameters, options)
+}
+
 export interface RunFiguresParameters {
   project?: string
 }
@@ -78,6 +92,7 @@ export const reads = {
   "projects.item": runtime.liveRead<ProjectsItemParameters, types.ProjectItem>({ target: 'projects.item', path: '/projects/{name}', pathParameters: ['name'], list: false }),
   runs: runtime.liveRead<RunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'runs', path: '/runs', pathParameters: [], list: true }),
   "runs.item": runtime.liveRead<RunsItemParameters, types.RunItem>({ target: 'runs.item', path: '/runs/{id}', pathParameters: ['id'], list: false }),
+  agentRuns: runtime.liveRead<AgentRunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'agentRuns', path: '/agent-runs', pathParameters: [], list: true }),
   runFigures: runtime.liveRead<RunFiguresParameters, types.RunFiguresItem>({ target: 'runFigures', path: '/run-figures', pathParameters: [], list: false }),
   agents: runtime.liveRead<AgentsParameters, runtime.ListResponse<types.AgentItem>>({ target: 'agents', path: '/agents', pathParameters: [], list: true }),
   keys: runtime.liveRead<KeysParameters, runtime.ListResponse<types.KeyItem>>({ target: 'keys', path: '/keys', pathParameters: [], list: true }),
@@ -89,6 +104,7 @@ export const live = {
   "projects.item": reads['projects.item'],
   runs: reads.runs,
   "runs.item": reads['runs.item'],
+  agentRuns: reads.agentRuns,
   runFigures: reads.runFigures,
   agents: reads.agents,
   keys: reads.keys,
@@ -166,7 +182,7 @@ export const calls = {
   cancelRun: runtime.mutation<CancelRunParameters, undefined, types.RunItem>({ name: 'cancelRun', method: 'POST', path: '/runs/{id}/cancel', pathParameters: ['id'], body: false, content: true }),
   runHousekeeping: runtime.mutation<RunHousekeepingParameters, undefined, types.HousekeepingItem>({ name: 'runHousekeeping', method: 'POST', path: '/housekeeping', pathParameters: [], body: false, content: true }),
   forgetAgent: runtime.mutation<ForgetAgentParameters, undefined, types.AgentItem>({ name: 'forgetAgent', method: 'POST', path: '/agents/{id}/forget', pathParameters: ['id'], body: false, content: true }),
-  createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true }),
+  createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true, clientID: 7 }),
   revokeKey: runtime.mutation<RevokeKeyParameters, undefined, types.KeyItem>({ name: 'revokeKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: true }),
 } as const
 

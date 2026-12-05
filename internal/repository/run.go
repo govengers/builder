@@ -42,7 +42,16 @@ func RunFields() query.Fields {
 		// when the run ended, finished or cancelled: what the Live page's day is cut by (B43)
 		{Name: "endedAt", Type: query.TypeTime, SQL: "coalesce(runs.finished_at, runs.cancelled_at)", Filter: true, Sort: true, Nullable: true},
 		{Name: "filesPrunedAt", Type: query.TypeTime, SQL: "run_files.pruned_at", Filter: true, Nullable: true},
+		// the agent a run was assigned to: the Fleet page's runs of an agent (B82, B83)
+		{Name: "agentId", Type: query.TypeUUID, SQL: "runs.agent_id", Filter: true, Nullable: true},
 	}
+}
+
+// RunningOnAgents narrows the runs to the running runs an agent holds (B82, B83), written as
+// literals: every plan of a statement with it, the generic plan of a prepared statement included,
+// matches the partial index runs_agent_running (00020), which a bound state never does.
+func RunningOnAgents(builder *query.Builder) {
+	builder.WriteString("runs.state = 'running' AND runs.agent_id IS NOT NULL")
 }
 
 // RunRepository stores runs.

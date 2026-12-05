@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// One run on the Live page (docs/mockups/live.html .run): its status, project and recipe, the
+// One run as the Live and Fleet pages list it (docs/mockups/live.html .run): its status, project and recipe, the
 // kind and who requested it, the clock that ticks from its request, and its stage bar.
 import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
