@@ -7,7 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useLiveStatus } from '@/api/vue'
 import { pausedSentence } from '@/errors'
-import { identity, SignInError, signOut } from '@/session'
+import { identity, isAdmin, SignInError, signOut } from '@/session'
 import Button from '@/ui/Button/Button.vue'
 import Icon from '@/ui/Icon/Icon.vue'
 import { useTheme } from '@/ui/theme'
@@ -19,10 +19,11 @@ const router = useRouter()
 const status = useLiveStatus()
 const { theme, set } = useTheme()
 
-const nav = [
+const nav = computed(() => [
   { label: 'Live', to: { name: 'live' }, match: ['live', 'run'] },
   { label: 'Projects', to: { name: 'projects' }, match: ['projects', 'project'] },
-]
+  ...(isAdmin() ? [{ label: 'Fleet', to: { name: 'fleet' }, match: ['fleet'] }] : []),
+])
 const dark = computed(() => theme.value === 'dark' || (theme.value === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches))
 const statusLabel = computed(() => ({ idle: 'idle', connecting: 'connecting', open: 'live', reconnecting: 'reconnecting', ended: 'offline' })[status.value])
 

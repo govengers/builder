@@ -19,7 +19,7 @@ test('every page runs under the content security policy without a violation', as
   expect(response?.headers()['content-security-policy']).toContain("frame-ancestors 'none'")
   await expect(page.getByLabel('API key')).toBeVisible()
   await signIn(page)
-  for (const path of ['/', '/projects', `/projects/${project}`, `/runs/${id}`]) {
+  for (const path of ['/', '/projects', `/projects/${project}`, `/runs/${id}`, '/fleet']) {
     await page.goto(path)
     await expect(page.locator('[data-page]')).toBeVisible()
     if (path.startsWith('/runs/')) await expect(page.getByText('red', { exact: true })).toBeVisible()

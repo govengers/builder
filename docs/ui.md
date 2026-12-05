@@ -40,7 +40,7 @@ that changes state live on the Live page) run on every change.
 | `ui/src/charts/` | builder's own chart pieces in the library's style: `StatTile` (a figure with a sparkline), `Sparkline`, `StatusBadge` (the status cell), `StageBar`, `VerdictBar`, the one tooltip (`tip.ts`, `ChartTip.vue`), and `palette.css`, the data colours of `docs/mockups/live.html`. |
 | `ui/src/shell/AppHeader.vue` | the mockup's top bar with tabs; the library's `AppShell` navigates by sidebar. |
 | `ui/src/log/` | the log stream client (`stream.ts`), the ANSI parser (`ansi.ts`), the line buffer and the virtualised view. |
-| `ui/src/runs/` | pure functions of runs: status, times and durations, the server's stages named and sized (`stages.ts`), the series of the Live page's sparklines. |
+| `ui/src/runs/` | pure functions of runs: status, times and durations, the server's stages named and sized (`stages.ts`), the series of the Live page's sparklines; and `RunRow.vue`, one run as the Live and Fleet pages list it. |
 
 Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
 `dd.MM.yyyy`, a clock time `HH:mm`, in the browser's time zone (the copy of govengers/ui's
@@ -96,6 +96,7 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
 | `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times, the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72) |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
+| `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list of the running runs that have an agent (`agentId`), `forgetAgent` |
 
 No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
 that clock at the local midnight (a timer set for midnight would fire late after the machine slept
@@ -130,6 +131,21 @@ Flakiness, Cache, Fleet and Insights appear in the navigation with their package
 
 For those pages: `StatTile`, `Sparkline`, `StatusBadge`, `VerdictBar` (any share by category), the
 tooltip and the palette are generic; `runs/status.ts` is the one place a run's status is named.
+
+## Fleet (W15a)
+
+The Fleet page lists every agent the record knows (design B82), the most recently connected first:
+connected (its connection is current), gone (it ended, `disconnectedAt`) or forgotten
+(`forgottenAt`), with its version, the limits of one sandbox, its slots and its connection's
+generation. Under each agent are its running runs: the page reads all of them in one subscription
+(state `running` with an agent, oldest first, at most 100, said past that) and groups them, so the
+number of agents never adds subscriptions; their plan uses `runs_agent_running`. A gone agent can be
+forgotten behind a confirmation (B85: its runs are not waited for any longer, and a later hello of
+its session is told to stop every run it holds); the server refuses a connected one, and the page
+offers it only for a gone one. The journeys connect agents with `test/fakeagent`, which dials, says
+hello and holds the connection until it is stopped; it takes no run (the journeys' server executes
+runs itself), so the runs under an agent are covered by the API test of the dispatch to agents and the
+grouping's unit test.
 
 ## A paused server (W8b, design B81)
 
