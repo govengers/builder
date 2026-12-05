@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
@@ -58,6 +61,7 @@ type Limits struct {
 // the shared root of B80, Instance the agent's (the label of its containers, B90), RunnerBinary the
 // agent's binary under the data directory, mounted read-only as the runner (B87). Checkout writes
 // the run's workspace into a directory (B69). Output takes the command's output in order (B89).
+// Labels, optional, go on every container and network besides the sandbox's own (a test suite's).
 type Options struct {
 	DataDirectory string
 	Instance      string
@@ -65,8 +69,8 @@ type Options struct {
 	Runtime       Runtime
 	Cgroups       Cgroups
 	Checkout      func(ctx context.Context, assignment Assignment, workspace string) error
-	Caches        []string
 	Output        func(run uuid.UUID, data []byte)
+	Labels        map[string]string
 }
 
 // Executor executes assignments in cold sandboxes (B86 to B90).
@@ -74,12 +78,7 @@ type Executor struct {
 	options Options
 
 	mutex sync.Mutex
-	died  map[string]chan Died // by container id: the die events the agent's one stream routes
-}
-
-// Died is a container's end as the runtime's event stream told it.
-type Died struct {
-	OOM bool
+	boxes map[string]*sandbox // by container id: where the agent's one event stream routes
 }
 
 // New checks the options.
@@ -91,19 +90,48 @@ func New(options Options) (*Executor, error) {
 	if options.Output == nil {
 		options.Output = func(uuid.UUID, []byte) {}
 	}
-	return &Executor{options: options, died: map[string]chan Died{}}, nil
+	return &Executor{options: options, boxes: map[string]*sandbox{}}, nil
 }
 
-// ContainerDied hands a die (or oom) event of a container the agent watches to its execution; the
-// agent's event stream calls it and it returns at once.
-func (e *Executor) ContainerDied(containerID string, died Died) {
+// ContainerDied hands a die event of a container the agent watches to its execution; the agent's
+// event stream calls it and it returns at once. A second end of one container is the first.
+func (e *Executor) ContainerDied(containerID string) {
+	if box := e.box(containerID); box != nil {
+		box.end()
+	}
+}
+
+// ContainerOOM records the runtime's oom event of a container the agent watches (B88): evidence of
+// a kill for memory, never the container's end.
+func (e *Executor) ContainerOOM(containerID string) {
+	if box := e.box(containerID); box != nil {
+		box.oom.Store(true)
+	}
+}
+
+func (e *Executor) box(containerID string) *sandbox {
 	e.mutex.Lock()
-	channel := e.died[containerID]
+	defer e.mutex.Unlock()
+	return e.boxes[containerID]
+}
+
+// Resync asks the runtime for every container an execution waits on and hands the ended ones their
+// end: the daemon drops events silently, so the agent calls it each time its event stream opened
+// again (B88). An end handed twice is handed once.
+func (e *Executor) Resync(ctx context.Context) {
+	e.mutex.Lock()
+	boxes := make([]*sandbox, 0, len(e.boxes))
+	for _, box := range e.boxes {
+		boxes = append(boxes, box)
+	}
 	e.mutex.Unlock()
-	if channel != nil {
-		select {
-		case channel <- died:
-		default: // one end is enough
+	for _, box := range boxes {
+		// one created and not started yet has not ended: it has no end time
+		if state, err := e.options.Runtime.InspectContainer(ctx, box.container); err == nil && !state.Running && !state.FinishedAt.IsZero() {
+			if state.OOMKilled {
+				box.oom.Store(true)
+			}
+			box.end()
 		}
 	}
 }
@@ -167,9 +195,18 @@ type sandbox struct {
 	network   string
 	container string
 	session   *Session
-	died      chan Died
 	claimed   time.Time
+
+	died    chan struct{} // closed at the container's end as the runtime told it
+	dieOnce sync.Once
+	oom     atomic.Bool // the runtime's oom event came
 }
+
+func newSandbox(directory string) *sandbox {
+	return &sandbox{directory: directory, died: make(chan struct{})}
+}
+
+func (s *sandbox) end() { s.dieOnce.Do(func() { close(s.died) }) }
 
 // Names of a sandbox's resources carry its id, never reused (B90).
 func sandboxName(id uuid.UUID) string { return "builder-sandbox-" + id.String() }
@@ -177,7 +214,7 @@ func sandboxName(id uuid.UUID) string { return "builder-sandbox-" + id.String() 
 // prepare lays out the sandbox's directory, listens for its runner, checks out its workspace and
 // creates and starts its network and container.
 func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox, error) {
-	box := &sandbox{directory: filepath.Join(e.options.DataDirectory, "agent", "sandboxes", assignment.Sandbox.String()), died: make(chan Died, 1)}
+	box := newSandbox(filepath.Join(e.options.DataDirectory, "agent", "sandboxes", assignment.Sandbox.String()))
 	for _, directory := range []string{"socket", "workspace"} {
 		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
 			return nil, err
@@ -191,6 +228,11 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox
 	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, "workspace")); err != nil {
 		return box, fmt.Errorf("check out the workspace: %w", err)
 	}
+	for _, cache := range model.SandboxCaches { // the sandbox's user writes them, as M1's (B70)
+		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, cache), 0o750); err != nil {
+			return box, fmt.Errorf("the cache %s: %w", cache.Name, err)
+		}
+	}
 	labels := e.labels(assignment)
 	if err := e.options.Runtime.CreateNetwork(ctx, sandboxName(assignment.Sandbox), labels); err != nil {
 		return box, err
@@ -202,7 +244,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox
 	}
 	box.container = id
 	e.mutex.Lock()
-	e.died[id] = box.died
+	e.boxes[id] = box
 	e.mutex.Unlock()
 	if err := e.options.Runtime.StartContainer(ctx, id); err != nil {
 		return box, err
@@ -211,32 +253,40 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment) (*sandbox
 	return box, nil
 }
 
+// labels are a sandbox's container's and network's (B90): the agent's event stream and its listing
+// find them by builder.agent.
 func (e *Executor) labels(assignment Assignment) map[string]string {
-	return map[string]string{
-		"builder.sandbox": assignment.Sandbox.String(), "builder.agent": e.options.Instance, "builder.project": assignment.Project.String(),
+	labels := maps.Clone(e.options.Labels)
+	if labels == nil {
+		labels = map[string]string{}
 	}
+	labels["builder.sandbox"], labels["builder.agent"], labels["builder.project"] = assignment.Sandbox.String(), e.options.Instance, assignment.Project.String()
+	return labels
 }
 
 // spec is the sandbox's container (B90): the runner as PID 1, the fixed environment, the mounts
 // below the data directory, the limits, no capability, no new privileges, no health check.
-func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) ContainerSpec {
-	mounts := []Mount{
+func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) engine.ContainerSpec {
+	mounts := []engine.Mount{
 		{Source: filepath.Join(box.directory, "workspace"), Target: "/workspace"},
 		{Source: filepath.Join(box.directory, "socket"), Target: "/run/builder", ReadOnly: true},
 		{Source: e.options.RunnerBinary, Target: "/opt/builder/builder", ReadOnly: true},
 	}
-	for _, name := range e.options.Caches { // M1's directories, as M1 mounts them (B90, B12)
-		mounts = append(mounts, Mount{Source: filepath.Join(e.options.DataDirectory, "cache", assignment.Project.String(), name), Target: "/cache/" + name})
+	environment := []string{"HOME=/home/builder", "TZ=UTC", "CI=true"}
+	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
+		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, cache), Target: "/cache/" + cache.Name})
+		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
-	return ContainerSpec{
+	return engine.ContainerSpec{
 		Name: sandboxName(assignment.Sandbox), Image: assignment.Image, Labels: labels, User: "1000:1000",
-		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network,
-		Env: []string{
-			"HOME=/home/builder", "TZ=UTC", "CI=true", "GOCACHE=/cache/go-build", "GOMODCACHE=/cache/go-mod",
-			"BUN_INSTALL_CACHE_DIR=/cache/bun", "GOLANGCI_LINT_CACHE=/cache/golangci-lint",
-		},
+		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
 	}
+}
+
+// cacheDirectory is a project's directory of one cache below the data directory.
+func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
+	return filepath.Join(e.options.DataDirectory, "cache", project.String(), cache.Name)
 }
 
 // remove ends the runner's session and removes the container and the network at once (B88: the
@@ -247,7 +297,7 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) {
 	}
 	if box.container != "" {
 		e.mutex.Lock()
-		delete(e.died, box.container)
+		delete(e.boxes, box.container)
 		e.mutex.Unlock()
 		_ = e.options.Runtime.RemoveContainer(ctx, box.container)
 	}
@@ -272,12 +322,7 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 // ended is the evidence of a runner that ended before `exited`: the runtime's word on memory, if
 // its container's end came with it (B88).
 func (e *Executor) ended(ctx context.Context, box *sandbox) Evidence {
-	evidence := Evidence{}
-	select {
-	case died := <-box.died:
-		evidence.RuntimeOOM = died.OOM
-	default:
-	}
+	evidence := Evidence{RuntimeOOM: box.oom.Load()}
 	if box.container != "" {
 		if state, err := e.options.Runtime.InspectContainer(ctx, box.container); err == nil && state.OOMKilled {
 			evidence.RuntimeOOM = true
@@ -408,13 +453,13 @@ func (e *Executor) slowPath(ctx context.Context, box *sandbox, evidence Evidence
 	bound := time.NewTimer(endTimeout)
 	defer bound.Stop()
 	select {
-	case died := <-box.died:
-		evidence.RuntimeOOM = evidence.RuntimeOOM || died.OOM
+	case <-box.died:
 	case <-bound.C:
 	case <-ctx.Done():
 		evidence.Stopped = true
 		return evidence
 	}
+	evidence.RuntimeOOM = evidence.RuntimeOOM || box.oom.Load()
 	state, err := e.options.Runtime.InspectContainer(ctx, box.container)
 	switch {
 	case err != nil || state.Running:

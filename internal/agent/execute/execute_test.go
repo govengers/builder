@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -30,16 +31,28 @@ type fakeRuntime struct {
 	executor func() *execute.Executor
 
 	mutex   sync.Mutex
-	specs   []execute.ContainerSpec
+	specs   []engine.ContainerSpec
 	removed []string
 	killed  bool
-	state   execute.ContainerState
+	lost    bool   // a kill's die event is dropped, as a daemon with a slow subscriber does
+	driver  string // the cgroup driver, systemd if empty
+	noScope bool   // a started container gets no cgroup where the agent looks
+	state   engine.ContainerState
 }
 
 func (r *fakeRuntime) CreateNetwork(context.Context, string, map[string]string) error { return nil }
 func (r *fakeRuntime) RemoveNetwork(context.Context, string) error                    { return nil }
 
-func (r *fakeRuntime) CreateContainer(_ context.Context, spec execute.ContainerSpec) (string, error) {
+func (r *fakeRuntime) CgroupDriver(context.Context) (driver, version string, err error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.driver == "" {
+		return "systemd", "2", nil
+	}
+	return r.driver, "2", nil
+}
+
+func (r *fakeRuntime) CreateContainer(_ context.Context, spec engine.ContainerSpec) (string, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.specs = append(r.specs, spec)
@@ -50,11 +63,12 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 	r.mutex.Lock()
 	spec := r.specs[len(r.specs)-1]
 	r.mutex.Unlock()
-	scope := r.cgroups.Path(id)
-	require.NoError(r.t, os.MkdirAll(scope, 0o750))
-	runner := &fakeRunner{t: r.t, id: id, scope: scope, runtime: r}
-	runner.setProcesses(1)
-	runner.setKills(0)
+	runner := &fakeRunner{t: r.t, id: id, scope: r.cgroups.Path(id), runtime: r}
+	if !r.noScope {
+		require.NoError(r.t, os.MkdirAll(runner.scope, 0o750))
+		runner.setProcesses(1)
+		runner.setKills(0)
+	}
 	var socket string
 	for _, mount := range spec.Mounts {
 		if mount.Target == "/run/builder" {
@@ -80,8 +94,12 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 func (r *fakeRuntime) KillContainer(_ context.Context, id string) error {
 	r.mutex.Lock()
 	r.killed = true
+	r.state.FinishedAt = time.Now()
+	lost := r.lost
 	r.mutex.Unlock()
-	go r.executor().ContainerDied(id, execute.Died{})
+	if !lost {
+		go r.executor().ContainerDied(id)
+	}
 	return nil
 }
 
@@ -92,7 +110,7 @@ func (r *fakeRuntime) RemoveContainer(_ context.Context, id string) error {
 	return nil
 }
 
-func (r *fakeRuntime) InspectContainer(context.Context, string) (execute.ContainerState, error) {
+func (r *fakeRuntime) InspectContainer(context.Context, string) (engine.ContainerState, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	return r.state, nil
@@ -154,13 +172,20 @@ func (f *fakeRunner) started() { f.send(protocol.Started{PID: 2, At: time.Now()}
 // executes runs one assignment through a fake runtime playing the script.
 func executes(t *testing.T, timeout time.Duration, play script) (execute.Result, *fakeRuntime, []byte) {
 	t.Helper()
+	return executesOn(t, timeout, play, func(*fakeRuntime) {})
+}
+
+// executesOn is executes with the fake runtime shaped first.
+func executesOn(t *testing.T, timeout time.Duration, play script, shape func(*fakeRuntime)) (execute.Result, *fakeRuntime, []byte) {
+	t.Helper()
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: play}
+	shape(runtime)
 	var output []byte
 	var outputMutex sync.Mutex
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "agent", "bin", "builder-1"), Runtime: runtime,
-		Cgroups: runtime.cgroups, Caches: []string{"go-build"},
+		Cgroups:  runtime.cgroups,
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 		Output: func(_ uuid.UUID, data []byte) {
 			outputMutex.Lock()
@@ -262,11 +287,18 @@ func TestAnExecutionWhoseRunnerFailedOrEndedIsErrored(t *testing.T) {
 	oom, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
 		runner.started()
 		runner.runtime.mutex.Lock()
-		runner.runtime.state = execute.ContainerState{OOMKilled: true}
+		runner.runtime.state = engine.ContainerState{OOMKilled: true}
 		runner.runtime.mutex.Unlock()
 		_ = runner.connection.Close()
 	})
 	require.Equal(t, execute.SummaryKilledForMemory, oom.Outcome.Summary)
+
+	event, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.runtime.executor().ContainerOOM(runner.id) // the runtime's oom event, OOMKilled unset
+		_ = runner.connection.Close()
+	})
+	require.Equal(t, execute.SummaryKilledForMemory, event.Outcome.Summary)
 }
 
 // Another process left in the cgroup after `exited` takes the slow path: the container is killed
@@ -280,5 +312,41 @@ func TestAnExecutionWithAProcessLeftTakesTheSlowPath(t *testing.T) {
 		runner.echo()
 	})
 	require.True(t, runtime.killed)
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict)
+}
+
+// A die event the daemon dropped is found by the resync after the stream opened again: the slow
+// path ends with the runtime's word, not after its bound (B88).
+func TestAResyncFindsADroppedDieEvent(t *testing.T) {
+	t.Parallel()
+	began := time.Now()
+	result, runtime, _ := executesOn(t, time.Minute, func(t *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.setProcesses(2)
+		runner.exited(0) // two processes: no probe, the slow path
+		require.Eventually(t, func() bool {
+			runner.runtime.mutex.Lock()
+			defer runner.runtime.mutex.Unlock()
+			return runner.runtime.killed
+		}, 5*time.Second, 5*time.Millisecond)
+		runner.runtime.mutex.Lock()
+		runner.runtime.state.OOMKilled = true
+		runner.runtime.mutex.Unlock()
+		runner.runtime.executor().Resync(t.Context())
+	}, func(runtime *fakeRuntime) { runtime.lost = true })
+	require.True(t, runtime.killed)
+	require.Equal(t, execute.SummaryKilledForMemory, result.Outcome.Summary)
+	require.Less(t, time.Since(began), 10*time.Second, "the resync, not the 30 s bound, ended the wait")
+}
+
+// A container created and not started yet has not ended: a resync then hands it no end.
+func TestAResyncSkipsAContainerNotStarted(t *testing.T) {
+	t.Parallel()
+	result, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.runtime.executor().Resync(runner.runtime.t.Context()) // its state has no end time
+		runner.started()
+		runner.exited(0)
+		runner.echo()
+	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict)
 }
