@@ -23,8 +23,8 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 
 	status := 0
-	outcome := execute.Outcome{
-		Run: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &status}, Digest: "sha256:" + string(make([]byte, 0)),
+	outcome := protocol.Held{
+		Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &status}, Digest: "sha256:abc",
 		LogBytes: 11, Stages: json.RawMessage(`{}`),
 	}
 	require.NoError(t, execute.WriteOutcome(directory, outcome))
@@ -32,7 +32,7 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, outcome, read)
 
-	released := execute.Released{Run: run, Fence: 2, Sandbox: uuid.New(), Facts: json.RawMessage(`{}`)}
+	released := protocol.Released{Type: protocol.TypeReleased, Run: run, Fence: 2, Sandbox: uuid.NewString(), Facts: json.RawMessage(`{}`)}
 	require.NoError(t, execute.WriteReleased(directory, released))
 	readReleased, err := execute.ReadReleased(directory)
 	require.NoError(t, err)
@@ -65,12 +65,12 @@ func TestARunsWholePathIsSyncedAtEveryWrite(t *testing.T) { //nolint:paralleltes
 	path := []string{directory, filepath.Join(agentDirectory, "runs"), agentDirectory, data}
 
 	failOnce = agentDirectory
-	require.ErrorContains(t, execute.WriteOutcome(directory, execute.Outcome{Run: run, Fence: 1}), "the disk failed")
+	require.ErrorContains(t, execute.WriteOutcome(directory, protocol.Held{Run: run, Fence: 1}), "the disk failed")
 	synced = nil
-	require.NoError(t, execute.WriteOutcome(directory, execute.Outcome{Run: run, Fence: 1}), "the retry")
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Run: run, Fence: 1}), "the retry")
 	require.Equal(t, path, synced, "the retry syncs every ancestor again, not only the run's directory")
 
 	synced = nil
-	require.NoError(t, execute.WriteReleased(directory, execute.Released{Run: run, Fence: 1}))
+	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Run: run, Fence: 1}))
 	require.Equal(t, path, synced, "and so does every later write")
 }

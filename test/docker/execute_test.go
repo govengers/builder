@@ -4,11 +4,11 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +21,7 @@ import (
 	agentexecute "github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // agentSide is an agent's executor on this daemon (W8f): its own Engine API client and event
@@ -33,9 +34,6 @@ type agentSide struct {
 	data     string
 	// afterReads runs after B88's reads of a container's cgroup, before the probe; nil runs nothing
 	afterReads func(containerID string)
-
-	mutex  sync.Mutex
-	output map[uuid.UUID]*strings.Builder
 }
 
 // newAgentSide wires an executor the way the agent does; dropOOM drops the runtime's oom events,
@@ -45,7 +43,9 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	binaries := buildRunnerBinaries(t)
 	socket, err := docker.EngineSocket(os.Environ())
 	require.NoError(t, err)
-	side := &agentSide{instance: "docker-suite-" + uuid.NewString(), data: sharedDirectory(t), output: map[uuid.UUID]*strings.Builder{}}
+	side := &agentSide{instance: "docker-suite-" + uuid.NewString(), data: sharedDirectory(t)}
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(side.data, "agent")})
+	require.NoError(t, err)
 	opened := make(chan struct{}, 1)
 	var executor *agentexecute.Executor
 	side.engine, err = engine.New(&engine.Options{
@@ -78,7 +78,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 			}
 			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
 		},
-		Output: side.write,
+		Logs: logs,
 	})
 	require.NoError(t, err)
 	side.executor = executor
@@ -117,35 +117,25 @@ func (r readsThen) OOMKills(containerID string) (int64, error) {
 	return kills, err
 }
 
-func (s *agentSide) write(run uuid.UUID, data []byte) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	if s.output[run] == nil {
-		s.output[run] = &strings.Builder{}
-	}
-	_, _ = s.output[run].Write(data) // a strings.Builder never fails
-}
-
 // execute runs the command as an assignment to its verdict and releases the sandbox, as the agent
-// does once the verdict was saved and sent.
-func (s *agentSide) execute(t *testing.T, imageID string, timeout time.Duration, memory int64, command ...string) (agentexecute.Result, string) {
+// does once the verdict was saved and sent; it answers the run's log file.
+func (s *agentSide) execute(t *testing.T, image string, timeout time.Duration, memory int64, command ...string) (agentexecute.Result, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	assignment := agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: imageID, Command: command, Timeout: timeout,
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: image, Command: command, Timeout: timeout,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: memory, Processes: 128},
 	}
 	result := s.executor.Execute(ctx, assignment)
 	require.NoError(t, result.Release(ctx))
 	require.NoDirExists(t, filepath.Join(s.data, "agent", "sandboxes", assignment.Sandbox.String()), "the release removes the sandbox's directory")
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	output := ""
-	if s.output[assignment.Run] != nil {
-		output = s.output[assignment.Run].String()
+	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.Run.String(), "log"))
+	if !errors.Is(err, os.ErrNotExist) {
+		require.NoError(t, err)
 	}
-	return result, output
+	require.Equal(t, int64(len(output)), result.LogBytes, "the result names the log file's length")
+	return result, string(output)
 }
 
 // requireNothingLeft fails the test for a container or network of the instance left behind, and
@@ -183,7 +173,7 @@ func TestARunEndsByItsStatus(t *testing.T) {
 	green, output := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", `cat /workspace/tree.txt; id -u; echo "$HOME $CI $GOCACHE"`)
 	require.Equal(t, model.VerdictGreen, green.Outcome.Verdict, green.Outcome.Summary)
 	require.Equal(t, "the run's tree\n1000\n/home/builder true /cache/go-build\n", output)
-	require.False(t, green.Stages.Started.IsZero())
+	require.NotNil(t, green.Stages.Handoff, "the runner acknowledged the start")
 
 	red, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "exit 3")
 	require.Equal(t, model.VerdictRed, red.Outcome.Verdict)
@@ -251,6 +241,20 @@ func TestARunnerKilledAfterExitedKeepsTheReportedStatus(t *testing.T) {
 	require.Equal(t, []string{"read", "killed"}, order, "the kill came after `exited` and the reads, before the probe")
 	require.Equal(t, model.VerdictRed, result.Outcome.Verdict, result.Outcome.Summary)
 	require.Equal(t, 3, *result.Outcome.ExitCode, "the reported status stands")
-	require.False(t, result.Stages.Exited.IsZero(), "`exited` came")
+	require.NotNil(t, result.Stages.Command, "`exited` came")
 	require.Less(t, time.Since(began), 25*time.Second, "the die event ended the slow path's wait, not its 30 s bound")
+}
+
+// A run named by its image's reference runs the id the lookup answered, and output past B71's
+// bound is cut in the agent's log file, whose length the result names (B74, B89, B91).
+func TestARunByReferenceWithALongLog(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, output := side.execute(t, image, time.Minute, 256<<20, "sh", "-c", "head -c 17000000 /dev/zero | tr '\\0' x; echo; echo the end")
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, side.imageID, result.Digest, "the id the reference was looked up to")
+	require.Less(t, len(output), 17000000, "cut")
+	require.Contains(t, output, "cut")
+	require.True(t, strings.HasSuffix(output, "the end\n"), "the last mebibyte kept")
+	require.NotNil(t, result.Stages.Image)
 }
