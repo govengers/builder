@@ -1,6 +1,7 @@
 package testapplication
 
 import (
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ type failures struct {
 func (f *failures) Helper() {}
 
 func (f *failures) Fatalf(format string, arguments ...any) {
-	f.failed = format
+	f.failed = fmt.Sprintf(format, arguments...)
 	runtime.Goexit()
 }
 
@@ -42,6 +43,16 @@ func TestReceiveFailsOnceNothingCameWithinItsBound(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Receive waited past its bound")
 	}
-	require.Equal(t, "%s: nothing within %s", recorder.failed, "it failed")
+	require.Equal(t, "the pause: nothing within 50ms", recorder.failed, "it failed, naming what never came and its bound")
 	require.GreaterOrEqual(t, time.Since(started), 50*time.Millisecond, "not before its bound")
+}
+
+func TestReceiveAnswersAClosedChannelWithItsZeroValue(t *testing.T) {
+	t.Parallel()
+	closed := make(chan struct{})
+	close(closed)
+	require.Equal(t, struct{}{}, Receive(t, closed, time.Second, "the close"), "a wait for a close")
+	numbers := make(chan int)
+	close(numbers)
+	require.Zero(t, Receive(t, numbers, time.Second, "the close"))
 }

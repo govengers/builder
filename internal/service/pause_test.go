@@ -429,7 +429,7 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 
-	require.Equal(t, run, testapplication.Receive(t, command.started, 30*time.Second, "the run's start"))
+	require.Equal(t, run, testapplication.Receive(t, command.started, time.Minute, "the run's start after the resume"))
 	close(command.release)
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "not left running without an executor")
@@ -837,7 +837,7 @@ func TestTheEndOfALogWhoseVerdictCommittedBeforeAPauseWaitsForTheResume(t *testi
 		ended <- current
 	}()
 	resumes <- struct{}{}
-	require.Equal(t, model.VerdictGreen, (<-ended).Verdict, "and gets the verdict once the server leads again")
+	require.Equal(t, model.VerdictGreen, testapplication.Receive(t, ended, time.Minute, "the reader's end after the resume").Verdict, "and gets the verdict once the server leads again")
 }
 
 func TestAResumeWhoseAttemptEndedLeavesTheDispatcherPaused(t *testing.T) {
