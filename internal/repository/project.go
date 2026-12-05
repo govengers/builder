@@ -37,6 +37,7 @@ func ProjectFields() query.Fields {
 // ProjectRepository stores projects and their recipes.
 type ProjectRepository struct {
 	transactions transactions
+	mirroredPage int32 // how many projects one read of the mirrored ones answers
 }
 
 // ProjectRepositoryOptions are the dependencies of a ProjectRepository; both are required.
@@ -54,7 +55,7 @@ func NewProjectRepository(options *ProjectRepositoryOptions) (*ProjectRepository
 	if err != nil {
 		return nil, err
 	}
-	return &ProjectRepository{transactions: created}, nil
+	return &ProjectRepository{transactions: created, mirroredPage: 1000}, nil
 }
 
 // List reads one page of projects under the query's filter, sort and page.
@@ -353,27 +354,23 @@ func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Proj
 	return withRecipes(ctx, database, row)
 }
 
-// MirroredIDs answers the projects whose origin the server mirrors.
-// It reads them in pages of mirroredPage.
+// MirroredIDs answers the projects whose origin the server mirrors, read in pages.
 func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var ids []uuid.UUID
 	after := uuid.Nil
 	for {
-		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: mirroredPage})
+		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
 		if err != nil {
 			return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
 		}
 		ids = append(ids, page...)
-		if len(page) < mirroredPage {
+		if len(page) < int(r.mirroredPage) {
 			return ids, nil
 		}
 		after = page[len(page)-1]
 	}
 }
-
-// mirroredPage is how many projects one read of the mirrored ones answers.
-const mirroredPage = 1000
 
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
 // publication.

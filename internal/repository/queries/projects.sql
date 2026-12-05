@@ -45,9 +45,10 @@ SELECT * FROM projects WHERE name = @name FOR SHARE;
 SELECT * FROM projects WHERE id = @id;
 
 -- name: ListMirroredProjectIDs :many
--- One page of the projects whose origin the server mirrors (B110): an https origin with its
--- default branch, after the id the former page ended at.
+-- One page of the projects whose origin the server mirrors (B110): an https origin, its scheme in
+-- any case as model.MirroredOrigin parses it, with its default branch, after the id the former
+-- page ended at.
 SELECT id FROM projects
-WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL AND id > @after
+WHERE origin_url ILIKE 'https://%' AND default_branch IS NOT NULL AND id > @after
 ORDER BY id
 LIMIT @page_size;

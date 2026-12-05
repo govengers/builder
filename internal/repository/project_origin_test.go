@@ -1,6 +1,7 @@
 package repository_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
@@ -9,6 +10,31 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 )
+
+func TestTheMirroredProjectsAreReadPageByPageInAnySchemeCase(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	projects := repositories.Projects
+	projects.SetMirroredPage(2)
+	var mirrored []uuid.UUID
+	for index, origin := range []string{"https://example.com/a.git", "HTTPS://example.com/b.git", "Https://example.com/c.git", "https://example.com/d.git", "https://example.com/e.git"} {
+		created, err := projects.Create(ctx, model.NewProject{
+			Name: fmt.Sprintf("mirrored-%d", index), Image: "sandbox:1", OriginURL: new(origin), Recipes: []model.Recipe{checkRecipe()},
+			OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+		})
+		require.NoError(t, err)
+		require.True(t, created.Mirrored(), origin)
+		mirrored = append(mirrored, created.ID)
+	}
+	_, err := projects.Create(ctx, model.NewProject{Name: "fetched-by-ssh", Image: "sandbox:1", OriginURL: new("ssh://example.com/f.git"), Recipes: []model.Recipe{checkRecipe()}})
+	require.NoError(t, err)
+
+	read, err := projects.MirroredIDs(ctx)
+
+	require.NoError(t, err)
+	require.ElementsMatch(t, mirrored, read, "three pages, the last one short; every https origin, whatever its scheme's case")
+}
 
 func TestTheOriginSettingsAndGenerationsAreStored(t *testing.T) {
 	t.Parallel()
