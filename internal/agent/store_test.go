@@ -63,3 +63,59 @@ func TestADamagedOutcomeIsLeftOut(t *testing.T) {
 	said := events.await(t, "agent.store.outcome")
 	require.Equal(t, true, said["degraded"])
 }
+
+// A file whose fence cannot be read stays: a removal of another fence never deletes it (B86).
+func TestAnUnreadableFileIsNotRemovedBlind(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	directory := t.TempDir()
+	store := agent.NewFileStore(directory, newEvents().emitter())
+	run := uuid.New()
+	require.NoError(t, store.WriteOutcome(protocol.Held{Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	file := filepath.Join(execute.RunDirectory(directory, run), "outcome.json")
+	require.NoError(t, os.Chmod(file, 0))
+	t.Cleanup(func() { _ = os.Chmod(file, 0o600) })
+	require.Error(t, store.RemoveOutcome(runs.Pair{Run: run, Fence: 1}))
+	require.FileExists(t, file)
+}
+
+// A removal whose file is already gone finishes its directory's removal: the retry after a failed
+// sync leaves no empty run directory.
+func TestARemovalAfterAFailedSyncFinishesTheDirectory(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	store := agent.NewFileStore(directory, newEvents().emitter())
+	run := uuid.New()
+	require.NoError(t, os.MkdirAll(execute.RunDirectory(directory, run), 0o750)) // its file removed, the directory left
+	require.NoError(t, store.RemoveOutcome(runs.Pair{Run: run, Fence: 1}))
+	_, err := os.Stat(execute.RunDirectory(directory, run))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A file of valid JSON whose field has the wrong type may be another fence's: neither removal
+// deletes it, both answer the decoding error; a file that is not JSON at all goes (B86).
+func TestOnlyAFileThatIsNotJSONGoesBlind(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"outcome.json", "released"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			store := agent.NewFileStore(directory, newEvents().emitter())
+			remove := store.RemoveOutcome
+			if name == "released" {
+				remove = store.RemoveReleased
+			}
+			run := uuid.New()
+			file := filepath.Join(execute.RunDirectory(directory, run), name)
+			require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+			require.NoError(t, os.WriteFile(file, []byte(`{"run":"`+run.String()+`","fence":"two"}`), 0o600))
+			require.Error(t, remove(runs.Pair{Run: run, Fence: 1}), "its fence cannot be verified")
+			require.FileExists(t, file)
+			require.NoError(t, os.WriteFile(file, []byte("{"), 0o600))
+			require.NoError(t, remove(runs.Pair{Run: run, Fence: 1}))
+			require.NoFileExists(t, file)
+		})
+	}
+}

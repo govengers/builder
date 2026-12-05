@@ -23,23 +23,38 @@ type Executions interface {
 	runs.Executor
 	LogBytes(pair runs.Pair) int64
 	RemoveLeftovers(ctx context.Context) error
+	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
 }
 
 // ExecutionsOf adapts W8f's executor to Executions: each assignment runs in a sandbox of its own
-// id (never reused, B90) under the agent's limits, with the job's environment of B87.
-func ExecutionsOf(executor *execute.Executor, limits protocol.Limits) Executions {
+// id (never reused, B90) under the agent's limits, with the job's environment of B87. The start
+// check of B88 probes the runtime's cgroups with probeImage, the agent's own image, by the id the
+// runtime answers for it (B74).
+func ExecutionsOf(executor *execute.Executor, runtime execute.Runtime, limits protocol.Limits, probeImage string) Executions {
 	return &executions{
-		executor: executor,
-		limits:   execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		executor:   executor,
+		runtime:    runtime,
+		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		probeImage: probeImage,
 	}
 }
 
 type executions struct {
-	executor *execute.Executor
-	limits   execute.Limits
+	executor   *execute.Executor
+	runtime    execute.Runtime
+	limits     execute.Limits
+	probeImage string
+}
+
+func (e *executions) ProveCgroups(ctx context.Context) error {
+	id, err := e.runtime.Digest(ctx, e.probeImage)
+	if err != nil {
+		return fmt.Errorf("look the agent's image %s up: %w", e.probeImage, err)
+	}
+	return e.executor.ProveCgroups(ctx, id)
 }
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {

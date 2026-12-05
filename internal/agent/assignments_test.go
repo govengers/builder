@@ -35,6 +35,7 @@ import (
 type fakeExecutions struct {
 	runs.Executor
 	removeLeftovers func(ctx context.Context) error
+	proof           error
 }
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
@@ -46,6 +47,8 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 	return f.removeLeftovers(ctx)
 }
 
+func (f fakeExecutions) ProveCgroups(context.Context) error { return f.proof }
+
 func (fakeExecutions) ContainerDied(string) {}
 
 func (fakeExecutions) ContainerOOM(string) {}
@@ -53,8 +56,8 @@ func (fakeExecutions) ContainerOOM(string) {}
 func (fakeExecutions) Resync(context.Context) {}
 
 // fakeExecutionsOf is HostOptions.Executions answering fakeExecutions.
-func fakeExecutionsOf(executor runs.Executor, removeLeftovers func(ctx context.Context) error) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
-	return func(agent.Identity, *engine.Engine) (agent.Executions, error) {
+func fakeExecutionsOf(executor runs.Executor, removeLeftovers func(ctx context.Context) error) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	return func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
 		return fakeExecutions{Executor: executor, removeLeftovers: removeLeftovers}, nil
 	}
 }
@@ -201,6 +204,7 @@ func hosted(t *testing.T, application *testapplication.Application, key string, 
 // hosting is how a test's Host runs: its session, its store and its removal of an earlier
 // process's leftovers (none when nil).
 type hosting struct {
+	runtime         string // the runtime's socket, runtimeAnswering's if empty
 	session         uuid.UUID
 	store           runs.Store
 	removeLeftovers func(context.Context) error
@@ -219,7 +223,10 @@ func hostedAs(t *testing.T, application *testapplication.Application, key string
 // startHost starts a Host as hosts says; cancel stops it and ended answers its Start.
 func startHost(t *testing.T, application *testapplication.Application, key string, hosts hosting) (cancel func(), ended <-chan error) {
 	t.Helper()
-	runtimeSocket, _ := runtimeAnswering(t)
+	runtimeSocket := hosts.runtime
+	if runtimeSocket == "" {
+		runtimeSocket, _ = runtimeAnswering(t)
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -620,6 +627,7 @@ type relayFake struct {
 	followed []runs.Pair
 	restored []bool
 	closed   int
+	order    []string
 	settled  []runs.Pair
 	endings  []runs.Ending
 }
@@ -654,10 +662,18 @@ func (r *relayFake) Follow(pair runs.Pair, restored bool) {
 	r.restored = append(r.restored, restored)
 }
 
+func (r *relayFake) Flush(context.Context) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.order = append(r.order, "flush")
+	return nil
+}
+
 func (r *relayFake) Close() {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.closed++
+	r.order = append(r.order, "close")
 }
 
 func (r *relayFake) Settled(pair runs.Pair, why runs.Ending) {
@@ -701,6 +717,93 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, relay.followed)
 	require.Equal(t, []bool{false}, relay.restored, "a starting pair's log is not final")
 	require.Equal(t, 1, relay.closed, "closed once the agent ended")
+	require.Equal(t, []string{"flush", "close"}, relay.order, "the stop flushed it before it closed")
 	require.Equal(t, 1, relay.welcomes)
 	require.Equal(t, 1, relay.delivers)
+}
+
+// A runtime whose cgroups the start check cannot prove refuses the agent's start before it offers
+// a slot (B88).
+func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	runtimeSocket, _ := runtimeAnswering(t)
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
+		Executions: func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+			return fakeExecutions{Executor: greenRuns{}, proof: errors.New("the runtime runs the cgroupfs cgroup driver")}, nil
+		},
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	err = host.Start(context.WithoutCancel(t.Context()), agent.Identity{Instance: uuid.New(), Session: uuid.New()})
+	require.ErrorContains(t, err, "cgroupfs")
+	require.Error(t, host.Checks()["leftovers"](t.Context()), "never ready")
+}
+
+// No slot counts before the runtime's event stream first opened, whatever else is ready: a sandbox
+// is never created before the stream that tells its end (B88, B91).
+func TestNoAssignmentBeforeTheEventStreamOpened(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	commit := project(t, application)
+	host := hosting{runtime: runtimeWithoutEvents(t), session: uuid.New(), store: newMemoryStore()}
+	hostedAs(t, application, key, host)
+	run := requestRef(t, application, commit)
+	time.Sleep(time.Second) //nolint:forbidigo // nothing happens is what the test shows
+	current, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, current.State, "no free slot before the event stream opened")
+}
+
+// proofWaitingOnShutdown are fakeExecutions whose start check removes its probe on the agent's
+// shutdown context, as the executor's release does, and says when it began.
+type proofWaitingOnShutdown struct {
+	fakeExecutions
+	shutdown context.Context //nolint:containedctx // the agent's shutdown, as the executor holds it
+	proving  chan struct{}
+}
+
+func (p proofWaitingOnShutdown) ProveCgroups(context.Context) error {
+	close(p.proving)
+	select { // the probe's removal: only the shutdown ends it, or the engine's own 2 min bound
+	case <-p.shutdown.Done():
+	case <-time.After(2 * time.Minute):
+	}
+	return p.shutdown.Err()
+}
+
+// A stop during the start check's probe removal ends within its bound: the stop's end ends the
+// shutdown context before the agent's tasks are joined (B86).
+func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	runtimeSocket, _ := runtimeAnswering(t)
+	proving := make(chan struct{})
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(), StopBound: time.Second,
+		Executions: func(shutdown context.Context, _ agent.Identity, _ *engine.Engine) (agent.Executions, error) {
+			return proofWaitingOnShutdown{fakeExecutions: fakeExecutions{Executor: greenRuns{}}, shutdown: shutdown, proving: proving}, nil
+		},
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	<-proving
+	cancel()
+	select {
+	case err := <-ended:
+		require.NoError(t, err, "a stop is no failure, even during the start check")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop waited for the probe's removal past its bound")
+	}
 }

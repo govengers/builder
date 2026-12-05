@@ -171,23 +171,70 @@ func TestAnExecutionOfARunCancelledBeforeItStartedDoesNothing(t *testing.T) {
 // after the work fired does not undo it and answers false: the dispatcher's arm may stop a
 // deadline whose work already ran (its expire took the claim), and that work fires again.
 type clock struct {
-	mutex   sync.Mutex
+	mutex sync.Mutex
+	// armed reports each arm's delay in arming order. A loaded test arms more timers (a failed
+	// read's retry, a leftover's removal) than it reads, so the reports queue without bound and
+	// an arm never waits for a reader.
 	armed   chan time.Duration
+	reports []time.Duration
+	queued  chan struct{}
 	work    []func()
 	stopped []bool
 	fired   []bool
 }
 
-func newClock() *clock { return &clock{armed: make(chan time.Duration, 16)} }
+// newClock is a clock whose reporter stops with the test.
+func newClock(t *testing.T) *clock {
+	timer := &clock{armed: make(chan time.Duration), queued: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		timer.report(done)
+	}()
+	t.Cleanup(func() {
+		close(done)
+		<-reported
+	})
+	return timer
+}
+
+// report hands the queued arms to armed one by one until done.
+func (c *clock) report(done <-chan struct{}) {
+	for {
+		c.mutex.Lock()
+		if len(c.reports) == 0 {
+			c.mutex.Unlock()
+			select {
+			case <-c.queued:
+				continue
+			case <-done:
+				return
+			}
+		}
+		delay := c.reports[0]
+		c.reports = c.reports[1:]
+		c.mutex.Unlock()
+		select {
+		case c.armed <- delay:
+		case <-done:
+			return
+		}
+	}
+}
 
 func (c *clock) AfterFunc(delay time.Duration, work func()) func() bool {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
 	index := len(c.work)
 	c.work = append(c.work, work)
 	c.stopped = append(c.stopped, false)
 	c.fired = append(c.fired, false)
-	c.armed <- delay
+	c.reports = append(c.reports, delay)
+	c.mutex.Unlock()
+	select {
+	case c.queued <- struct{}{}:
+	default: // the reporter has a wake-up pending and takes this arm with it
+	}
 	return func() bool {
 		c.mutex.Lock()
 		defer c.mutex.Unlock()
@@ -215,23 +262,60 @@ func (c *clock) fireAll() {
 	}
 }
 
-// fireLast runs the work of the deadline armed last, unless it was stopped.
-func (c *clock) fireLast() {
+// fireUnfired runs the work of every timer armed and neither fired nor stopped yet.
+func (c *clock) fireUnfired() {
 	c.mutex.Lock()
-	last := len(c.work) - 1
-	if last < 0 || c.stopped[last] {
-		c.mutex.Unlock()
-		return
+	var due []func()
+	for index, work := range c.work {
+		if !c.fired[index] && !c.stopped[index] {
+			c.fired[index] = true
+			due = append(due, work)
+		}
 	}
-	c.fired[last] = true
-	work := c.work[last]
 	c.mutex.Unlock()
-	work()
+	for _, work := range due {
+		work()
+	}
+}
+
+// The clock's arms never wait for a reader: a test that reads none of thousands still fires and
+// stops them, and a late reader gets every arm in order.
+func TestTheClocksArmsNeverWaitForAReader(t *testing.T) {
+	t.Parallel()
+	timer := newClock(t)
+	const arms = 5000
+	var ran atomic.Int64
+	armedAll := make(chan func() bool)
+	go func() {
+		var stop func() bool
+		for index := range arms {
+			stop = timer.AfterFunc(time.Duration(index), func() { ran.Add(1) })
+		}
+		armedAll <- stop
+	}()
+	var stop func() bool
+	select {
+	case stop = <-armedAll:
+	case <-time.After(30 * time.Second):
+		t.Fatal("an unread arm blocked the next one")
+	}
+	require.True(t, stop(), "the last timer stops before it fired")
+	timer.fireUnfired()
+	require.EqualValues(t, arms-1, ran.Load(), "every timer but the stopped one fired")
+	drained := time.After(30 * time.Second)
+	for index := range arms {
+		select {
+		case delay := <-timer.armed:
+			require.Equal(t, time.Duration(index), delay, "arm %d is reported in order", index)
+		case <-drained:
+			t.Fatalf("arm %d of %d was never reported", index, arms)
+		}
+	}
 }
 
 func TestAWaitingRunWithoutPushIsCancelledAtItsDeadline(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{WaitingDeadline: 10 * time.Minute, AfterFunc: timer.AfterFunc})
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -346,7 +430,7 @@ func pushDirectly(t *testing.T, application *testapplication.Application, projec
 
 func TestADeadlineTakesAPushThatLandedButWasNotTaken(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -498,7 +582,7 @@ func TestAVerdictAnEarlierAttemptKeptIsTheRunsVerdict(t *testing.T) {
 // attempt removes it; the queued run then gets the slot (B66, B71).
 func TestALeftoverThatCannotBeRemovedHoldsASlot(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := project(t, application)
 	queued := requestRef(t, application, commit)
@@ -570,7 +654,7 @@ func TestAPushIsJudgedByWhenItBegan(t *testing.T) {
 // A deadline that meets a push in flight is decided when that push ends, an event, not a timer.
 func TestADeadlineThatMeetsAPushIsDecidedWhenThePushEnds(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -620,7 +704,7 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 	application.Execution.Sandboxes.LeaveBehind(run, errors.New("the runtime refused"))
-	timer := newClock()
+	timer := newClock(t)
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		AnswerService: application.Execution.Answers,

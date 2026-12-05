@@ -84,7 +84,7 @@ func postBody(t *testing.T, application *testapplication.Application, requested 
 // deadline moves past it plus the drain's bound, and a push after the window lands (B66, B117).
 func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -127,7 +127,7 @@ func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 // its summary naming the window's end, never cancelled "no push received" (B66, B117).
 func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -157,7 +157,7 @@ func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) 
 // end and waits it out: the run is taken once the window ended (B117).
 func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
 	projectID, commit := project(t, application)
 	end, finish := openWindow(t, application, projectID)
@@ -179,7 +179,7 @@ func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 // (B66, B117).
 func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -193,7 +193,7 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	<-timer.armed // moved
 	finish()
 
-	restarted := newClock()
+	restarted := newClock(t)
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{ // the next start
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
