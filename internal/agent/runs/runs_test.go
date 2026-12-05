@@ -1085,18 +1085,19 @@ func TestAHigherFenceWaitsForItsRunsOlderExecution(t *testing.T) {
 
 // hookCall is one call of Follow or Settled.
 type hookCall struct {
-	hook string
-	pair runs.Pair
-	why  runs.Ending
+	hook     string
+	pair     runs.Pair
+	why      runs.Ending
+	restored bool
 }
 
 // hooksOf records the relay's hooks of a machine, each called outside its lock; a Settled of
 // panicFence panics.
 func hooksOf(agent **machine, calls chan hookCall, panicFence int64) func(options *runs.Options) {
 	return func(options *runs.Options) {
-		options.Follow = func(pair runs.Pair) {
+		options.Follow = func(pair runs.Pair, restored bool) {
 			(*agent).Holding() // takes the machine's lock: the hooks run outside it
-			calls <- hookCall{hook: "follow", pair: pair}
+			calls <- hookCall{hook: "follow", pair: pair, restored: restored}
 		}
 		options.Settled = func(pair runs.Pair, why runs.Ending) {
 			(*agent).Holding()
@@ -1165,7 +1166,7 @@ func TestTheRelayLearnsAbandonmentsAndKeptOutcomes(t *testing.T) {
 	var agent *machine
 	agent = newMachineWith(t, 1, kept, hooksOf(&agent, calls, -1))
 	require.NoError(t, agent.Restore())
-	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: decided, Fence: 3}}, next(t, calls), "its log is complete on disk")
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: decided, Fence: 3}, restored: true}, next(t, calls), "its log is final on disk")
 
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))

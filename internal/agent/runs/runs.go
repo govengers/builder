@@ -96,8 +96,8 @@ type Store interface {
 // or a removal is tried again, 0.5 s when zero; it doubles to 30 s. Cleaning says the agent first
 // removes what an earlier process left (B86): no free slot and no start until Cleaned. Follow and
 // Settled, optional, are the log relay's (B89): Follow learns a pair whose log it copies, at the
-// pair's start (the log appears after it) and at Restore for each kept outcome (the log is
-// complete on disk); Settled learns that the leader wants no more of a pair's log, and why. Both
+// pair's start (restored false: the log appears after it and grows) and at Restore for each kept
+// outcome (restored true: the log is final on disk, though a file on disk alone proves nothing); Settled learns that the leader wants no more of a pair's log, and why. Both
 // are called in the order of the machine's transitions, from the worker of the store's removals,
 // outside the machine's lock, at most once per pair each: Follow(p) before Settled(p, _), and a
 // retired pair's Settled before the Follow of its run's next pair. A panic of either is said on a
@@ -112,7 +112,7 @@ type Options struct {
 	LogBytes func(pair Pair) int64
 	Backoff  time.Duration
 	Cleaning bool
-	Follow   func(pair Pair)
+	Follow   func(pair Pair, restored bool)
 	Settled  func(pair Pair, why Ending)
 }
 
@@ -260,7 +260,7 @@ func (m *Machine) Restore() error {
 			continue
 		}
 		m.pairs[key] = &pair{assign: protocol.Assign{Run: held.Run, Fence: held.Fence}, state: Decided, held: &held}
-		m.tellFollow(key)
+		m.tellFollow(key, true)
 	}
 	return nil
 }
@@ -448,9 +448,9 @@ func (m *Machine) settle(settled protocol.Settled) {
 }
 
 // tellFollow queues Follow's call for a pair whose log the relay copies; the lock is held.
-func (m *Machine) tellFollow(key Pair) {
+func (m *Machine) tellFollow(key Pair, restored bool) {
 	if follow := m.options.Follow; follow != nil {
-		m.tell("runs.follow", key, func() { follow(key) })
+		m.tell("runs.follow", key, func() { follow(key, restored) })
 	}
 }
 
@@ -514,7 +514,7 @@ func (m *Machine) start(kept *pair) {
 	ctx, cancel := context.WithCancel(context.Background())
 	kept.state, kept.stop, kept.executing = Preparing, cancel, true
 	assign := kept.assign
-	m.tellFollow(Pair{Run: assign.Run, Fence: assign.Fence})
+	m.tellFollow(Pair{Run: assign.Run, Fence: assign.Fence}, false)
 	m.enqueue(protocol.RunEvent{Type: protocol.TypeAccepted, Run: assign.Run, Fence: assign.Fence, Sandbox: "cold", At: m.options.Now()}, nil)
 	m.wait.Go(func() {
 		defer cancel()
