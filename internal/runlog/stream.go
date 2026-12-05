@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 )
@@ -24,7 +25,7 @@ type Writer struct {
 	run     uuid.UUID
 	mutex   sync.Mutex
 	file    *os.File
-	written int64 // bytes in the file
+	written atomic.Int64 // bytes in the file, read without the mutex the I/O holds
 	head    int
 	tail    *window
 	closed  bool
@@ -38,7 +39,7 @@ func (w *Writer) Write(data []byte) (int, error) {
 		return 0, ErrClosed
 	}
 	accepted := len(data)
-	if room := int64(w.head) - w.written; room > 0 {
+	if room := int64(w.head) - w.written.Load(); room > 0 {
 		part := data[:min(room, int64(len(data)))]
 		if err := w.append(part); err != nil {
 			return 0, err
@@ -49,16 +50,25 @@ func (w *Writer) Write(data []byte) (int, error) {
 	return accepted, nil
 }
 
-// Size is the bytes the log file holds: after Close, the whole log (B8).
+// Size is the bytes the log file holds: after Close, the whole log (B8). It never waits for a
+// write in progress, so a stalled disk does not stall its reader (an agent's hello, B86).
 func (w *Writer) Size() int64 {
-	w.mutex.Lock()
-	defer w.mutex.Unlock()
-	return w.written
+	return w.written.Load()
 }
 
 // Close writes what the window holds, after the line that says how much was cut, and wakes the
 // followers; closing twice is harmless. The log stays.
 func (w *Writer) Close() error {
+	return w.close(false)
+}
+
+// CloseDurably is Close with the file's contents synced before it closes: the log an agent's
+// `finished` names the length of survives a crash (B89). The caller syncs the directory.
+func (w *Writer) CloseDurably() error {
+	return w.close(true)
+}
+
+func (w *Writer) close(durably bool) error {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	if w.closed {
@@ -72,8 +82,11 @@ func (w *Writer) Close() error {
 	if err == nil {
 		err = w.append(w.tail.bytes())
 	}
+	if err == nil && durably {
+		err = w.logs.sync(w.file)
+	}
 	err = errors.Join(err, w.file.Close())
-	w.logs.closed(w.run, w.written)
+	w.logs.closed(w.run, w.written.Load())
 	if err != nil {
 		return fmt.Errorf("runlog: close the log of run %s: %w", w.run, err)
 	}
@@ -85,8 +98,7 @@ func (w *Writer) append(data []byte) error {
 		return nil
 	}
 	written, err := w.file.Write(data)
-	w.written += int64(written)
-	w.logs.grew(w.run, w.written)
+	w.logs.grew(w.run, w.written.Add(int64(written)))
 	if err != nil {
 		return fmt.Errorf("runlog: write the log of run %s: %w", w.run, err)
 	}

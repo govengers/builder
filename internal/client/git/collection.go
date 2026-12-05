@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -339,6 +340,11 @@ func (l leftoverRemover) remove(ctx context.Context, path string) error {
 		}
 		temporaries = append(temporaries, found...)
 	}
+	orphans, err := orphanPacks(filepath.Join(objects, "pack"), time.Now().Add(-leftoverPackGrace))
+	if err != nil {
+		return err
+	}
+	temporaries = append(temporaries, orphans...)
 	keeps, err := filepath.Glob(filepath.Join(objects, "pack", "*.keep"))
 	if err != nil {
 		return err
@@ -361,6 +367,36 @@ func (l leftoverRemover) remove(ctx context.Context, path string) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// leftoverPackGrace is the age past which a pack without its index is a leftover: a mirror's
+// import that died between the pack's link and its index's (B111), never one being written, which
+// takes far less than B117's grace.
+const leftoverPackGrace = 2 * time.Hour
+
+// orphanPacks are the packs without their index older than before, with their reverse indexes: git
+// sees a pack by its index, so nothing else removes them.
+func orphanPacks(directory string, before time.Time) ([]string, error) {
+	packs, err := filepath.Glob(filepath.Join(directory, "pack-*.pack"))
+	if err != nil {
+		return nil, err
+	}
+	var orphans []string
+	for _, pack := range packs {
+		base := strings.TrimSuffix(pack, ".pack")
+		if _, err := os.Stat(base + ".idx"); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		information, err := os.Lstat(pack)
+		if err != nil || !information.Mode().IsRegular() || information.ModTime().After(before) {
+			continue
+		}
+		orphans = append(orphans, pack)
+		if _, err := os.Lstat(base + ".rev"); err == nil {
+			orphans = append(orphans, base+".rev")
+		}
+	}
+	return orphans, nil
 }
 
 // removeTree removes path and everything below it, checking ctx before each entry: a quarantine
