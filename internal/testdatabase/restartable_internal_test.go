@@ -326,3 +326,17 @@ func TestAPostmasterThatCouldNotBindIsATakenPort(t *testing.T) {
 	require.False(t, bindRefused(`LOG:  could not bind IPv6 address "::1": Cannot assign requested address`))
 	require.False(t, bindRefused(`LOG:  database system is ready to accept connections`))
 }
+
+// Every first start gives embedded-postgres healthWait, not its 15 s, to see the cluster answer.
+func TestAFirstStartWaitsForTheClusterLongerThanEmbeddedPostgresDoes(t *testing.T) {
+	t.Parallel()
+	restartable, runtime := unstarted(t)
+	var configured embeddedpostgres.Config
+	picks := 0
+	require.NoError(t, restartable.startFirst(numbered(&picks), func(configuration embeddedpostgres.Config) error {
+		configured = configuration
+		return nil
+	}, runtime))
+	require.Equal(t, configured.StartTimeout(healthWait), configured, "StartTimeout is healthWait already")
+	require.NotEqual(t, configured.StartTimeout(15*time.Second), configured)
+}
