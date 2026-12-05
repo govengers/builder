@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -52,12 +53,36 @@ func requestRef(t *testing.T, application *testapplication.Application, commit s
 	return application.AwaitIntake(t, requested.ID).ID
 }
 
+// awaitExecution waits 30 s for the run's execution to end. Its event comes only at the end, so a
+// failure names where the run stood instead: the record's state and stages, and every event.
 func awaitExecution(t *testing.T, application *testapplication.Application, run uuid.UUID) *model.Run {
 	t.Helper()
-	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
+	started := time.Now()
+	waiting, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, found := application.Events.Next(waiting, map[string]string{"name": "run.execute", "run.id": run.String()}); !found {
+		t.Fatalf("no execution of run %s ended within 30 s; %s; the events since the wait began:\n%s",
+			run, recordedRun(t, application, run), application.Events.Report(started))
+	}
 	finished, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	return finished
+}
+
+// recordedRun describes the run as the record holds it, within 10 s, for a failure's message.
+func recordedRun(t *testing.T, application *testapplication.Application, id uuid.UUID) string {
+	t.Helper()
+	reading, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	run, err := application.Runs.ByID(reading, id)
+	if err != nil {
+		return "its record is unreadable: " + err.Error()
+	}
+	stages, err := json.Marshal(run.Stages)
+	if err != nil {
+		return fmt.Sprintf("the record holds it %s", run.State)
+	}
+	return fmt.Sprintf("the record holds it %s, stages %s", run.State, stages)
 }
 
 func TestTheVerdictComesFromHowTheSandboxEnded(t *testing.T) {

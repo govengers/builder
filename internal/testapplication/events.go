@@ -127,12 +127,29 @@ func (e *Events) await(t *testing.T, wanted string, matches func(fields map[stri
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
 	defer cancel()
+	fields, found := e.waitFor(ctx, matches)
+	if !found {
+		t.Fatalf("no event with %s within %s; the events that came:\n%s", wanted, awaitDeadline, e.report(started))
+	}
+	return fields
+}
+
+// Next waits, until ctx ends, for an event whose fields hold every value, compared as text, as
+// AwaitFields does, but answers false instead of failing: the caller's failure reports what it
+// knows besides the events.
+func (e *Events) Next(ctx context.Context, values map[string]string) (map[string]any, bool) {
+	return e.waitFor(ctx, func(fields map[string]any) bool { return holds(fields, values) })
+}
+
+// waitFor answers the first event that matches, pushed by Emit, never polled; false once ctx
+// ended without one.
+func (e *Events) waitFor(ctx context.Context, matches func(fields map[string]any) bool) (map[string]any, bool) {
 	for {
 		e.mutex.Lock()
 		for _, event := range e.events {
 			if matches(event.fields) {
 				e.mutex.Unlock()
-				return event.fields
+				return event.fields, true
 			}
 		}
 		if e.emitted == nil {
@@ -143,7 +160,7 @@ func (e *Events) await(t *testing.T, wanted string, matches func(fields map[stri
 		select {
 		case <-emitted:
 		case <-ctx.Done():
-			t.Fatalf("no event with %s within %s; the events that came:\n%s", wanted, awaitDeadline, e.report(started))
+			return nil, false
 		}
 	}
 }
