@@ -506,3 +506,20 @@ func TestAnUnchangedStepSettlesAnUnknownOutcome(t *testing.T) {
 	_, unknown := fixture.locks.Observe(fixture.created.ID)
 	require.False(t, unknown, "its locking read settled the note: the next poll reads plainly")
 }
+
+func TestAChangeOfTheURLRequestsAFetchWhateverItsCommit(t *testing.T) {
+	t.Parallel()
+	fetches := &fetchRecorder{}
+	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.Fetches = fetches })
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+
+	_, err = fixture.projects.Update(livewire.WithTransaction(fixture.ctx, engine), "mirrored", moveOrigin)
+	require.NoError(t, err)
+	require.NoError(t, engine.Rollback(t.Context()), "a batch's later call failed, say")
+
+	require.Equal(t, []uuid.UUID{fixture.created.ID}, fetches.requested, "the reset emptied the mirror: B110's fetch request")
+	_, err = fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.Len(t, fetches.requested, 1, "a change without a reset reaches the origins through the change feed")
+}

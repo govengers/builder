@@ -192,6 +192,11 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 		if err := s.resetMirror(ctx, current.ID, raised.OriginURLGeneration); err != nil {
 			return nil, fmt.Errorf("remove the former origin's mirror: %w", err)
 		}
+		// The mirror is empty now, whatever the commit's outcome (B110): a fetch brings it back,
+		// under the row's generations as the commit leaves them, without waiting for a webhook.
+		if s.fetches != nil {
+			defer s.fetches.Request(current.ID)
+		}
 	}
 	defer s.locks.Unknown(current.ID)
 	return s.projects.Update(ctx, name, func(locked model.Project) (model.Project, error) {
