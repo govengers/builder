@@ -245,16 +245,41 @@ func TestAFirstStartLeavesARealTakenPort(t *testing.T) {
 	require.Less(t, restartable.port, uint32(portHigh))
 }
 
-// A first start on data a refused bind left (initialised, without the database "builder") starts
-// a whole cluster: its database is there.
-func TestAFirstStartOnDataWithoutItsDatabaseStartsAWholeCluster(t *testing.T) {
+// initialisedBinaries is a directory of the PostgreSQL programs with initdb in it: the copy
+// postgrestest unpacked, or, on a machine where it has not, the copy embedded-postgres unpacks for a
+// cluster of the test's own.
+func initialisedBinaries(t *testing.T) string {
+	t.Helper()
+	if unpacked := binaries(t.TempDir()); fileExists(filepath.Join(unpacked, "bin", "initdb")) {
+		return unpacked
+	}
+	return NewRestartable(t).binaries
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// A retry after a bind refused once initdb had run begins on fresh data: the first try leaves a
+// cluster initialised without its database builder, and the second try's cluster has it.
+func TestARetryAfterARefusedBindStartsAWholeCluster(t *testing.T) {
 	t.Parallel()
 	restartable, runtime := unstarted(t)
-	// postgrestest unpacked the binaries before the tests began (binaries).
-	output, err := exec.CommandContext(t.Context(), filepath.Join(restartable.binaries, "bin", "initdb"), "-D", restartable.data, "-U", "postgres").CombinedOutput()
-	require.NoError(t, err, "%s", output)
-	require.FileExists(t, filepath.Join(restartable.data, "PG_VERSION"))
-	require.NoError(t, restartable.startFirst(reservePort, startEmbedded, runtime), "start:\n%s", restartable.output.String())
+	restartable.binaries = initialisedBinaries(t)
+	tries := 0
+	start := func(configuration embeddedpostgres.Config) error {
+		if tries++; tries > 1 {
+			return startEmbedded(configuration)
+		}
+		// The first try: initdb ran, then the postmaster could not bind; builder was never created.
+		output, err := exec.CommandContext(t.Context(), filepath.Join(restartable.binaries, "bin", "initdb"), "-D", restartable.data, "-U", "postgres").CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		_, _ = restartable.output.Write([]byte(`LOG:  could not bind IPv4 address "127.0.0.1": Address already in use` + "\n"))
+		return errors.New("pg_ctl: could not start server")
+	}
+	require.NoError(t, restartable.startFirst(reservePort, start, runtime), "start:\n%s", restartable.output.String())
+	require.Equal(t, 2, tries)
 	connection, err := pgx.Connect(t.Context(), restartable.URL())
 	require.NoError(t, err, "the database builder exists")
 	require.NoError(t, connection.Close(t.Context()))
