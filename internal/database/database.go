@@ -99,9 +99,21 @@ func MigrateSession(ctx context.Context, database *sql.DB) error {
 }
 
 func migrate(ctx context.Context, database *sql.DB, options ...goose.ProviderOption) error {
+	provider, err := newProvider(database, options...)
+	if err != nil {
+		return err
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
+}
+
+// newProvider is goose's provider of every migration, the SQL files and the Go functions.
+func newProvider(database *sql.DB, options ...goose.ProviderOption) (*goose.Provider, error) {
 	files, err := fs.Sub(migrations, "migrations")
 	if err != nil {
-		return fmt.Errorf("migrations: %w", err)
+		return nil, fmt.Errorf("migrations: %w", err)
 	}
 	options = append(options, goose.WithGoMigrations(
 		goose.NewGoMigration(livewireSchemaVersion, &goose.GoFunc{RunTx: livewireSchema}, nil),
@@ -111,12 +123,9 @@ func migrate(ctx context.Context, database *sql.DB, options ...goose.ProviderOpt
 	))
 	provider, err := goose.NewProvider(goose.DialectPostgres, database, files, options...)
 	if err != nil {
-		return fmt.Errorf("migrations: %w", err)
+		return nil, fmt.Errorf("migrations: %w", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("migrate: %w", err)
-	}
-	return nil
+	return provider, nil
 }
 
 // livewireSchema is livewire's SQL: the trigger function, a notify trigger per live table and
