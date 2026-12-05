@@ -227,10 +227,10 @@ func windowed(trees *windowTrees, options testapplication.ExecutionOptions) test
 	return options
 }
 
-// A push's count may use its taking's window less the keep's reserve, a tenth (review of PR #30:
-// a third kept back cut counts that fit). With the default 30 s window the count's context ends no
-// earlier than 27 s after the push began; with a third kept back it ended 20 s after the taking
-// began. The count's own timeout is set far beyond, so the window alone bounds it.
+// A push's count may use its taking's window less the keep's reserve, 6 s of the default 30 s
+// (review of PR #30: a third kept back cut counts that fit). With the default window the count's
+// context ends no earlier than 24 s after the push began; with a third kept back it ended 20 s
+// after the taking began. The count's own timeout is set far beyond, so the window alone bounds it.
 func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	t.Parallel()
 	trees := &windowTrees{deadline: make(chan time.Time, 1)}
@@ -246,7 +246,8 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	require.NoError(t, err, output)
 	counted := <-trees.deadline
 	window := service.DefaultRecoveryTimeout
-	require.False(t, counted.Before(began.Add(window-window/10)), "the count may use the window less a tenth, until %s, not %s", began.Add(window-window/10), counted)
+	until := began.Add(window - service.DefaultKeepReserve(window))
+	require.False(t, counted.Before(until), "the count may use the window less the keep's reserve, until %s, not %s", until, counted)
 	taken, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, taken.State)

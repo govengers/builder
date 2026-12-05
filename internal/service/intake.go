@@ -546,14 +546,15 @@ func countWindow(ctx context.Context, reserve time.Duration) (context.Context, c
 	return context.WithDeadline(ctx, deadline.Add(-reserve))
 }
 
-// keepReserve is the part of a push's recovery window kept for keepForCount (KeepReserve), 10 s
+// keepReserve is the part of a push's recovery window kept for keepForCount (KeepReserve), 6 s
 // of the default 30 s; the rest is the count's (its slot wait and its 20 s timeout).
 func (s *IntakeService) keepReserve() time.Duration { return s.reserve }
 
 // defaultKeepReserve is the keep's part of a recovery window: a tenth, but at least keepFloor,
 // and never more than half the window, which stays the count's. The keep is a read of the pushed
 // ref and one ref transaction: milliseconds on an idle host, up to 0.1 s on builder's sandbox
-// under a full test suite, more than 4.5 s on a loaded CI runner (B92).
+// under a full test suite, more than 4.5 s once on a CI runner under heavy parallel -race load
+// (B92).
 func defaultKeepReserve(recoveryTimeout time.Duration) time.Duration {
 	return max(recoveryTimeout/keepShare, min(keepFloor, recoveryTimeout/2))
 }
@@ -561,8 +562,11 @@ func defaultKeepReserve(recoveryTimeout time.Duration) time.Duration {
 // keepShare: a tenth of the recovery window is kept for keepForCount unless KeepReserve says otherwise.
 const keepShare = 10
 
-// keepFloor is the least a keep gets of a long enough window: twice the slowest keep measured.
-const keepFloor = 10 * time.Second
+// keepFloor is the least a keep gets of a long enough window: above the slowest keep measured,
+// while the default window's count keeps 24 s, its own 20 s timeout and the read before it. A
+// count that fits is never cut for the keep (review of PR #30) outranks a wider margin for a rare
+// slow keep; the push's wide event carries both durations to measure it on real hosts (B92).
+const keepFloor = 6 * time.Second
 
 // defaultRecoveryTimeout bounds taking a push after its client went (B66).
 const defaultRecoveryTimeout = 30 * time.Second
