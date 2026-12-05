@@ -115,6 +115,8 @@ func memoryVerdict(evidence Evidence) (string, bool) {
 	return SummaryMemoryMissing, true
 }
 
+// errored is an `errored` outcome; the whole summary, any prefix included, is cut to one line of
+// model.SummaryLine's bound, which Run.Finished requires.
 func errored(summary string) model.Outcome {
-	return model.Outcome{Verdict: model.VerdictErrored, Summary: summary}
+	return model.Outcome{Verdict: model.VerdictErrored, Summary: model.SummaryLine(summary)}
 }
