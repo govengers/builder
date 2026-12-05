@@ -1,0 +1,176 @@
+package engine
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/events"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+// sandboxRuntime answers the sandbox calls as a daemon does, and keeps what it was asked.
+type sandboxRuntime struct {
+	mutex    sync.Mutex
+	requests []string // method and path
+	created  map[string]any
+	queries  map[string]string // path: raw query
+	status   map[string]int    // path: a failing answer's status
+	inspect  map[string]any
+	listed   []map[string]any
+	info     map[string]any
+}
+
+func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request, path string) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.requests = append(s.requests, request.Method+" "+path)
+	s.queries[path] = request.URL.RawQuery
+	writer.Header().Set("Content-Type", "application/json")
+	if status, failing := s.status[path]; failing {
+		writer.WriteHeader(status)
+		_ = json.NewEncoder(writer).Encode(map[string]string{"message": "no"})
+		return true
+	}
+	switch {
+	case path == "/containers/create":
+		body, _ := io.ReadAll(request.Body)
+		s.created = map[string]any{}
+		_ = json.Unmarshal(body, &s.created)
+		writer.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(writer).Encode(map[string]any{"Id": "c0ffee", "Warnings": []string{}})
+	case path == "/networks/create":
+		writer.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(writer).Encode(map[string]any{"Id": "n1"})
+	case path == "/containers/json":
+		_ = json.NewEncoder(writer).Encode(s.listed)
+	case strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
+		_ = json.NewEncoder(writer).Encode(s.inspect)
+	case path == "/info":
+		_ = json.NewEncoder(writer).Encode(s.info)
+	case request.Method == http.MethodPost || request.Method == http.MethodDelete:
+		writer.WriteHeader(http.StatusNoContent)
+	default:
+		return false
+	}
+	return true
+}
+
+func sandboxEngine(t *testing.T) (*Engine, *sandboxRuntime) {
+	t.Helper()
+	fake := newFakeEngine(t)
+	runtime := &sandboxRuntime{queries: map[string]string{}, status: map[string]int{}}
+	fake.sandboxes = runtime.serve
+	engine, err := New(&Options{
+		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(), Namespace: "builder",
+		ContainerEvent: func(events.Message) {}, Opened: func(bool) {},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engine.Close() })
+	return engine, runtime
+}
+
+// A sandbox's container is created from the image's id with B90's bounds: no capability, no new
+// privileges, no health check, bind mounts, memory and swap the same bound.
+func TestASandboxIsCreatedAsB90Says(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	id, err := engine.CreateContainer(t.Context(), ContainerSpec{
+		Name: "builder-sandbox-1", Image: "sha256:abc", Labels: map[string]string{AgentLabel: "instance-1"}, User: "1000:1000",
+		Entrypoint: []string{"/opt/builder/builder", "runner"}, Env: []string{"HOME=/workspace"},
+		Mounts:  []Mount{{Source: "/data/agent/bin/builder-1", Target: "/opt/builder/builder", ReadOnly: true}},
+		Network: "builder-sandbox-1", CPUs: 1.5, Memory: 1 << 30, Processes: 512,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "c0ffee", id)
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	require.Contains(t, runtime.queries["/containers/create"], "name=builder-sandbox-1")
+	var created struct {
+		container.Config
+		HostConfig container.HostConfig
+	}
+	raw, err := json.Marshal(runtime.created)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &created))
+	require.Equal(t, "sha256:abc", created.Image, "the image's id, never its reference")
+	require.Equal(t, []string{"NONE"}, created.Healthcheck.Test)
+	require.Equal(t, "1000:1000", created.User)
+	host := created.HostConfig
+	require.Equal(t, []string{"ALL"}, host.CapDrop)
+	require.Equal(t, []string{"no-new-privileges"}, host.SecurityOpt)
+	require.Equal(t, int64(1_500_000_000), host.NanoCPUs)
+	require.Equal(t, int64(1<<30), host.Memory)
+	require.Equal(t, int64(1<<30), host.MemorySwap)
+	require.Equal(t, int64(512), *host.PidsLimit)
+	require.Equal(t, "builder-sandbox-1", string(host.NetworkMode))
+	require.Len(t, host.Mounts, 1)
+	require.True(t, host.Mounts[0].ReadOnly)
+	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerCreate, outcomeOK)), 0)
+}
+
+// Killing or removing a container that is gone, or a network that is gone, is done: the agent's
+// cleanup runs again after a crash (B86).
+func TestKillingAndRemovingWhatIsGoneIsDone(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	runtime.status["/containers/x/kill"] = http.StatusNotFound
+	runtime.status["/containers/y/kill"] = http.StatusConflict // not running
+	runtime.status["/containers/x"] = http.StatusNotFound
+	runtime.status["/networks/x"] = http.StatusNotFound
+	require.NoError(t, engine.KillContainer(t.Context(), "x"))
+	require.NoError(t, engine.KillContainer(t.Context(), "y"))
+	require.NoError(t, engine.RemoveContainer(t.Context(), "x"))
+	require.NoError(t, engine.RemoveNetwork(t.Context(), "x"))
+	runtime.status["/containers/z/start"] = http.StatusInternalServerError
+	err := engine.StartContainer(t.Context(), "z")
+	require.ErrorContains(t, err, "container start")
+	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerStart, outcomeError)), 0)
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	require.Contains(t, runtime.queries["/containers/x/kill"], "signal=KILL")
+	require.Contains(t, runtime.queries["/containers/x"], "force=1")
+	require.Contains(t, runtime.queries["/containers/x"], "v=1")
+}
+
+// An inspection answers whether the kernel killed the container for memory, and when it ended
+// (B88's slow path).
+func TestAnInspectionAnswersTheContainersEnd(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	runtime.inspect = map[string]any{"Id": "c0ffee", "State": map[string]any{
+		"Running": false, "OOMKilled": true, "FinishedAt": "2026-12-05T10:00:00.5Z",
+	}}
+	state, err := engine.InspectContainer(t.Context(), "c0ffee")
+	require.NoError(t, err)
+	require.True(t, state.OOMKilled)
+	require.False(t, state.Running)
+	require.Equal(t, int64(500), state.FinishedAt.UnixMilli()%1000)
+}
+
+// A listing asks for every container of the agent's instance, running or not; the start check reads
+// the cgroup driver (B88).
+func TestAListingNamesTheAgentsOwnContainers(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	runtime.listed = []map[string]any{{"Id": "c0ffee", "Names": []string{"/builder-sandbox-1"}, "Labels": map[string]string{AgentLabel: "instance-1"}, "State": "exited"}}
+	runtime.info = map[string]any{"CgroupDriver": "systemd", "CgroupVersion": "2"}
+	listed, err := engine.ListOwnContainers(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []ContainerSummary{{ID: "c0ffee", Name: "builder-sandbox-1", Labels: map[string]string{AgentLabel: "instance-1"}, State: "exited"}}, listed)
+	runtime.mutex.Lock()
+	query := runtime.queries["/containers/json"]
+	runtime.mutex.Unlock()
+	require.Contains(t, query, "all=1")
+	require.Contains(t, query, "builder.agent%3Dinstance-1")
+	driver, version, err := engine.CgroupDriver(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "systemd", driver)
+	require.Equal(t, "2", version)
+}

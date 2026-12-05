@@ -1,0 +1,223 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+)
+
+// The calls of sandboxes the metrics name (W8f).
+const (
+	callContainerCreate  = "container_create"
+	callContainerStart   = "container_start"
+	callContainerKill    = "container_kill"
+	callContainerRemove  = "container_remove"
+	callContainerInspect = "container_inspect"
+	callContainerList    = "container_list"
+	callNetworkCreate    = "network_create"
+	callNetworkRemove    = "network_remove"
+	callInfo             = "info"
+)
+
+// sandboxCalls are every call of this file, for the metrics' label set.
+var sandboxCalls = []string{
+	callContainerCreate, callContainerStart, callContainerKill, callContainerRemove, callContainerInspect, callContainerList,
+	callNetworkCreate, callNetworkRemove, callInfo,
+}
+
+// ContainerSpec is a sandbox's container (B90): created from the image's id Digest answered, never
+// its reference (B74, B91), with no capability, no new privileges and no health check.
+type ContainerSpec struct {
+	Name       string
+	Image      string // the image's id (sha256:...)
+	Labels     map[string]string
+	User       string
+	Entrypoint []string
+	Env        []string
+	Mounts     []Mount
+	Network    string
+	CPUs       float64
+	Memory     int64 // and its swap: the same bound
+	Processes  int64
+}
+
+// Mount is a bind mount of a host path below the data directory (B80: the agent mounts its paths
+// at the host's paths).
+type Mount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+}
+
+// ContainerState is what the runtime says of a container: whether it runs, whether the kernel
+// killed it for memory, and when it ended.
+type ContainerState struct {
+	Running    bool
+	OOMKilled  bool
+	FinishedAt time.Time
+}
+
+// ContainerSummary is one of the agent's own containers, as a listing names it.
+type ContainerSummary struct {
+	ID     string
+	Name   string
+	Labels map[string]string
+	State  string
+}
+
+// CreateNetwork creates a sandbox's network (B90), bridged, under its name.
+func (e *Engine) CreateNetwork(ctx context.Context, name string, labels map[string]string) error {
+	return e.call(ctx, callNetworkCreate, func(calling context.Context) error {
+		_, err := e.client.NetworkCreate(calling, name, client.NetworkCreateOptions{Driver: "bridge", Labels: labels})
+		return err
+	})
+}
+
+// RemoveNetwork removes a network; one that is gone already is removed.
+func (e *Engine) RemoveNetwork(ctx context.Context, name string) error {
+	return e.call(ctx, callNetworkRemove, func(calling context.Context) error {
+		_, err := e.client.NetworkRemove(calling, name, client.NetworkRemoveOptions{})
+		if cerrdefs.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+// CreateContainer creates a sandbox's container and answers its full id (B90).
+func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (string, error) {
+	mounts := make([]mount.Mount, 0, len(spec.Mounts))
+	for _, bind := range spec.Mounts {
+		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: bind.Source, Target: bind.Target, ReadOnly: bind.ReadOnly})
+	}
+	processes := spec.Processes
+	options := client.ContainerCreateOptions{
+		Name: spec.Name,
+		Config: &container.Config{
+			Image: spec.Image, User: spec.User, Env: spec.Env, Entrypoint: spec.Entrypoint, Labels: spec.Labels,
+			Healthcheck: &container.HealthConfig{Test: []string{"NONE"}},
+		},
+		HostConfig: &container.HostConfig{
+			Mounts: mounts, NetworkMode: container.NetworkMode(spec.Network), CapDrop: []string{"ALL"},
+			SecurityOpt: []string{"no-new-privileges"},
+			Resources: container.Resources{
+				NanoCPUs: int64(spec.CPUs * 1e9), Memory: spec.Memory, MemorySwap: spec.Memory, PidsLimit: &processes,
+			},
+		},
+		NetworkingConfig: &network.NetworkingConfig{},
+	}
+	var id string
+	err := e.call(ctx, callContainerCreate, func(calling context.Context) error {
+		created, err := e.client.ContainerCreate(calling, options)
+		id = created.ID
+		return err
+	})
+	return id, err
+}
+
+// StartContainer starts a container.
+func (e *Engine) StartContainer(ctx context.Context, id string) error {
+	return e.call(ctx, callContainerStart, func(calling context.Context) error {
+		_, err := e.client.ContainerStart(calling, id, client.ContainerStartOptions{})
+		return err
+	})
+}
+
+// KillContainer sends the container SIGKILL; one that ended already is killed.
+func (e *Engine) KillContainer(ctx context.Context, id string) error {
+	return e.call(ctx, callContainerKill, func(calling context.Context) error {
+		_, err := e.client.ContainerKill(calling, id, client.ContainerKillOptions{Signal: "KILL"})
+		if err != nil && (cerrdefs.IsNotFound(err) || cerrdefs.IsConflict(err)) {
+			return nil // gone, or not running: nothing left to kill
+		}
+		return err
+	})
+}
+
+// RemoveContainer removes a container with its anonymous volumes, running or not; one that is gone
+// already is removed.
+func (e *Engine) RemoveContainer(ctx context.Context, id string) error {
+	return e.call(ctx, callContainerRemove, func(calling context.Context) error {
+		_, err := e.client.ContainerRemove(calling, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		if cerrdefs.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+// InspectContainer answers the container's state as the runtime keeps it (B88's slow path).
+func (e *Engine) InspectContainer(ctx context.Context, id string) (ContainerState, error) {
+	var state ContainerState
+	err := e.call(ctx, callContainerInspect, func(calling context.Context) error {
+		inspected, err := e.client.ContainerInspect(calling, id, client.ContainerInspectOptions{})
+		if err != nil {
+			return err
+		}
+		if current := inspected.Container.State; current != nil {
+			state.Running, state.OOMKilled = current.Running, current.OOMKilled
+			if finished, parseErr := time.Parse(time.RFC3339Nano, current.FinishedAt); parseErr == nil {
+				state.FinishedAt = finished
+			}
+		}
+		return nil
+	})
+	return state, err
+}
+
+// ListOwnContainers lists every container of the agent's instance, running or not: what a
+// reopened event stream may have missed, and the leftovers at the agent's start (B86, B88).
+func (e *Engine) ListOwnContainers(ctx context.Context) ([]ContainerSummary, error) {
+	var summaries []ContainerSummary
+	err := e.call(ctx, callContainerList, func(calling context.Context) error {
+		listed, err := e.client.ContainerList(calling, client.ContainerListOptions{
+			All: true, Filters: client.Filters{}.Add("label", AgentLabel+"="+e.instance),
+		})
+		if err != nil {
+			return err
+		}
+		for _, item := range listed.Items {
+			name := ""
+			if len(item.Names) > 0 {
+				name = strings.TrimPrefix(item.Names[0], "/")
+			}
+			summaries = append(summaries, ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels, State: string(item.State)})
+		}
+		return nil
+	})
+	return summaries, err
+}
+
+// CgroupDriver answers the runtime's cgroup driver and version (B88: the agent starts only on
+// cgroup v2 with the systemd driver).
+func (e *Engine) CgroupDriver(ctx context.Context) (driver, version string, err error) {
+	err = e.call(ctx, callInfo, func(calling context.Context) error {
+		info, infoErr := e.client.Info(calling, client.InfoOptions{})
+		if infoErr != nil {
+			return infoErr
+		}
+		driver, version = info.Info.CgroupDriver, info.Info.CgroupVersion
+		return nil
+	})
+	return driver, version, err
+}
+
+// call runs one call of the runtime within callTimeout and observes it.
+func (e *Engine) call(ctx context.Context, name string, work func(calling context.Context) error) error {
+	calling, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	began := time.Now()
+	err := work(calling)
+	e.metrics.observe(name, began, err)
+	if err != nil {
+		return fmt.Errorf("%s: %w", strings.ReplaceAll(name, "_", " "), err)
+	}
+	return nil
+}
