@@ -30,6 +30,7 @@ type agentSide struct {
 	engine   *engine.Engine
 	imageID  string
 	instance string
+	data     string
 	// afterReads runs after B88's reads of a container's cgroup, before the probe; nil runs nothing
 	afterReads func(containerID string)
 
@@ -44,7 +45,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	binaries := buildRunnerBinaries(t)
 	socket, err := docker.EngineSocket(os.Environ())
 	require.NoError(t, err)
-	side := &agentSide{instance: "docker-suite-" + uuid.NewString(), output: map[uuid.UUID]*strings.Builder{}}
+	side := &agentSide{instance: "docker-suite-" + uuid.NewString(), data: sharedDirectory(t), output: map[uuid.UUID]*strings.Builder{}}
 	opened := make(chan struct{}, 1)
 	var executor *agentexecute.Executor
 	side.engine, err = engine.New(&engine.Options{
@@ -69,7 +70,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	})
 	require.NoError(t, err)
 	executor, err = agentexecute.New(agentexecute.Options{
-		DataDirectory: sharedDirectory(t), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
+		DataDirectory: side.data, Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
 		Cgroups: readsThen{Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, side: side}, Labels: map[string]string{"builder.test": "1"},
 		Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
 			if err := os.Chmod(workspace, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it
@@ -136,7 +137,8 @@ func (s *agentSide) execute(t *testing.T, imageID string, timeout time.Duration,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: memory, Processes: 128},
 	}
 	result := s.executor.Execute(ctx, assignment)
-	result.Release(ctx)
+	require.NoError(t, result.Release(ctx))
+	require.NoDirExists(t, filepath.Join(s.data, "agent", "sandboxes", assignment.Sandbox.String()), "the release removes the sandbox's directory")
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	output := ""
@@ -237,11 +239,18 @@ func TestAnImagesHealthcheckNeverRuns(t *testing.T) {
 func TestARunnerKilledAfterExitedKeepsTheReportedStatus(t *testing.T) {
 	t.Parallel()
 	side := newAgentSide(t, false)
+	var order []string
 	side.afterReads = func(containerID string) {
+		order = append(order, "read")
 		dockerCommand(t, "kill", "--signal", "KILL", containerID)
 		dockerCommand(t, "wait", containerID)
+		order = append(order, "killed")
 	}
+	began := time.Now()
 	result, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "exit 3")
+	require.Equal(t, []string{"read", "killed"}, order, "the kill came after `exited` and the reads, before the probe")
 	require.Equal(t, model.VerdictRed, result.Outcome.Verdict, result.Outcome.Summary)
-	require.Equal(t, 3, *result.Outcome.ExitCode)
+	require.Equal(t, 3, *result.Outcome.ExitCode, "the reported status stands")
+	require.False(t, result.Stages.Exited.IsZero(), "`exited` came")
+	require.Less(t, time.Since(began), 25*time.Second, "the die event ended the slow path's wait, not its 30 s bound")
 }
