@@ -11,6 +11,13 @@ import (
 	"strings"
 )
 
+// CgroupReader reads a sandbox's cgroup: Cgroups in production.
+type CgroupReader interface {
+	Path(containerID string) string
+	Processes(containerID string) (int, error)
+	OOMKills(containerID string) (int64, error)
+}
+
 // Cgroups reads a sandbox's cgroup through the host's /sys/fs/cgroup mounted read-only into the
 // agent (B88): with the runtime's systemd cgroup driver its scope is
 // <Root>/system.slice/docker-<the container's full id>.scope.

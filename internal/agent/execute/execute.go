@@ -67,7 +67,7 @@ type Options struct {
 	Instance      string
 	RunnerBinary  string
 	Runtime       Runtime
-	Cgroups       Cgroups
+	Cgroups       CgroupReader
 	Checkout      func(ctx context.Context, assignment Assignment, workspace string) error
 	Output        func(run uuid.UUID, data []byte)
 	Labels        map[string]string
@@ -84,7 +84,7 @@ type Executor struct {
 // New checks the options.
 func New(options Options) (*Executor, error) {
 	if options.DataDirectory == "" || options.Instance == "" || options.RunnerBinary == "" || options.Runtime == nil ||
-		options.Cgroups.Root == "" || options.Checkout == nil {
+		options.Cgroups == nil || options.Checkout == nil {
 		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups and Checkout are required")
 	}
 	if options.Output == nil {

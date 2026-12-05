@@ -30,6 +30,8 @@ type agentSide struct {
 	engine   *engine.Engine
 	imageID  string
 	instance string
+	// afterReads runs after B88's reads of a container's cgroup, before the probe; nil runs nothing
+	afterReads func(containerID string)
 
 	mutex  sync.Mutex
 	output map[uuid.UUID]*strings.Builder
@@ -68,7 +70,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	require.NoError(t, err)
 	executor, err = agentexecute.New(agentexecute.Options{
 		DataDirectory: sharedDirectory(t), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
-		Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, Labels: map[string]string{"builder.test": "1"},
+		Cgroups: readsThen{Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, side: side}, Labels: map[string]string{"builder.test": "1"},
 		Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
 			if err := os.Chmod(workspace, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it
 				return err
@@ -97,6 +99,21 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	side.imageID, err = side.engine.Digest(t.Context(), image)
 	require.NoError(t, err)
 	return side
+}
+
+// readsThen is the host's cgroups, with the side's afterReads run after the oom_kill read, the
+// last of B88's reads.
+type readsThen struct {
+	agentexecute.Cgroups
+	side *agentSide
+}
+
+func (r readsThen) OOMKills(containerID string) (int64, error) {
+	kills, err := r.Cgroups.OOMKills(containerID)
+	if r.side.afterReads != nil {
+		r.side.afterReads(containerID)
+	}
+	return kills, err
 }
 
 func (s *agentSide) write(run uuid.UUID, data []byte) {
@@ -211,4 +228,20 @@ func TestAnImagesHealthcheckNeverRuns(t *testing.T) {
 	result, output := side.execute(t, id, time.Minute, 256<<20, "sh", "-c", "sleep 4; ls /workspace")
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 	require.Equal(t, "tree.txt\n", output, "no health check wrote the workspace")
+}
+
+// A runner killed after `exited` and the reads, before its echo, takes B88's slow path and the
+// reported status stands. The host kills PID 1 with SIGKILL from outside its namespace, the one
+// way that ends the runner at that point deterministically; prlimit's RLIMIT_CPU, the job's own
+// way, cannot fire there: the runner uses far less than its smallest step of 1 s.
+func TestARunnerKilledAfterExitedKeepsTheReportedStatus(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	side.afterReads = func(containerID string) {
+		dockerCommand(t, "kill", "--signal", "KILL", containerID)
+		dockerCommand(t, "wait", containerID)
+	}
+	result, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "exit 3")
+	require.Equal(t, model.VerdictRed, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, 3, *result.Outcome.ExitCode)
 }
