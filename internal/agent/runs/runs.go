@@ -1,9 +1,10 @@
-// Package runs is the agent's state machine of its assignments (design B83, B84, B86): one pair
-// per {run, fence}, from `received` through `preparing`, `running`, `decided` and `reported` to
-// `settled`, or `stopping` for a pair settled before its end, kept as a tombstone once settled or
-// decided; the agent's slots and the capacity it reports; the outcomes and releases it keeps until
-// the leader takes them; and the runs it stopped for a lost leader (`abandoned`, B85). Executions
-// go through Executor, which W8f's sandboxes implement.
+// Package runs is the agent's state machine of its assignments (design B83, B84, B85, B86): one
+// pair per {run, fence}, from `received` through `preparing`, `running`, `decided` and `reported`
+// to `settled`, or `stopping` for a pair settled before its end, kept as a tombstone once settled
+// or decided; the agent's slots and the capacity it reports; the outcomes and releases it keeps
+// until the leader took them; and the runs it stopped for a lost leader (`abandoned`, B85).
+// Executions go through Executor, which W8f's sandboxes implement. Every frame goes out through
+// one ordered queue, filled with the transitions it reports.
 package runs
 
 import (
@@ -11,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -30,21 +33,23 @@ type Pair struct {
 // State is a pair's place in its life (B83).
 type State string
 
-// The states of a pair (B83).
+// The states of a pair (B83, B85).
 const (
 	Received  State = "received"
 	Preparing State = "preparing"
 	Running   State = "running"
-	Decided   State = "decided"
-	Reported  State = "reported"
-	Settled   State = "settled"
-	Stopping  State = "stopping"
-	// Abandoned is a pair the self-fence stopped (B85), kept until a leader took the list.
+	// Deciding is an execution that ended whose outcome is being kept durably (B86).
+	Deciding State = "deciding"
+	Decided  State = "decided"
+	Reported State = "reported"
+	Settled  State = "settled"
+	Stopping State = "stopping"
+	// Abandoned is a pair the self-fence stopped (B85), listed until a leader took the list.
 	Abandoned State = "abandoned"
 )
 
-// active says whether a pair executes or waits to: its assign starts nothing again.
-func (s State) active() bool { return s == Received || s == Preparing || s == Running || s == Stopping }
+// executes says whether a pair's execution runs or is about to.
+func (s State) executes() bool { return s == Preparing || s == Running }
 
 // Executor executes an assignment (W8f): Execute runs it until it ends or ctx ends (a settled
 // pair, the self-fence, the agent's stop) and answers its end; started is told once the runner
@@ -71,65 +76,93 @@ type Release struct {
 	Facts   json.RawMessage
 }
 
-// Store keeps what the agent must not lose across its restart (B84, B86): a pair's decided outcome
-// until it is settled, and a sandbox's release until the pair is settled after it was sent. Every
-// write is durable when it returns.
+// Store keeps, per pair, what the agent must not lose across its restart (B84, B86): a decided
+// outcome until the pair is settled, and a sandbox's release until a capacity that reflects it was
+// delivered. Every write is durable when it returns.
 type Store interface {
 	WriteOutcome(held protocol.Held) error
-	RemoveOutcome(run uuid.UUID) error
+	RemoveOutcome(pair Pair) error
 	Outcomes() ([]protocol.Held, error)
 	WriteReleased(released protocol.Released) error
-	RemoveReleased(run uuid.UUID) error
+	RemoveReleased(pair Pair) error
 	Releases() ([]protocol.Released, error)
 }
 
-// Options are a Machine's dependencies; every field but Now and ReleaseBackoff is required. Runs
+// Options are a Machine's dependencies; Runs, Executor, Store, Send and Emitter are required. Runs
 // is the agent's slots (RUNS_AT_ONCE); Send writes a frame on the connection that delivers,
-// failing without one. ReleaseBackoff is the first wait before a removal is tried again, 0.5 s
-// when zero; it doubles to 30 s.
+// failing without one. LogBytes, optional, answers how much of an executing pair's log the agent
+// has (B86's hello). Backoff is the first wait before a durable write or a removal is tried again,
+// 0.5 s when zero; it doubles to 30 s.
 type Options struct {
-	Runs           int
-	Executor       Executor
-	Store          Store
-	Send           func(frame any) error
-	Emitter        wideevent.Emitter
-	Now            func() time.Time
-	ReleaseBackoff time.Duration
+	Runs     int
+	Executor Executor
+	Store    Store
+	Send     func(frame any) error
+	Emitter  wideevent.Emitter
+	Now      func() time.Time
+	LogBytes func(pair Pair) int64
+	Backoff  time.Duration
 }
+
+// SummaryAgentStopped is the verdict of a run the agent's stop ended (B86).
+const SummaryAgentStopped = "the agent stopped"
+
+// The backoff of a durable write or a removal that failed (B66, B86).
+const (
+	backoffFirst = 500 * time.Millisecond
+	backoffCap   = 30 * time.Second
+)
 
 // Machine is the agent's state of its assignments.
 type Machine struct {
 	options Options
 
 	mutex sync.Mutex
-	pairs map[uuid.UUID]*pair // by run: a run's newest fence, active or a tombstone
-	// retiring are older pairs of a run a higher fence replaced while they executed: they hold
-	// their slots until their sandboxes are released.
-	retiring map[*pair]bool
+	pairs map[Pair]*pair
+	// newest is the highest fence known per run: a lower one's assign is dropped (B83).
+	newest map[uuid.UUID]int64
 	// seenSeq is the highest assign sequence of the current generation processed (B84).
 	seenSeq int64
-	// abandoned are the pairs the self-fence stopped, until a welcome took them (B85).
-	abandoned map[uuid.UUID]int64
-	// stopped is the agent's stop (B86): no pair starts any more.
+	// abandoned are the pairs the self-fence stopped, listed in hellos until a welcome of a hello
+	// that listed them; hello is the list the last hello carried (B85).
+	abandoned map[Pair]bool
+	hello     []Pair
+	// fenced holds every start until a welcome restores the leader's authority (B85).
+	fenced bool
+	// stopped is the agent's stop (B86): no free slot, nothing starts.
 	stopped bool
-	wait    sync.WaitGroup
-	// leftovers are the sandboxes whose removal left something; closing ends their retries.
+	// releases are the kept releases not yet reflected by a delivered capacity (B84).
+	releases map[Pair]protocol.Released
+	// outbox is the ordered queue of frames; generation drops what an older connection queued.
+	outbox     []outgoing
+	outboxWake chan struct{}
+	generation int64
+	// changed is closed and replaced at every settle, for a stop that waits for its verdicts.
+	changed   chan struct{}
 	leftovers int
 	closing   chan struct{}
 	closeOnce sync.Once
+	wait      sync.WaitGroup
 }
 
 // pair is one {run, fence}.
 type pair struct {
-	assign   protocol.Assign
-	state    State
-	stop     context.CancelFunc
-	occupies bool // its slot is taken, from its start until its release
-	held     *protocol.Held
-	released *protocol.Released
+	assign    protocol.Assign
+	state     State
+	stop      context.CancelFunc
+	occupies  bool // from its assignment until its sandbox's release (B84)
+	executing bool // from its start until its sandbox's release
+	held      *protocol.Held
 }
 
-// New checks the options.
+// outgoing is a frame in the queue, with what its delivery acknowledges.
+type outgoing struct {
+	frame      any
+	generation int64
+	sent       func() // called under the lock once it was written
+}
+
+// New checks the options and starts the queue's sender, which Close ends.
 func New(options Options) (*Machine, error) {
 	if options.Runs < 0 || options.Executor == nil || options.Store == nil || options.Send == nil || options.Emitter == nil {
 		return nil, errors.New("runs: Runs, the Executor, the Store, Send and the Emitter are required")
@@ -137,17 +170,19 @@ func New(options Options) (*Machine, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
-	if options.ReleaseBackoff <= 0 {
-		options.ReleaseBackoff = releaseFirst
+	if options.Backoff <= 0 {
+		options.Backoff = backoffFirst
 	}
-	return &Machine{
-		options: options, pairs: map[uuid.UUID]*pair{}, retiring: map[*pair]bool{}, abandoned: map[uuid.UUID]int64{}, closing: make(chan struct{}),
-	}, nil
+	machine := &Machine{
+		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{},
+		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
+	}
+	machine.wait.Go(machine.deliverQueue)
+	return machine, nil
 }
 
-// Restore takes what the store kept from before a restart (B86): each kept outcome is a decided
-// pair, held in the hello and reported again; each kept release is sent again. Restore runs
-// before the first hello.
+// Restore takes what the store kept from before a restart (B86), per pair: each kept outcome is a
+// decided pair, held in the hello and reported again; each kept release is sent again.
 func (m *Machine) Restore() error {
 	outcomes, err := m.options.Store.Outcomes()
 	if err != nil {
@@ -160,22 +195,29 @@ func (m *Machine) Restore() error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	for _, held := range outcomes {
-		m.pairs[held.Run] = &pair{assign: protocol.Assign{Run: held.Run, Fence: held.Fence}, state: Decided, held: &held}
+		m.newest[held.Run] = max(m.newest[held.Run], held.Fence)
 	}
 	for _, released := range releases {
-		kept, found := m.pairs[released.Run]
-		if !found || kept.assign.Fence != released.Fence {
-			kept = &pair{assign: protocol.Assign{Run: released.Run, Fence: released.Fence}, state: Reported}
-			m.pairs[released.Run] = kept
+		m.releases[Pair{Run: released.Run, Fence: released.Fence}] = released
+		m.newest[released.Run] = max(m.newest[released.Run], released.Fence)
+	}
+	for _, held := range outcomes {
+		key := Pair{Run: held.Run, Fence: held.Fence}
+		if held.Fence < m.newest[held.Run] {
+			// a higher fence replaced it: never reported again
+			if err := m.options.Store.RemoveOutcome(key); err != nil {
+				m.report("runs.remove_outcome", key, err)
+			}
+			continue
 		}
-		kept.released = &released
+		m.pairs[key] = &pair{assign: protocol.Assign{Run: held.Run, Fence: held.Fence}, state: Decided, held: &held}
 	}
 	return nil
 }
 
 // Hello is the agent's hello as its state stands (B82, B86): its slots with none free, the runs
-// whose slots it occupies, the runs it holds an outcome or a running sandbox of, the runs it
-// abandoned.
+// whose slots it occupies, the runs it holds an outcome or an execution of (with the log it has),
+// the runs it abandoned. The welcome of this hello takes its abandoned list.
 func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limits) protocol.Hello {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -183,21 +225,24 @@ func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limit
 		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.options.Runs},
 		Occupied: m.occupied(), Holding: []json.RawMessage{}, Abandoned: []protocol.RunFence{},
 	}
-	for _, run := range m.sortedRuns() {
-		kept := m.pairs[run]
+	for _, key := range m.sortedPairs() {
+		kept := m.pairs[key]
 		switch {
 		case kept.held != nil && (kept.state == Decided || kept.state == Reported):
 			hello.Holding = append(hello.Holding, encode(*kept.held))
-		case kept.state == Preparing || kept.state == Running:
-			hello.Holding = append(hello.Holding, encode(protocol.Held{Run: run, Fence: kept.assign.Fence}))
+		case kept.state.executes():
+			held := protocol.Held{Run: key.Run, Fence: key.Fence}
+			if m.options.LogBytes != nil {
+				held.LogBytes = m.options.LogBytes(key)
+			}
+			hello.Holding = append(hello.Holding, encode(held))
 		}
 	}
-	for run, fence := range m.abandoned {
-		hello.Abandoned = append(hello.Abandoned, protocol.RunFence{Run: run, Fence: fence})
+	m.hello = slices.Collect(maps.Keys(m.abandoned))
+	sort.Slice(m.hello, func(left, right int) bool { return less(m.hello[left], m.hello[right]) })
+	for _, key := range m.hello {
+		hello.Abandoned = append(hello.Abandoned, protocol.RunFence{Run: key.Run, Fence: key.Fence})
 	}
-	sort.Slice(hello.Abandoned, func(left, right int) bool {
-		return hello.Abandoned[left].Run.String() < hello.Abandoned[right].Run.String()
-	})
 	return hello
 }
 
@@ -209,38 +254,40 @@ func encode(held protocol.Held) json.RawMessage {
 	return data
 }
 
-// Welcomed takes a new generation's welcome (B82, B83): its sequences start again, the leader took
-// the abandoned list, and each delivered assignment is taken as an assign. Nothing is sent here:
-// the connection delivers once Welcomed returned, then Deliver sends.
+// Welcomed takes a new generation's welcome (B82, B83, B85): its sequences start again, what an
+// older connection queued goes, the leader took the abandonments the hello listed (later ones go
+// in the next hello), its authority is back, and each delivered assignment is taken as an assign.
+// Nothing is sent before the connection delivers (Deliver).
 func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.mutex.Lock()
+	m.generation++
+	m.outbox = nil
 	m.seenSeq = 0
-	clear(m.abandoned)
+	for _, key := range m.hello {
+		delete(m.abandoned, key)
+	}
+	m.hello = nil
+	m.fenced = false
 	m.mutex.Unlock()
 	for _, assign := range welcome.Assignments {
-		m.assign(assign)
+		m.assign(assign, false)
 	}
 }
 
-// Deliver sends, on a connection that just began to deliver, what the leader must hear again
-// (B84, B86): every finished not settled, every release not settled after it, and the capacity.
+// Deliver queues, on a connection that just began to deliver, what the leader must hear again
+// (B84, B86): every finished not settled, every kept release, then the starts and the capacity.
 func (m *Machine) Deliver() {
 	m.mutex.Lock()
-	var frames []any
-	for _, run := range m.sortedRuns() {
-		kept := m.pairs[run]
+	defer m.mutex.Unlock()
+	for _, key := range m.sortedPairs() {
+		kept := m.pairs[key]
 		if kept.held != nil && (kept.state == Decided || kept.state == Reported) {
-			frames = append(frames, finished(*kept.held))
-			kept.state = Reported
-		}
-		if kept.released != nil {
-			frames = append(frames, *kept.released)
+			m.enqueueFinished(kept)
 		}
 	}
-	frames = append(frames, m.capacity())
-	m.mutex.Unlock()
-	m.sendAll(frames...)
+	m.enqueueReleases()
 	m.startWaiting()
+	m.enqueueCapacity()
 }
 
 // Frame takes a text frame of the delivering connection: assign and settled (B83); other types
@@ -252,7 +299,7 @@ func (m *Machine) Frame(frameType string, data []byte) error {
 		if err := protocol.Decode(data, &assign); err != nil {
 			return err
 		}
-		m.assign(assign)
+		m.assign(assign, true)
 	case protocol.TypeSettled:
 		var settled protocol.Settled
 		if err := protocol.Decode(data, &settled); err != nil {
@@ -263,184 +310,245 @@ func (m *Machine) Frame(frameType string, data []byte) error {
 	return nil
 }
 
-// assign takes an assign (B83): a pair it knows starts nothing (active: it goes on; decided or
-// reported: finished goes again); a lower fence than the run's known one is dropped; a new or
-// higher fence is received and starts once a slot is free (B84).
-func (m *Machine) assign(assign protocol.Assign) {
+// assign takes an assign (B83, B84): a lower fence than the run's newest is dropped; the newest
+// fence's pair starts nothing again (decided or reported: finished goes again); a higher fence
+// stops the run's older pairs, which keep their slots until their releases, and is received: it
+// occupies its slot from now on and starts when no more than Runs execute. The capacity that
+// acknowledges its sequence goes after the starts it allows.
+func (m *Machine) assign(assign protocol.Assign, report bool) {
 	m.mutex.Lock()
+	defer m.mutex.Unlock()
 	m.seenSeq = max(m.seenSeq, assign.Seq)
-	kept, found := m.pairs[assign.Run]
-	var resend []any
+	key := Pair{Run: assign.Run, Fence: assign.Fence}
+	newest, known := m.newest[assign.Run]
 	switch {
-	case found && assign.Fence < kept.assign.Fence:
+	case known && assign.Fence < newest:
 		// an older assignment of the run: dropped
-	case found && assign.Fence == kept.assign.Fence:
-		if kept.held != nil && (kept.state == Decided || kept.state == Reported) {
-			resend = append(resend, finished(*kept.held))
+	case known && assign.Fence == newest:
+		if kept, found := m.pairs[key]; found && kept.held != nil && (kept.state == Decided || kept.state == Reported) {
+			m.enqueueFinished(kept)
 		}
-	case found && kept.state.active():
-		// a higher fence while the older one runs: the leader moved the run on (B83); the older
-		// stops, and the new one waits for its slot
-		kept.state = Stopping
-		if kept.stop != nil {
-			kept.stop()
-		}
-		m.retiring[kept] = true
-		m.pairs[assign.Run] = &pair{assign: assign, state: Received}
 	default:
-		m.pairs[assign.Run] = &pair{assign: assign, state: Received}
+		for older, kept := range m.pairs {
+			if older.Run == assign.Run {
+				m.retire(older, kept)
+			}
+		}
+		m.newest[assign.Run] = assign.Fence
+		m.pairs[key] = &pair{assign: assign, state: Received, occupies: true}
 	}
-	resend = append(resend, m.capacity())
-	m.mutex.Unlock()
-	m.sendAll(resend...)
-	m.startWaiting()
+	if report {
+		m.startWaiting()
+		m.enqueueCapacity()
+	}
 }
 
-// settle takes a settled (B83, B86): an active pair stops and releases its sandbox; a decided or
-// reported one is a tombstone, its kept outcome removed; a release kept for it goes too.
+// retire ends an older pair of a run a higher fence replaced: one received never ran and frees
+// its slot; one that executes stops; a decided one's outcome goes, never reported again. Every
+// one that occupies its slot keeps it until its release. The lock is held.
+func (m *Machine) retire(key Pair, kept *pair) {
+	switch kept.state {
+	case Received:
+		kept.state, kept.occupies = Settled, false
+	case Preparing, Running:
+		kept.state = Stopping
+		kept.stop()
+	case Deciding:
+		kept.state = Stopping // its outcome, once kept, is removed
+	case Decided, Reported:
+		kept.state = Settled
+		if err := m.options.Store.RemoveOutcome(key); err != nil {
+			m.report("runs.remove_outcome", key, err)
+		}
+	case Settled, Stopping, Abandoned:
+		// already ended: its slot goes with its release
+	}
+}
+
+// settle takes a settled (B83, B86): a received pair never ran; an executing or deciding one stops
+// and reports nothing; a decided or reported one is a tombstone, its kept outcome removed. A
+// release is not the settled's business: it goes with a delivered capacity (B84).
 func (m *Machine) settle(settled protocol.Settled) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	kept, found := m.pairs[settled.Run]
-	if !found || (settled.Fence != 0 && settled.Fence < kept.assign.Fence) {
-		return
-	}
-	switch {
-	case kept.state == Received:
-		kept.state = Settled // never started: no sandbox to stop
-	case kept.state.active():
-		kept.state = Stopping
-		if kept.stop != nil {
+	for key, kept := range m.pairs {
+		if key.Run != settled.Run || (settled.Fence != 0 && key.Fence != settled.Fence) {
+			continue
+		}
+		switch kept.state {
+		case Received:
+			kept.state, kept.occupies = Settled, false
+			m.enqueueCapacity()
+		case Preparing, Running:
+			kept.state = Stopping
 			kept.stop()
-		}
-	case kept.state == Decided || kept.state == Reported:
-		kept.state = Settled
-		if err := m.options.Store.RemoveOutcome(settled.Run); err != nil {
-			m.report("runs.remove_outcome", settled.Run, err)
+		case Deciding:
+			kept.state = Stopping
+		case Decided, Reported:
+			kept.state = Settled
+			if err := m.options.Store.RemoveOutcome(key); err != nil {
+				m.report("runs.remove_outcome", key, err)
+			}
+		case Settled, Stopping, Abandoned:
+			// already ended
 		}
 	}
-	if kept.released != nil {
-		if err := m.options.Store.RemoveReleased(settled.Run); err != nil {
-			m.report("runs.remove_released", settled.Run, err)
-		}
-		kept.released = nil
-	}
+	m.signalChanged()
 }
 
-// startWaiting starts received pairs, oldest sequence first, while slots are free.
+// startWaiting starts received pairs, lowest sequence first, while fewer than Runs execute and the
+// agent is neither fenced nor stopped; the lock is held.
 func (m *Machine) startWaiting() {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	if m.stopped {
+	if m.fenced || m.stopped {
 		return
 	}
 	var waiting []*pair
+	executing := 0
 	for _, kept := range m.pairs {
-		if kept.state == Received {
+		switch {
+		case kept.state == Received:
 			waiting = append(waiting, kept)
+		case kept.executing:
+			executing++
 		}
 	}
 	sort.Slice(waiting, func(left, right int) bool { return waiting[left].assign.Seq < waiting[right].assign.Seq })
 	for _, kept := range waiting {
-		if len(m.occupied()) >= m.options.Runs {
+		if executing >= m.options.Runs {
 			return
 		}
 		m.start(kept)
+		executing++
 	}
 }
 
 // start runs a pair's execution; the lock is held.
 func (m *Machine) start(kept *pair) {
 	ctx, cancel := context.WithCancel(context.Background())
-	kept.state, kept.stop, kept.occupies = Preparing, cancel, true
+	kept.state, kept.stop, kept.executing = Preparing, cancel, true
 	assign := kept.assign
+	m.enqueue(protocol.RunEvent{Type: protocol.TypeAccepted, Run: assign.Run, Fence: assign.Fence, Sandbox: "cold", At: m.options.Now()}, nil)
 	m.wait.Go(func() {
 		defer cancel()
-		m.sendAll(protocol.RunEvent{Type: protocol.TypeAccepted, Run: assign.Run, Fence: assign.Fence, Sandbox: "cold", At: m.options.Now()},
-			m.capacityLocked()) // events lost without a connection are not sent again; the verdict is
 		execution := m.options.Executor.Execute(ctx, assign, func(startedAt time.Time) {
 			m.mutex.Lock()
+			defer m.mutex.Unlock()
 			if kept.state == Preparing {
 				kept.state = Running
+				m.enqueue(protocol.RunEvent{Type: protocol.TypeStarted, Run: assign.Run, Fence: assign.Fence, At: startedAt}, nil)
 			}
-			m.mutex.Unlock()
-			m.sendAll(protocol.RunEvent{Type: protocol.TypeStarted, Run: assign.Run, Fence: assign.Fence, At: startedAt})
 		})
 		m.ended(kept, execution)
 	})
 }
 
-// ended takes an execution's end (B86): a pair still active is decided, its outcome kept durably
-// before finished is sent; a stopped or abandoned one reports nothing. Then the sandbox goes and its
-// release is kept and sent, which frees the slot (B84).
+// ended takes an execution's end (B86): a pair still executing is decided, its outcome kept durably
+// before finished is queued; a stopped or abandoned one reports nothing. Then the sandbox goes,
+// its release is kept and sent, and its slot frees (B84).
 func (m *Machine) ended(kept *pair, execution Execution) {
 	m.mutex.Lock()
-	decide := kept.state == Preparing || kept.state == Running
-	assign := kept.assign
-	m.mutex.Unlock()
+	decide := kept.state.executes()
 	if decide {
-		m.decide(kept, assign, execution)
-	}
-	release, removed := m.release(assign, execution)
-	if !removed {
-		return // the agent stops: the leftover stays, and its next start removes it (B86)
-	}
-	released := protocol.Released{Type: protocol.TypeReleased, Run: assign.Run, Fence: assign.Fence, Sandbox: release.Sandbox, Facts: release.Facts}
-	if err := m.options.Store.WriteReleased(released); err != nil {
-		m.report("runs.write_released", assign.Run, err)
-	}
-	m.mutex.Lock()
-	kept.occupies = false
-	delete(m.retiring, kept)
-	if kept.state == Stopping {
-		kept.state = Settled
-	} else {
-		kept.released = &released // sent again after a reconnect until the pair is settled (B84)
-	}
-	if kept.state == Settled {
-		if err := m.options.Store.RemoveReleased(assign.Run); err != nil {
-			m.report("runs.remove_released", assign.Run, err)
+		kept.state = Deciding
+		if m.stopped {
+			// the agent's stop ended it: its verdict says so, whatever the executor saw (B86)
+			execution.Outcome = protocol.Outcome{Verdict: "errored", Summary: SummaryAgentStopped}
 		}
 	}
 	m.mutex.Unlock()
-	m.sendAll(released, m.capacityLocked())
+	if decide && !m.decide(kept, execution) {
+		return // the agent closed while the outcome could not be kept: nothing is reported
+	}
+	release, removed := m.release(kept, execution)
+	if !removed {
+		return // the agent closed: the leftover stays, and its next start removes it (B86)
+	}
+	assign := kept.assign
+	released := protocol.Released{Type: protocol.TypeReleased, Run: assign.Run, Fence: assign.Fence, Sandbox: release.Sandbox, Facts: release.Facts}
+	if !m.retry("runs.write_released", Pair{Run: assign.Run, Fence: assign.Fence}, func() error { return m.options.Store.WriteReleased(released) }) {
+		return
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	kept.occupies, kept.executing = false, false
+	if kept.state == Stopping {
+		kept.state = Settled
+	}
+	m.releases[Pair{Run: assign.Run, Fence: assign.Fence}] = released
+	m.enqueueReleases()
 	m.startWaiting()
+	m.enqueueCapacity()
+	m.signalChanged()
 }
 
-// The backoff of a removal that left something (B66, B86).
-const (
-	releaseFirst = 500 * time.Millisecond
-	releaseCap   = 30 * time.Second
-)
+// decide keeps a pair's outcome durably, again with backoff while the write fails, and only then
+// queues finished (B86). A pair settled, retired or fenced meanwhile reports nothing and its kept
+// outcome goes. It answers false when the agent closed first.
+func (m *Machine) decide(kept *pair, execution Execution) bool {
+	assign := kept.assign
+	key := Pair{Run: assign.Run, Fence: assign.Fence}
+	held := protocol.Held{
+		Run: assign.Run, Fence: assign.Fence, Outcome: &execution.Outcome, Digest: execution.Digest, LogBytes: execution.LogBytes,
+		Stages: execution.Stages,
+	}
+	if !m.retry("runs.write_outcome", key, func() error { return m.options.Store.WriteOutcome(held) }) {
+		return false
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if kept.state != Deciding {
+		if err := m.options.Store.RemoveOutcome(key); err != nil { // superseded: never sent again
+			m.report("runs.remove_outcome", key, err)
+		}
+		return true
+	}
+	kept.state, kept.held = Decided, &held
+	m.enqueueFinished(kept)
+	return true
+}
 
 // release removes an execution's sandbox, again with backoff while something is left: the pair's
 // slot stays occupied and the agent counts a leftover meanwhile (B84, B86, B90). It answers false
-// when the agent stopped first.
-func (m *Machine) release(assign protocol.Assign, execution Execution) (Release, bool) {
+// when the agent closed first.
+func (m *Machine) release(kept *pair, execution Execution) (Release, bool) {
 	if execution.Release == nil {
 		return Release{}, true
 	}
-	wait := m.options.ReleaseBackoff
-	for attempt := 0; ; attempt++ {
-		release, err := execution.Release(context.Background())
-		if err == nil {
-			if attempt > 0 {
-				m.leftover(-1)
-			}
-			return release, true
-		}
-		if attempt == 0 {
+	var release Release
+	counted := false
+	removed := m.retry("runs.leftover", Pair{Run: kept.assign.Run, Fence: kept.assign.Fence}, func() error {
+		var err error
+		release, err = execution.Release(context.Background())
+		if err != nil && !counted {
+			counted = true
 			m.leftover(1)
 		}
-		m.report("runs.leftover", assign.Run, err)
+		return err
+	})
+	if counted && removed {
+		m.leftover(-1)
+	}
+	return release, removed
+}
+
+// retry runs work until it succeeds, with backoff from Backoff to 30 s, saying each failure on a
+// wide event; false when the agent closed first.
+func (m *Machine) retry(name string, key Pair, work func() error) bool {
+	wait := m.options.Backoff
+	for {
+		err := work()
+		if err == nil {
+			return true
+		}
+		m.report(name, key, err)
 		timer := time.NewTimer(wait)
 		select {
 		case <-timer.C:
 		case <-m.closing:
 			timer.Stop()
-			return Release{}, false
+			return false
 		}
-		wait = min(2*wait, releaseCap)
+		wait = min(2*wait, backoffCap)
 	}
 }
 
@@ -459,42 +567,53 @@ func (m *Machine) Leftovers() int {
 	return m.leftovers
 }
 
-// Close ends the retries of removals that left something; the agent's next start removes what
-// is left (B86).
-func (m *Machine) Close() { m.closeOnce.Do(func() { close(m.closing) }) }
-
-// decide keeps a pair's outcome durably, then sends finished (B86).
-func (m *Machine) decide(kept *pair, assign protocol.Assign, execution Execution) {
-	held := protocol.Held{
-		Run: assign.Run, Fence: assign.Fence, Outcome: &execution.Outcome, Digest: execution.Digest, LogBytes: execution.LogBytes,
-		Stages: execution.Stages,
-	}
-	if err := m.options.Store.WriteOutcome(held); err != nil {
-		m.report("runs.write_outcome", assign.Run, err) // finished goes all the same; a restart loses it
-	}
-	m.mutex.Lock()
-	kept.state, kept.held = Decided, &held
-	m.mutex.Unlock()
-	if m.send(finished(held)) != nil {
-		return // sent again at the next Deliver
-	}
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	if kept.state == Decided {
-		kept.state = Reported
-	}
-}
-
-// Fence is the self-fence (B85): every pair that executes stops at once and is abandoned until a
-// leader takes the list in a hello.
+// Fence is the self-fence (B85): every pair that executes or waits to stops at once and is
+// abandoned, and nothing starts until a welcome restores the leader's authority.
 func (m *Machine) Fence() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	for run, kept := range m.pairs {
-		if kept.state == Preparing || kept.state == Running {
+	m.fenced = true
+	for key, kept := range m.pairs {
+		switch {
+		case kept.state == Received:
+			kept.state, kept.occupies = Abandoned, false
+			m.abandoned[key] = true
+		case kept.state.executes():
 			kept.state = Abandoned
 			kept.stop()
-			m.abandoned[run] = kept.assign.Fence
+			m.abandoned[key] = true
+		}
+	}
+}
+
+// Stop is the agent's stop (B86): it reports no free slot, starts nothing more, stops every
+// executing pair, which reports `finished` errored "the agent stopped", removes and releases its
+// sandbox, and returns once every execution ended and the leader settled every verdict (one it had
+// not written would be dropped with the connection), or ctx ended.
+func (m *Machine) Stop(ctx context.Context) {
+	m.mutex.Lock()
+	m.stopped = true
+	for _, kept := range m.pairs {
+		if kept.state.executes() {
+			kept.stop()
+		}
+	}
+	m.enqueueCapacity()
+	m.mutex.Unlock()
+	for {
+		m.mutex.Lock()
+		pending := slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), func(kept *pair) bool {
+			return kept.executing || kept.state == Deciding || kept.state == Decided || kept.state == Reported
+		})
+		changed := m.changed
+		m.mutex.Unlock()
+		if !pending {
+			return
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -503,58 +622,128 @@ func (m *Machine) Fence() {
 func (m *Machine) Holding() bool {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	for _, kept := range m.pairs {
-		if kept.state == Preparing || kept.state == Running {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), func(kept *pair) bool { return kept.state.executes() })
 }
 
-// Wait waits for every execution started to end, after a stop or a fence.
+// Close ends the queue's sender and the retries of durable writes and removals; the agent's next
+// start takes what is left (B86). Wait waits for both and every execution.
+func (m *Machine) Close() { m.closeOnce.Do(func() { close(m.closing) }) }
+
+// Wait waits for every execution and the queue's sender to end; Close or a stop ends them.
 func (m *Machine) Wait() { m.wait.Wait() }
 
-// occupied are the runs whose slots are taken; the lock is held.
-func (m *Machine) occupied() []uuid.UUID {
-	occupied := []uuid.UUID{}
-	for _, run := range m.sortedRuns() {
-		if m.pairs[run].occupies {
-			occupied = append(occupied, run)
+// enqueueFinished queues a decided pair's finished; once written, the pair is reported. The lock
+// is held.
+func (m *Machine) enqueueFinished(kept *pair) {
+	m.enqueue(finished(*kept.held), func() {
+		if kept.state == Decided {
+			kept.state = Reported
 		}
-	}
-	for retired := range m.retiring {
-		if retired.occupies {
-			occupied = append(occupied, retired.assign.Run)
-		}
-	}
-	return occupied
+	})
 }
 
-// capacity is the agent's count of its slots (B84); the lock is held.
-func (m *Machine) capacity() protocol.CapacityReport {
+// enqueueReleases queues every kept release; the lock is held. A capacity queued after them and
+// delivered acknowledges them (B84).
+func (m *Machine) enqueueReleases() {
+	for _, key := range slices.SortedFunc(maps.Keys(m.releases), func(left, right Pair) int {
+		if less(left, right) {
+			return -1
+		}
+		return 1
+	}) {
+		m.enqueue(m.releases[key], nil)
+	}
+}
+
+// enqueueCapacity queues the agent's count of its slots as it stands (B84); the lock is held.
+// Once it is written on a delivering connection, the releases it reflects are dropped.
+func (m *Machine) enqueueCapacity() {
 	occupied := m.occupied()
 	free := max(0, m.options.Runs-len(occupied))
 	if m.stopped {
 		free = 0
 	}
-	return protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.options.Runs, Free: free, SeenSeq: m.seenSeq, Occupied: occupied}
+	reflected := slices.Collect(maps.Keys(m.releases))
+	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.options.Runs, Free: free, SeenSeq: m.seenSeq, Occupied: occupied}, func() {
+		for _, key := range reflected {
+			if err := m.options.Store.RemoveReleased(key); err != nil {
+				m.report("runs.remove_released", key, err)
+				continue
+			}
+			delete(m.releases, key)
+		}
+	})
 }
 
-// capacityLocked is capacity, taking the lock.
-func (m *Machine) capacityLocked() protocol.CapacityReport {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	return m.capacity()
-}
-
-// sortedRuns are the known runs in a fixed order; the lock is held.
-func (m *Machine) sortedRuns() []uuid.UUID {
-	runs := make([]uuid.UUID, 0, len(m.pairs))
-	for run := range m.pairs {
-		runs = append(runs, run)
+// enqueue appends a frame to the queue; the lock is held.
+func (m *Machine) enqueue(frame any, sent func()) {
+	m.outbox = append(m.outbox, outgoing{frame: frame, generation: m.generation, sent: sent})
+	select {
+	case m.outboxWake <- struct{}{}:
+	default:
 	}
-	sort.Slice(runs, func(left, right int) bool { return runs[left].String() < runs[right].String() })
-	return runs
+}
+
+// deliverQueue writes the queue's frames in order until Close. A frame that finds no connection is
+// dropped with the rest of its generation's queue: what must not be lost is queued again at the
+// next Deliver.
+func (m *Machine) deliverQueue() {
+	for {
+		select {
+		case <-m.outboxWake:
+		case <-m.closing:
+			return
+		}
+		for {
+			m.mutex.Lock()
+			if len(m.outbox) == 0 {
+				m.mutex.Unlock()
+				break
+			}
+			next := m.outbox[0]
+			m.outbox = m.outbox[1:]
+			m.mutex.Unlock()
+			err := m.options.Send(next.frame)
+			m.mutex.Lock()
+			if err != nil {
+				m.outbox = slices.DeleteFunc(m.outbox, func(queued outgoing) bool { return queued.generation == next.generation })
+			} else if next.sent != nil && next.generation == m.generation {
+				next.sent()
+			}
+			m.mutex.Unlock()
+		}
+	}
+}
+
+// occupied are the runs whose slots are taken; the lock is held.
+func (m *Machine) occupied() []uuid.UUID {
+	occupied := []uuid.UUID{}
+	for _, key := range m.sortedPairs() {
+		if m.pairs[key].occupies {
+			occupied = append(occupied, key.Run)
+		}
+	}
+	return occupied
+}
+
+// sortedPairs are the known pairs in a fixed order; the lock is held.
+func (m *Machine) sortedPairs() []Pair {
+	keys := slices.Collect(maps.Keys(m.pairs))
+	sort.Slice(keys, func(left, right int) bool { return less(keys[left], keys[right]) })
+	return keys
+}
+
+func less(left, right Pair) bool {
+	if left.Run != right.Run {
+		return left.Run.String() < right.Run.String()
+	}
+	return left.Fence < right.Fence
+}
+
+// signalChanged wakes a stop that waits; the lock is held.
+func (m *Machine) signalChanged() {
+	close(m.changed)
+	m.changed = make(chan struct{})
 }
 
 func finished(held protocol.Held) protocol.Finished {
@@ -568,21 +757,9 @@ func finished(held protocol.Held) protocol.Finished {
 	}
 }
 
-// send writes a frame; without a connection it is lost, and what must not be is sent again at
-// the next Deliver.
-func (m *Machine) send(frame any) error { return m.options.Send(frame) }
-
-func (m *Machine) sendAll(frames ...any) {
-	for _, frame := range frames {
-		if err := m.send(frame); err != nil {
-			return
-		}
-	}
-}
-
-// report says on a wide event that a durable write of the agent failed.
-func (m *Machine) report(name string, run uuid.UUID, err error) {
+// report says on a wide event that a durable write or a removal of the agent failed.
+func (m *Machine) report(name string, key Pair, err error) {
 	we := wideevent.Begin(m.options.Emitter, name)
-	we.UUID("run.id", run).Bool("degraded", true).Failure(err)
+	we.UUID("run.id", key.Run).Int64("run.fence", key.Fence).Bool("degraded", true).Failure(err)
 	we.Emit()
 }
