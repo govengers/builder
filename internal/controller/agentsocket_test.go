@@ -149,8 +149,15 @@ func TestAFakeAgentAnswersPingsBetweenItsTestsReads(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(testapplication.NewHello())
-	require.Never(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 3*time.Second, 50*time.Millisecond,
-		"connected past the 2 s idle bound without a read of its test")
+	// Looked at from the test's goroutine: require.Never would leave its last look running past the
+	// test's end, whose context then cancels that look's request.
+	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
+		require.Nil(t, agents(t, application)[0].DisconnectedAt, "connected past the 2 s idle bound without a read of its test")
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-t.Context().Done():
+		}
+	}
 	agent.Capacity(2, 2, 0) // the connection still carries frames
 	require.Nil(t, agents(t, application)[0].DisconnectedAt)
 }
