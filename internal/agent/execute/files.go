@@ -115,7 +115,10 @@ func mkdirDurably(directory string) error {
 	return nil
 }
 
-func syncDirectory(directory string) error {
+// syncDirectory syncs a directory's entries; a variable, the tests' seam (export_test.go).
+var syncDirectory = syncDirectoryEntries
+
+func syncDirectoryEntries(directory string) error {
 	handle, err := os.Open(directory) //nolint:gosec // G304: the agent's own directory
 	if err != nil {
 		return fmt.Errorf("sync %s: %w", directory, err)

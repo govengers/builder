@@ -19,13 +19,17 @@ type Session struct {
 	path     string
 
 	connection net.Conn
-	connecting sync.Mutex // guards connection's assignment against Close
+	connecting sync.Mutex // guards connection and closed: Accept publishes, Close ends
+	closed     bool
 	writing    sync.Mutex // one frame at a time
 	messages   chan protocol.Message
 	ended      chan struct{}
 	done       chan struct{} // closed by Close: nobody reads Messages any more
 	closing    sync.Once
 	err        error // why the reading ended: nil before, io.EOF for a clean close
+
+	decode   func(frame protocol.Frame) (protocol.Message, error) // protocol.DecodeFromRunner; a test's seam
+	accepted func()                                               // runs before Accept publishes the connection; a test's seam
 }
 
 // Listen creates the runner's socket at path, open to every user: the runner runs under the
@@ -38,7 +42,10 @@ func Listen(path string) (*Session, error) {
 	if err := os.Chmod(path, 0o666); err != nil { //nolint:gosec // G302: the sandbox's user connects to it
 		return nil, errors.Join(fmt.Errorf("open the runner's socket: %w", err), listener.Close())
 	}
-	return &Session{listener: listener, path: path, messages: make(chan protocol.Message, 64), ended: make(chan struct{}), done: make(chan struct{})}, nil
+	return &Session{
+		listener: listener, path: path, messages: make(chan protocol.Message, 64), ended: make(chan struct{}), done: make(chan struct{}),
+		decode: protocol.DecodeFromRunner, accepted: func() {},
+	}, nil
 }
 
 // Accept takes the runner's first connection and its hello by deadline, closes the listener,
@@ -59,7 +66,13 @@ func (s *Session) Accept(ctx context.Context, deadline time.Time) (protocol.Hell
 		_ = connection.Close()
 		return protocol.Hello{}, closeErr
 	}
+	s.accepted()
 	s.connecting.Lock()
+	if s.closed { // Close came first: it cannot close what it did not see
+		s.connecting.Unlock()
+		_ = connection.Close()
+		return protocol.Hello{}, errors.New("the runner's session is closed")
+	}
 	s.connection = connection
 	s.connecting.Unlock()
 	if err := connection.SetReadDeadline(deadline); err != nil {
@@ -77,7 +90,7 @@ func (s *Session) Accept(ctx context.Context, deadline time.Time) (protocol.Hell
 	if err := connection.SetReadDeadline(time.Time{}); err != nil { // the frames that follow wait as long as the command runs
 		return protocol.Hello{}, err
 	}
-	message, err := protocol.DecodeFromRunner(frame)
+	message, err := s.decode(frame)
 	if err != nil {
 		return protocol.Hello{}, fmt.Errorf("the runner's hello: %w", err)
 	}
@@ -93,13 +106,18 @@ func (s *Session) Accept(ctx context.Context, deadline time.Time) (protocol.Hell
 // protocol; then Ended is closed with Err set.
 func (s *Session) read() {
 	defer close(s.ended)
+	defer func() { // a panic ends this connection's reading, never the agent (CON-001)
+		if recovered := recover(); recovered != nil {
+			s.err = fmt.Errorf("the runner's frames: %w: panic: %v", protocol.ErrBroken, recovered)
+		}
+	}()
 	for {
 		frame, err := protocol.ReadFrame(s.connection)
 		if err != nil {
 			s.err = err
 			return
 		}
-		message, err := protocol.DecodeFromRunner(frame)
+		message, err := s.decode(frame)
 		if err != nil {
 			s.err = err
 			return
@@ -147,7 +165,11 @@ func (s *Session) Send(message protocol.Message, deadline time.Time) error {
 func (s *Session) Close() error {
 	s.closing.Do(func() { close(s.done) })
 	var errs []error
-	if connection := s.current(); connection != nil {
+	s.connecting.Lock()
+	s.closed = true
+	connection := s.connection
+	s.connecting.Unlock()
+	if connection != nil {
 		errs = append(errs, connection.Close()) // a blocked write returns
 	}
 	if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {

@@ -128,3 +128,48 @@ func TestASessionBoundsTheHelloAndEveryWrite(t *testing.T) {
 	}
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded, "a full socket buffer fails the write by its deadline")
 }
+
+// A panic while the runner's frames are read ends the session's reading, never the agent: Ended
+// closes and Err says so (CON-001).
+func TestAPanicInTheReaderEndsTheSession(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(shortDirectory(t), "agent.sock")
+	session, err := execute.Listen(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+	session.SetDecode(func(frame protocol.Frame) (protocol.Message, error) {
+		if frame.Type == protocol.TypeHello {
+			return protocol.DecodeFromRunner(frame)
+		}
+		panic("a decoder's bug")
+	})
+	connection := runner(t, path)
+	send(t, connection, protocol.Hello{Version: protocol.Version, PID: 1})
+	_, err = session.Accept(t.Context(), time.Now().Add(5*time.Second))
+	require.NoError(t, err)
+	send(t, connection, protocol.Output("x"))
+	select {
+	case <-session.Ended():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session did not end")
+	}
+	require.ErrorIs(t, session.Err(), protocol.ErrBroken)
+	require.ErrorContains(t, session.Err(), "a decoder's bug")
+}
+
+// A Close between Accept taking the runner's connection and publishing it closes that connection:
+// Accept answers an error and starts no reader after the shutdown.
+func TestACloseDuringAcceptClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(shortDirectory(t), "agent.sock")
+	session, err := execute.Listen(path)
+	require.NoError(t, err)
+	session.SetAccepted(func() { _ = session.Close() })
+	connection := runner(t, path)
+	send(t, connection, protocol.Hello{Version: protocol.Version, PID: 1})
+	_, err = session.Accept(t.Context(), time.Now().Add(5*time.Second))
+	require.ErrorContains(t, err, "closed")
+	require.NoError(t, connection.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = connection.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF, "the runner sees its connection end")
+}
