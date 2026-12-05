@@ -35,6 +35,7 @@ type AgentDispatch struct {
 	logs           *runlog.Logs
 	emitter        wideevent.Emitter
 	attemptTimeout time.Duration
+	verdictBackoff func(attempt int) time.Duration
 
 	mutex   sync.Mutex
 	ctx     context.Context //nolint:containedctx // Run's, which the writes it starts outlive their callers on
@@ -103,7 +104,9 @@ const assignRetry = time.Second
 // AgentDispatchOptions configure an AgentDispatch. AgentHub, RunService, Logs (the copies of the
 // agents' logs, B89) and Emitter are required;
 // RecordAttemptTimeout bounds one write or read of the record, zero is 10 s; AfterFunc arms the
-// graces and backstops, nil is time.AfterFunc.
+// graces and backstops, nil is time.AfterFunc; VerdictBackoff is the wait before a verdict's next
+// write after its attempt-th failed, nil is the server's backoff (1 s doubling to 30 s), a test's
+// shorter one.
 type AgentDispatchOptions struct {
 	AgentHub             *AgentHub
 	RunService           *RunService
@@ -113,9 +116,10 @@ type AgentDispatchOptions struct {
 	AfterFunc            func(delay time.Duration, work func()) func() bool
 	// Stages observes a verdict's stage durations (the execution's, B8); Registerer and Namespace
 	// take the dispatch's metrics.
-	Stages     StageObserver
-	Registerer prometheus.Registerer
-	Namespace  string
+	VerdictBackoff func(attempt int) time.Duration
+	Stages         StageObserver
+	Registerer     prometheus.Registerer
+	Namespace      string
 }
 
 // StageObserver observes the stage durations of a run that finished (ExecutionService).
@@ -136,8 +140,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	dispatch := &AgentDispatch{
 		hub: options.AgentHub, runs: options.RunService, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
-		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout),
-		agents:         map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
+		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
+		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
@@ -145,6 +149,9 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		endedSince: options.RunService.EndedOnAgentsSince,
 		reconciled: options.AgentHub.Reconciled,
 		graces:     map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
+	}
+	if options.VerdictBackoff != nil {
+		dispatch.verdictBackoff = options.VerdictBackoff
 	}
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }

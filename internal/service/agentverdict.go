@@ -140,7 +140,7 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 // report, more of the copy); false when the verdict ends meanwhile: the server stops, or it ended
 // elsewhere (the run ended, the connection went).
 func (d *AgentDispatch) awaitVerdict(ctx context.Context, verdict *pendingVerdict, attempt int) bool {
-	backoff := time.NewTimer(retryBackoff(attempt))
+	backoff := time.NewTimer(d.verdictBackoff(attempt))
 	defer backoff.Stop()
 	select {
 	case <-ctx.Done():

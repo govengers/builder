@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,7 +63,7 @@ func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, exec
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: a.Agents, RunService: a.Runs, Logs: execution.Logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
 		Stages: execution.Executions, Registerer: metrics, Namespace: server.Namespace,
-		AfterFunc: options.AgentAfterFunc,
+		AfterFunc: options.AgentAfterFunc, VerdictBackoff: options.AgentVerdictBackoff,
 	})
 	require.NoError(t, err)
 	return dispatch
@@ -75,12 +76,23 @@ func (a *Application) IssueAgentKey(t *testing.T, name string) (uuid.UUID, strin
 }
 
 // FakeAgent is an agent's side of the agents' socket for the tests (B82): it dials, says hello
-// and reads and writes frames as a test says, on a real socket.
+// and reads and writes frames as a test says, on a real socket. A reader of its own takes every
+// frame as it comes, so the agent answers the server's pings while a test does something else for
+// longer than the server's idle bound, as a real agent does; the test reads the frames it queued.
 type FakeAgent struct {
 	t          *testing.T
 	Connection *websocket.Conn
 	// Welcome is the leader's answer to Hello.
 	Welcome protocol.Welcome
+
+	mutex   sync.Mutex
+	frames  [][]byte      // text frames read and not yet taken
+	done    bool          // the reader ended; err says why
+	err     error         // set with done
+	arrived chan struct{} // wakes a read: a frame was queued
+	ended   chan struct{} // wakes a read and the test's end: the reader ended
+	// waiting, when set, runs when a read found nothing and is about to wait (a test of Next).
+	waiting func()
 }
 
 // AgentDial are a fake agent's dial: its key, and the subprotocols it offers (the version's when
@@ -91,7 +103,12 @@ type AgentDial struct {
 	// WriteBufferSize, when set, bounds the dialer's write buffer: a larger message goes out in
 	// several frames.
 	WriteBufferSize int
+	// Silent agents answer no ping: the server hears nothing from them after their last frame.
+	Silent bool
 }
+
+// ErrNoFrame is a read that found no frame within its bound.
+var ErrNoFrame = errors.New("no frame from the server within the bound")
 
 // DialAgent dials the agents' socket of the application as dial says.
 func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
@@ -109,8 +126,76 @@ func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
 	connection, response, err := dialer.DialContext(t.Context(), url, header)
 	require.NoError(t, err)
 	_ = response.Body.Close()
-	t.Cleanup(func() { _ = connection.Close() })
-	return &FakeAgent{t: t, Connection: connection}
+	return newFakeAgent(t, connection, dial.Silent)
+}
+
+// newFakeAgent starts the reader of an agent's connection; the test's end closes it.
+func newFakeAgent(t *testing.T, connection *websocket.Conn, silent bool) *FakeAgent {
+	t.Helper()
+	agent := &FakeAgent{t: t, Connection: connection, arrived: make(chan struct{}, 1), ended: make(chan struct{})}
+	if silent {
+		connection.SetPingHandler(func(string) error { return nil })
+	}
+	go agent.read()
+	t.Cleanup(func() {
+		_ = connection.Close()
+		<-agent.ended
+	})
+	return agent
+}
+
+// read takes every frame of the connection until it ends; the default ping handler answers the
+// server's pings on the way.
+func (f *FakeAgent) read() {
+	defer close(f.ended)
+	for {
+		kind, data, err := f.Connection.ReadMessage()
+		f.mutex.Lock()
+		if err != nil {
+			f.err, f.done = err, true
+			f.mutex.Unlock()
+			return
+		}
+		if kind == websocket.TextMessage {
+			f.frames = append(f.frames, data)
+		}
+		f.mutex.Unlock()
+		select {
+		case f.arrived <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Next takes the next text frame the server sent within within: ErrNoFrame when none came, the
+// connection's end (a *websocket.CloseError for a close frame) once every frame before it was
+// taken. The queue and the end are read together under the mutex; the channels only wake.
+func (f *FakeAgent) Next(within time.Duration) ([]byte, error) {
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	for {
+		f.mutex.Lock()
+		if len(f.frames) > 0 {
+			data := f.frames[0]
+			f.frames = f.frames[1:]
+			f.mutex.Unlock()
+			return data, nil
+		}
+		done, err := f.done, f.err
+		f.mutex.Unlock()
+		if done {
+			return nil, err
+		}
+		if f.waiting != nil {
+			f.waiting()
+		}
+		select {
+		case <-f.arrived:
+		case <-f.ended:
+		case <-timer.C:
+			return nil, ErrNoFrame
+		}
+	}
 }
 
 // NewHello is a valid hello of a fresh session with two slots.
@@ -148,34 +233,32 @@ func (f *FakeAgent) Hello(hello protocol.Hello) protocol.Welcome {
 	return f.Welcome
 }
 
-// ReadText reads the next text frame, answering the server's pings on the way.
+// ReadText reads the next text frame.
 func (f *FakeAgent) ReadText() []byte {
 	f.t.Helper()
-	require.NoError(f.t, f.Connection.SetReadDeadline(time.Now().Add(20*time.Second)))
-	for {
-		kind, data, err := f.Connection.ReadMessage()
-		require.NoError(f.t, err)
-		if kind == websocket.TextMessage {
-			return data
-		}
-	}
+	data, err := f.Next(20 * time.Second)
+	require.NoError(f.t, err)
+	return data
 }
 
-// AwaitClose reads until the server closes the connection and answers its close code.
+// AwaitClose waits until the server closes the connection and answers its close code; text frames
+// on the way are skipped.
 func (f *FakeAgent) AwaitClose() int {
 	f.t.Helper()
-	require.NoError(f.t, f.Connection.SetReadDeadline(time.Now().Add(30*time.Second)))
-	for {
-		_, _, err := f.Connection.ReadMessage()
-		if err == nil {
-			continue
-		}
-		var closed *websocket.CloseError
-		if errors.As(err, &closed) {
-			return closed.Code
-		}
-		f.t.Fatalf("the connection ended without a close frame: %v", err)
+	select {
+	case <-f.ended:
+	case <-time.After(30 * time.Second):
+		f.t.Fatal("the server did not close the connection within 30 s")
 	}
+	f.mutex.Lock()
+	err := f.err
+	f.mutex.Unlock()
+	var closed *websocket.CloseError
+	if errors.As(err, &closed) {
+		return closed.Code
+	}
+	f.t.Fatalf("the connection ended without a close frame: %v", err)
+	return 0
 }
 
 // Read reads text frames until one of frameType and decodes it into frame; other frames on the way
