@@ -461,6 +461,46 @@ func TestALongPathIsRefused(t *testing.T) {
 	require.EqualError(t, err, model.CutPath().Error(), "a changed directory's name counts in the paths below it")
 }
 
+// A path of exactly 4096 bytes is within the bound wherever it is counted: ending in an empty
+// directory, it passes when its subtree is counted first and again where the counted subtree is
+// named at the same depth (review of W9a A1: the height of an empty directory counted a slash
+// below it).
+func TestAPathOfExactlyTheBoundIsCounted(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	repository := repositories.Path(project)
+	empty := rawTree(t, caller, repository, func(func(mode, name, id string)) {})
+	// p/ (2 bytes), 15 names of 255 bytes each with its slash (3 840), an empty directory of 254:
+	// 4 096 bytes.
+	chain := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", strings.Repeat("e", 254), empty) })
+	for range 15 {
+		inner := chain
+		chain = rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", strings.Repeat("d", 255), inner) })
+	}
+	tree := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "p", chain)
+		add("40000", "q", chain)
+	})
+	bounds := model.TreeBounds{MaximumFiles: 10_000, MaximumBytes: 1 << 20}
+
+	_, err := repositories.Walk(t.Context(), project, tree, bounds)
+	require.NoError(t, err, "the walk")
+	_, err = repositories.Difference(t.Context(), project, empty, tree, bounds)
+	require.NoError(t, err, "the difference")
+
+	longer := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", "p", chain)
+		add("40000", "qq", chain)
+	})
+	_, err = repositories.Walk(t.Context(), project, longer, bounds)
+	require.EqualError(t, err, model.CutPath().Error(), "one byte more, named again, is over")
+	_, err = repositories.Difference(t.Context(), project, empty, longer, bounds)
+	require.EqualError(t, err, model.CutPath().Error())
+}
+
 // A count whose context ends while git answers ends at once, with every git process and every
 // goroutine of it gone (review of W8c: the batch reader deadlocked on cancellation).
 func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests not running
