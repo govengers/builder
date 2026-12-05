@@ -112,3 +112,32 @@ func allocatedDuring(work func()) uint64 {
 	runtime.ReadMemStats(&after)
 	return after.TotalAlloc - before.TotalAlloc
 }
+
+// The writer's own guard behind intake's: a tree whose directories name one subtree twice at every
+// level is refused at MaximumEntries, its directories written only up to the bound.
+func TestTheWriterRefusesMoreEntriesThanItsBound(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	tree := source.gitInput("", "mktree")
+	for range 10 {
+		tree = source.gitInput("040000 tree "+tree+"\ta\n040000 tree "+tree+"\tb\n", "mktree")
+	}
+	commit := source.git("commit-tree", tree, "-m", "2 046 directories in 11 tree objects")
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 200})
+	require.NoError(t, err)
+	directory := filepath.Join(t.TempDir(), "workspace")
+
+	err = workspaces.Prepare(t.Context(), workspace.Preparation{Source: source.gitDirectory(), Directory: directory, Tree: tree, Commit: commit})
+
+	require.ErrorIs(t, err, workspace.ErrTree)
+	require.ErrorContains(t, err, "more than 200 files and directories")
+	written := 0
+	require.NoError(t, filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
+		if entry.IsDir() && entry.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		written++
+		return err
+	}))
+	require.LessOrEqual(t, written, 201, "the workspace and at most 200 entries")
+}

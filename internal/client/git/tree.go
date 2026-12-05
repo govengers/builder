@@ -197,6 +197,11 @@ type counter struct {
 	subtrees map[objectID]model.TreeTotals
 	heights  map[objectID]int
 	sizes    map[objectID]int64
+	// expanded are each counted subtree's entries, files and directories, every subtree below it
+	// counted as often as it is named: git stores a repeated subtree once, but a workspace holds
+	// each of its names, so every name of a subtree counted before charges them again against
+	// MaximumEntries.
+	expanded map[objectID]int64
 }
 
 // subtree is a tree entry left to read later: its id and the bytes its name adds to a path.
@@ -210,7 +215,7 @@ func (r *Repositories) openCounter(ctx context.Context, project uuid.UUID, limit
 	if err := r.Ensure(ctx, project); err != nil {
 		return nil, err
 	}
-	counting := &counter{limit: limit, subtrees: map[objectID]model.TreeTotals{}, heights: map[objectID]int{}, sizes: map[objectID]int64{}}
+	counting := &counter{limit: limit, subtrees: map[objectID]model.TreeTotals{}, heights: map[objectID]int{}, sizes: map[objectID]int64{}, expanded: map[objectID]int64{}}
 	var err error
 	if counting.newTrees, err = r.openObjects(ctx, project); err != nil {
 		return nil, err
@@ -331,7 +336,7 @@ func (c *counter) count(id objectID, isNew bool, prefix int) (model.TreeTotals, 
 	if err != nil {
 		return model.TreeTotals{}, err
 	}
-	totals, height := read.totals, read.height
+	totals, height, expanded := read.totals, read.height, read.entries
 	for _, entry := range read.below {
 		counted, err := c.count(entry.id, isNew, prefix+entry.nameLength+1)
 		if err != nil {
@@ -339,8 +344,9 @@ func (c *counter) count(id objectID, isNew bool, prefix int) (model.TreeTotals, 
 		}
 		totals = totals.Plus(counted)
 		height = max(height, entry.nameLength+pathBelow(c.heights[entry.id]))
+		expanded += c.expanded[entry.id]
 	}
-	c.subtrees[id], c.heights[id] = totals, height
+	c.subtrees[id], c.heights[id], c.expanded[id] = totals, height, expanded
 	return totals, nil
 }
 
@@ -348,6 +354,9 @@ func (c *counter) count(id objectID, isNew bool, prefix int) (model.TreeTotals, 
 // the bound at this depth (an empty subtree has none below it: its own name was checked where it
 // is named), and a new side's totals against the bounds.
 func (c *counter) countAgain(id objectID, totals model.TreeTotals, isNew bool, prefix int) error {
+	if err := c.charge(c.expanded[id], isNew); err != nil {
+		return err
+	}
 	if height := c.heights[id]; height > 0 {
 		if err := c.checkPath(prefix+height, isNew); err != nil {
 			return err
@@ -355,6 +364,20 @@ func (c *counter) countAgain(id objectID, totals model.TreeTotals, isNew bool, p
 	}
 	if isNew {
 		return c.add(totals)
+	}
+	return nil
+}
+
+// charge adds entries a side holds without reading them again (a subtree counted before) to the
+// side's entries; past MaximumEntries the side is refused as a tree read past it would be.
+func (c *counter) charge(entries int64, isNew bool) error {
+	side := &c.oldEntries
+	if isNew || c.oldTrees == nil {
+		side = &c.newEntries
+	}
+	*side += entries
+	if c.limit.tooManyEntries(*side) {
+		return c.structural(c.limit.bounds.CutEntries(), isNew)
 	}
 	return nil
 }
@@ -368,11 +391,12 @@ func pathBelow(height int) int {
 	return 1 + height
 }
 
-// readTree is one tree read: its leaves' totals, its longest name, and its subtrees.
+// readTree is one tree read: its leaves' totals, its longest name, its entries and its subtrees.
 type readTree struct {
-	totals model.TreeTotals
-	height int
-	below  []subtree
+	totals  model.TreeTotals
+	height  int
+	entries int64
+	below   []subtree
 }
 
 // leaves reads one tree and counts its leaves, and answers its longest name; its subtrees it
@@ -389,6 +413,7 @@ func (c *counter) leaves(id objectID, isNew bool, prefix int) (readTree, error) 
 			return read, err
 		}
 		read.height = max(read.height, len(entry.name))
+		read.entries++
 		if err := c.checkPath(prefix+len(entry.name), isNew); err != nil {
 			return readTree{}, err
 		}

@@ -19,7 +19,8 @@ const (
 	emptyTreeSHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
 )
 
-// gitCall is one git process: in the work tree directory, or on the git directory gitDirectory.
+// gitCall is one git process: in the workspace directory (its .git and work tree named outright),
+// or on the git directory gitDirectory.
 type gitCall struct {
 	directory    string
 	gitDirectory string
@@ -37,11 +38,13 @@ func (w *Workspaces) run(ctx context.Context, call gitCall) ([]byte, error) {
 		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.attributesFile=" + os.DevNull,
 		"-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "submodule.recurse=false",
 	}
-	if call.gitDirectory != "" {
+	switch {
+	case call.gitDirectory != "":
 		arguments = append(arguments, "--git-dir="+call.gitDirectory)
-	}
-	if call.directory != "" {
-		arguments = append(arguments, "-C", call.directory)
+	case call.directory != "":
+		// The workspace's own repository named outright: a workspace whose .git is missing never
+		// resolves to a repository above it.
+		arguments = append(arguments, "-C", call.directory, "--git-dir="+filepath.Join(call.directory, ".git"), "--work-tree="+call.directory)
 	}
 	environment := append([]string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + w.home, "XDG_CONFIG_HOME=" + filepath.Join(w.home, ".config"), "LANG=C", "TZ=UTC",

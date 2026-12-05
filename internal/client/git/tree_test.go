@@ -491,6 +491,22 @@ func TestAPathOfExactlyTheBoundIsCounted(t *testing.T) {
 	_, err = repositories.Difference(t.Context(), project, empty, tree, bounds)
 	require.NoError(t, err, "the difference")
 
+	// Two sibling empty directories at the boundary: the second names the empty tree counted for
+	// the first, and its own name was checked where it is named.
+	siblings := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+		add("40000", strings.Repeat("e", 253)+"1", empty)
+		add("40000", strings.Repeat("e", 253)+"2", empty)
+	})
+	for range 15 {
+		inner := siblings
+		siblings = rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", strings.Repeat("d", 255), inner) })
+	}
+	siblingTree := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", "p", siblings) })
+	_, err = repositories.Walk(t.Context(), project, siblingTree, bounds)
+	require.NoError(t, err, "the walk, sibling empty directories")
+	_, err = repositories.Difference(t.Context(), project, empty, siblingTree, bounds)
+	require.NoError(t, err, "the difference, sibling empty directories")
+
 	longer := rawTree(t, caller, repository, func(add func(mode, name, id string)) {
 		add("40000", "p", chain)
 		add("40000", "qq", chain)
@@ -499,6 +515,41 @@ func TestAPathOfExactlyTheBoundIsCounted(t *testing.T) {
 	require.EqualError(t, err, model.CutPath().Error(), "one byte more, named again, is over")
 	_, err = repositories.Difference(t.Context(), project, empty, longer, bounds)
 	require.EqualError(t, err, model.CutPath().Error())
+}
+
+// Git stores a repeated subtree once, a workspace holds each of its names: a tree of 10 levels whose
+// every directory names one empty-ended subtree twice is 11 tree objects but 2 046 directories, and
+// is refused at MaximumEntries 200 by the walk and the difference (review of W9a A1).
+func TestRepeatedSubtreesCountEveryName(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	repository := repositories.Path(project)
+	empty := rawTree(t, caller, repository, func(func(mode, name, id string)) {})
+	doubled := func(levels int) string {
+		tree := empty
+		for range levels {
+			inner := tree
+			tree = rawTree(t, caller, repository, func(add func(mode, name, id string)) {
+				add("40000", "a", inner)
+				add("40000", "b", inner)
+			})
+		}
+		return tree
+	}
+	bounds := model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20}
+
+	_, err := repositories.Walk(t.Context(), project, doubled(10), bounds)
+	require.EqualError(t, err, bounds.CutEntries().Error(), "the walk")
+	_, err = repositories.Difference(t.Context(), project, empty, doubled(10), bounds)
+	require.EqualError(t, err, bounds.CutEntries().Error(), "the difference")
+
+	_, err = repositories.Walk(t.Context(), project, doubled(6), bounds) // 126 directories
+	require.NoError(t, err, "within the bound")
+	_, err = repositories.Difference(t.Context(), project, empty, doubled(6), bounds)
+	require.NoError(t, err)
 }
 
 // A count whose context ends while git answers ends at once, with every git process and every

@@ -31,6 +31,9 @@ import (
 // written: ..."; every other failure of a preparation is the pool's (B91).
 var ErrTree = errors.New("the tree cannot be written")
 
+// errPanicked ends a session whose writer panicked.
+var errPanicked = errors.New("workspace: the writer panicked")
+
 // ErrMismatch is a workspace whose index, hashed from the files written, does not name the tree.
 var ErrMismatch = errors.New("the workspace does not match the tree")
 
@@ -41,13 +44,21 @@ type Options struct {
 	Home   string
 	Runner process.Runner
 	Git    string
+	// MaximumEntries bounds the files and directories one preparation writes (default
+	// DefaultMaximumEntries): a guard behind intake's own bound (B92), which charges every name of
+	// a repeated subtree.
+	MaximumEntries int64
 }
+
+// DefaultMaximumEntries is twice the default bound of a workspace's files (B71).
+const DefaultMaximumEntries = 400_000
 
 // Workspaces prepares workspaces from a git object store.
 type Workspaces struct {
-	home   string
-	runner process.Runner
-	git    string
+	home           string
+	runner         process.Runner
+	git            string
+	maximumEntries int64
 }
 
 // New checks the options.
@@ -55,7 +66,10 @@ func New(options *Options) (*Workspaces, error) {
 	if options == nil || !filepath.IsAbs(options.Home) {
 		return nil, errors.New("workspace: Options needs an absolute Home")
 	}
-	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git}
+	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, maximumEntries: options.MaximumEntries}
+	if created.maximumEntries <= 0 {
+		created.maximumEntries = DefaultMaximumEntries
+	}
 	if created.runner == nil {
 		created.runner = process.Exec{}
 	}
@@ -121,10 +135,21 @@ func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*o
 	if err != nil {
 		return nil, err
 	}
+	closed := false
+	defer func() {
+		if !closed { // a panic below: git is stopped and waited for before it goes on
+			_ = writing.close(errPanicked)
+		}
+	}()
+	entries := int64(0)
 	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, func(listed entry) error {
+		if entries++; entries > w.maximumEntries {
+			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.maximumEntries)
+		}
 		objects.add(listed.id)
 		return writing.write(listed)
 	})
+	closed = true
 	if err := writing.close(listed); err != nil {
 		return nil, err
 	}
