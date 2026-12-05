@@ -690,10 +690,13 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 }
 
 // failingKeeps is a remote whose keep of a push without a base never succeeds; it hands over the
-// deadline of every read of a pushed snapshot (the taking's and the keep's).
+// deadline of every read of a pushed snapshot (the taking's and the keep's). Only the first read
+// runs git: the keep's answers the same snapshot at once, so the keep reaches its failing accept
+// within its reserve however slow git is on a busy runner.
 type failingKeeps struct {
 	*git.Repositories
 	deadlines chan time.Time
+	read      *sync.Map // run id to its snapshot as git read it first
 }
 
 func (f failingKeeps) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
@@ -702,7 +705,14 @@ func (f failingKeeps) Snapshot(ctx context.Context, project, run uuid.UUID) (mod
 	case f.deadlines <- deadline:
 	default: // the test reads the first two
 	}
-	return f.Repositories.Snapshot(ctx, project, run)
+	if snapshot, found := f.read.Load(run); found {
+		return snapshot.(model.Snapshot), nil //nolint:forcetypeassert // the map holds snapshots only
+	}
+	snapshot, err := f.Repositories.Snapshot(ctx, project, run)
+	if err == nil {
+		f.read.Store(run, snapshot)
+	}
+	return snapshot, err
 }
 
 func (f failingKeeps) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
@@ -721,10 +731,9 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		// The keep's ref read must reach its failing accept within the reserve on a busy runner.
 		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
-			return failingKeeps{Repositories: remote, deadlines: deadlines}
+			return failingKeeps{Repositories: remote, deadlines: deadlines, read: &sync.Map{}}
 		},
 	}))
 	projectID, _ := project(t, application)
@@ -826,6 +835,71 @@ func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
 	late, err := application.Runs.ByID(t.Context(), kept.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, late.State)
+}
+
+// slowSnapshots is the git remote whose first snapshot read takes delay, as a loaded host's git
+// would.
+type slowSnapshots struct {
+	*git.Repositories
+	delay time.Duration
+	slow  *atomic.Bool
+}
+
+func (s slowSnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	if s.slow.CompareAndSwap(true, false) {
+		time.Sleep(s.delay)
+	}
+	return s.Repositories.Snapshot(ctx, project, run)
+}
+
+// A push whose taking spent the count's part of its window before the count began (a slow read
+// of its snapshot on a loaded host) is kept for a later count like one that found no free count,
+// never failed: the window's end, not the push, cut its count (B92). Before, the count's first
+// read of the record ran on the spent window, failed, and the push was neither taken nor kept.
+func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
+	t.Parallel()
+	slow := &atomic.Bool{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return slowSnapshots{Repositories: remote, delay: keepingWindow - keepingReserve + 500*time.Millisecond, slow: slow}
+		},
+	})
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	slow.Store(true)
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+
+	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Equal(t, "waiting for a count", pushed["git"].(map[string]any)["push"], "kept, not failed: %v", pushed)
+	require.Contains(t, pushed["git"].(map[string]any)["count_error"], "context deadline exceeded", "the cut is on the push's event (LOG-002)")
+	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
+}
+
+// A count that fails within its part of the window for a reason of its own (here its walk of the
+// tree) still fails the push: only the window's end keeps a push for a later count (B92).
+func TestACountThatFailsWithinItsWindowFailsThePush(t *testing.T) {
+	t.Parallel()
+	trees := &scriptedTrees{failing: 1}
+	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
+	}))
+	project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("pushed.go", "package pushed\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+
+	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+	require.Equal(t, "failure", pushed["outcome"], "failed, not kept: %v", pushed)
+	require.Contains(t, pushed["error"], "a moment's trouble")
+	require.Zero(t, application.Execution.Intake.WaitingCounts(), "not kept for a later count")
 }
 
 // A landed push kept for a later count is forgotten once its run leaves `waiting`, whichever way:
