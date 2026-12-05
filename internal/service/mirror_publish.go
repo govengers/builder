@@ -115,11 +115,13 @@ func (p *MirrorPublisher) PublishDeletions(ctx context.Context, publication Mirr
 // ctx lives (the leader's), only under the origin generation the fetch began with (checked first),
 // and only under its URL generation (verified inside each transaction).
 //
-// The plan (the mirror's heads, the first-parent walks) is made without a lock or a hold. A step
-// with a pack then holds the repository's objects (B117's hold 3) from the presence check of a
-// refetch's pack through both transactions: no collection window reads the refs in between. The
-// project's lock (B114) is taken last, inside the hold, around the withdrawal of trust and the two
-// transactions only; their old values fail a plan that went stale meanwhile.
+// The plan (the mirror's heads, the first-parent walks) is made without a lock or a hold; a step
+// with nothing to import or publish ends there. A step with a fetch then holds the repository's
+// objects (B117's hold 3) from the presence check of a refetch's pack through both transactions:
+// no collection window reads the refs in between. The project's lock (B114) is taken last, inside
+// the hold, around the withdrawal of trust and the two transactions only; their old values fail a
+// plan that went stale meanwhile. An import's request for a consolidation, a database write, comes
+// after the hold: a hold covers git work only.
 func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublication) (*MirrorPublished, error) {
 	if err := p.checkFence(ctx, publication); err != nil {
 		return nil, err
@@ -133,21 +135,36 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 		return nil, err
 	}
 	published := &MirrorPublished{}
+	if plan.empty() && (publication.Fetched == nil || publication.Fetched.Pack == "") {
+		return published, nil // unchanged: no hold, no lock, no wait for a window
+	}
+	if err := p.publish(ctx, publication, plan, published); err != nil {
+		return published, err
+	}
+	if published.Imported {
+		published.ConsolidationFailure = p.consolidateIfNeeded(ctx, publication.Project)
+	}
+	return published, nil
+}
+
+// publish holds the objects for a step with a fetch, imports its pack and publishes the plan under
+// the project's lock.
+func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublication, plan *publicationPlan, published *MirrorPublished) error {
 	if publication.Fetched != nil {
 		held, release, err := p.repositories.Hold(ctx, publication.Project, model.HoldFetch)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		defer release()
 		ctx = held
 		if err := p.importPack(ctx, publication, published); err != nil {
-			return published, err
+			return err
 		}
 	}
 	unlock := p.locks.Lock(publication.Project)
 	defer unlock()
 	if err := ctx.Err(); err != nil {
-		return published, fmt.Errorf("mirror: publish: %w", err)
+		return fmt.Errorf("mirror: publish: %w", err)
 	}
 	if p.trust != nil {
 		if withdrawn := plan.withdrawn(publication.Selection); len(withdrawn) > 0 {
@@ -155,18 +172,18 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 		}
 	}
 	if err := p.repositories.PublishMirror(ctx, publication.Project, publication.URLGeneration, plan.first); err != nil {
-		return published, err
+		return err
 	}
 	plan.publishedFirst(published)
 	if err := p.repositories.PublishMirror(ctx, publication.Project, publication.URLGeneration, plan.second); err != nil {
-		return published, err
+		return err
 	}
 	plan.publishedSecond(published)
-	return published, nil
+	return nil
 }
 
 // importPack decides whether the step's pack is to be linked, checks the repository's room for a
-// pack that is, links it and asks for a consolidation as an accept does (B75, B111).
+// pack that is, and links it.
 func (p *MirrorPublisher) importPack(ctx context.Context, publication MirrorPublication, published *MirrorPublished) error {
 	needed, err := p.repositories.MirrorPackNeeded(ctx, publication.Project, publication.Fetched)
 	if err != nil || !needed {
@@ -179,12 +196,17 @@ func (p *MirrorPublisher) importPack(ctx context.Context, publication MirrorPubl
 		return err
 	}
 	published.Imported = true
-	packs, err := p.repositories.PackCount(publication.Project)
-	if err == nil && packs > consolidationPacks {
-		err = p.consolidations.RequestConsolidation(ctx, publication.Project)
-	}
-	published.ConsolidationFailure = err
 	return nil
+}
+
+// consolidateIfNeeded asks for the repository's packs to be merged past consolidationPacks, as an
+// accept does (B75, B111); its failure leaves the publication standing.
+func (p *MirrorPublisher) consolidateIfNeeded(ctx context.Context, project uuid.UUID) error {
+	packs, err := p.repositories.PackCount(project)
+	if err != nil || packs <= consolidationPacks {
+		return err
+	}
+	return p.consolidations.RequestConsolidation(ctx, project)
 }
 
 // checkFence: still leading, still the origin the fetch began with.
@@ -300,6 +322,11 @@ func blockingRefs(branch string, heads map[string]string) []string {
 	}
 	slices.Sort(blocking)
 	return blocking
+}
+
+// empty: the step changes no ref.
+func (p *publicationPlan) empty() bool {
+	return len(p.first) == 0 && len(p.second) == 0
 }
 
 // publishedFirst adds the first transaction's changes to what was published.

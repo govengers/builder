@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 // mirrorStore is a project's repository as the publisher sees it, recording what happens in
 // which order.
 type mirrorStore struct {
+	mutex        sync.Mutex
 	heads        map[string]string
 	bytes        int64
 	packs        int
@@ -32,6 +35,20 @@ type mirrorStore struct {
 	dropped      bool    // the pack is a refetch's whose every object the repository holds
 	failPublish  []error // per transaction, in order
 	holdUntil    chan struct{}
+	importing    chan struct{} // closed at the import, when set
+}
+
+func (s *mirrorStore) record(event string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.events = append(s.events, event)
+}
+
+// recorded answers the events so far.
+func (s *mirrorStore) recorded() []string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Clone(s.events)
 }
 
 func (s *mirrorStore) Hold(ctx context.Context, _ uuid.UUID, _ model.HoldKind) (context.Context, func(), error) {
@@ -42,8 +59,8 @@ func (s *mirrorStore) Hold(ctx context.Context, _ uuid.UUID, _ model.HoldKind) (
 			return nil, nil, ctx.Err()
 		}
 	}
-	s.events = append(s.events, "hold")
-	return ctx, func() { s.events = append(s.events, "release") }, nil
+	s.record("hold")
+	return ctx, func() { s.record("release") }, nil
 }
 
 func (s *mirrorStore) MirrorHeads(context.Context, uuid.UUID) (map[string]string, error) {
@@ -61,7 +78,9 @@ func (s *mirrorStore) PublishMirror(_ context.Context, _ uuid.UUID, _ int64, upd
 			return failure
 		}
 	}
-	s.events = append(s.events, "transaction")
+	s.record("transaction")
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.transactions = append(s.transactions, updates)
 	return nil
 }
@@ -71,8 +90,11 @@ func (s *mirrorStore) MirrorPackNeeded(_ context.Context, _ uuid.UUID, fetched *
 }
 
 func (s *mirrorStore) ImportMirror(uuid.UUID, *git.MirrorFetched) error {
-	s.events = append(s.events, "import")
+	s.record("import")
 	s.imported = true
+	if s.importing != nil {
+		close(s.importing)
+	}
 	return nil
 }
 
@@ -95,15 +117,18 @@ type withdrawals struct {
 }
 
 func (w *withdrawals) Withdraw(_ uuid.UUID, branches []string) {
-	w.store.events = append(w.store.events, "withdraw")
+	w.store.record("withdraw")
 	w.branches = append(w.branches, branches...)
 }
 
-type consolidationRequests struct{ requested []uuid.UUID }
+type consolidationRequests struct {
+	requested []uuid.UUID
+	fail      error
+}
 
 func (c *consolidationRequests) RequestConsolidation(_ context.Context, project uuid.UUID) error {
 	c.requested = append(c.requested, project)
-	return nil
+	return c.fail
 }
 
 func newPublisher(t *testing.T, store publishingStore, generation int64, trust service.TrustWithdrawal) *service.MirrorPublisher {
@@ -113,8 +138,15 @@ func newPublisher(t *testing.T, store publishingStore, generation int64, trust s
 
 func newPublisherWith(t *testing.T, store publishingStore, generation int64, trust service.TrustWithdrawal, consolidations service.Consolidations) *service.MirrorPublisher {
 	t.Helper()
+	return newLockingPublisher(t, store, generation, trust, consolidations, service.NewProjectLocks())
+}
+
+func newLockingPublisher(
+	t *testing.T, store publishingStore, generation int64, trust service.TrustWithdrawal, consolidations service.Consolidations, locks *service.ProjectLocks,
+) *service.MirrorPublisher {
+	t.Helper()
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
-		Repositories: store, Fence: fence{generation: generation}, Trust: trust, Locks: service.NewProjectLocks(),
+		Repositories: store, Fence: fence{generation: generation}, Trust: trust, Locks: locks,
 		Consolidations: consolidations, RepositoryMaximumBytes: 1 << 30,
 	})
 	require.NoError(t, err)
@@ -308,6 +340,91 @@ func TestOnlyAProtectedBranchsMoveIsWalkedAndWithdrawn(t *testing.T) {
 	require.Empty(t, store.walked, "an unprotected branch moves with the creations, whatever its history")
 	require.Empty(t, trust.branches)
 	require.Equal(t, [][]git.MirrorRefUpdate{{{Branch: "feature", Old: "f", New: "f2"}}}, store.transactions)
+}
+
+func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
+	locks := service.NewProjectLocks()
+	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{}), importing: make(chan struct{})}
+	listed := map[string]string{"main": "a"}
+	publication := publication(service.MirrorStepProtected, listed, listed)
+	publisher := newLockingPublisher(t, store, 3, nil, &consolidationRequests{}, locks)
+	done := make(chan error, 1)
+	go func() { _, err := publisher.Publish(t.Context(), publication); done <- err }()
+
+	time.Sleep(50 * time.Millisecond) // the publication waits for its hold
+	free := make(chan struct{})
+	go func() { locks.Lock(publication.Project)(); close(free) }()
+	select {
+	case <-free:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the publication holds the project's lock while it waits for its hold")
+	}
+
+	unlock := locks.Lock(publication.Project)
+	close(store.holdUntil)
+	<-store.importing
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
+	unlock()
+	require.NoError(t, <-done)
+	require.Equal(t, []string{"hold", "import", "transaction", "release"}, store.recorded())
+}
+
+func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *testing.T) {
+	locks := service.NewProjectLocks()
+	store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
+	publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	unlock := locks.Lock(publication.Project)
+	done := make(chan error, 1)
+	go func() {
+		_, err := newLockingPublisher(t, store, 3, nil, &consolidationRequests{}, locks).PublishDeletions(ctx, publication)
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	unlock()
+
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Empty(t, store.recorded())
+}
+
+func TestAnUnprotectedBranchsDeletionWithdrawsNoTrust(t *testing.T) {
+	store := &mirrorStore{heads: map[string]string{"main": "a", "feature": "f"}}
+	trust := &withdrawals{store: store}
+
+	published, err := newPublisher(t, store, 3, trust).PublishDeletions(t.Context(), publication(service.MirrorStepOther, map[string]string{}, nil))
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"feature"}, published.Deleted)
+	require.Empty(t, trust.branches, "only a protected branch's trust is withdrawn (B114)")
+}
+
+func TestAFailedConsolidationRequestLeavesThePublicationStanding(t *testing.T) {
+	store := &mirrorStore{heads: map[string]string{}, packs: 40}
+	consolidations := &consolidationRequests{fail: errors.New("the queue is down")}
+	listed := map[string]string{"main": "a"}
+
+	published, err := newPublisherWith(t, store, 3, nil, consolidations).Publish(t.Context(), publication(service.MirrorStepProtected, listed, listed))
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"main"}, published.Created)
+	require.ErrorIs(t, published.ConsolidationFailure, consolidations.fail)
+	require.Equal(t, "release", store.recorded()[len(store.recorded())-1], "the request comes after the hold")
+}
+
+func TestAnUnchangedStepTakesNoHold(t *testing.T) {
+	store := &mirrorStore{heads: map[string]string{"main": "a"}, holdUntil: make(chan struct{})}
+	listed := map[string]string{"main": "a"}
+	publication := publication(service.MirrorStepProtected, listed, listed)
+	publication.Fetched.Pack = ""
+
+	published, err := newPublisher(t, store, 3, nil).Publish(t.Context(), publication)
+
+	require.NoError(t, err, "a running window is not waited for to change nothing")
+	require.Empty(t, store.recorded())
+	require.False(t, published.Imported)
 }
 
 func TestProjectLocksSerialiseAProjectOnly(t *testing.T) {
