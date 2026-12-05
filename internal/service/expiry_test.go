@@ -113,6 +113,8 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 	t.Helper()
 	seen := 0
 	for range 10 {
+		deadline, bounded := t.Deadline()
+		wait := expiryEventWait(deadline, bounded, time.Now()) // what is left of the test, at each event
 		var latest map[string]any
 		require.Eventually(t, func() bool {
 			var expiries []map[string]any
@@ -126,7 +128,7 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 			}
 			seen, latest = len(expiries), expiries[len(expiries)-1]
 			return true
-		}, 30*time.Second, 10*time.Millisecond, "no further expiry of the run")
+		}, wait, 10*time.Millisecond, "no further expiry of the run")
 		switch latest["run"].(map[string]any)["expire"] {
 		case summary:
 			return latest
@@ -137,6 +139,30 @@ func awaitExpiry(t *testing.T, timer *clock, application *testapplication.Applic
 	}
 	t.Fatalf("the expiry of run %s never ended with %q", run, summary)
 	return nil
+}
+
+// expiryEventWait is how long awaitExpiry waits at now for an event of an expiry: two minutes, or
+// what is left before the test's deadline when it has one and that is less. An expiry emits its
+// event only once the run's end is written, and that write is unbounded by design (B66): record
+// attempts of up to recordAttemptTimeout each, tried again with backoff while the server lives,
+// then the drop of the run's refs; on a loaded database one event can take longer than the 30 s
+// of the other awaits.
+func expiryEventWait(deadline time.Time, bounded bool, now time.Time) time.Duration {
+	wait := 2 * time.Minute
+	if bounded {
+		wait = min(wait, deadline.Sub(now))
+	}
+	return wait
+}
+
+// Each event's wait is cut to what is left before the test's deadline, computed at that event.
+func TestAnExpirysEventWaitEndsWithTheTestsDeadline(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	require.Equal(t, 2*time.Minute, expiryEventWait(time.Time{}, false, now), "no deadline")
+	require.Equal(t, 2*time.Minute, expiryEventWait(now.Add(10*time.Minute), true, now))
+	require.Equal(t, 10*time.Second, expiryEventWait(now.Add(10*time.Second), true, now), "near the deadline")
+	require.Equal(t, 4*time.Second, expiryEventWait(now.Add(10*time.Second), true, now.Add(6*time.Second)), "a later event, less left")
 }
 
 // awaitArmed waits for the next deadline the clock arms.

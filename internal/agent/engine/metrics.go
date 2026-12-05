@@ -31,7 +31,7 @@ func newMetrics(registerer prometheus.Registerer, namespace string) (*metrics, e
 			Help: "Times the agent's Engine API event stream ended after it had opened; each is opened again and the agent lists its containers again (design B88).",
 		}),
 	}
-	for _, call := range []string{callPing, callImageInspect, callEvents} {
+	for _, call := range append([]string{callPing, callImageInspect, callEvents}, sandboxCalls...) {
 		created.duration.WithLabelValues(call)
 		for _, outcome := range []string{outcomeOK, outcomeError} {
 			created.calls.WithLabelValues(call, outcome)

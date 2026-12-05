@@ -71,10 +71,8 @@ func RemoveLeftovers(ctx context.Context, path string) error { return removeLeft
 // DirectoryReader is an open directory as the leftovers' removal reads it.
 type DirectoryReader = directoryReader
 
-// SetDirectoryOpener replaces how the leftovers' removal opens a directory until the test ends.
-// Not for parallel tests: it changes the package's state.
-func SetDirectoryOpener(test interface{ Cleanup(func()) }, open func(path string) (DirectoryReader, error)) {
-	previous := openDirectory
-	openDirectory = open
-	test.Cleanup(func() { openDirectory = previous })
+// RemoveLeftoversOpening is RemoveLeftovers with each directory opened by open, a test's own
+// file system.
+func RemoveLeftoversOpening(ctx context.Context, path string, open func(path string) (DirectoryReader, error)) error {
+	return leftoverRemover{open: open}.remove(ctx, path)
 }
