@@ -92,23 +92,31 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	require.Equal(t, "published", protected["outcome"], "the fetch's event: %v", fetched)
 	require.Equal(t, head, runCommand(t, filepath.Join(server.data, "git", project.ID.String()+".git"), "git", "rev-parse", "refs/origin/heads/main"))
 
-	// A batch whose later call fails rolls back a change of the protected patterns that the
-	// engine's transaction held (B110): the mirror's next publication is not refused for it.
+	// A batch whose later call fails rolls back a change of the origin's URL that the engine's
+	// transaction held (B110): the change's reset emptied the mirror before the rollback, the fetch
+	// it requests whatever its commit's outcome brings the mirror back from the URL the row still
+	// names, and the rolled-back generations refuse none of that fetch's publications. Nothing else
+	// asks for a fetch here: a rolled-back change sends no notification.
 	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "second")
 	next := runCommand(t, work, "git", "rev-parse", "HEAD")
-	moving, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "mirrored"}, api.UpdateProjectRequest{ProtectedBranches: &[]string{"main", "release/*"}})
+	moving, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "mirrored"}, api.UpdateProjectRequest{
+		OriginURL: new(origin.URL + "/elsewhere.git"), DefaultBranch: new("main"),
+	})
 	require.NoError(t, err)
 	failing, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "missing"}, api.UpdateProjectRequest{Image: new("sandbox:2")})
 	require.NoError(t, err)
 	_, err = admin.Batch(t.Context(), []livewire.BatchCall{moving, failing}, nil)
 	require.Error(t, err, "the batch's second call fails: the first one rolls back")
-
-	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
+	read, err := admin.GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: "mirrored"})
 	require.NoError(t, err)
+	require.Equal(t, origin.URL+"/.git", *read.OriginURL, "rolled back")
+
 	repository := filepath.Join(server.data, "git", project.ID.String()+".git")
 	require.Eventually(t, func() bool {
-		return runCommand(t, repository, "git", "rev-parse", "refs/origin/heads/main") == next
-	}, time.Minute, 200*time.Millisecond, "the rolled-back change refused no publication: the next fetch published the second commit")
+		return revParse(repository, "refs/origin/heads/main") == next
+	}, time.Minute, 200*time.Millisecond, "the reset's fetch request brought the mirror back, at the origin's second commit")
+	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
+	require.NoError(t, err)
 }
 
 // selfSigned makes a certificate for address and answers it with the path of its PEM file, which
@@ -128,6 +136,18 @@ func selfSigned(t *testing.T, address net.IP) (tls.Certificate, string) {
 	path := filepath.Join(t.TempDir(), "origin.pem")
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, path
+}
+
+// revParse answers the commit a ref of the repository names, empty when it names none.
+func revParse(repository, ref string) string {
+	command := exec.Command("git", "rev-parse", "--verify", "--quiet", ref) //nolint:noctx // a moment's read
+	command.Dir = repository
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	output, err := command.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(output))
 }
 
 func runCommand(t *testing.T, directory string, arguments ...string) string {

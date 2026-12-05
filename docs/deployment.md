@@ -40,7 +40,7 @@ health check of the compose deployment.
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
-| `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both. Loopback, link-local and the metadata addresses stay refused. |
+| `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both, each network as an entry of its own: an entry that holds private and public addresses at once (`0.0.0.0/0`, `::/0`, `10.0.0.0/7`) is refused at start, the entry named, so no public entry opens a private network. Private here: RFC 1918, unique local (`fc00::/7`), shared address space (`100.64.0.0/10`) and benchmarking (`198.18.0.0/15`); an entry wholly inside them and the reserved ranges is a private one. Loopback, link-local and the metadata addresses stay refused. |
 | `ORIGIN_FETCH_INTERVAL_SECONDS` | `10` | Seconds between two fetch starts of one project (design B112); requests in between set one pending flag. |
 | `ORIGIN_PACK_MAXIMUM_MEBIBYTES` | `1024` | The pack limit P of a fetch (design B111): every limit derives from it: CPU 60 s + 0.75 s/MiB and address space 1 GiB + 4 MiB/MiB per git process, the fetch's budget 240 s + 2 s/MiB, the scratch quota twice P, the relay's answers P + 64 MiB. At the default a first fetch of up to 1 GiB and about 3 million objects of history. |
 | `ORIGIN_MAXIMUM_BRANCHES` | `10000` | Most branches of one step of a fetch (protected, other); more end the step `bounded`. |
@@ -75,6 +75,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `git_push_bytes` | | the bytes of an accepted push |
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
+| `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
+| `origin_stale_seconds` | `project`, `step` | since when a project's mirror of a step is stale, computed at each scrape: after the retry ladder ran out (B112); no series while it is not, and none for a project whose origin is no longer mirrored |
 
 ## Fact records
 

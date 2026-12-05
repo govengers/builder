@@ -97,7 +97,7 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 			return relay.Open(ctx, target)
 		},
 		Leadership: leadership, Limits: model.NewFetchLimits(64), Interval: time.Millisecond, AtOnce: 2,
-		FreeBytes: func() (int64, error) { return 1 << 40, nil }, Emitter: events,
+		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: events,
 		Ended: func(_ uuid.UUID, fetch service.OriginFetch) { ended <- fetch },
 	})
 	require.NoError(t, err)

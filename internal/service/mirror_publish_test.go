@@ -548,3 +548,23 @@ func emptyCommit(t *testing.T, repository string) string {
 	tree := git("", "hash-object", "-w", "-t", "tree", "--stdin")
 	return git("", "commit-tree", "-m", "empty", tree)
 }
+
+func TestTheMarkWaitsForTheProjectsLockNoLongerThanItsContext(t *testing.T) {
+	t.Parallel()
+	store := &mirrorStore{heads: map[string]string{}}
+	locks := service.NewProjectLocks()
+	publisher := newLockingPublisher(t, store, locks)
+	project := uuid.New()
+	unlock := mustLock(locks, project) // a reset of the origin in flight
+	waiting, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := publisher.Mark(waiting, project, 1)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, store.recorded(), "the marker is compared only under the lock")
+	unlock()
+	_, err = publisher.Mark(t.Context(), project, 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"mark"}, store.recorded())
+}

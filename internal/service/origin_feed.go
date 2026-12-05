@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // projectsTable is the table whose changes tell the origin service of a project created with a
@@ -82,11 +86,7 @@ func (s *OriginService) follow(ctx context.Context) {
 		}
 		changed, resync := changes.take()
 		if resync {
-			ids, err := s.projects.MirroredIDs(ctx)
-			if err != nil {
-				s.record(ctx, "origin.resync", uuid.Nil, err)
-			}
-			for _, id := range ids {
+			for _, id := range s.mirroredIDs(ctx, "origin.resync") {
 				changed[id] = true
 			}
 		}
@@ -96,12 +96,41 @@ func (s *OriginService) follow(ctx context.Context) {
 	}
 }
 
+// mirroredIDs reads the mirrored projects; a failed read is recorded and tried again on the retry
+// ladder's rungs, its last one repeating, until it succeeds or the leading period ends.
+func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUID {
+	for attempt := 0; ; attempt++ {
+		ids, err := s.projects.MirroredIDs(ctx)
+		if err == nil {
+			return ids
+		}
+		s.record(ctx, name, uuid.Nil, err)
+		retry := time.NewTimer(s.ladder[min(attempt, len(s.ladder)-1)])
+		select {
+		case <-ctx.Done():
+			retry.Stop()
+			return nil
+		case <-retry.C:
+		}
+	}
+}
+
 // compare requests a fetch of a project whose mirrored origin the service has not seen at its
-// current origin generation.
+// current origin generation; a project gone or no longer mirrored loses its retries and stale
+// status.
 func (s *OriginService) compare(ctx context.Context, id uuid.UUID) {
 	project, err := s.projects.ByID(ctx, id)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
+		return // the next change or resync compares again
+	}
 	if err != nil || !project.Mirrored() || project.DefaultBranch == nil {
-		return // gone, or not mirrored (anymore): nothing to fetch
+		s.mutex.Lock()
+		if state, found := s.states[id]; found {
+			state.seen = false
+			s.forget(id, state)
+		}
+		s.mutex.Unlock()
+		return
 	}
 	s.mutex.Lock()
 	state := s.state(id)

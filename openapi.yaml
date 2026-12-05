@@ -5504,7 +5504,7 @@
     },
     "/api/v1/projects/{name}/fetch-origin": {
       "post": {
-        "description": "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused.",
+        "description": "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused (400), as is any project while the server's git cannot mirror (409, design B111).",
         "operationId": "fetchOrigin",
         "parameters": [
           {

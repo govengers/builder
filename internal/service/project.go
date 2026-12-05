@@ -38,6 +38,8 @@ type resetFence interface {
 // fetchRequests ask for a fetch of a project's origin (OriginService).
 type fetchRequests interface {
 	Request(project uuid.UUID)
+	// Mirrors is nil when the server can mirror an origin, the reason otherwise (B111).
+	Mirrors() error
 }
 
 // originChanges remove the former origin's mirror when a project's origin changes (B110), before
@@ -82,15 +84,21 @@ func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) 
 }
 
 // FetchOrigin asks for a fetch of the project's origin now (B112 (3)); a project without a
-// mirrored origin is model.ErrInvalid.
+// mirrored origin is model.ErrInvalid, a server that cannot mirror model.ErrConflict.
 func (s *ProjectService) FetchOrigin(ctx context.Context, name string) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", name)
 	project, err := s.projects.ByName(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if !project.Mirrored() || project.DefaultBranch == nil || s.fetches == nil {
+	if !project.Mirrored() || project.DefaultBranch == nil {
 		return nil, &model.ValidationError{Fields: map[string]string{"name": "a project whose https origin has its default branch"}}
+	}
+	if s.fetches == nil {
+		return nil, fmt.Errorf("%w: the server fetches no origin", model.ErrConflict)
+	}
+	if err := s.fetches.Mirrors(); err != nil {
+		return nil, fmt.Errorf("%w: %w", model.ErrConflict, err)
 	}
 	s.fetches.Request(project.ID)
 	return project, nil
@@ -208,13 +216,14 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 	}
 	raised := changed.WithGenerations(*current)
 	if raised.OriginURLGeneration != current.OriginURLGeneration {
-		if err := s.resetMirror(ctx, current.ID, raised.OriginURLGeneration); err != nil {
-			return nil, fmt.Errorf("remove the former origin's mirror: %w", err)
-		}
-		// The mirror is empty now, whatever the commit's outcome (B110): a fetch brings it back,
-		// under the row's generations as the commit leaves them, without waiting for a webhook.
+		// The reset empties the mirror, wholly or, when it fails, in part, whatever the commit's
+		// outcome (B110): a fetch brings it back, under the row's generations as the commit leaves
+		// them, without waiting for a webhook.
 		if s.fetches != nil {
 			defer s.fetches.Request(current.ID)
+		}
+		if err := s.resetMirror(ctx, current.ID, raised.OriginURLGeneration); err != nil {
+			return nil, fmt.Errorf("remove the former origin's mirror: %w", err)
 		}
 	}
 	defer s.locks.Unknown(current.ID)

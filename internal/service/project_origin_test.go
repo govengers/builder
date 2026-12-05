@@ -428,9 +428,12 @@ func TestARowWhoseGenerationsMovedMeanwhileIsNotSaved(t *testing.T) {
 
 // fetchRecorder records the projects a fetch was asked for.
 type fetchRecorder struct {
-	mutex     sync.Mutex
-	requested []uuid.UUID
+	mutex       sync.Mutex
+	requested   []uuid.UUID
+	unavailable error
 }
+
+func (r *fetchRecorder) Mirrors() error { return r.unavailable }
 
 func (r *fetchRecorder) Request(project uuid.UUID) {
 	r.mutex.Lock()
@@ -463,6 +466,10 @@ func TestFetchOriginAsksForAFetchOfAMirroredProject(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrInvalid)
 	_, err = projects.FetchOrigin(ctx, "missing")
 	require.ErrorIs(t, err, model.ErrNotFound)
+	fetches.unavailable = model.ErrMirrorUnavailable
+	_, err = projects.FetchOrigin(ctx, "mirrored")
+	require.ErrorIs(t, err, model.ErrConflict, "a server that cannot mirror accepts no fetch")
+	require.Len(t, fetches.requested, 1)
 }
 
 func TestTheRowIsNotLockedAcrossTheReset(t *testing.T) {
@@ -538,6 +545,17 @@ func TestAChangeOfTheURLRequestsAFetchWhateverItsCommit(t *testing.T) {
 	_, err = fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
 	require.NoError(t, err)
 	require.Len(t, fetches.requested, 1, "a change without a reset reaches the origins through the change feed")
+}
+
+func TestAChangeOfTheURLWhoseResetFailedRequestsAFetchToo(t *testing.T) {
+	t.Parallel()
+	fetches := &fetchRecorder{}
+	fixture := newOriginFixture(t, &mirrorResets{fail: errors.New("update-ref: interrupted")}, func(options *service.ProjectServiceOptions) { options.Fetches = fetches })
+
+	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
+
+	require.Error(t, err)
+	require.Equal(t, []uuid.UUID{fixture.created.ID}, fetches.requested, "a failed reset may have emptied part of the mirror")
 }
 
 func TestAPublicationsLockingReadEndsWithTheFetchsContext(t *testing.T) {
