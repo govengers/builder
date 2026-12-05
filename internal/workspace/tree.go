@@ -51,11 +51,20 @@ func (w *Workspaces) eachEntry(ctx context.Context, source, tree string, visit f
 	listing, stop := context.WithCancel(ctx)
 	defer stop()
 	listed := w.start(listing, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", tree}, stdout: output.writer}, output.writer)
+	waited := false
+	defer func() {
+		if !waited { // visit panicked: git is stopped and waited for before the panic goes on
+			stop()
+			<-listed //nolint:errcheck // the panic goes on; git's end says nothing more
+			_ = output.reader.Close()
+		}
+	}()
 	visited := readEntries(bufio.NewReaderSize(output.reader, listingBuffer), visit)
 	if visited != nil {
 		stop() // git's answer no longer matters
 	}
 	listError := <-listed
+	waited = true
 	_ = output.reader.Close() // git has ended; nothing more is read
 	if visited != nil {
 		return visited

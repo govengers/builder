@@ -63,6 +63,7 @@ type session struct {
 	// its time once the listing leaves it (timeDirectories).
 	open            []entry
 	timeDirectories bool
+	beforeWrite     func(entry)
 	stop            func()
 	done            []<-chan error
 }
@@ -86,7 +87,7 @@ func (w *Workspaces) openSession(ctx context.Context, root *os.Root, writing tar
 	running, stop := context.WithCancel(ctx)
 	opened := &session{
 		root: root, directory: writing.directory, requests: catFileInput.writer, answers: catFileOutput.reader,
-		index: indexInput.writer, timeDirectories: writing.timeDirectories, stop: stop,
+		index: indexInput.writer, timeDirectories: writing.timeDirectories, stop: stop, beforeWrite: w.beforeWrite,
 		blobs: &blobReader{reader: bufio.NewReaderSize(catFileOutput.reader, 64<<10)},
 	}
 	opened.done = append(opened.done, w.start(running, gitCall{
@@ -99,12 +100,9 @@ func (w *Workspaces) openSession(ctx context.Context, root *os.Root, writing tar
 	return opened, nil
 }
 
-// beforeWrite is a test's seam: it runs before each entry is written.
-var beforeWrite = func(entry) {}
-
 // write writes one entry of a listing.
 func (s *session) write(listed entry) error {
-	beforeWrite(listed)
+	s.beforeWrite(listed)
 	if s.timeDirectories {
 		if err := s.leaveDirectoriesBefore(listed.path); err != nil {
 			return err
