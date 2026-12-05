@@ -320,8 +320,12 @@ type AgentParameters struct {
 
 // CreateKeyRequest issues an API key.
 type CreateKeyRequest struct {
-	Name string `json:"name" validate:"required"`
-	Role Role   `json:"role" validate:"required,oneof=admin member agent"`
+	// ID is the key's id, chosen by the caller (a UUIDv7, design D18 of livewire), so a caller
+	// whose answer was lost knows which key it made: the answer carries the secret only once
+	// (D91), and its repeat is a 409 not_replayable without it. Without one the server picks it.
+	ID   *uuid.UUID `json:"id,omitempty"`
+	Name string     `json:"name" validate:"required"`
+	Role Role       `json:"role" validate:"required,oneof=admin member agent"`
 }
 
 // IssuedKeyItem is a key just issued; Key is shown this once.
