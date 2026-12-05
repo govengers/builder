@@ -615,8 +615,9 @@ func (m *Machine) Fence() {
 // executing pair, which reports `finished` errored "the agent stopped", removes and releases its
 // sandbox, and returns once every execution ended and the leader settled every verdict (one it had
 // not written would be dropped with the connection), or ctx ended. Frames may still be queued
-// after it returns (a late removal, a fenced execution's end, a reconnect's Deliver): each one is
-// backed by the store, so the next start sends it again.
+// after it returns (a late removal, a fenced execution's end, a reconnect's Deliver, a delayed
+// `started`): `finished` and `released` are backed by the store and sent again by the next start,
+// `capacity` is counted anew there, and `accepted` and `started` are best-effort telemetry.
 func (m *Machine) Stop(ctx context.Context) {
 	m.mutex.Lock()
 	m.stopped = true
