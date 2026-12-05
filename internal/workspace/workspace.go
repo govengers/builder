@@ -8,6 +8,11 @@
 //
 // It is the one writer of a sandbox's workspace: the agent's execution calls it (W9a's A3), and
 // nothing else writes `/workspace` before the job starts.
+//
+// The workspace's file system must compare names byte for byte, as Linux's do: one that folds
+// case or normalizes Unicode (macOS's default) takes two names of a tree for one, and HFS+ ignores
+// characters that could hide a `.git`. RequireExactNames probes a directory for that; the agent
+// runs it on its data directory at its start. Tests on macOS keep their trees free of such names.
 package workspace
 
 import (
@@ -83,29 +88,44 @@ func (w *Workspaces) Prepare(ctx context.Context, preparation Preparation) error
 	if err := emptyDirectory(preparation.Directory); err != nil {
 		return err
 	}
-	entries, err := w.listTree(ctx, preparation.Source, preparation.Tree)
-	if err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(preparation.Directory)
-	if err != nil {
-		return fmt.Errorf("workspace: open %s: %w", preparation.Directory, err)
-	}
-	defer func() { _ = root.Close() }() // read-only use of the handle afterwards: nothing to report
-	if err := w.writeTree(ctx, root, preparation.Source, entries); err != nil {
-		return err
-	}
-	repository := filepath.Join(preparation.Directory, ".git")
 	if err := w.initRepository(ctx, preparation.Directory, objectFormat(preparation.Tree)); err != nil {
 		return err
 	}
-	if err := w.copyObjects(ctx, preparation.Source, repository, objectsOf(preparation.Tree, preparation.Commit, entries)); err != nil {
+	objects, err := w.writeTree(ctx, preparation)
+	if err != nil {
+		return err
+	}
+	repository := filepath.Join(preparation.Directory, ".git")
+	if err := w.copyObjects(ctx, preparation.Source, repository, objects.objects); err != nil {
 		return err
 	}
 	if err := w.pointHead(ctx, repository, preparation.Commit); err != nil {
 		return err
 	}
-	return w.proveEqual(ctx, preparation.Directory, preparation.Tree, filePaths(entries))
+	if err := w.requireIndexTree(ctx, preparation.Directory, preparation.Tree); err != nil {
+		return err
+	}
+	return setRootTime(preparation.Directory, preparation.Tree)
+}
+
+// writeTree writes every entry of the tree into the workspace as the listing streams it and
+// hashes each written file into the index; it answers the objects the workspace's `.git` takes.
+func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*objectList, error) {
+	root, err := os.OpenRoot(preparation.Directory)
+	if err != nil {
+		return nil, fmt.Errorf("workspace: open %s: %w", preparation.Directory, err)
+	}
+	defer func() { _ = root.Close() }() // nothing is written through it afterwards
+	objects := newObjectList(preparation.Commit, preparation.Tree)
+	writing := w.openSession(ctx, root, target{source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true})
+	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, func(listed entry) error {
+		objects.add(listed.id)
+		return writing.write(listed)
+	})
+	if err := writing.close(listed); err != nil {
+		return nil, err
+	}
+	return objects, nil
 }
 
 func checkPreparation(preparation Preparation) error {
@@ -140,4 +160,24 @@ func isObjectID(text string) bool {
 		return false
 	}
 	return strings.Trim(text, "0123456789abcdef") == ""
+}
+
+// RequireExactNames answers an error when the file system of directory takes two names that differ
+// in case or in Unicode normalization for one (package comment). It writes and removes a scratch
+// directory below directory.
+func RequireExactNames(directory string) (err error) {
+	scratch, err := os.MkdirTemp(directory, ".names-")
+	if err != nil {
+		return fmt.Errorf("workspace: probe the names of %s: %w", directory, err)
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
+	for _, names := range [][2]string{{"a", "A"}, {"\u00e9", "e\u0301"}} {
+		if err := os.WriteFile(filepath.Join(scratch, names[0]), nil, 0o600); err != nil {
+			return fmt.Errorf("workspace: probe the names of %s: %w", directory, err)
+		}
+		if _, err := os.Lstat(filepath.Join(scratch, names[1])); err == nil {
+			return fmt.Errorf("workspace: the file system of %s takes %q and %q for one name", directory, names[0], names[1])
+		}
+	}
+	return nil
 }

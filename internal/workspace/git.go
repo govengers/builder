@@ -127,13 +127,8 @@ func (w *Workspaces) pointHead(ctx context.Context, repository, commit string) e
 }
 
 // proveEqual hashes the written paths into the workspace's index with no attribute of any file
-// (B69) and requires `write-tree` to answer the tree: nothing but this package wrote the workspace,
-// so the index describes it, and the tree it names proves the workspace equal to the tree.
+// (B69) and requires the index to name the tree.
 func (w *Workspaces) proveEqual(ctx context.Context, directory, tree string, paths []string) error {
-	attributes := emptyTreeSHA1
-	if len(tree) == 64 {
-		attributes = emptyTreeSHA256
-	}
 	var input bytes.Buffer
 	for _, written := range paths {
 		input.WriteString(written)
@@ -141,10 +136,17 @@ func (w *Workspaces) proveEqual(ctx context.Context, directory, tree string, pat
 	}
 	if _, err := w.run(ctx, gitCall{
 		directory: directory, arguments: []string{"update-index", "--add", "-z", "--stdin"},
-		environment: []string{"GIT_ATTR_SOURCE=" + attributes}, stdin: &input,
+		environment: []string{"GIT_ATTR_SOURCE=" + emptyTreeOf(tree)}, stdin: &input,
 	}); err != nil {
 		return fmt.Errorf("workspace: hash the written files: %w", err)
 	}
+	return w.requireIndexTree(ctx, directory, tree)
+}
+
+// requireIndexTree requires `write-tree` to answer the tree: nothing but this package wrote the
+// workspace and every file it wrote was hashed, so the index describes the workspace, and the
+// tree it names proves the workspace equal to the tree.
+func (w *Workspaces) requireIndexTree(ctx context.Context, directory, tree string) error {
 	written, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"write-tree"}})
 	if err != nil {
 		return fmt.Errorf("workspace: write the index's tree: %w", err)
@@ -153,6 +155,14 @@ func (w *Workspaces) proveEqual(ctx context.Context, directory, tree string, pat
 		return fmt.Errorf("%w: the index names %s, not %s", ErrMismatch, got, tree)
 	}
 	return nil
+}
+
+// emptyTreeOf is the empty tree of the id's object format.
+func emptyTreeOf(id string) string {
+	if len(id) == 64 {
+		return emptyTreeSHA256
+	}
+	return emptyTreeSHA1
 }
 
 // objectFormat is the object format of an id's length.

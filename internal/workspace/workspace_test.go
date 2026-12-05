@@ -133,6 +133,9 @@ func TestATreeNoWorkspaceCanHoldIsTheTreesFault(t *testing.T) {
 		"a .git component":      source.gitInput("100644 blob "+blob+"\t.git\n", "mktree"),
 		"a .GIT component":      source.gitInput("040000 tree "+source.gitInput("100644 blob "+blob+"\tconfig\n", "mktree")+"\t.GIT\n", "mktree"),
 		"a submodule":           source.gitInput("160000 commit "+source.commit(map[string]string{"x": "x\n"}, "")+"\tmodule\n", "mktree"),
+		"a link to nothing":     source.gitInput("120000 blob "+source.gitInput("", "hash-object", "-w", "--stdin")+"\tlink\n", "mktree"),
+		"a link with a NUL":     source.gitInput("120000 blob "+source.gitInput("a\x00b", "hash-object", "-w", "--stdin")+"\tlink\n", "mktree"),
+		"a link of 4096 bytes":  source.gitInput("120000 blob "+source.gitInput(strings.Repeat("l", 4096), "hash-object", "-w", "--stdin")+"\tlink\n", "mktree"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -172,16 +175,19 @@ func TestAMissingObjectFailsThePreparation(t *testing.T) {
 
 func TestTheTimeOfAnEntryComesFromItsObjectID(t *testing.T) {
 	t.Parallel()
-	// 0x3fffffff in the first 30 bits, 0x3fffffff in the next 30.
-	modified, err := workspace.TimeOf("ffffffffffffffff000000000000000000000000")
-	require.NoError(t, err)
-	require.Equal(t, time.Unix(631152000+(1<<30-1), (1<<30-1)%1_000_000_000), modified)
-	zero, err := workspace.TimeOf("0000000000000000000000000000000000000000")
-	require.NoError(t, err)
-	require.Equal(t, time.Unix(631152000, 0), zero, "01.01.1990")
-	equalSize, err := workspace.TimeOf("0000000400000000000000000000000000000000")
-	require.NoError(t, err)
-	require.NotEqual(t, zero, equalSize, "another id, another time")
+	for id, expected := range map[string]time.Time{
+		// The first 30 bits are seconds after 01.01.1990, the next 30 nanoseconds modulo 10^9.
+		"0000000000000000000000000000000000000000": time.Unix(631152000, 0),
+		"0000000400000000000000000000000000000000": time.Unix(631152001, 0),         // bit 30 from the top: 1 s
+		"0000000000000010000000000000000000000000": time.Unix(631152000, 1),         // bit 60 from the top: 1 ns
+		"0000000200000000000000000000000000000000": time.Unix(631152000, 536870912), // bit 31: 2^29 ns
+		"0000000000000008000000000000000000000000": time.Unix(631152000, 0),         // bit 61 is in neither field
+		"ffffffffffffffff000000000000000000000000": time.Unix(631152000+1073741823, 1073741823%1_000_000_000),
+	} {
+		modified, err := workspace.TimeOf(id)
+		require.NoError(t, err)
+		require.True(t, expected.Equal(modified), "%s: %s, not %s", id, modified, expected)
+	}
 }
 
 func TestAWorkspaceThatDiffersFromItsIndexIsAMismatch(t *testing.T) {
@@ -361,13 +367,15 @@ func requireTimesFromIDs(t *testing.T, source *source, tree, directory string) {
 	for line := range strings.SplitSeq(source.git("ls-tree", "-r", "-t", "--full-tree", tree), "\n") {
 		header, path, _ := strings.Cut(line, "\t")
 		fields := strings.Fields(header)
-		if fields[0] == "120000" {
-			continue // a link keeps the time of its creation
-		}
 		expected, err := workspace.TimeOf(fields[2])
 		require.NoError(t, err)
 		information, err := os.Lstat(filepath.Join(directory, path))
 		require.NoError(t, err)
 		require.True(t, expected.Equal(information.ModTime()), "%s: %s, not %s", path, information.ModTime(), expected)
 	}
+	expected, err := workspace.TimeOf(tree)
+	require.NoError(t, err)
+	information, err := os.Stat(directory)
+	require.NoError(t, err)
+	require.True(t, expected.Equal(information.ModTime()), "the workspace itself has its tree's time")
 }
