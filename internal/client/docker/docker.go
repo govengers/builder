@@ -641,7 +641,7 @@ type eventWatch struct {
 }
 
 // watchEvents opens the event stream of the container of that name. Its standard output carries
-// the events alone; the runtime's diagnostics go elsewhere and are recorded when it fails.
+// the events alone; the runtime's diagnostics, bounded by the runner, are recorded when it fails.
 func (s *Sandboxes) watchEvents(ctx context.Context, container string) *eventWatch {
 	streaming, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	watch := &eventWatch{cancel: cancel, created: make(chan struct{}), ended: make(chan struct{})}
@@ -649,13 +649,14 @@ func (s *Sandboxes) watchEvents(ctx context.Context, container string) *eventWat
 	go func() {
 		defer close(watch.ended)
 		defer recordPanic(ctx)
-		var diagnostics bytes.Buffer
-		_, err := s.options.Runner.Run(streaming, process.Invocation{Program: s.options.Program, Stdout: watch, Stderr: &diagnostics, Arguments: []string{
+		// Standard error is left to the runner, which keeps a bounded part of it in the
+		// *process.ExitError's text: the stream lives as long as the container.
+		_, err := s.options.Runner.Run(streaming, process.Invocation{Program: s.options.Program, Stdout: watch, Arguments: []string{
 			"events", "--since", since, "--filter", "type=container", "--filter", "container=" + container,
 			"--filter", "event=create", "--filter", "event=oom", "--filter", "event=die", "--format", "{{.Action}} {{.Actor.ID}}",
 		}})
 		if err != nil && streaming.Err() == nil {
-			wideevent.FromContext(ctx).Err("sandbox.events_error", fmt.Errorf("%w: %s", err, strings.TrimSpace(diagnostics.String())))
+			wideevent.FromContext(ctx).Err("sandbox.events_error", err)
 		}
 	}()
 	return watch

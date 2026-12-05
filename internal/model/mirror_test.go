@@ -63,8 +63,10 @@ func TestBranchPatternsHaveAtMostOneStar(t *testing.T) {
 	require.ErrorIs(t, model.ValidateBranchPattern(".x"), model.ErrInvalid)
 	require.ErrorIs(t, model.ValidateBranchPattern("x@{y"), model.ErrInvalid)
 	require.ErrorIs(t, model.ValidateBranchPattern("x\x01"), model.ErrInvalid)
-	require.True(t, model.ValidBranchName("release/"+strings.Repeat("x", 255)))
-	require.False(t, model.ValidBranchName("release/"+strings.Repeat("x", 256)), "a component the file system cannot hold")
+	require.True(t, model.ValidBranchName("release/"+strings.Repeat("x", 250)))
+	require.False(t, model.ValidBranchName("release/"+strings.Repeat("x", 251)), "a component whose lock file the file system cannot hold")
+	require.True(t, model.ValidBranchName(strings.Repeat("x/", 511)+"x"))
+	require.False(t, model.ValidBranchName(strings.Repeat("x/", 512)+"x"), "a name of more than 1024 bytes")
 }
 
 func TestListingPrefixIsThePatternsLiteralPart(t *testing.T) {

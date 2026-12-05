@@ -105,7 +105,10 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   forwards SIGTERM and passes the server's exit status through. Whoever replaces the entry point
   (`--entrypoint`, a Kubernetes `command`) runs `/sbin/tini -- /server` or adds `--init`.
 - **The data directory** at the same absolute path on the host and in the container, owned by uid 1000 (the
-  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Its layout:
+  server's and the sandbox's user): `-v /var/lib/builder:/var/lib/builder`. Create it before the server and
+  the agent start, and make its creation durable (a volume compose or the operator made, on a file system that
+  survives a crash): the agent's kept outcomes and releases sync their path up to the data directory and rely on
+  it being there after a crash (design B80, B86). Its layout:
 
   ```
   git/<project id>.git         bare repository of a project's git remote
