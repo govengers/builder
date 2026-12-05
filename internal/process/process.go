@@ -34,6 +34,10 @@ type Invocation struct {
 	// starts that keeps them: a lock the program's whole group holds (B75). Every other
 	// descriptor of the server is closed on exec.
 	ExtraFiles []*os.File
+	// Interrupt ends the program with SIGTERM when ctx ends, SIGKILL only after WaitDelay: a
+	// program in a transaction of files (git's ref transactions) removes its lock files on
+	// SIGTERM and leaves them on SIGKILL. Not with OwnGroup.
+	Interrupt bool
 	// StderrBound is how many bytes of a captured standard error are kept; 0 keeps the general
 	// bound (4 MiB). A mirror's git processes keep 64 KiB (B111): their text carries the origin's.
 	StderrBound int
@@ -100,6 +104,9 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	command.Stdin = invocation.Stdin
 	command.WaitDelay = waitDelay
 	command.ExtraFiles = invocation.ExtraFiles
+	if invocation.Interrupt {
+		command.Cancel = func() error { return interrupt(command.Process) }
+	}
 	var group *Group
 	if invocation.OwnGroup {
 		group = &Group{}

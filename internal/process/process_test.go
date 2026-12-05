@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -122,4 +124,24 @@ func TestAnExitErrorsTextCarriesTheEndOfItsStandardError(t *testing.T) {
 	require.True(t, strings.HasSuffix(text, "fatal: the reason"), text)
 	require.Contains(t, text, "bytes before]")
 	require.Equal(t, "git fetch: exit status 128: short", (&process.ExitError{Program: "git", Argument: "fetch", Code: 128, Stderr: "short\n"}).Error())
+}
+
+func TestAnInterruptedProgramIsAskedToEndAndCleansUp(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	script := "trap 'rm -f held.lock; exit 143' TERM; touch held.lock; while :; do sleep 0.05; done"
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	_, err := process.Exec{}.Run(ctx, process.Invocation{Program: "sh", Arguments: []string{"-c", script}, Directory: directory, Interrupt: true})
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoFileExists(t, filepath.Join(directory, "held.lock"), "SIGTERM let the program remove its lock file")
+}
+
+func TestAStandardErrorsCaptureHoldsItsBoundWhateverIsWritten(t *testing.T) {
+	t.Parallel()
+	held := process.HeldAfter(64<<10, 100<<20)
+
+	require.Less(t, held, 4*(64<<10), "100 MiB written, the tail trimmed as it is written")
 }
