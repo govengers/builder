@@ -53,15 +53,15 @@ func TestTheServerWithoutExecutionRunsWithTheAgentsAndNoRuntime(t *testing.T) {
 	}}, nil)
 	require.NoError(t, err)
 	requested := server.submit(t, admin, "check")
-	require.Eventually(t, func() bool {
+	// the conditions read without require: a look still running when the wait ends must not fail the test
+	queued := func() bool {
 		run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
-		require.NoError(t, err)
-		return run.State == "queued"
-	}, 30*time.Second, 50*time.Millisecond)
-	require.Never(t, func() bool {
-		run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
-		require.NoError(t, err)
-		return run.State != "queued"
-	}, time.Second, 100*time.Millisecond, "no agent: it waits")
+		return err == nil && run.State == "queued"
+	}
+	require.Eventually(t, queued, 30*time.Second, 50*time.Millisecond)
+	time.Sleep(time.Second) // no agent: nothing takes it
+	run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.Equal(t, api.RunState("queued"), run.State, "no agent: it waits")
 	require.False(t, strings.Contains(server.events.text(), `"startup.runtime"`), "no engine report")
 }
