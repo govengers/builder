@@ -323,7 +323,7 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 func TestAHeldOutcomeWithResultsWaitsForItsFinished(t *testing.T) {
 	t.Parallel()
 	session := uuid.New()
-	run := model.Run{ID: uuid.New(), AssignmentFence: 3, AgentSession: &session}
+	run := model.Run{ID: uuid.New(), Assignment: &model.Assignment{Fence: 3, Session: session}}
 	verdict := &model.AgentVerdict{Fence: 3, Outcome: model.Outcome{Verdict: model.VerdictGreen}}
 	actions := reconcileHello(model.AgentConnection{
 		Session: uuid.New(), Holding: []model.HeldRun{{Run: run.ID, Fence: 3, Verdict: verdict, ResultsFollow: true}},
