@@ -233,3 +233,64 @@ func TestAPlanPastItsBoundsIsRefused(t *testing.T) {
 	}
 	require.NoError(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{"ünï/" + strings.Repeat("d", 200)}}.Validate(), "unicode JSON writes as itself")
 }
+
+// A build's logs travel within their 1 MiB total even when the frame would take more: 100 logs of
+// 16 KiB, 1.6 MiB, encode to results the leader takes, the later logs as their notice (B120).
+func TestABuildsLogsKeepTheirTotalWhateverTheFrameTakes(t *testing.T) {
+	t.Parallel()
+	results := units.BuildResults{Report: json.RawMessage("[]"), Binaries: []units.BuiltBinary{}}
+	for index := range 100 {
+		results.Logs = append(results.Logs, units.CompileLog{Index: index, Text: bytes.Repeat([]byte("l"), 2*units.CompileLogPart)})
+	}
+	encoded, err := units.EncodeBuildResults(results)
+	require.NoError(t, err)
+	decoded, err := units.DecodeBuildResults(encoded)
+	require.NoError(t, err, "what the agent encodes the leader takes")
+	total := 0
+	for _, log := range decoded.Logs {
+		total += len(log.Text)
+	}
+	require.LessOrEqual(t, total, units.CompileLogsBytes)
+	require.Equal(t, units.CompileLogDropped, decoded.Logs[99].Notice)
+	require.NotEmpty(t, decoded.Logs[0].Text)
+}
+
+// Results the leader would refuse are no frame: the Encode functions answer an error instead.
+func TestEncodedResultsAreOnlyWhatTheLeaderTakes(t *testing.T) {
+	t.Parallel()
+	refused := unitResults()
+	refused.Evidence.Outcome = units.OutcomeGreen // with exit status 1
+	_, err := units.EncodeUnitRunResults(refused)
+	require.ErrorIs(t, err, units.ErrResults)
+	_, err = units.EncodeBuildResults(units.BuildResults{Report: json.RawMessage("null"), Binaries: []units.BuiltBinary{{Index: -1, SHA256: sha("a"), Bytes: 1}}})
+	require.ErrorIs(t, err, units.ErrResults)
+}
+
+// The budget is the frame's bound less 64 KiB of headroom for its envelope: results of exactly the
+// budget travel whole, one byte more and their tests are summarised (B123).
+func TestAUnitsResultsAtTheBudgetsEdge(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, units.MaximumResultsBytes-64<<10, units.ResultsBudget)
+	sized := func(reason int) units.UnitRunResults {
+		results := unitResults()
+		results.InputLog = bytes.Repeat([]byte("i"), units.MaximumInputLogBytes)
+		results.Evidence.Reason = strings.Repeat("r", reason)
+		return results
+	}
+	base, err := json.Marshal(sized(0))
+	require.NoError(t, err)
+	atBudget := sized(units.ResultsBudget - units.FrameBytes(base))
+	encoded, err := units.EncodeUnitRunResults(atBudget)
+	require.NoError(t, err)
+	require.Equal(t, units.ResultsBudget, units.FrameBytes(encoded))
+	decoded, err := units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+	require.False(t, decoded.Evidence.Summarised, "at the budget: whole")
+
+	past := sized(units.ResultsBudget - units.FrameBytes(base) + 1)
+	encoded, err = units.EncodeUnitRunResults(past)
+	require.NoError(t, err)
+	decoded, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+	require.True(t, decoded.Evidence.Summarised, "one byte past: summarised")
+}
