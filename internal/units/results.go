@@ -80,8 +80,9 @@ type UnitRunResults struct {
 // compact JSON with encoding/json's escapes (a `<` takes six bytes, a log's bytes base64).
 const MaximumResultsBytes = 3 << 20
 
-// resultsBudget is what Encode lets results take of the frame's bound, a margin below it.
-const resultsBudget = MaximumResultsBytes - 64<<10
+// ResultsBudget is what the Encode functions let results take of the frame's bound: 64 KiB below it,
+// headroom for the frame's own envelope around them (type, assignment, fence), as ruled for B123.
+const ResultsBudget = MaximumResultsBytes - 64<<10
 
 // ErrResultsTooLarge is results that do not fit the frame even with their optional detail dropped.
 var ErrResultsTooLarge = fmt.Errorf("units: results past the frame's bound of %d bytes", MaximumResultsBytes)
@@ -97,11 +98,15 @@ func FrameBytes(encoded []byte) int {
 
 // EncodeUnitRunResults encodes a unit's results to fit the frame (B123): its exit status, evidence
 // counts and input log are mandatory; past the bound its tests' detail is summarised, the failed
-// tests kept first, the rest in their order, as many as fit, and Summarised set.
+// tests kept first, the rest in their order, as many as fit, and Summarised set. What it answers the
+// leader's DecodeUnitRunResults takes.
 func EncodeUnitRunResults(results UnitRunResults) ([]byte, error) {
 	encoded, err := json.Marshal(results)
-	if err != nil || FrameBytes(encoded) <= resultsBudget {
-		return encoded, err
+	if err != nil {
+		return nil, err
+	}
+	if FrameBytes(encoded) <= ResultsBudget {
+		return validUnit(encoded)
 	}
 	tests := slices.Clone(results.Evidence.Tests)
 	failedFirst := func(test TestResult) int {
@@ -115,22 +120,36 @@ func EncodeUnitRunResults(results UnitRunResults) ([]byte, error) {
 	fits := func(kept int) ([]byte, bool) {
 		results.Evidence.Tests = tests[:kept]
 		encoded, err := json.Marshal(results)
-		return encoded, err == nil && FrameBytes(encoded) <= resultsBudget
+		return encoded, err == nil && FrameBytes(encoded) <= ResultsBudget
 	}
 	kept := sort.Search(len(tests)+1, func(count int) bool { _, ok := fits(count); return !ok }) - 1
 	if kept < 0 {
 		return nil, ErrResultsTooLarge
 	}
 	encoded, _ = fits(kept)
+	return validUnit(encoded)
+}
+
+// validUnit answers encoded unit results only once the leader's rules take them: an error, never a
+// frame the leader refuses at every resend.
+func validUnit(encoded []byte) ([]byte, error) {
+	if _, err := DecodeUnitRunResults(encoded); err != nil {
+		return nil, err
+	}
 	return encoded, nil
 }
 
 // EncodeBuildResults encodes a build's results to fit the frame (B120): its report and binaries are
-// mandatory; past the bound its compile logs travel as their notice alone, the later ones first.
+// mandatory; its compile logs' text totals at most CompileLogsBytes, and past the frame's bound the
+// later logs travel as their notice alone too. What it answers the leader's DecodeBuildResults takes.
 func EncodeBuildResults(results BuildResults) ([]byte, error) {
+	results.Logs = withinLogsBytes(results.Logs)
 	encoded, err := json.Marshal(results)
-	if err != nil || FrameBytes(encoded) <= resultsBudget {
-		return encoded, err
+	if err != nil {
+		return nil, err
+	}
+	if FrameBytes(encoded) <= ResultsBudget {
+		return validBuild(encoded)
 	}
 	logs := slices.Clone(results.Logs)
 	fits := func(kept int) ([]byte, bool) {
@@ -141,13 +160,35 @@ func EncodeBuildResults(results BuildResults) ([]byte, error) {
 			}
 		}
 		encoded, err := json.Marshal(results)
-		return encoded, err == nil && FrameBytes(encoded) <= resultsBudget
+		return encoded, err == nil && FrameBytes(encoded) <= ResultsBudget
 	}
 	kept := sort.Search(len(logs)+1, func(count int) bool { _, ok := fits(count); return !ok }) - 1
 	if kept < 0 {
 		return nil, ErrResultsTooLarge
 	}
 	encoded, _ = fits(kept)
+	return validBuild(encoded)
+}
+
+// withinLogsBytes keeps the logs' text while it totals at most CompileLogsBytes, in their order,
+// and sends every later log as its notice alone (B120).
+func withinLogsBytes(logs []CompileLog) []CompileLog {
+	kept, total := make([]CompileLog, 0, len(logs)), 0
+	for _, log := range logs {
+		if len(log.Text) > 0 && total+len(log.Text) > CompileLogsBytes {
+			log = CompileLog{Index: log.Index, Notice: CompileLogDropped}
+		}
+		total += len(log.Text)
+		kept = append(kept, log)
+	}
+	return kept
+}
+
+// validBuild answers encoded build results only once the leader's rules take them.
+func validBuild(encoded []byte) ([]byte, error) {
+	if _, err := DecodeBuildResults(encoded); err != nil {
+		return nil, err
+	}
 	return encoded, nil
 }
 
