@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,6 +193,13 @@ func TestARunRequestWithARequestIDIsAnsweredOnce(t *testing.T) {
 	caller.Write("main.go", "package main\n")
 	_, err = caller.Push(application.Server.URL+"/git/builder.git", first.ID.String(), *first.PushToken, caller.Snapshot()+":"+first.RefName)
 	require.Error(t, err, "the first token no longer pushes")
+	_, err = caller.Push(application.Server.URL+"/git/builder.git", again.ID.String(), *again.PushToken, caller.Snapshot()+":"+again.RefName)
+	require.NoError(t, err, "the repeat's token pushes")
+	application.AwaitIntake(t, first.ID)
+	afterPush, err := admin.RequestRun(t.Context(), request, nil)
+	require.NoError(t, err)
+	require.Equal(t, first.ID, afterPush.ID)
+	require.Nil(t, afterPush.PushToken, "a run that got its push answers no token")
 
 	_, err = admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit, RequestID: &requestID}, nil)
 	var refusal *client.Error
@@ -313,78 +321,231 @@ func TestTheCLIGetsItsRunThoughTheTransportResentIt(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	project(t, application)
-	proxy := newLosingProxy(t, application.Server.URL)
+	proxy := newLosingProxy(t, application.Server.URL, nil)
+
+	requested, again, err := requestThrough(t.Context(), proxy)
+
+	require.NoError(t, err)
+	require.Empty(t, proxy.failures())
+	require.Contains(t, proxy.answers(), "POST "+strconv.Itoa(http.StatusConflict)+" resent", "the transport sent the lost attempt again by itself")
+	requireTheOneRunPushes(t, application, requested, again)
+}
+
+// The same through a proxy that cuts the connection while the server still works on the first
+// attempt (here: it waits for the project's row): the transport's resend meets the first attempt
+// in progress and gets 409 in_progress. The CLI takes that for no answer as well, and its next
+// attempt gets the run once the first committed (B131).
+func TestTheCLIGetsItsRunThoughTheTransportResentItWhileItRan(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	holding, err := application.Pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = holding.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = holding.Exec(t.Context(), "SELECT 1 FROM projects WHERE name = 'builder' FOR UPDATE")
+	require.NoError(t, err)
+	proxy := newLosingProxy(t, application.Server.URL, func() error { return awaitALockWait(application) })
+	type answer struct {
+		requested cli.RequestedRun
+		again     func() (cli.RequestedRun, error)
+		err       error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		requested, again, err := requestThrough(t.Context(), proxy)
+		answered <- answer{requested: requested, again: again, err: err}
+	}()
+
+	require.Eventually(t, func() bool {
+		return slices.Contains(proxy.answers(), "POST "+strconv.Itoa(http.StatusConflict)+" resent")
+	}, testapplication.AwaitDeadline, 5*time.Millisecond, "the transport's resend met the first attempt in progress")
+	require.NoError(t, holding.Rollback(t.Context()))
+
+	got := <-answered
+	require.NoError(t, got.err)
+	require.Empty(t, proxy.failures())
+	requireTheOneRunPushes(t, application, got.requested, got.again)
+}
+
+// requestThrough requests a run through the proxy as the CLI does, on a connection an earlier
+// request opened, as after the CLI's own earlier attempts.
+// It answers besides how to ask again under the same request id, as the CLI does once when its
+// push is refused for its token.
+func requestThrough(ctx context.Context, proxy *losingProxy) (cli.RequestedRun, func() (cli.RequestedRun, error), error) {
 	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
 		ServerURL: proxy.server.URL, APIKey: testapplication.AdminKey, RetryWait: func(int) time.Duration { return time.Millisecond },
 	})
-	require.NoError(t, err)
-	_, err = apiClient.Runs(t.Context(), cli.RunFilter{Project: "builder"}) // a connection the request reuses
-	require.NoError(t, err)
+	if err != nil {
+		return cli.RequestedRun{}, nil, err
+	}
+	if _, err := apiClient.Runs(ctx, cli.RunFilter{Project: "builder"}); err != nil { // a connection the request reuses
+		return cli.RequestedRun{}, nil, err
+	}
+	request := cli.RunRequest{Project: "builder", Recipe: "check", RequestID: uuid.New()}
+	again := func() (cli.RequestedRun, error) { return apiClient.RequestRun(ctx, request) }
+	requested, err := again()
+	return requested, again, err
+}
 
-	requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "builder", Recipe: "check", RequestID: uuid.New()})
-
-	require.NoError(t, err)
-	require.Contains(t, proxy.answers(), "POST "+strconv.Itoa(http.StatusConflict)+" resent", "the transport sent the lost attempt again by itself")
-	runs, err := apiClient.Runs(t.Context(), cli.RunFilter{Project: "builder"})
-	require.NoError(t, err)
-	require.Len(t, runs, 1, "one run, never two")
-	require.Equal(t, runs[0].ID, requested.Run.ID)
+// requireTheOneRunPushes requires that the project holds one run, the one requested, and that
+// its token pushes. Two attempts that both reached the server each replace the token, and the
+// one that commits last wins: the CLI's push, refused for its token, asks again once under the
+// same request id (B131), and so does this.
+func requireTheOneRunPushes(t *testing.T, application *testapplication.Application, requested cli.RequestedRun, again func() (cli.RequestedRun, error)) {
+	t.Helper()
+	var runs int
+	var created string
+	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT count(*), min(id::text) FROM runs").Scan(&runs, &created))
+	require.Equal(t, 1, runs, "one run, never two")
+	require.Equal(t, created, requested.Run.ID)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.Run.ID, requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	if err != nil && strings.Contains(output+err.Error(), "terminal prompts disabled") {
+		renewed, renewError := again()
+		require.NoError(t, renewError)
+		require.Equal(t, requested.Run.ID, renewed.Run.ID, "asked again, the same run")
+		output, err = caller.Push(application.Server.URL+"/git/builder.git", renewed.Run.ID, renewed.PushToken, caller.Snapshot()+":"+renewed.RefName)
+	}
 	require.NoError(t, err, "its token pushes: %s", output)
 }
 
-// losingProxy forwards every request to the server and its answer back, except the answer to the
-// first POST, which it loses: it closes the client's connection once the server answered.
-type losingProxy struct {
-	server  *httptest.Server
-	mutex   sync.Mutex
-	lost    bool
-	keys    map[string]bool
-	written []string
+// awaitALockWait waits until a statement of the application's database waits for a lock.
+func awaitALockWait(application *testapplication.Application) error {
+	ctx, cancel := context.WithTimeout(context.Background(), testapplication.AwaitDeadline)
+	defer cancel()
+	for {
+		var waiting int
+		err := application.Pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&waiting)
+		if err != nil || waiting > 0 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
-func newLosingProxy(t *testing.T, target string) *losingProxy {
+// losingProxy forwards every request to the server and its answer back, but loses the first
+// POST's answer: it closes the client's connection once the server answered or, with
+// whileRunning, once whileRunning returned, while the server still works on it. A failure of
+// its own it answers 502 and records for the test.
+type losingProxy struct {
+	server       *httptest.Server
+	target       string
+	whileRunning func() error
+	cut          sync.WaitGroup
+	mutex        sync.Mutex
+	lost         bool
+	keys         map[string]bool
+	written      []string
+	failed       []error
+}
+
+func newLosingProxy(t *testing.T, target string, whileRunning func() error) *losingProxy {
 	t.Helper()
-	proxy := &losingProxy{keys: map[string]bool{}}
-	proxy.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		body, err := io.ReadAll(request.Body)
-		require.NoError(t, err)
-		outgoing, err := http.NewRequestWithContext(request.Context(), request.Method, target+request.URL.RequestURI(), bytes.NewReader(body)) //nolint:gosec // G704: the test's own server, the only target
-		require.NoError(t, err)
-		outgoing.Header = request.Header.Clone()
-		response, err := http.DefaultTransport.RoundTrip(outgoing)
-		require.NoError(t, err)
-		defer func() { _ = response.Body.Close() }()
-		answer, err := io.ReadAll(response.Body)
-		require.NoError(t, err)
-		if proxy.loses(request, response.StatusCode) {
-			connection, _, err := writer.(http.Hijacker).Hijack()
-			require.NoError(t, err)
-			_ = connection.Close()
-			return
-		}
-		for name, values := range response.Header {
-			writer.Header()[name] = values
-		}
-		writer.WriteHeader(response.StatusCode)
-		_, _ = writer.Write(answer)
-	}))
-	t.Cleanup(proxy.server.Close)
+	proxy := &losingProxy{target: target, whileRunning: whileRunning, keys: map[string]bool{}}
+	proxy.server = httptest.NewServer(http.HandlerFunc(proxy.serve))
+	t.Cleanup(func() {
+		proxy.server.Close()
+		proxy.cut.Wait()
+	})
 	return proxy
 }
 
-// loses records the server's answer to request and says whether to lose it.
-func (p *losingProxy) loses(request *http.Request, status int) bool {
+func (p *losingProxy) serve(writer http.ResponseWriter, request *http.Request) {
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		p.fail(writer, err)
+		return
+	}
+	resent := p.arrived(request)
+	outgoing, err := http.NewRequestWithContext(context.WithoutCancel(request.Context()), request.Method, p.target+request.URL.RequestURI(), bytes.NewReader(body)) //nolint:gosec // G704: the test's own server, the only target
+	if err != nil {
+		p.fail(writer, err)
+		return
+	}
+	outgoing.Header = request.Header.Clone()
+	if p.cutsWhileRunning(request) {
+		p.cut.Add(1)
+		go func() {
+			defer p.cut.Done()
+			status, _, err := forward(outgoing)
+			p.record(request, status, resent, err)
+		}()
+		if err := p.whileRunning(); err != nil {
+			p.fail(writer, err)
+			return
+		}
+		p.close(writer)
+		return
+	}
+	status, response, err := forward(outgoing)
+	if err != nil {
+		p.fail(writer, err)
+		return
+	}
+	if p.record(request, status, resent, nil) {
+		p.close(writer)
+		return
+	}
+	for name, values := range response.header {
+		writer.Header()[name] = values
+	}
+	writer.WriteHeader(status)
+	_, _ = writer.Write(response.body)
+}
+
+// proxied is the server's answer the proxy holds.
+type proxied struct {
+	header http.Header
+	body   []byte
+}
+
+func forward(outgoing *http.Request) (int, proxied, error) {
+	response, err := http.DefaultTransport.RoundTrip(outgoing)
+	if err != nil {
+		return 0, proxied{}, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	return response.StatusCode, proxied{header: response.Header, body: body}, err
+}
+
+// arrived says whether the request carries an Idempotency-Key the proxy saw before.
+func (p *losingProxy) arrived(request *http.Request) bool {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	key := request.Header.Get(client.IdempotencyKeyHeader)
+	resent := key != "" && p.keys[key]
+	p.keys[key] = true
+	return resent
+}
+
+// cutsWhileRunning says whether to cut the request's connection while the server works on it.
+func (p *losingProxy) cutsWhileRunning(request *http.Request) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.whileRunning == nil || p.lost || request.Method != http.MethodPost {
+		return false
+	}
+	p.lost = true
+	return true
+}
+
+// record records the server's answer to request and says whether to lose it.
+func (p *losingProxy) record(request *http.Request, status int, resent bool, err error) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if err != nil {
+		p.failed = append(p.failed, err)
+	}
 	answer := request.Method + " " + strconv.Itoa(status)
-	if key != "" && p.keys[key] {
+	if resent {
 		answer += " resent"
 	}
-	p.keys[key] = true
 	p.written = append(p.written, answer)
 	if request.Method != http.MethodPost || p.lost {
 		return false
@@ -393,8 +554,31 @@ func (p *losingProxy) loses(request *http.Request, status int) bool {
 	return true
 }
 
+func (p *losingProxy) fail(writer http.ResponseWriter, err error) {
+	p.mutex.Lock()
+	p.failed = append(p.failed, err)
+	p.mutex.Unlock()
+	writer.WriteHeader(http.StatusBadGateway)
+}
+
+// close closes the client's connection without an answer.
+func (p *losingProxy) close(writer http.ResponseWriter) {
+	connection, _, err := writer.(http.Hijacker).Hijack()
+	if err != nil {
+		p.fail(writer, err)
+		return
+	}
+	_ = connection.Close()
+}
+
 func (p *losingProxy) answers() []string {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	return append([]string(nil), p.written...)
+	return slices.Clone(p.written)
+}
+
+func (p *losingProxy) failures() []error {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.failed)
 }
