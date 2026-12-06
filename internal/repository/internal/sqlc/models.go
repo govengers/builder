@@ -301,3 +301,31 @@ type RunRollupsThrough struct {
 	Day      pgtype.Date
 	TimeZone string
 }
+
+type UnitInputSet struct {
+	ID          uuid.UUID
+	ProjectID   uuid.UUID
+	StaticKey   []byte
+	Paths       []string
+	Environment []string
+	RunID       uuid.UUID
+	Unit        string
+	Attempt     int64
+	StoredAt    time.Time
+}
+
+type UnitResult struct {
+	ProjectID            uuid.UUID
+	FullKey              []byte
+	Trust                string
+	Outcome              string
+	RunID                uuid.UUID
+	Unit                 string
+	Attempt              int64
+	AssignmentID         uuid.UUID
+	DurationMilliseconds int64
+	Tests                []byte
+	TestsOmitted         int64
+	InputSetID           uuid.UUID
+	JudgedAt             time.Time
+}

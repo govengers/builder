@@ -3,7 +3,6 @@ package socket_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -665,7 +664,7 @@ func TestTheStopWaitsForTheLeadersCloseBeforeItEndsTheConnection(t *testing.T) {
 	close(pingNow) // the agent's close is on its way; the leader pings before it reads any of it
 	<-pinged
 	close(reading)
-	require.Equal(t, websocket.CloseGoingAway, <-closed, "the stop's 1001, after every frame")
+	require.Equal(t, websocket.CloseGoingAway, testapplication.Receive(t, closed, 5*time.Second, "the stop's 1001, after every frame"))
 	select {
 	case err := <-ended:
 		t.Fatalf("the agent ended the connection before the leader answered its close: %v", err)
@@ -707,11 +706,12 @@ func TestALeaderThatNeverAnswersTheCloseIsLeftAfterTheCloseTimeout(t *testing.T)
 func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 	t.Parallel()
 	for name, testCase := range map[string]struct {
-		answer  bool
-		outcome string
+		answer, drop bool
+		outcome      string
 	}{
-		"the leader answers":       {answer: true, outcome: socket.StopAnswered},
-		"the leader never answers": {answer: false, outcome: socket.StopTimedOut},
+		"the leader answers":          {answer: true, outcome: socket.StopAnswered},
+		"the leader never answers":    {outcome: socket.StopTimedOut},
+		"the leader drops the socket": {drop: true, outcome: socket.StopEnded}, // a reset or an EOF, no deadline
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -719,6 +719,9 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			t.Cleanup(func() { close(hold) })
 			fake := newFrameServer(t, func(conn *websocket.Conn) {
 				conn.SetCloseHandler(func(code int, _ string) error {
+					if testCase.drop {
+						return conn.UnderlyingConn().Close() // no answer: the connection just ends
+					}
 					if !testCase.answer {
 						<-hold
 						return nil
@@ -734,8 +737,8 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			<-side.welcomes
 			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
 			bound := 300 * time.Millisecond
-			if testCase.answer {
-				bound = 5 * time.Second
+			if testCase.answer || testCase.drop {
+				bound = 5 * time.Second // the end comes from the leader, long before this bound
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), bound)
 			defer cancel()
@@ -743,16 +746,7 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			stopping := time.Now()
 			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
 			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
-			require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
-			agentFields, _ := side.connectionEvents()[0]["agent"].(map[string]any)
-			if testCase.answer {
-				require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
-				require.NotContains(t, agentFields, "close_unanswered")
-			} else {
-				require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
-				require.Equal(t, true, side.connectionEvents()[0]["degraded"])
-				require.Contains(t, fmt.Sprint(agentFields["connection_end"]), "timeout", "the read's own end: the close's bound")
-			}
+			requireConnectionEnd(t, side, testCase.outcome)
 			if testCase.answer {
 				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
 				fake.mutex.Lock()
@@ -761,5 +755,26 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 				require.Equal(t, 1, count, "no dial after the stop")
 			}
 		})
+	}
+}
+
+// requireConnectionEnd checks that the connection's event says how the stop's close ended.
+func requireConnectionEnd(t *testing.T, side *agentSide, outcome string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
+	event := side.connectionEvents()[0]
+	agentFields, _ := event["agent"].(map[string]any)
+	switch outcome {
+	case socket.StopAnswered:
+		require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
+		require.NotContains(t, agentFields, "close_unanswered")
+	case socket.StopTimedOut:
+		require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+		require.Equal(t, true, event["degraded"])
+		require.Equal(t, true, agentFields["close_timed_out"], "the close's bound: %v", agentFields)
+	default:
+		require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+		require.Equal(t, true, event["degraded"])
+		require.NotContains(t, agentFields, "close_timed_out", "ended by the leader, not by a deadline")
 	}
 }
