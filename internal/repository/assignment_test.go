@@ -544,7 +544,7 @@ func TestAnAssignmentsEndThatDecidedRefusesIsNotWritten(t *testing.T) {
 	read, err := repositories.Runs.AssignmentByID(t.Context(), unit)
 	require.NoError(t, err)
 	require.Equal(t, model.AssignmentStateAssigned, read.State, "nothing written")
-	held, err := repositories.Runs.HeldAssignments(t.Context())
+	held, err := repositories.Runs.HeldUnitAssignments(t.Context())
 	require.NoError(t, err)
 	require.Len(t, held, 1)
 	require.Equal(t, unit, held[0].ID)

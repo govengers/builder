@@ -675,9 +675,9 @@ func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, 
 	}, decided)
 }
 
-// HeldAssignments answers the builds' and units' assignments agents hold (B83, B85).
-func (s *RunService) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
-	return s.runs.HeldAssignments(ctx)
+// HeldUnitAssignments answers the builds' and units' assignments agents hold (B83, B85).
+func (s *RunService) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
+	return s.runs.HeldUnitAssignments(ctx)
 }
 
 // AssignmentByID reads an assignment, or model.ErrNotFound.
@@ -685,9 +685,9 @@ func (s *RunService) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.A
 	return s.runs.AssignmentByID(ctx, id)
 }
 
-// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
-func (s *RunService) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
-	return s.runs.HeldAssignmentsOfAgent(ctx, agent)
+// HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (s *RunService) HeldUnitAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+	return s.runs.HeldUnitAssignmentsOfAgent(ctx, agent)
 }
 
 // RecordSandbox records the sandbox of agent's assignment of fence as its released names it, once

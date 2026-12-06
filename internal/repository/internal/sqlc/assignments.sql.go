@@ -111,15 +111,15 @@ func (q *Queries) ListAssignmentsByIDs(ctx context.Context, ids []uuid.UUID) ([]
 	return items, nil
 }
 
-const listHeldAssignments = `-- name: ListHeldAssignments :many
-SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10000
+const listHeldUnitAssignments = `-- name: ListHeldUnitAssignments :many
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10001
 `
 
 // The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
 // record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
-// by the agents' slots.
-func (q *Queries) ListHeldAssignments(ctx context.Context) ([]Assignment, error) {
-	rows, err := q.db.Query(ctx, listHeldAssignments)
+// by the agents' slots, one row beyond the bound so that a full page shows.
+func (q *Queries) ListHeldUnitAssignments(ctx context.Context) ([]Assignment, error) {
+	rows, err := q.db.Query(ctx, listHeldUnitAssignments)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +164,7 @@ const listHeldUnitAssignmentsOfAgent = `-- name: ListHeldUnitAssignmentsOfAgent 
 SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments
 WHERE agent_id = $1 AND state = 'assigned' AND kind <> 'command'
 ORDER BY assigned_at, id
-LIMIT 1000
+LIMIT 1001
 `
 
 // The builds' and units' assignments an agent holds (B83, B86): what its hello is reconciled with
@@ -254,7 +254,9 @@ ON CONFLICT (id) DO UPDATE SET
     ended_at = CASE WHEN excluded.state = 'assigned' THEN NULL ELSE coalesce(assignments.ended_at, excluded.ended_at) END,
     verdict = excluded.verdict, exit_code = excluded.exit_code, summary = excluded.summary, image_digest = excluded.image_digest,
     log_bytes = excluded.log_bytes, delivered_at = excluded.delivered_at, reported_at = excluded.reported_at,
-    agent_stages = excluded.agent_stages, sandbox_kind = excluded.sandbox_kind
+    agent_stages = excluded.agent_stages, sandbox_kind = excluded.sandbox_kind,
+    -- a new fence's sandbox is its own released's
+    sandbox_id = CASE WHEN excluded.fence <> assignments.fence THEN NULL ELSE assignments.sandbox_id END
 WHERE assignments.fence = $19 AND assignments.state = $20
 `
 

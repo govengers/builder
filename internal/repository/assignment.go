@@ -155,21 +155,34 @@ func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*mode
 	return toAssignment(row), nil
 }
 
-// HeldAssignments answers the builds' and units' assignments agents hold, oldest first (B83, B85);
-// an M3 run's one is its run's (Run.Assignment).
-func (r *RunRepository) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldAssignments(ctx)
+// The bounds of the held builds' and units' assignments read at once: all agents' and one agent's,
+// far beyond their slots. A read beyond one fails rather than leave an assignment unknown.
+const (
+	heldUnitAssignmentsBound        = 10000
+	heldUnitAssignmentsOfAgentBound = 1000
+)
+
+// HeldUnitAssignments answers the builds' and units' assignments agents hold, oldest first (B83,
+// B85); an M3 run's one is its run's (Run.Assignment).
+func (r *RunRepository) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignments(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list the held assignments: %w", mapError(err))
+		return nil, fmt.Errorf("list the held unit assignments: %w", mapError(err))
+	}
+	if len(rows) > heldUnitAssignmentsBound {
+		return nil, fmt.Errorf("list the held unit assignments: more than %d", heldUnitAssignmentsBound)
 	}
 	return toAssignments(rows), nil
 }
 
-// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
-func (r *RunRepository) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+// HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (r *RunRepository) HeldUnitAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
 	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignmentsOfAgent(ctx, agent)
 	if err != nil {
-		return nil, fmt.Errorf("list the held assignments of agent %s: %w", agent, mapError(err))
+		return nil, fmt.Errorf("list the held unit assignments of agent %s: %w", agent, mapError(err))
+	}
+	if len(rows) > heldUnitAssignmentsOfAgentBound {
+		return nil, fmt.Errorf("list the held unit assignments of agent %s: more than %d", agent, heldUnitAssignmentsOfAgentBound)
 	}
 	return toAssignments(rows), nil
 }
