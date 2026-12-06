@@ -707,20 +707,7 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			stopping := time.Now()
 			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
 			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
-			require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
-			agentFields, _ := side.connectionEvents()[0]["agent"].(map[string]any)
-			if testCase.answer {
-				require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
-				require.NotContains(t, agentFields, "close_unanswered")
-			} else {
-				require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
-				require.Equal(t, true, side.connectionEvents()[0]["degraded"])
-				if testCase.drop {
-					require.NotContains(t, agentFields, "close_timed_out", "ended by the leader, not by a deadline")
-				} else {
-					require.Equal(t, true, agentFields["close_timed_out"], "the close's bound: %v", agentFields)
-				}
-			}
+			requireConnectionEnd(t, side, testCase.outcome)
 			if testCase.answer {
 				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
 				fake.mutex.Lock()
@@ -729,5 +716,26 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 				require.Equal(t, 1, count, "no dial after the stop")
 			}
 		})
+	}
+}
+
+// requireConnectionEnd checks that the connection's event says how the stop's close ended.
+func requireConnectionEnd(t *testing.T, side *agentSide, outcome string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
+	event := side.connectionEvents()[0]
+	agentFields, _ := event["agent"].(map[string]any)
+	switch outcome {
+	case socket.StopAnswered:
+		require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
+		require.NotContains(t, agentFields, "close_unanswered")
+	case socket.StopTimedOut:
+		require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+		require.Equal(t, true, event["degraded"])
+		require.Equal(t, true, agentFields["close_timed_out"], "the close's bound: %v", agentFields)
+	default:
+		require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+		require.Equal(t, true, event["degraded"])
+		require.NotContains(t, agentFields, "close_timed_out", "ended by the leader, not by a deadline")
 	}
 }

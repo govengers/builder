@@ -368,10 +368,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	s.mutex.Lock()
 	s.current = nil
 	s.mutex.Unlock()
-	if current.timedOut.Load() {
-		we.Bool("agent.close_timed_out", true) // the stop's close waited out its deadline
-	}
-	close(current.ended) // the stop's wait for the leader's close ends here
+	current.end(we)
 	return ending{welcomed: true, err: err}
 }
 
@@ -470,16 +467,7 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 	for {
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
-			if current.closing.Load() {
-				current.answered.Store(leadersClose(err))
-				if isTimeout(err) {
-					current.timedOut.Store(true)
-				}
-				// The read's own end, the leader's close (its code) or the close's bound, stays on the
-				// connection's event (connect); errStopped says it was the stop's.
-				return errors.Join(err, errStopped)
-			}
-			return err
+			return current.readEnded(err)
 		}
 		if current.closing.Load() {
 			continue // after the agent's close the leader's frames are read only to reach its close
@@ -634,6 +622,29 @@ type connection struct {
 	closeBy    atomic.Int64
 	deadline   time.Time
 	generation int64 // the welcome's, set before the connection is published
+}
+
+// readEnded is the end of the connection's read with err. After the stop's close it notes how
+// the wait ended, the leader's close or a deadline, and keeps the read's own error (its close code
+// for connect's event) with errStopped.
+func (c *connection) readEnded(err error) error {
+	if !c.closing.Load() {
+		return err
+	}
+	c.answered.Store(leadersClose(err))
+	if isTimeout(err) {
+		c.timedOut.Store(true)
+	}
+	return errors.Join(err, errStopped)
+}
+
+// end ends the connection's serve: a close that waited out its deadline says so on the
+// connection's event, and the stop's wait (Stop) ends here.
+func (c *connection) end(we *wideevent.Event) {
+	if c.timedOut.Load() {
+		we.Bool("agent.close_timed_out", true)
+	}
+	close(c.ended)
 }
 
 // closeDeadline is the read deadline of the stop's close.
