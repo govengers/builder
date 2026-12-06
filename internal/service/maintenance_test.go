@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -164,7 +163,9 @@ func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		run, err := application.Runs.ByID(t.Context(), requested.ID)
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.MaintenanceUntil != nil && run.MaintenanceUntil.Equal(end)
 	}, 10*time.Second, 20*time.Millisecond, "the intake moved the deadline")
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
@@ -300,22 +301,17 @@ func TestADeadlineEndLosesToAWindowThatMovedIt(t *testing.T) {
 }
 
 // steppedClock is a deadline clock whose timers a test fires one by one, stopped or not: a timer
-// that fired just before its stop.
+// that fired just before its stop. Its arms are reported like clock's, never waiting for a reader.
 type steppedClock struct {
-	mutex sync.Mutex
-	work  []func()
-	armed chan time.Duration
+	*clock
 }
 
-func (c *steppedClock) AfterFunc(delay time.Duration, work func()) func() bool {
-	c.mutex.Lock()
-	c.work = append(c.work, work)
-	c.mutex.Unlock()
-	c.armed <- delay
+func (c steppedClock) AfterFunc(delay time.Duration, work func()) func() bool {
+	c.clock.AfterFunc(delay, work)
 	return func() bool { return true }
 }
 
-func (c *steppedClock) fire(index int) {
+func (c steppedClock) fire(index int) {
 	c.mutex.Lock()
 	work := c.work[index]
 	c.mutex.Unlock()
@@ -326,7 +322,7 @@ func (c *steppedClock) fire(index int) {
 // the later one decides (B117).
 func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 	t.Parallel()
-	timer := &steppedClock{armed: make(chan time.Duration, 4)}
+	timer := steppedClock{clock: newClock(t)}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -341,9 +337,12 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
-	ctx := context.WithoutCancel(t.Context()) // the check may outlive the test by one tick
 	require.Never(t, func() bool {
-		run, err := application.Runs.ByID(ctx, requested.ID)
+		// The look may outlive the test by one tick (require.Never leaves its last one running), so
+		// not the test's context, but a bound of its own: the pool's close in the cleanup waits for it.
+		look, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.State != model.RunStateWaiting
 	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
 	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)

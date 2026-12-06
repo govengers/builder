@@ -20,14 +20,24 @@ var (
 	figureClock = time.Date(2026, 12, 3, 12, 0, 0, 0, berlin)
 )
 
-// newFigures is a figures service whose clock stands at now; a zero now is the real clock.
+// newFigures is a figures service whose clock stands at now.
 func newFigures(t *testing.T, now time.Time) *service.FiguresService {
 	t.Helper()
+	return newFiguresOn(t, func() time.Time { return now })
+}
+
+// movingFigureClock is a clock that starts at figureClock, noon, and moves on with the host's: a
+// test that waits for its deadlines in real time sees no midnight (Europe/Berlin's is 23:00 UTC,
+// whose next-day deadline would cut every wait the test expects).
+func movingFigureClock() func() time.Time {
+	started := time.Now()
+	return func() time.Time { return figureClock.Add(time.Since(started)) }
+}
+
+// newFiguresOn is a figures service on the clock.
+func newFiguresOn(t *testing.T, clock func() time.Time) *service.FiguresService {
+	t.Helper()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
-	clock := func() time.Time { return now }
-	if now.IsZero() {
-		clock = time.Now
-	}
 	figures, err := service.NewFiguresService(&service.FiguresServiceOptions{
 		RunRepository: repositories.Runs, Emitter: &testapplication.Events{}, TimeZone: berlin,
 		Slots: func() (int, int) { return 1, 4 }, Now: clock,
@@ -115,7 +125,8 @@ func TestFiguresAnnounceEveryChangeOnTheEnginesFeed(t *testing.T) {
 
 func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 	t.Parallel()
-	figures := newFigures(t, time.Time{})
+	clock := movingFigureClock()
+	figures := newFiguresOn(t, clock)
 	changes := make(chan livewire.Change, 4)
 	inner := &blockingFeed{started: make(chan struct{})}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -126,7 +137,7 @@ func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 	<-inner.started
 	ran := make(chan error, 1)
 	go func() { ran <- figures.Run(ctx) }() // waiting for midnight: the observed wait must move its deadline
-	now := time.Now()
+	now := clock()
 	waited := model.Run{ID: uuid.New(), Project: "builder", State: model.RunStateRunning, CreatedAt: now.Add(-time.Hour)}
 	waited.QueuedAt = new(now.Add(-time.Hour))
 	waited.Stages.SlotGranted = new(now.Add(-time.Hour + time.Second)) // leaves the hour in a second
@@ -215,7 +226,7 @@ func (f *blockingFeed) Run(ctx context.Context, _ func(livewire.Change), _ func(
 
 func TestAResyncDuringARebuildWaitsForItsEnd(t *testing.T) {
 	t.Parallel()
-	figures := newFigures(t, time.Time{})
+	figures := newFiguresOn(t, movingFigureClock())
 	started, release := figures.HoldRebuilds()
 	arms := make(chan time.Duration, 64)
 	figures.OnArm(func(wait time.Duration) {

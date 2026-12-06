@@ -227,10 +227,21 @@ func windowed(trees *windowTrees, options testapplication.ExecutionOptions) test
 	return options
 }
 
-// A push's count may use its taking's window less the keep's reserve, a tenth (review of PR #30:
-// a third kept back cut counts that fit). With the default 30 s window the count's context ends no
-// earlier than 27 s after the push began; with a third kept back it ended 20 s after the taking
-// began. The count's own timeout is set far beyond, so the window alone bounds it.
+// The intake service built with the default options keeps 6 s of its 30 s window for the keep,
+// and leaves its count 24 s (B92): the floor where it takes effect.
+func TestTheDefaultIntakeKeepsSixSecondsForTheKeep(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	intake := application.Execution.Intake
+	require.Equal(t, 30*time.Second, intake.RecoveryTimeout())
+	require.Equal(t, 6*time.Second, intake.KeepReserve())
+	require.Equal(t, 24*time.Second, intake.RecoveryTimeout()-intake.KeepReserve(), "the count's part of the window")
+}
+
+// A push's count may use its taking's window less the keep's reserve, 6 s of the default 30 s
+// (review of PR #30: a third kept back cut counts that fit). With the default window the count's
+// context ends no earlier than 24 s after the push began; with a third kept back it ended 20 s
+// after the taking began. The count's own timeout is set far beyond, so the window alone bounds it.
 func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	t.Parallel()
 	trees := &windowTrees{deadline: make(chan time.Time, 1)}
@@ -246,7 +257,8 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	require.NoError(t, err, output)
 	counted := <-trees.deadline
 	window := service.DefaultRecoveryTimeout
-	require.False(t, counted.Before(began.Add(window-window/10)), "the count may use the window less a tenth, until %s, not %s", began.Add(window-window/10), counted)
+	until := began.Add(window - service.DefaultKeepReserve(window))
+	require.False(t, counted.Before(until), "the count may use the window less the keep's reserve, until %s, not %s", until, counted)
 	taken, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, taken.State)
@@ -672,7 +684,13 @@ func TestALandedPushWaitsForAFreeCount(t *testing.T) {
 	require.Equal(t, model.RunStateWaiting, waiting.State, "no count was free")
 	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
 	require.NoError(t, err, "its snapshot is kept")
-	application.Events.AwaitFields(t, map[string]string{"git.push": "waiting for a count", "run.id": requested.ID.String()})
+	kept := application.Events.AwaitFields(t, map[string]string{"git.push": "waiting for a count", "run.id": requested.ID.String()})
+	keeping := kept["git"].(map[string]any)
+	require.Equal(t, keepingReserve, keeping["keep_reserve"], "the keep's reserve, as configured (B92; the JSON emitter writes it in ms)")
+	took, measured := keeping["keep_duration"].(time.Duration)
+	require.True(t, measured, "the keep's duration: %v", keeping)
+	require.Positive(t, took)
+	require.Less(t, took, keepingReserve, "within its reserve")
 
 	close(trees.release)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String()})
@@ -1293,26 +1311,43 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 // minute it fails with the sessions it saw, instead of waiting for go test's -timeout.
 func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
-	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute) // the look's queries too
+	defer cancel()
 	for {
 		var waiting bool
-		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
-		if waiting {
+		err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+		if err == nil && waiting {
 			return
 		}
-		if time.Now().After(deadline) {
-			var sessions string
-			_ = observer.QueryRow(t.Context(), `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
-				FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions)
-			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", sessions)
+		if ctx.Err() != nil {
+			// A query cut by the minute closes the connection: the sessions come through a new one.
+			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", lockSessions(t, observer.Config().ConnString()))
 		}
+		require.NoError(t, err)
 		select {
-		case <-t.Context().Done():
-			t.Fatal("nothing waits for the lock")
+		case <-ctx.Done():
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
 	}
+}
+
+// lockSessions lists the sessions of the test's database for a failure, within 10 s.
+func lockSessions(t *testing.T, address string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	connection, err := pgx.Connect(ctx, address)
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+	defer func() { _ = connection.Close(ctx) }()
+	var sessions string
+	if err := connection.QueryRow(ctx, `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
+		FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions); err != nil {
+		return "unreadable: " + err.Error()
+	}
+	return sessions
 }
 
 // The request of a run with ref writes no ref and never waits; its intake pins the commit (B75,
