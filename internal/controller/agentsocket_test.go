@@ -356,3 +356,71 @@ func TestAnAgentWhoseDisconnectWasLostIsForgotten(t *testing.T) {
 	require.NotNil(t, forgotten.DisconnectedAt)
 	require.NotNil(t, forgotten.ForgottenAt)
 }
+
+// An agent that does not answer the server's close is left after CloseTimeout, said unanswered and
+// degraded: one that says nothing, one that keeps pinging (a frame never extends the close's
+// deadline), and one that drops TCP without a close frame (gorilla's 1006 is no answer). The stop
+// waits no longer (B89).
+func TestAnAgentThatDoesNotAnswerTheStopsCloseIsLeftByTheCloseTimeout(t *testing.T) {
+	t.Parallel()
+	for name, behave := range map[string]func(agent *testapplication.FakeAgent, stopped <-chan struct{}){
+		"silent": func(*testapplication.FakeAgent, <-chan struct{}) {},
+		"pinging": func(agent *testapplication.FakeAgent, stopped <-chan struct{}) {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopped:
+					return
+				case <-ticker.C:
+					if agent.Connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+						return
+					}
+				}
+			}
+		},
+		"dropping TCP": func(agent *testapplication.FakeAgent, _ <-chan struct{}) { _ = agent.Connection.NetConn().Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+				Idle: true, TreeBounds: agentBounds(),
+				AgentRhythm: controller.AgentRhythm{HelloTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, PingInterval: time.Second, CloseTimeout: time.Second},
+			})
+			_, key := application.IssueAgentKey(t, "agent-1")
+			agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+			agent.Hello(testapplication.NewHello())
+
+			began := time.Now()
+			closed, stopped := make(chan error, 1), make(chan struct{})
+			bounded, cancel := context.WithTimeout(t.Context(), 4*time.Second) // a stop past it fails, not hangs
+			defer cancel()
+			go func() { closed <- application.AgentSockets.Close(bounded); close(stopped) }()
+			agent.CloseHeard()
+			behave(agent, stopped)
+			require.NoError(t, <-closed)
+			require.Less(t, time.Since(began), 3*time.Second, "the close's bound, not the idle bound")
+			application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "degraded": "true", "agent.disconnect": "shutdown"})
+		})
+	}
+}
+
+// A stop whose own bound ends first ends the connections still waiting for their agents' answers
+// then, and says so (LAY-003, B89).
+func TestTheStopsBoundEndsTheConnectionsStillWaitingForAnAnswer(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t) // the default CloseTimeout, 10 s
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+	agent.Hello(testapplication.NewHello())
+
+	bounded, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	require.ErrorIs(t, application.AgentSockets.Close(bounded), context.DeadlineExceeded)
+	require.Less(t, time.Since(began), 5*time.Second)
+	agent.CloseHeard()
+	require.Eventually(t, func() bool { return len(application.Events.Matching("agent.close_answered", false)) == 1 }, 3*time.Second, 10*time.Millisecond,
+		"the connection ended with the stop's bound, not its own 10 s")
+	application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "degraded": "true"})
+}
