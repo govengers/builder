@@ -293,7 +293,7 @@ func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	result := side.executor.Execute(ctx, agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128},
 		Inputs: []agentexecute.Input{{Name: "plan.json", Path: input}},
 		Command: []string{"sh", "-c", `cat /opt/builder/inputs/plan.json > /opt/builder/outputs/seen &&
