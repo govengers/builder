@@ -28,14 +28,23 @@ func pausing(t *testing.T) *httptest.Server {
 		return context.WithValue(fenced, pauseKey{}, cancel), func() { cancel(nil) }
 	}
 	router.Use(available(func() error { return nil }, fence, nil))
-	pause := func(ginContext *gin.Context) {
-		ginContext.Request.Context().Value(pauseKey{}).(context.CancelCauseFunc)(leadership.ErrNotLeading) //nolint:forcetypeassert // the test's fence put it there
+	end := func(ginContext *gin.Context, cause error) {
+		ginContext.Request.Context().Value(pauseKey{}).(context.CancelCauseFunc)(cause) //nolint:forcetypeassert // the test's fence put it there
 	}
+	pause := func(ginContext *gin.Context) { end(ginContext, leadership.ErrNotLeading) }
 	router.GET("/plain", func(ginContext *gin.Context) {
 		ginContext.JSON(http.StatusInternalServerError, gin.H{"code": "internal"})
 	})
 	router.GET("/cut", func(ginContext *gin.Context) {
 		pause(ginContext) // the pause cut the request; it answers after the server leads again
+		ginContext.JSON(http.StatusInternalServerError, gin.H{"code": "internal"})
+	})
+	router.GET("/cancelled", func(ginContext *gin.Context) {
+		end(ginContext, context.Canceled) // the client went, no pause
+		ginContext.JSON(http.StatusInternalServerError, gin.H{"code": "internal"})
+	})
+	router.GET("/deadline", func(ginContext *gin.Context) {
+		end(ginContext, context.DeadlineExceeded)
 		ginContext.JSON(http.StatusInternalServerError, gin.H{"code": "internal"})
 	})
 	router.GET("/cut-refused", func(ginContext *gin.Context) {
@@ -56,7 +65,8 @@ func pausing(t *testing.T) *httptest.Server {
 
 // The 503 of a request that ran into a pause is decided by the request's own fence, whenever it
 // answers: a server error of a request the pause cut is the 503 with Retry-After also after the
-// resume; one of a request no pause touched stays a 500; a refusal stays itself; and an answer
+// resume; one of a request no pause touched stays a 500, also when the request ended for another
+// cause (its client's cancel, a deadline); a refusal stays itself; and an answer
 // already under way is left alone (B81, B131).
 func TestOnlyARequestThePauseCutAnswers503(t *testing.T) {
 	t.Parallel()
@@ -68,6 +78,8 @@ func TestOnlyARequestThePauseCutAnswers503(t *testing.T) {
 	}{
 		"/plain":       {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
 		"/cut":         {status: http.StatusServiceUnavailable, retryAfter: "5"},
+		"/cancelled":   {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
+		"/deadline":    {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
 		"/cut-refused": {status: http.StatusConflict, body: `{"code":"conflict"}`},
 		"/streamed":    {status: http.StatusOK, body: "line 1\n" + `{"code":"internal"}`}, // the handler's own bytes, no 503 body
 	} {
