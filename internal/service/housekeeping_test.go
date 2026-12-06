@@ -774,7 +774,9 @@ func TestTheLogIsWithdrawnFromItsReadersBeforeTheMarkCommits(t *testing.T) {
 		hooked = true
 		require.Equal(t, []uuid.UUID{run}, runs)
 		require.False(t, early.AdmitEnd(), "the reader that came first sends no end frame from now on")
-		_, _, waitError := early.Wait(t.Context(), 1<<40)
+		waiting, cancelWaiting := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancelWaiting()
+		_, _, waitError := early.Wait(waiting, 1<<40)
 		require.ErrorIs(t, waitError, runlog.ErrPruned, "and is ended, to resume")
 		_, followError := application.Execution.LogService.Follow(t.Context(), run)
 		require.ErrorIs(t, followError, model.ErrFilesPruning, "a reader that comes between the announcement and the commit is held off")

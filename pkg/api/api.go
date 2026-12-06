@@ -80,27 +80,43 @@ type ProjectItem struct {
 	Image     string    `json:"image"`
 	OriginURL *string   `json:"originUrl"`
 	Recipes   []Recipe  `json:"recipes"`
-	CreatedBy uuid.UUID `json:"createdBy"`
-	UpdatedBy uuid.UUID `json:"updatedBy"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	// DefaultBranch is the origin's branch the pool's base and the warm runs follow (design B110),
+	// required with an https origin; ProtectedBranches are the patterns whose branches give trust,
+	// each with at most one *, which matches within one path component (empty: the default branch
+	// alone); WarmRecipes are run ahead on every new head of the default branch.
+	DefaultBranch     *string   `json:"defaultBranch"`
+	ProtectedBranches []string  `json:"protectedBranches"`
+	WarmRecipes       []string  `json:"warmRecipes"`
+	CreatedBy         uuid.UUID `json:"createdBy"`
+	UpdatedBy         uuid.UUID `json:"updatedBy"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
 }
 
 // CreateProjectRequest creates a project.
 type CreateProjectRequest struct {
-	Name      string   `json:"name" validate:"required"`
-	Image     string   `json:"image" validate:"required"`
-	OriginURL *string  `json:"originUrl,omitempty"`
-	Recipes   []Recipe `json:"recipes,omitempty" validate:"dive"`
+	Name              string   `json:"name" validate:"required"`
+	Image             string   `json:"image" validate:"required"`
+	OriginURL         *string  `json:"originUrl,omitempty"`
+	Recipes           []Recipe `json:"recipes,omitempty" validate:"dive"`
+	DefaultBranch     *string  `json:"defaultBranch,omitempty"`
+	ProtectedBranches []string `json:"protectedBranches,omitempty"`
+	WarmRecipes       []string `json:"warmRecipes,omitempty"`
 }
 
-// UpdateProjectRequest changes the fields it carries; clearOriginUrl removes the origin, recipes
-// replaces every recipe.
+// UpdateProjectRequest changes the fields it carries; clearOriginUrl removes the origin with its
+// default branch, protected branches and warm recipes; an empty defaultBranch clears it (refused
+// while the origin is https); recipes replaces the recipes; protectedBranches and warmRecipes,
+// when present, replace their lists, and an empty list clears one: in Go &[]string{}, while a
+// pointer to a nil slice is sent as null, which leaves the list.
 type UpdateProjectRequest struct {
-	Image          *string  `json:"image,omitempty"`
-	OriginURL      *string  `json:"originUrl,omitempty"`
-	ClearOriginURL bool     `json:"clearOriginUrl,omitempty"`
-	Recipes        []Recipe `json:"recipes,omitempty" validate:"omitempty,dive"`
+	Image             *string   `json:"image,omitempty"`
+	OriginURL         *string   `json:"originUrl,omitempty"`
+	ClearOriginURL    bool      `json:"clearOriginUrl,omitempty"`
+	Recipes           []Recipe  `json:"recipes,omitempty" validate:"omitempty,dive"`
+	DefaultBranch     *string   `json:"defaultBranch,omitempty"`
+	ProtectedBranches *[]string `json:"protectedBranches,omitempty"`
+	WarmRecipes       *[]string `json:"warmRecipes,omitempty"`
 }
 
 // ProjectParameters name one project.

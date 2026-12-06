@@ -36,7 +36,21 @@ func runtimeAnswering(t *testing.T) (string, func()) {
 // runtimeCounting is runtimeAnswering that also counts the event streams opened.
 func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
 	t.Helper()
-	var streams atomic.Int32
+	return runtimeStreaming(t, true)
+}
+
+// runtimeWithoutEvents is a runtime that answers but never opens an event stream.
+func runtimeWithoutEvents(t *testing.T) string {
+	t.Helper()
+	path, _, _ := runtimeStreaming(t, false)
+	return path
+}
+
+// runtimeStreaming is a runtime that answers its ping and opens event streams if streams says so,
+// else refuses them; it counts the streams asked for.
+func runtimeStreaming(t *testing.T, streams bool) (string, func(), *atomic.Int32) {
+	t.Helper()
+	var asked atomic.Int32
 	directory, err := os.MkdirTemp("/tmp", "runtime") // a unix socket's path is short
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(directory) })
@@ -49,7 +63,11 @@ func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
 		case strings.HasSuffix(request.URL.Path, "/_ping"):
 			_, _ = writer.Write([]byte("OK"))
 		case strings.HasSuffix(request.URL.Path, "/events"):
-			streams.Add(1)
+			asked.Add(1)
+			if !streams {
+				http.Error(writer, "the daemon is busy", http.StatusInternalServerError)
+				return
+			}
 			writer.Header().Set("Content-Type", "application/json")
 			writer.WriteHeader(http.StatusOK)
 			writer.(http.Flusher).Flush()
@@ -61,7 +79,7 @@ func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
 	go func() { _ = server.Serve(listener) }()
 	stop := func() { _ = server.Close() }
 	t.Cleanup(stop)
-	return path, stop, &streams
+	return path, stop, &asked
 }
 
 // The agent connects to the leading server with its key, says hello as its session with its
@@ -78,7 +96,7 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
-		Registerer: registry, Namespace: "builder",
+		Registerer: registry, Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -126,6 +144,7 @@ func TestTheEventStreamWaitsForTheFirstHello(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
+		Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{BackoffFirst: 50 * time.Millisecond, BackoffCap: 100 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -144,7 +163,7 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 		_, err := agent.NewHost(&agent.HostOptions{
 			ServerURL: serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
 			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
-			Registerer: telemetry.NewRegistry(),
+			Registerer: telemetry.NewRegistry(), Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		})
 		require.ErrorContains(t, err, "no absolute http or https URL", serverURL)
 	}

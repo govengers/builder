@@ -138,7 +138,7 @@ const loopFoot = (fixLoops: number, seconds: number, abandoned: number): string 
           <h2 id="time">Where the time goes</h2>
           <p class="sub">The time the executed runs spent in each group of stages, added up per week (Monday first).</p>
           <StackedBars label="Time of the executed runs by group of stages, per week" :categories="weekLabels" :series="timeSeries" :format="clock"
-            :tick-format="durationScale" :width="1280" />
+            :tick-format="durationScale" durations :width="1280" />
         </section>
         <div class="grid">
           <section class="card" aria-labelledby="verdicts">
@@ -150,7 +150,7 @@ const loopFoot = (fixLoops: number, seconds: number, abandoned: number): string 
             <h2 id="to-verdict">Time to verdict</h2>
             <p class="sub">From the request to the verdict, per day; a day without runs leaves a gap.</p>
             <TrendLines label="Time to verdict per day, median and 90th percentile" :categories="dayLabels" :series="verdictTimeSeries" :format="clock"
-              :tick-format="durationScale" />
+              :tick-format="durationScale" durations />
           </section>
           <section class="card" aria-labelledby="loops">
             <h2 id="loops">Fix loops</h2>
@@ -160,7 +160,7 @@ const loopFoot = (fixLoops: number, seconds: number, abandoned: number): string 
           <section class="card" aria-labelledby="saved">
             <h2 id="saved">Saved by replay</h2>
             <p class="sub">The execution time of the runs that answered others from the record, per week.</p>
-            <StackedBars label="Time saved by replay, per week" :categories="weekLabels" :series="savedSeries" :format="clock" :tick-format="durationScale" />
+            <StackedBars label="Time saved by replay, per week" :categories="weekLabels" :series="savedSeries" :format="clock" :tick-format="durationScale" durations />
           </section>
         </div>
       </div>
