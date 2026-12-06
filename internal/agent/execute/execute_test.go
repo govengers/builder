@@ -359,7 +359,7 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	}
 	assignment := execute.Assignment{
 		ID: run, Fence: 1, Project: uuid.New(), Sandbox: sandbox, Commit: "c0ffee", Tree: "7ee", Image: image, Command: []string{"just", "check"},
-		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
+		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512, Tmpfs: 256 << 20},
 		Started: func(at time.Time) { runtime.started.Store(&at) },
 	}
 	if runtime.shapeJob != nil {
@@ -399,6 +399,7 @@ func TestAnExecutionThatExitsZeroIsGreen(t *testing.T) {
 	require.Equal(t, []string{"/opt/builder/builder", "runner"}, spec.Entrypoint)
 	require.Equal(t, "instance-1", spec.Labels["builder.agent"])
 	require.Contains(t, spec.Env, "GOCACHE=/cache/go-build")
+	require.Equal(t, int64(256<<20), spec.Tmpfs, "the limits' tmpfs at /tmp (B90)")
 	require.Len(t, runtime.removed, 1)
 	require.False(t, runtime.killed, "the fast path kills nothing")
 }

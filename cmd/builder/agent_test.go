@@ -59,6 +59,27 @@ func TestTheAgentRunsItsFetchSupervisor(t *testing.T) {
 	require.NotContains(t, output.String(), "fetch-supervisor", "internal: not in the usage")
 }
 
+// The agent refuses at its start a SANDBOX_TMPFS_MEBIBYTES that does not fit SANDBOX_MEMORY_MEBIBYTES
+// (B90); its default fits the default memory.
+func TestTheAgentRefusesATmpfsThatDoesNotFitTheSandboxsMemory(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, 4096, values.sandboxTmpfsMebibytes)
+	t.Setenv("SANDBOX_MEMORY_MEBIBYTES", "1024")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "512")
+	_, err = loadAgentSettings()
+	require.NoError(t, err, "half of the memory, the edge")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "513")
+	_, err = loadAgentSettings()
+	require.ErrorContains(t, err, "SANDBOX_TMPFS_MEBIBYTES is 513, SANDBOX_MEMORY_MEBIBYTES 1024")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "0")
+	_, err = loadAgentSettings()
+	require.NoError(t, err, "0 is no tmpfs")
+}
+
 // The agent's settings name its architecture from its own GOARCH and both levels, and refuse a level
 // Go does not read, the other CPU type's too, before the agent takes its directory (B130).
 func TestTheAgentsSettingsNameItsArchitecture(t *testing.T) { //nolint:paralleltest // t.Setenv
