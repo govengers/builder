@@ -123,7 +123,7 @@ func (t *objectTree) Blobs(ctx context.Context, ids []string, maximum int, visit
 			head = head[:0]
 			if head, err = readHead(reader.answers, head, kept, size); err != nil {
 				reader.broken = true
-				return err
+				return reader.failed(err)
 			}
 			if err := visit(text, head, size <= int64(maximum)); err != nil {
 				return err

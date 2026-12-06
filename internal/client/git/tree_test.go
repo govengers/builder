@@ -641,3 +641,53 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	require.Contains(t, string(asked), "info "+oversized)
 	require.NotContains(t, string(asked), "contents "+oversized, "git never inflates it")
 }
+
+// A count whose caller cancels it while git answers ends with context.Canceled: the cancel kills
+// cat-file, and the read that then fails on its closed pipe is the cancel's detail, not the error
+// (a caller tells a stop from a failure by it).
+func TestACancelledCountEndsWithTheCancel(t *testing.T) {
+	t.Parallel()
+	asked := filepath.Join(t.TempDir(), "asked")
+	program := filepath.Join(t.TempDir(), "git")
+	// a cat-file that takes its first request and never answers it, until the kill of its group;
+	// every other call is git's own
+	script := "#!/bin/sh\ncase \"$*\" in\n*cat-file*)\n    IFS= read -r request\n    : > " + asked + "\n    exec sleep 600\n    ;;\nesac\nexec git \"$@\"\n"
+	writeExecutable(t, program, script)
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	blob, err := caller.runInput("x", "-C", repositories.Path(project), "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	small := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) { add("100644", "a", strings.TrimSpace(blob)) })
+	other := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) { add("100644", "b", strings.TrimSpace(blob)) })
+	unbounded := model.TreeBounds{MaximumFiles: 1 << 40, MaximumBytes: 1 << 40}
+
+	for name, count := range map[string]func(ctx context.Context) error{
+		"walk": func(ctx context.Context) error {
+			_, err := repositories.Walk(ctx, project, small, unbounded)
+			return err
+		},
+		"difference": func(ctx context.Context) error {
+			_, err := repositories.Difference(ctx, project, small, other, unbounded)
+			return err
+		},
+	} {
+		require.NoError(t, os.RemoveAll(asked), name) // the file of the case before
+		ctx, cancel := context.WithCancel(t.Context())
+		ended := make(chan error, 1)
+		go func() { ended <- count(ctx) }()
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(asked)
+			return err == nil
+		}, 10*time.Second, 5*time.Millisecond, "%s asks cat-file", name)
+		cancel()
+
+		err := <-ended
+
+		require.ErrorIs(t, err, context.Canceled, name)
+		require.ErrorContains(t, err, "EOF", "%s keeps the read's failure as a detail", name)
+	}
+}
