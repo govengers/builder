@@ -134,7 +134,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	require.Greater(t, moved.OriginGeneration, created.OriginGeneration)
 	close(store.holdUntil)
 
-	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "B111: the former selection publishes nothing")
+	require.ErrorIs(t, testapplication.Receive(t, published, testapplication.AwaitDeadline, "published"), model.ErrMirrorGenerationMoved, "B111: the former selection publishes nothing")
 	require.Empty(t, store.transactions)
 }
 
@@ -381,7 +381,7 @@ func TestAPublicationReadsTheRowWithALockWhileAnOutcomeIsUnknown(t *testing.T) {
 
 	_, err = newFencedPublisher(t, fixture, &mirrorStore{heads: map[string]string{}}).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
 
-	require.NoError(t, <-committed)
+	require.NoError(t, testapplication.Receive(t, committed, testapplication.AwaitDeadline, "committed"))
 	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "the fence waited for the change's commit: a plain read would have answered the row before it")
 }
 
@@ -508,7 +508,7 @@ func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T
 	require.NoError(t, engine.Commit(t.Context()))
 	close(store.holdUntil)
 
-	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "its read came before the change: the note of unknown refuses it")
+	require.ErrorIs(t, testapplication.Receive(t, published, testapplication.AwaitDeadline, "published"), model.ErrMirrorGenerationMoved, "its read came before the change: the note of unknown refuses it")
 	require.Empty(t, store.transactions)
 }
 
@@ -593,7 +593,7 @@ func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing
 	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}}) // its second call asks for the lock
 
 	require.NoError(t, err, "the other change gave the lock back at its bound")
-	require.ErrorIs(t, <-other, model.ErrConflict, "the project is busy, try again (409)")
+	require.ErrorIs(t, testapplication.Receive(t, other, testapplication.AwaitDeadline, "other"), model.ErrConflict, "the project is busy, try again (409)")
 	require.Less(t, time.Since(began), 3*time.Second, "nothing waits past the bound")
 	require.NoError(t, batch.Commit(t.Context()))
 }

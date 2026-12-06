@@ -190,6 +190,15 @@ Prints the CLI's version.
 Not for people: the entry point of every sandbox, PID 1 under the agent (design B87). It refuses
 to start as any other pid and on any system but Linux.
 
+### `builder units build`
+
+Not for people: the one job of a run's build (design B120), started by the runner in a sandbox. It
+reads `/opt/builder/inputs/plan.json`, lists its candidates in `/workspace` with the image's `go`
+under the frozen Go environment, compiles each listed package once and writes each test binary,
+each package's compiler output and `report.json` into `/opt/builder/outputs`. It needs no agent and
+runs only the toolchain, never code of the tree. A failure of its own (no plan, no toolchain) writes
+no report, which the leader reads as "the build did not report".
+
 ### `builder agent`
 
 Not for people: the agent of a host (design B80), a service of its own beside the server. It keeps

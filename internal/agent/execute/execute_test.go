@@ -690,6 +690,7 @@ func TestAMissingImageIsErroredBeforeAnythingIsCreated(t *testing.T) {
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, "the image is missing: "+missingImage, result.Outcome.Summary)
 	require.Empty(t, result.Digest)
+	require.Empty(t, result.Outputs, "no outputs directory was laid out")
 	require.Empty(t, runtime.specs, "no container")
 	require.Empty(t, runtime.networks, "no network")
 	require.NotNil(t, result.Stages.Image)

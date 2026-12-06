@@ -196,7 +196,7 @@ const lockFile = "lock"
 // lockDataDirectory takes the data directory's lock (datadir.Lock): two servers on one directory
 // would remove each other's sandboxes and write the same repositories (B81 (1)). A second server
 // waits for the lock, a standby, and says so on a wide event of its own, emitted before the wait.
-func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*os.File, error) {
+func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*datadir.Held, error) {
 	return datadir.Lock(ctx, dataDirectory, lockFile, func(path string) {
 		we := wideevent.Begin(emitter, "startup.data_lock")
 		we.String("data_lock.file", path).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()

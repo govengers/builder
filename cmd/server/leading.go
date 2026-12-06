@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,9 +42,12 @@ type front struct {
 	leadership *leadership.Metrics
 
 	mutex    sync.Mutex
-	dataLock *os.File // held until the process ends; closed by close
-	leader   *leadership.Leader
-	pool     *pgxpool.Pool
+	dataLock *datadir.Held // held until the process ends; released by close
+	// release releases the data lock: Held.Unlock, but a failing one in the tests of a release
+	// that failed.
+	release func(*datadir.Held) error
+	leader  *leadership.Leader
+	pool    *pgxpool.Pool
 }
 
 // newFront builds the probes, which name the server's state until it leads (B81: a standby
@@ -55,7 +57,7 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	if err != nil {
 		return nil, err
 	}
-	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics}
+	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, release: (*datadir.Held).Unlock}
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
 		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
 		"database":   created.check(func(running *application) health.Check { return running.ping }),
@@ -223,7 +225,13 @@ func (f *front) close() {
 		f.leader.Close()
 	}
 	if f.dataLock != nil {
-		_ = datadir.Unlock(f.dataLock) // the process ends; the lock goes at once, a forked child's copy of its descriptor or not
+		// the process ends; the lock goes at once, a forked child's copy of its descriptor or not
+		if err := f.release(f.dataLock); err != nil {
+			we := wideevent.Begin(f.emitter, "shutdown.data_lock")
+			we.Err("data_lock.unlock_error", err).Bool("degraded", true).
+				String("data_lock.fallback", "the lock goes with the process's end").Success() // LOG-002
+			we.Emit()
+		}
 	}
 }
 
