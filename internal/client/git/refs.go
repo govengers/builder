@@ -167,7 +167,9 @@ func (r *Repositories) gitWritingRefs(ctx context.Context, directory string, cal
 
 // gitSharingRefs runs the git while the server holds the repository's refs lock shared, waiting
 // for it while ctx lives (a removal holds it exclusive for a moment only), and hands the
-// descriptor to git: a git that outlives this call keeps it until it exits.
+// descriptor to git: a git that outlives this call keeps it until it exits. A ref writer is ended
+// with SIGTERM when ctx ends, never killed mid-transaction: git then removes its own lock files,
+// and only a kill of git itself leaves stale ones (B75).
 func (r *Repositories) gitSharingRefs(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	shared, err := openLockFile(filepath.Join(call.refs, refsLock))
 	if err != nil {
@@ -180,6 +182,7 @@ func (r *Repositories) gitSharingRefs(ctx context.Context, directory string, cal
 		return nil, fmt.Errorf("git: share the refs lock of %s: %w", call.refs, err)
 	}
 	call.extraFiles = append(call.extraFiles, shared)
+	call.interrupt = true
 	return r.run(ctx, directory, call)
 }
 

@@ -14,10 +14,12 @@ import (
 	"github.com/moby/moby/api/types/events"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/model"
 )
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
@@ -46,6 +48,8 @@ type HostOptions struct {
 	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
 	Relay      func(sender *socket.Socket) Relay
+	// WorkspaceBounds takes the bounds of a workspace each welcome names (B82), the checkout's.
+	WorkspaceBounds *checkout.Bounds
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b). It is safe for concurrent use: its
@@ -93,9 +97,9 @@ type Host struct {
 func NewHost(options *HostOptions) (*Host, error) {
 	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
 		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
-		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil {
+		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil || options.WorkspaceBounds == nil {
 		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
-			"Executions and the Store are required")
+			"Executions, the Store and the WorkspaceBounds are required")
 	}
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
@@ -184,7 +188,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
-		Welcomed: relay.welcomedOf(machine), Frame: relay.frameOf(machine), Delivering: relay.deliveringOf(machine),
+		Welcomed: relay.welcomedOf(machine, h.options.WorkspaceBounds), Frame: relay.frameOf(machine), Delivering: relay.deliveringOf(machine),
 		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
 		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
@@ -206,6 +210,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
 	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
 		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
+		executions.Background,
 		runtime.Watch,
 	})
 }
@@ -294,10 +299,14 @@ func (r *relayed) frameOf(machine *runs.Machine) func(frameType string, data []b
 	}
 }
 
-// welcomedOf tells the machine of a welcome, then the relay, which only reads it: the connection
-// delivers nothing yet.
-func (r *relayed) welcomedOf(machine *runs.Machine) func(welcome protocol.Welcome) {
+// welcomedOf keeps a welcome's bounds of a workspace for the checkout, then tells the machine of
+// the welcome and the relay, which only reads it: the connection delivers nothing yet. The bounds
+// come first, so no assignment of the welcome runs a checkout before them.
+func (r *relayed) welcomedOf(machine *runs.Machine, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
+		if named := welcome.WorkspaceBounds; named != nil { // an older leader names none (B82)
+			bounds.Set(model.TreeBounds{MaximumFiles: named.MaximumFiles, MaximumBytes: named.MaximumBytes})
+		}
 		machine.Welcomed(welcome)
 		if r.relay != nil {
 			r.relay.Welcomed(welcome)
@@ -385,11 +394,13 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 		if err == nil { // and the logs no kept outcome names, but never one of a run the machine holds (B89)
 			err = executions.RemoveOrphanLogs(machine.Holds)
 		}
+
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
 		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
 		if err == nil {
 			we.Success()
 			we.Emit()
+			h.unpinStale(ctx, executions, machine)
 			return nil
 		}
 		we.Bool("degraded", true).Failure(err)
@@ -402,6 +413,16 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 			return ctx.Err()
 		}
 		wait = min(2*wait, 30*time.Second)
+	}
+}
+
+// unpinStale removes the pins of runs the machine does not hold (B92); a failure costs only space,
+// is said on a wide event and stops nothing: the next start tries again.
+func (h *Host) unpinStale(ctx context.Context, executions Executions, machine *runs.Machine) {
+	if err := executions.UnpinStale(ctx, machine.Holds); err != nil {
+		we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
+		we.Bool("degraded", true).Failure(err)
+		we.Emit()
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/govengers/builder/internal/server"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -70,6 +71,8 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Registerer: registered})
 	_, err := server.NewChangeFeedErrors(application.Events, registered)
 	require.NoError(t, err)
+	_, err = service.NewOriginMetrics(registered, server.Namespace) // main registers them with the origin service
+	require.NoError(t, err)
 
 	content, err := os.ReadFile("../../deploy/prometheus/alerts.yml")
 	require.NoError(t, err)
@@ -89,7 +92,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 6, alerts, "every rule read")
+	require.Equal(t, 8, alerts, "every rule read")
 }
 
 // requireRegistered fails the test when the expression of the alert uses a metric or a label the

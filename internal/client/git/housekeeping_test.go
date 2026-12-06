@@ -394,6 +394,13 @@ func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
 // a call's context or of its server does: its locks stay behind.
 func killedTransaction(t *testing.T, repository, commands string) {
 	t.Helper()
+	endedTransaction(t, repository, commands, syscall.SIGKILL)
+}
+
+// endedTransaction starts git update-ref --stdin on the repository with commands, waits until git
+// prepared the transaction (it holds its locks then), and ends it with signal.
+func endedTransaction(t *testing.T, repository, commands string, signal syscall.Signal) {
+	t.Helper()
 	command := exec.CommandContext(t.Context(), "git", "-C", repository, "update-ref", "--stdin")
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "LANG=C")
 	input, err := command.StdinPipe()
@@ -407,8 +414,8 @@ func killedTransaction(t *testing.T, repository, commands string) {
 	for lines.Scan() && lines.Text() != "prepare: ok" {
 	}
 	require.Equal(t, "prepare: ok", lines.Text(), "git prepared the transaction")
-	require.NoError(t, command.Process.Signal(syscall.SIGKILL))
-	_ = command.Wait() // killed: the test's doing
+	require.NoError(t, command.Process.Signal(signal))
+	_ = command.Wait() // ended: the test's doing
 }
 
 // lockFiles answers the lock files below the repository's refs/ and its packed-refs.lock.
@@ -739,6 +746,7 @@ func TestARefWriterWithoutItsRefsLockIsRefused(t *testing.T) {
 		"push into a project":        {git.TestCall{Directory: other}, []string{"push", "--quiet", path, "refs/heads/x:refs/pushed/x"}, git.ErrUnfencedRefWriter},
 		"through a link":             {git.TestCall{Directory: linked}, []string{"update-ref", "refs/other/a", commit}, git.ErrUnfencedRefWriter},
 		"under its lock with limits": {git.TestCall{Directory: path, Refs: path, Limited: true}, []string{"update-ref", "refs/other/a", commit}, git.ErrUnfencedRefWriter},
+		"under its lock in a group":  {git.TestCall{Directory: path, Refs: path, OwnGroup: true}, []string{"update-ref", "refs/other/a", commit}, git.ErrUnfencedRefWriter},
 		"--git-dir= first":           {git.TestCall{}, []string{"--git-dir=" + path, "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
 		"--git-dir first":            {git.TestCall{}, []string{"--git-dir", path, "branch", "made", commit}, git.ErrHiddenTarget},
 		"-C first":                   {git.TestCall{}, []string{"-C", path, "tag", "made", commit}, git.ErrHiddenTarget},
@@ -967,4 +975,149 @@ func TestTheRecoveriesOfOneUnitOfWorkAddUpOnItsEvent(t *testing.T) {
 	require.Equal(t, 3, fields["git.ref_lock_recovery.files"])
 	require.GreaterOrEqual(t, fields["git.ref_lock_recovery.oldest_seconds"], 3599, "the older of the two recoveries' oldest")
 	require.Equal(t, filepath.Base(path), fields["git.ref_lock_recovery.repository"])
+}
+
+// git ended with SIGTERM in the middle of a ref transaction removes its own lock files, where a
+// kill leaves them (B75): the reason every ref writer of the server is interrupted, never killed.
+func TestAnInterruptedTransactionRemovesItsOwnLocks(t *testing.T) {
+	t.Parallel()
+	runs := []uuid.UUID{uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())}
+	repositories, project, _ := pinnedRepository(t, runs...)
+	path := repositories.Path(project)
+	endedTransaction(t, path, "delete refs/pins/"+runs[0].String()+"\ndelete refs/pins/"+runs[1].String()+"\n", syscall.SIGTERM)
+	require.Empty(t, lockFiles(t, path), "interrupted: no lock left")
+	require.Len(t, strings.Fields(gitOutput(t, path, "for-each-ref", "refs/pins/")), 6, "nothing committed")
+}
+
+// stallingGit is git, except that update-ref and receive-pack hold packed-refs.lock in the
+// repository they write, as a transaction does, until they are asked to end: SIGTERM removes the
+// lock, a kill leaves it.
+func stallingGit(t *testing.T) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), "git")
+	writeExecutable(t, program, `#!/bin/sh
+directory=""; previous=""; writer=""; last=""
+for argument in "$@"; do
+	[ "$previous" = "-C" ] && directory="$argument"
+	case "$argument" in update-ref) writer=1 ;; receive-pack) writer=1; receiving=1 ;; esac
+	previous="$argument"; last="$argument"
+done
+[ -n "$receiving" ] && directory="$last"
+if [ -n "$writer" ]; then
+	trap 'rm -f "$directory/packed-refs.lock"; exit 143' TERM
+	touch "$directory/packed-refs.lock"
+	while :; do sleep 0.05; done
+fi
+exec git "$@"
+`)
+	return program
+}
+
+// Every ref writer of the server is interrupted when its context ends, never killed: its git
+// removes its own lock files (B75).
+func TestEveryRefWriterIsInterruptedNotKilled(t *testing.T) {
+	t.Parallel()
+	run := uuid.Must(uuid.NewV7())
+	repositories, project, commit := pinnedRepository(t, run)
+	path := repositories.Path(project)
+	gitOutput(t, path, "update-ref", "refs/runs/"+run.String(), commit)
+	stalling, err := git.New(&git.Options{
+		Runner: process.Exec{}, Program: stallingGit(t), DataDirectory: filepath.Dir(filepath.Dir(path)), MaximumPackBytes: 64 << 20, MaximumBaseRefs: 1,
+	})
+	require.NoError(t, err)
+	// Two bases against a maximum of one, and a base retired long ago: a retirement and an expiry
+	// each have a ref to write.
+	for range 2 {
+		gitOutput(t, path, "update-ref", "refs/bases/"+uuid.Must(uuid.NewV7()).String(), commit)
+	}
+	gitOutput(t, path, "update-ref", "refs/retired/1000000000/"+uuid.Must(uuid.NewV7()).String(), commit)
+	for name, call := range map[string]func(ctx context.Context) error{
+		"RetireBases": func(ctx context.Context) error { return stalling.RetireBases(ctx, project, noOpenRuns) },
+		"ExpireRetired": func(ctx context.Context) error {
+			_, err := stalling.ExpireRetired(ctx, project, time.Now())
+			return err
+		},
+		"Receive": func(ctx context.Context) error {
+			return stalling.Receive(ctx, project, run, strings.NewReader(""), io.Discard)
+		},
+		"Accept": func(ctx context.Context) error {
+			return stalling.Accept(ctx, project, run, model.Snapshot{Commit: commit}, false)
+		},
+		"Pin":           func(ctx context.Context) error { return stalling.Pin(ctx, project, uuid.Must(uuid.NewV7()), commit) },
+		"Unpin":         func(ctx context.Context) error { return stalling.Unpin(ctx, project, run) },
+		"Discard":       func(ctx context.Context) error { return stalling.Discard(ctx, project, run) },
+		"DeleteRunRefs": func(ctx context.Context) error { return stalling.DeleteRunRefs(ctx, project, []uuid.UUID{run}) },
+		"ResetMirror":   func(ctx context.Context) error { return stalling.ResetMirror(ctx, project, 2) },
+		"PublishMirror": func(ctx context.Context) error {
+			return stalling.PublishMirror(ctx, project, 1, []git.MirrorRefUpdate{{Branch: "main", New: commit}})
+		},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		require.Error(t, call(ctx), name)
+		cancel()
+		require.NoFileExists(t, filepath.Join(path, "packed-refs.lock"), "%s: interrupted, never killed mid-transaction", name)
+	}
+}
+
+// stubbornGit is git, except that update-ref ignores SIGTERM and holds packed-refs.lock until it
+// is killed; it writes its process id to pid.
+func stubbornGit(t *testing.T, pid string) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), "git")
+	writeExecutable(t, program, `#!/bin/sh
+directory=""; previous=""; writer=""
+for argument in "$@"; do
+	[ "$previous" = "-C" ] && directory="$argument"
+	[ "$argument" = "update-ref" ] && writer=1
+	previous="$argument"
+done
+if [ -n "$writer" ]; then
+	echo $$ > `+pid+`
+	trap '' TERM
+	touch "$directory/packed-refs.lock"
+	while :; do sleep 0.05; done
+fi
+exec git "$@"
+`)
+	return program
+}
+
+// A ref writer that does not end on SIGTERM is killed once the wait for it ran out (os/exec's
+// WaitDelay, 5 s): the call returns, the git is gone, and its lock stays for the recovery (B75).
+func TestARefWriterThatIgnoresTheInterruptIsKilledAfterItsWait(t *testing.T) {
+	t.Parallel()
+	run := uuid.Must(uuid.NewV7())
+	repositories, project, _ := pinnedRepository(t, run)
+	path := repositories.Path(project)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	stubborn, err := git.New(&git.Options{Runner: process.Exec{}, Program: stubbornGit(t, pidFile), DataDirectory: filepath.Dir(filepath.Dir(path)), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	t.Cleanup(func() { // a git that was never killed goes with the test
+		if written, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // G304: the test's own file
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(written))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	began := time.Now()
+	ended := make(chan error, 1)
+	go func() { ended <- stubborn.DeleteRunRefs(ctx, project, []uuid.UUID{run}) }()
+	select {
+	case err := <-ended:
+		require.Error(t, err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the git that ignored the interrupt was never killed")
+	}
+	took := time.Since(began)
+
+	require.GreaterOrEqual(t, took, 4*time.Second, "interrupted first, and given its wait")
+	written, err := os.ReadFile(pidFile) //nolint:gosec // G304: the test's own file
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(written)))
+	require.NoError(t, err)
+	require.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the git is gone")
+	require.FileExists(t, filepath.Join(path, "packed-refs.lock"), "a killed git leaves its lock, for the recovery")
 }

@@ -2,14 +2,17 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/actor"
@@ -35,6 +38,7 @@ func ProjectFields() query.Fields {
 // ProjectRepository stores projects and their recipes.
 type ProjectRepository struct {
 	transactions transactions
+	mirroredPage int32 // how many projects one read of the mirrored ones answers
 }
 
 // ProjectRepositoryOptions are the dependencies of a ProjectRepository; both are required.
@@ -52,7 +56,7 @@ func NewProjectRepository(options *ProjectRepositoryOptions) (*ProjectRepository
 	if err != nil {
 		return nil, err
 	}
-	return &ProjectRepository{transactions: created}, nil
+	return &ProjectRepository{transactions: created, mirroredPage: 1000}, nil
 }
 
 // List reads one page of projects under the query's filter, sort and page.
@@ -114,10 +118,26 @@ func (r *ProjectRepository) Create(ctx context.Context, project model.NewProject
 // every changed field before and after, all in one transaction (DAT-008, INT-002). A change that
 // changes nothing writes nothing (INT-003).
 func (r *ProjectRepository) Update(ctx context.Context, name string, change func(current model.Project) (model.Project, error)) (*model.Project, error) {
+	return r.update(ctx, name, 0, change)
+}
+
+// UpdateWaitingAtMost is Update whose wait for the row's lock ends after lockTimeout with
+// model.ErrConflict, the project busy: a caller holding the project's admission boundary never
+// waits for a row a holder of the row might hold while it waits for that boundary (B110). The
+// rest of the transaction keeps its own lock timeout.
+func (r *ProjectRepository) UpdateWaitingAtMost(
+	ctx context.Context, name string, lockTimeout time.Duration, change func(current model.Project) (model.Project, error),
+) (*model.Project, error) {
+	return r.update(ctx, name, lockTimeout, change)
+}
+
+func (r *ProjectRepository) update(
+	ctx context.Context, name string, lockTimeout time.Duration, change func(current model.Project) (model.Project, error),
+) (*model.Project, error) {
 	var updated *model.Project
 	audit := Change{Operation: "updateProject", Parameters: map[string]string{"name": name}}
 	err := r.transactions.write(ctx, audit, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.LockProjectByName(ctx, name)
+		row, err := r.lockProject(ctx, queries, name, lockTimeout)
 		if err != nil {
 			return err
 		}
@@ -145,6 +165,32 @@ func (r *ProjectRepository) Update(ctx context.Context, name string, change func
 	return updated, nil
 }
 
+// lockProject locks the project's row, within lockTimeout when it is positive: the transaction's
+// lock_timeout is set for that statement and restored after it.
+func (r *ProjectRepository) lockProject(ctx context.Context, queries *sqlc.Queries, name string, lockTimeout time.Duration) (sqlc.Project, error) {
+	if lockTimeout <= 0 {
+		return queries.LockProjectByName(ctx, name)
+	}
+	database := r.transactions.database(ctx)
+	var former string
+	if err := database.QueryRow(ctx, "SELECT current_setting('lock_timeout')").Scan(&former); err != nil {
+		return sqlc.Project{}, err
+	}
+	if _, err := database.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", strconv.FormatInt(lockTimeout.Milliseconds(), 10)+"ms"); err != nil {
+		return sqlc.Project{}, err
+	}
+	row, err := queries.LockProjectByName(ctx, name)
+	var postgresError *pgconn.PgError
+	if errors.As(err, &postgresError) && postgresError.Code == lockNotAvailable {
+		return row, fmt.Errorf("the project %q is busy, try again: %w", name, model.ErrConflict)
+	}
+	if err != nil {
+		return row, err
+	}
+	_, err = database.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", former)
+	return row, err
+}
+
 // projectChangedOperation names the audit row of a project's changed fields.
 const projectChangedOperation = "projectChanged"
 
@@ -164,10 +210,11 @@ type auditedField struct {
 
 // auditedRecipe is a recipe as the audit row stores it, named as the API names it.
 type auditedRecipe struct {
-	Name           string   `json:"name"`
-	Command        []string `json:"command"`
-	TimeoutSeconds int      `json:"timeoutSeconds"`
-	Kind           string   `json:"kind"`
+	Name           string          `json:"name"`
+	Command        []string        `json:"command"`
+	Units          json.RawMessage `json:"units,omitempty"`
+	TimeoutSeconds int             `json:"timeoutSeconds"`
+	Kind           string          `json:"kind"`
 }
 
 func toAuditedFields(changes []model.FieldChange) []auditedField {
@@ -185,7 +232,9 @@ func auditedValue(value any) any {
 	}
 	audited := make([]auditedRecipe, 0, len(recipes))
 	for _, recipe := range recipes {
-		audited = append(audited, auditedRecipe{Name: recipe.Name, Command: recipe.Command, TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind)})
+		audited = append(audited, auditedRecipe{
+			Name: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind),
+		})
 	}
 	return audited
 }
@@ -216,8 +265,9 @@ func insertRecipes(ctx context.Context, queries *sqlc.Queries, projectID uuid.UU
 	for position, recipe := range recipes {
 		rows = append(rows, sqlc.InsertRecipesParams{
 			ProjectID: projectID, Name: recipe.Name, Position: int32(position),
-			Command: recipe.Command, TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
-			Kind: string(recipe.Kind),
+			Command: recipe.Command, Units: unitsColumn(recipe),
+			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+			Kind:           string(recipe.Kind),
 		})
 	}
 	_, err := queries.InsertRecipes(ctx, rows)
@@ -259,7 +309,7 @@ func recipesOf(ctx context.Context, queries *sqlc.Queries, projectIDs []uuid.UUI
 	recipesByProject := make(map[uuid.UUID][]model.Recipe, len(projectIDs))
 	for _, row := range rows {
 		recipesByProject[row.ProjectID] = append(recipesByProject[row.ProjectID], model.Recipe{
-			Name: row.Name, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Name, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		})
 	}
 	return recipesByProject, nil
@@ -299,6 +349,34 @@ func (r *ProjectRepository) SettledOriginGeneration(ctx context.Context, project
 	return generation, nil
 }
 
+// ByID reads a project with its recipes, or model.ErrNotFound.
+func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
+	database := r.transactions.database(ctx)
+	row, err := sqlc.New(database).GetProjectByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("project %s: %w", id, mapError(err))
+	}
+	return withRecipes(ctx, database, row)
+}
+
+// MirroredIDs answers the projects whose origin the server mirrors, read in pages.
+func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	var ids []uuid.UUID
+	after := uuid.Nil
+	for {
+		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
+		if err != nil {
+			return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
+		}
+		ids = append(ids, page...)
+		if len(page) < int(r.mirroredPage) {
+			return ids, nil
+		}
+		after = page[len(page)-1]
+	}
+}
+
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
 // publication.
 func (r *ProjectRepository) OriginGeneration(ctx context.Context, project uuid.UUID) (int64, error) {
@@ -307,4 +385,27 @@ func (r *ProjectRepository) OriginGeneration(ctx context.Context, project uuid.U
 		return 0, fmt.Errorf("origin generation of %s: %w", project, mapError(err))
 	}
 	return generation, nil
+}
+
+// unitsColumn is a recipe's units declaration as its column stores it: the canonical JSON
+// (B119, B130), nil for a command recipe.
+func unitsColumn(recipe model.Recipe) []byte {
+	if recipe.Units == nil {
+		return nil
+	}
+	return []byte(recipe.Units.Canonical())
+}
+
+// unitsOf reads a stored units declaration, nil for none. The column only ever holds what
+// unitsColumn wrote; one that does not decode reads as an empty declaration, which every check of
+// a units recipe refuses, rather than as a command recipe.
+func unitsOf(column []byte) *model.Units {
+	if column == nil {
+		return nil
+	}
+	units, err := model.ParseUnits(column)
+	if err != nil {
+		return &model.Units{}
+	}
+	return units
 }

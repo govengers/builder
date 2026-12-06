@@ -5,8 +5,10 @@
 package testapplication
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -167,14 +169,14 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 		CountTimeout: options.CountTimeout, ServerVersion: "test",
 	})
 	require.NoError(t, err)
-	application.newRecords(t, repositories, prepared.registerer(options))
+	application.newRecords(t, repositories, prepared.registerer(options), cmp.Or(options.TimeZone, time.UTC))
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
 	identities, err := authentication.New(&authentication.Options{
 		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
 	})
 	require.NoError(t, err)
 	application.Identities = identities
-	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
+	application.newAgents(t, repositories, options.AgentRhythm, treeBounds(options)) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
 	application.Engine = newEngine(t, application, identities)
 	identities.AttachSockets(application.Engine)
@@ -200,22 +202,22 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 }
 
 // newRecords builds the services of the fact records (B41), their rollups (B118) and the live
-// figures (B43), in UTC days, with their metrics on metrics, and keeps the fact partitions of
-// today and the days ahead.
-func (a *Application) newRecords(t *testing.T, repositories *Repositories, metrics prometheus.Registerer) {
+// figures (B43), in the days of zone, with their metrics on metrics, and keeps the fact partitions
+// of today and the days ahead.
+func (a *Application) newRecords(t *testing.T, repositories *Repositories, metrics prometheus.Registerer, zone *time.Location) {
 	t.Helper()
 	var err error
 	a.Facts, err = service.NewFactService(&service.FactServiceOptions{
-		FactRepository: repositories.Facts, Emitter: a.Events, RetentionDays: 30, RollupRepository: repositories.Rollups, TimeZone: time.UTC,
+		FactRepository: repositories.Facts, Emitter: a.Events, RetentionDays: 30, RollupRepository: repositories.Rollups, TimeZone: zone,
 		Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
-	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: time.UTC})
+	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: zone})
 	require.NoError(t, err)
 	_, err = a.Facts.Maintain(t.Context())
 	require.NoError(t, err)
 	a.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
-		RunRepository: repositories.Runs, Emitter: a.Events, TimeZone: time.UTC,
+		RunRepository: repositories.Runs, Emitter: a.Events, TimeZone: zone,
 		Slots: func() (int, int) { return a.Execution.Dispatcher.Slots() }, // read after the dispatcher exists
 	})
 	require.NoError(t, err)
@@ -428,4 +430,11 @@ func (a *Application) IssueKey(t *testing.T, name string, role model.Role) (uuid
 	issued, err := a.Keys.Create(t.Context(), model.NewAPIKey{Name: name, Role: role})
 	require.NoError(t, err)
 	return issued.ID, issued.Secret
+}
+
+// NoonZone is a zone in whose day now lies near noon: a fixed offset of whole hours from UTC, so a
+// test that counts today's runs on the real clock meets no midnight within its few seconds.
+func NoonZone(now time.Time) *time.Location {
+	offset := 12 - now.UTC().Hour() // -11 to +12 hours
+	return time.FixedZone(fmt.Sprintf("UTC%+d", offset), offset*int(time.Hour/time.Second))
 }

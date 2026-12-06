@@ -45,6 +45,7 @@ type Logs struct {
 	head      int
 	tail      int
 	sync      func(file *os.File) error
+	made      func() // nil outside tests: called between a log's directory and its file
 	mutex     sync.Mutex
 	entries   map[uuid.UUID]*entry
 	// pruning are the runs whose prune housekeeping announced and whose mark has not committed
@@ -114,12 +115,9 @@ func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 
 // open opens the run's log for its one writer and answers its size.
 func (l *Logs) open(run uuid.UUID) (*os.File, int64, error) {
-	if err := os.MkdirAll(l.Directory(run), 0o750); err != nil {
-		return nil, 0, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
-	}
-	file, err := os.OpenFile(l.Path(run), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
+	file, err := l.create(run)
 	if err != nil {
-		return nil, 0, fmt.Errorf("runlog: open the log of run %s: %w", run, err)
+		return nil, 0, err
 	}
 	information, err := file.Stat()
 	if err != nil {
@@ -133,6 +131,35 @@ func (l *Logs) open(run uuid.UUID) (*os.File, int64, error) {
 	}
 	current.writing, current.size = true, information.Size()
 	return file, information.Size(), nil
+}
+
+// createAttempts bounds how often a log's directory is made again when it went between its
+// creation and the file's: an agent removes a run's empty directory once its last file is gone
+// (B89), and a newer fence of the run may create its log in the same directory meanwhile.
+const createAttempts = 3
+
+// create makes the run's directory and opens its log for appending, making the directory again
+// when it was removed in between; once the file is in it, the directory is no longer empty and
+// no removal takes it.
+func (l *Logs) create(run uuid.UUID) (*os.File, error) {
+	var err error
+	for range createAttempts {
+		if err = os.MkdirAll(l.Directory(run), 0o750); err != nil {
+			return nil, fmt.Errorf("runlog: create the directory of run %s: %w", run, err)
+		}
+		if l.made != nil {
+			l.made()
+		}
+		var file *os.File
+		file, err = os.OpenFile(l.Path(run), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640) //nolint:gosec // G304: the path is builder's own
+		if err == nil {
+			return file, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	return nil, fmt.Errorf("runlog: open the log of run %s: %w", run, err)
 }
 
 // End says the run reached a state it never leaves: its followers finish once its writer, if it
