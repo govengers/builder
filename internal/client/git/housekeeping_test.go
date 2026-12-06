@@ -1060,7 +1060,7 @@ func TestEveryRefWriterIsInterruptedNotKilled(t *testing.T) {
 }
 
 // stubbornGit is git, except that update-ref ignores SIGTERM and holds packed-refs.lock until it
-// is killed; it writes its process id to pid.
+// is killed; once it does both, it writes its process id to pid.
 func stubbornGit(t *testing.T, pid string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
@@ -1072,9 +1072,9 @@ for argument in "$@"; do
 	previous="$argument"
 done
 if [ -n "$writer" ]; then
-	echo $$ > `+pid+`
 	trap '' TERM
 	touch "$directory/packed-refs.lock"
+	echo $$ > `+pid+`.new && mv `+pid+`.new `+pid+`
 	while :; do sleep 0.05; done
 fi
 exec git "$@"
@@ -1092,7 +1092,7 @@ func TestARefWriterThatIgnoresTheInterruptIsKilledAfterItsWait(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	stubborn, err := git.New(&git.Options{Runner: process.Exec{}, Program: stubbornGit(t, pidFile), DataDirectory: filepath.Dir(filepath.Dir(path)), MaximumPackBytes: 64 << 20})
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	t.Cleanup(func() { // a git that was never killed goes with the test
@@ -1102,9 +1102,15 @@ func TestARefWriterThatIgnoresTheInterruptIsKilledAfterItsWait(t *testing.T) {
 			}
 		}
 	})
-	began := time.Now()
 	ended := make(chan error, 1)
 	go func() { ended <- stubborn.DeleteRunRefs(ctx, project, []uuid.UUID{run}) }()
+	// The context ends once git ignores SIGTERM: an interrupt before its trap would end it at once.
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(pidFile)
+		return err == nil
+	}, 30*time.Second, 10*time.Millisecond, "the git started and ignores SIGTERM")
+	began := time.Now()
+	cancel()
 	select {
 	case err := <-ended:
 		require.Error(t, err)
