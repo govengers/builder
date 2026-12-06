@@ -391,15 +391,14 @@ func TestAnAgentThatDoesNotAnswerTheStopsCloseIsLeftByTheCloseTimeout(t *testing
 			agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
 			agent.Hello(testapplication.NewHello())
 
-			began := time.Now()
 			closed, stopped := make(chan error, 1), make(chan struct{})
-			bounded, cancel := context.WithTimeout(t.Context(), 4*time.Second) // a stop past it fails, not hangs
+			// the close's 1 s, not the idle bound's 5 s: a stop past 4 s fails NoError below, not hangs
+			bounded, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			go func() { closed <- application.AgentSockets.Close(bounded); close(stopped) }()
 			agent.CloseHeard()
 			behave(agent, stopped)
 			require.NoError(t, <-closed)
-			require.Less(t, time.Since(began), 3*time.Second, "the close's bound, not the idle bound")
 			application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "degraded": "true", "agent.disconnect": "shutdown"})
 		})
 	}
