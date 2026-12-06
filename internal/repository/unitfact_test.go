@@ -1,6 +1,7 @@
 package repository_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -208,5 +209,56 @@ func TestARunsUnitFactsReadWholeBetweenTwoDrainBatches(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.Equal(t, 5, read(), "%s drained", table)
+	}
+}
+
+// A test test_facts cannot take (an empty name, a name over 4096 bytes, an unknown outcome) is left
+// out and counted as omitted: an agent's optional detail never keeps its run from its fact (B123).
+func TestATestFactsCannotTakeIsOmittedNotFatal(t *testing.T) {
+	t.Parallel()
+	facts, pool := factsOn(t)
+	run := finishedRun(time.Now().UTC())
+	assignment := uuid.New()
+	_, err := facts.Record(t.Context(), []model.Run{run}, map[uuid.UUID][]model.UnitAttemptFact{run.ID: {{
+		Unit: "example.com/m/a", Directory: "a", Attempt: 1, Source: model.UnitExecuted, Outcome: model.VerdictRed, Assignment: &assignment,
+		TestsOmitted: 1,
+		Tests: []model.UnitTest{
+			{Name: "TestKept", Outcome: "fail"},
+			{Name: "", Outcome: "pass"},
+			{Name: strings.Repeat("x", 4097), Outcome: "pass"},
+			{Name: "TestOdd", Outcome: "maybe"},
+		},
+	}}})
+	require.NoError(t, err)
+	var omitted, tests int64
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT tests_omitted FROM unit_attempt_facts WHERE run_id = $1", run.ID).Scan(&omitted))
+	require.Equal(t, int64(1+3), omitted, "the agent's own count and the three left out")
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM test_facts WHERE run_id = $1", run.ID).Scan(&tests))
+	require.Equal(t, int64(1), tests)
+}
+
+// A run's fact and its units' facts are one transaction: when the tests' insert fails, neither the
+// run's fact nor any unit's fact stays (B129).
+func TestARunsFactsAreAllOrNothing(t *testing.T) {
+	t.Parallel()
+	facts, pool := factsOn(t)
+	for _, statement := range []string{
+		`CREATE FUNCTION fail_test_facts() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the disk is full'; END; $$`,
+		`CREATE TRIGGER fail_test_facts BEFORE INSERT ON test_facts FOR EACH ROW EXECUTE FUNCTION fail_test_facts()`,
+	} {
+		_, err := pool.Exec(t.Context(), statement)
+		require.NoError(t, err, statement)
+	}
+	run := finishedRun(time.Now().UTC())
+	assignment := uuid.New()
+	_, err := facts.Record(t.Context(), []model.Run{run}, map[uuid.UUID][]model.UnitAttemptFact{run.ID: {{
+		Unit: "example.com/m/a", Directory: "a", Attempt: 1, Source: model.UnitExecuted, Outcome: model.VerdictGreen, Assignment: &assignment,
+		Tests: []model.UnitTest{{Name: "TestA", Outcome: "pass"}},
+	}}})
+	require.ErrorContains(t, err, "the disk is full")
+	for _, table := range []string{"run_facts_all", "unit_attempt_facts_all", "test_facts_all"} {
+		var rows int
+		require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM "+table+" WHERE run_id = $1", run.ID).Scan(&rows))
+		require.Zero(t, rows, table)
 	}
 }

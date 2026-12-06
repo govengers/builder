@@ -52,6 +52,7 @@ func (r *FactRepository) Record(ctx context.Context, runs []model.Run, units map
 			fact := toFact(run)
 			facts = append(facts, fact)
 			for _, attempt := range units[run.ID] {
+				attempt = withRecordableTests(attempt)
 				attempts = append(attempts, toUnitAttemptFact(fact, attempt))
 				addTestFacts(&tests, fact, attempt)
 			}

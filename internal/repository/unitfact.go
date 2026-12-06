@@ -67,6 +67,28 @@ func toUnitAttemptFact(run sqlc.InsertRunFactParams, attempt model.UnitAttemptFa
 	return fact
 }
 
+// maximumTestName bounds a test's name in test_facts (00043), in bytes.
+const maximumTestName = 4096
+
+// withRecordableTests is attempt with only the tests test_facts takes: a test with an empty name, one
+// over maximumTestName bytes, an outcome other than pass, fail or skip, or a negative duration is
+// left out and counted in TestsOmitted. A test is an agent's optional detail (B123): it never keeps
+// its run from its fact.
+func withRecordableTests(attempt model.UnitAttemptFact) model.UnitAttemptFact {
+	kept := make([]model.UnitTest, 0, len(attempt.Tests))
+	for _, test := range attempt.Tests {
+		switch {
+		case test.Name == "", len(test.Name) > maximumTestName, test.Duration < 0,
+			test.Outcome != "pass" && test.Outcome != "fail" && test.Outcome != "skip":
+			attempt.TestsOmitted++
+		default:
+			kept = append(kept, test)
+		}
+	}
+	attempt.Tests = kept
+	return attempt
+}
+
 // addTestFacts adds the executed tests of a unit attempt of the run whose fact is run to tests.
 func addTestFacts(tests *sqlc.InsertTestFactsParams, run sqlc.InsertRunFactParams, attempt model.UnitAttemptFact) {
 	if attempt.Source != model.UnitExecuted {
