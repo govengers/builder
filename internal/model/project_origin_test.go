@@ -3,6 +3,7 @@ package model_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -137,10 +138,15 @@ func TestAnOlderProjectWithoutADefaultBranchStaysChangeable(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrInvalid, "a change of the origin needs the default branch")
 }
 
-func TestClearingTheOriginClearsItsSettings(t *testing.T) {
+func TestClearingTheOriginClearsItsSettingsAndSecrets(t *testing.T) {
+	rotated, until := time.Now(), time.Now().Add(time.Hour)
 	project := model.Project{
 		Image: "x", OriginURL: new("https://example.com/a.git"),
 		OriginSettings: model.OriginSettings{DefaultBranch: new("main"), ProtectedBranches: []string{"main"}},
+		Secrets: model.OriginSecrets{
+			Credential: new("v1.k.credential"), CredentialSetAt: &rotated,
+			WebhookSecret: new("v1.k.webhook"), WebhookSecretRotatedAt: &rotated, FormerWebhookSecret: new("v1.k.former"), FormerWebhookSecretUntil: &until,
+		},
 	}
 
 	changed, err := model.ProjectChange{ClearOriginURL: true}.Apply(project)
@@ -148,6 +154,11 @@ func TestClearingTheOriginClearsItsSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, changed.OriginURL)
 	require.Equal(t, model.OriginSettings{}, changed.OriginSettings)
+	require.Nil(t, changed.Secrets.Credential)
+	require.Nil(t, changed.Secrets.WebhookSecret, "a later origin gets a webhook secret of its own")
+	require.Nil(t, changed.Secrets.WebhookSecretRotatedAt)
+	require.Nil(t, changed.Secrets.FormerWebhookSecret)
+	require.Nil(t, changed.Secrets.FormerWebhookSecretUntil)
 	_, err = model.ProjectChange{ClearOriginURL: true, DefaultBranch: new("main")}.Apply(project)
 	require.ErrorIs(t, err, model.ErrInvalid)
 	changes := changed.Changes(project)
@@ -155,7 +166,7 @@ func TestClearingTheOriginClearsItsSettings(t *testing.T) {
 	for _, change := range changes {
 		fields = append(fields, change.Field)
 	}
-	require.ElementsMatch(t, []string{"originUrl", "defaultBranch", "protectedBranches"}, fields)
+	require.ElementsMatch(t, []string{"originUrl", "defaultBranch", "protectedBranches", "originCredential", "originWebhookSecret"}, fields, "the audit records the secrets' removal by state")
 }
 
 func TestAnEmptyDefaultBranchClearsItUnlessTheOriginIsHTTPS(t *testing.T) {
@@ -169,4 +180,24 @@ func TestAnEmptyDefaultBranchClearsItUnlessTheOriginIsHTTPS(t *testing.T) {
 	var validation *model.ValidationError
 	require.ErrorAs(t, err, &validation)
 	require.Contains(t, validation.Fields, "defaultBranch")
+}
+
+func TestClearingTheWebhookSecretKeepsTheOriginAndItsCredential(t *testing.T) {
+	rotated, until := time.Now(), time.Now().Add(time.Hour)
+	project := model.Project{
+		Image: "x", OriginURL: new("https://example.com/a.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+		Secrets: model.OriginSecrets{
+			Credential: new("v1.k.credential"), WebhookSecret: new("v1.k.webhook"), WebhookSecretRotatedAt: &rotated,
+			FormerWebhookSecret: new("v1.k.former"), FormerWebhookSecretUntil: &until,
+		},
+	}
+
+	changed, err := model.ProjectChange{ClearWebhookSecret: true}.Apply(project)
+
+	require.NoError(t, err)
+	require.Equal(t, project.OriginURL, changed.OriginURL)
+	require.Equal(t, project.Secrets.Credential, changed.Secrets.Credential)
+	require.Nil(t, changed.Secrets.WebhookSecret)
+	require.Nil(t, changed.Secrets.FormerWebhookSecret)
+	require.Nil(t, changed.Secrets.FormerWebhookSecretUntil)
 }

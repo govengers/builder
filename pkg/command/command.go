@@ -117,6 +117,7 @@ func Command() *cli.Command {
 			}},
 			callCommand("create-project", "POST /api/v1/projects, answering 201", "POST", "/projects", true, nil),
 			callCommand("update-project", "PATCH /api/v1/projects/{name}, answering 200", "PATCH", "/projects/{name}", true, updateProjectParameters()),
+			callCommand("rotate-origin-webhook-secret", "POST /api/v1/projects/{name}/origin-webhook-secret, answering 200", "POST", "/projects/{name}/origin-webhook-secret", false, rotateOriginWebhookSecretParameters()),
 			callCommand("fetch-origin", "POST /api/v1/projects/{name}/fetch-origin, answering 202", "POST", "/projects/{name}/fetch-origin", false, fetchOriginParameters()),
 			callCommand("request-run", "POST /api/v1/runs, answering 201", "POST", "/runs", true, nil),
 			callCommand("cancel-run", "POST /api/v1/runs/{id}/cancel, answering 200", "POST", "/runs/{id}/cancel", false, cancelRunParameters()),
@@ -704,6 +705,12 @@ func insightsParameters() []parameter {
 }
 
 func updateProjectParameters() []parameter {
+	return []parameter{
+		{flag: "name", wire: "name", kind: kindString, required: true, usage: "path parameter; required"},
+	}
+}
+
+func rotateOriginWebhookSecretParameters() []parameter {
 	return []parameter{
 		{flag: "name", wire: "name", kind: kindString, required: true, usage: "path parameter; required"},
 	}

@@ -69,10 +69,12 @@ type Project struct {
 	// names the origin the mirror holds (B110, B111).
 	OriginGeneration    int64
 	OriginURLGeneration int64
-	CreatedBy           uuid.UUID
-	UpdatedBy           uuid.UUID
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	// Secrets are the sealed credential and webhook secrets (B110), never answered.
+	Secrets   OriginSecrets
+	CreatedBy uuid.UUID
+	UpdatedBy uuid.UUID
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // Recipe answers the project's recipe of that name.
@@ -91,6 +93,55 @@ type OriginSettings struct {
 	DefaultBranch     *string
 	ProtectedBranches []string
 	WarmRecipes       []string
+}
+
+// OriginSecrets are a project's origin secrets, sealed with govengers/auth's seal (EVT-006): the
+// credential of a private origin, bound to its scheme, host and port (CredentialOrigin), and the
+// webhook secret with the former one, valid until FormerWebhookSecretUntil (B110).
+type OriginSecrets struct {
+	Credential               *string
+	CredentialSetAt          *time.Time
+	CredentialClearedAt      *time.Time
+	CredentialClearedReason  *string
+	WebhookSecret            *string
+	WebhookSecretRotatedAt   *time.Time
+	FormerWebhookSecret      *string
+	FormerWebhookSecretUntil *time.Time
+}
+
+// SealedSecret is one sealed origin secret of a project, which the start opens to prove that
+// SEAL_KEYS holds the key it names (B116).
+type SealedSecret struct {
+	KeyID     string
+	Project   uuid.UUID
+	OriginURL *string
+	Webhook   bool // a webhook secret; the credential otherwise
+	Former    bool // a former webhook secret, which the server can do without (B110)
+	Value     string
+}
+
+// The reasons a credential was cleared (B110).
+const (
+	CredentialClearedByAdmin      = "cleared by an admin"       //nolint:gosec // G101: a reason, no credential
+	CredentialClearedOriginChange = "the origin's host changed" //nolint:gosec // G101: a reason, no credential
+)
+
+// CredentialOrigin is what a credential is bound to: the origin's scheme, host and port, the
+// default port written out, so that any change of them clears it (B110). It answers "" for no
+// origin or one that does not parse.
+func CredentialOrigin(originURL *string) string {
+	if originURL == nil {
+		return ""
+	}
+	parsed, err := url.Parse(*originURL)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = map[string]string{"https": "443", "http": "80", "ssh": "22", "git": "9418"}[parsed.Scheme]
+	}
+	return parsed.Scheme + "://" + strings.ToLower(parsed.Hostname()) + ":" + port
 }
 
 // Mirrored says whether the project's origin is one the server mirrors: an https URL (B110).
@@ -127,6 +178,27 @@ func (p Project) SameSettings(other Project) bool {
 	return len(p.Changes(other)) == 0
 }
 
+// WithoutCredential answers the secrets with the credential cleared for reason; a cleared
+// credential stays as it was.
+func (s OriginSecrets) WithoutCredential(reason string, clearedAt time.Time) OriginSecrets {
+	if s.Credential == nil {
+		return s
+	}
+	s.Credential, s.CredentialSetAt, s.CredentialClearedAt, s.CredentialClearedReason = nil, nil, &clearedAt, &reason
+	return s
+}
+
+func (s OriginSecrets) withoutCredential(reason string) OriginSecrets {
+	return s.WithoutCredential(reason, time.Now())
+}
+
+// WithoutWebhookSecrets drops the webhook secret and the former one: the origin they were made for
+// is gone, or another host now (B110).
+func (s OriginSecrets) WithoutWebhookSecrets() OriginSecrets {
+	s.WebhookSecret, s.WebhookSecretRotatedAt, s.FormerWebhookSecret, s.FormerWebhookSecretUntil = nil, nil, nil, nil
+	return s
+}
+
 // FieldChange is one changed field of a project, with its value before and after, for the
 // audit (INT-002).
 type FieldChange struct {
@@ -156,7 +228,23 @@ func (p Project) Changes(before Project) []FieldChange {
 	if !slices.Equal(p.WarmRecipes, before.WarmRecipes) {
 		changes = append(changes, FieldChange{Field: "warmRecipes", Before: before.WarmRecipes, After: p.WarmRecipes})
 	}
+	// The audit names a secret's change by its state, never its value (EVT-006).
+	if !sameOrigin(p.Secrets.Credential, before.Secrets.Credential) {
+		changes = append(changes, FieldChange{Field: "originCredential", Before: credentialState(before.Secrets), After: credentialState(p.Secrets)})
+	}
+	if !sameOrigin(p.Secrets.WebhookSecret, before.Secrets.WebhookSecret) {
+		changes = append(changes, FieldChange{Field: "originWebhookSecret", Before: before.Secrets.WebhookSecretRotatedAt, After: p.Secrets.WebhookSecretRotatedAt})
+	}
 	return changes
+}
+
+// credentialState is the audited state of a credential: whether it is set, or why it was cleared.
+func credentialState(secrets OriginSecrets) map[string]any {
+	state := map[string]any{"set": secrets.Credential != nil}
+	if secrets.CredentialClearedReason != nil {
+		state["reason"] = *secrets.CredentialClearedReason
+	}
+	return state
 }
 
 // WithGenerations answers p with the generations a change from before raises (B110): the origin
@@ -165,7 +253,8 @@ func (p Project) Changes(before Project) []FieldChange {
 func (p Project) WithGenerations(before Project) Project {
 	p.OriginGeneration, p.OriginURLGeneration = before.OriginGeneration, before.OriginURLGeneration
 	urlChanged := !sameOrigin(p.OriginURL, before.OriginURL)
-	if urlChanged || !sameOrigin(p.DefaultBranch, before.DefaultBranch) || !slices.Equal(p.ProtectedBranches, before.ProtectedBranches) {
+	if urlChanged || !sameOrigin(p.DefaultBranch, before.DefaultBranch) || !slices.Equal(p.ProtectedBranches, before.ProtectedBranches) ||
+		!sameOrigin(p.Secrets.Credential, before.Secrets.Credential) {
 		p.OriginGeneration++
 	}
 	if urlChanged {
@@ -225,6 +314,36 @@ type ProjectChange struct {
 	// ProtectedBranches and WarmRecipes replace the lists when not nil; an empty list clears.
 	ProtectedBranches []string
 	WarmRecipes       []string
+	// Credential sets the origin's credential, which the service seals; ClearCredential removes it.
+	Credential      *OriginCredential
+	ClearCredential bool
+	// ClearWebhookSecret removes the webhook secret and the former one, so an installation can
+	// leave SEAL_KEYS once no project holds a sealed value (B110).
+	ClearWebhookSecret bool
+}
+
+func credentialPart(value string) bool {
+	return value != "" && len(value) <= 1024 && storableText(value) && !strings.ContainsAny(value, "\r\n")
+}
+
+// OriginCredential is a private origin's credential as an admin writes it: sent to the origin as
+// HTTP basic authentication by the relay alone (B110, B111).
+type OriginCredential struct {
+	User  string
+	Token string
+}
+
+// Validate checks a credential: each part 1 to 1024 bytes of valid UTF-8 without a line break,
+// the user without ':' (HTTP basic authentication).
+func (c OriginCredential) Validate() error {
+	broken := violations{}
+	if !credentialPart(c.User) || strings.Contains(c.User, ":") {
+		broken.add("originCredential.user", "1 to 1024 bytes of valid UTF-8 without ':' or a line break")
+	}
+	if !credentialPart(c.Token) {
+		broken.add("originCredential.token", "1 to 1024 bytes of valid UTF-8 without a line break")
+	}
+	return broken.err()
 }
 
 // Apply answers the project with the change applied, checked; the caller's project stays as it
@@ -254,6 +373,15 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
+	}
+	if c.ClearOriginURL || c.ClearWebhookSecret {
+		changed.Secrets = changed.Secrets.WithoutWebhookSecrets() // a later origin gets a secret of its own
+	}
+	if c.ClearCredential || c.ClearOriginURL {
+		changed.Secrets = changed.Secrets.withoutCredential(CredentialClearedByAdmin)
+	}
+	if c.Credential != nil && c.ClearCredential {
+		return changed, &ValidationError{Fields: map[string]string{"clearOriginCredential": "not together with originCredential"}}
 	}
 	broken := violations{}
 	if c.ClearOriginURL && (c.OriginURL != nil || c.DefaultBranch != nil || c.ProtectedBranches != nil || c.WarmRecipes != nil) {
