@@ -645,7 +645,7 @@ func (d *AgentDispatch) retryLater() {
 // seq 0 for welcome's.
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
-		Type: protocol.TypeAssign, Run: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
+		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
 		Manifest: []protocol.ManifestImage{{Reference: run.Image}}, Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}

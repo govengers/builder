@@ -3,10 +3,10 @@ package socket_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -151,7 +151,7 @@ func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
 	require.NoError(t, side.socket.Send(welcome.Generation, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2, Occupied: nil}))
 	require.ErrorIs(t, side.socket.Send(welcome.Generation-1, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2}),
 		socket.ErrOtherGeneration, "a frame of an older generation never goes out")
-	logBytes := protocol.EncodeLog(protocol.LogBytes{Run: uuid.New(), Fence: 1, Data: []byte("x")})
+	logBytes := protocol.EncodeLog(protocol.LogBytes{Assignment: uuid.New(), Fence: 1, Data: []byte("x")})
 	require.ErrorIs(t, side.socket.SendBinary(welcome.Generation-1, logBytes), socket.ErrOtherGeneration,
 		"a binary frame of an older generation never goes out either")
 	time.Sleep(3 * quick.IdleTimeout) // pings keep it: neither side ends an answered connection
@@ -429,6 +429,44 @@ func TestRefusalsAfterTheUpgradeBackOffAsTheirCodeSays(t *testing.T) {
 	require.LessOrEqual(t, gap, rhythm.BackoffCap+150*time.Millisecond, "never past the cap, jitter included")
 }
 
+// A leader of another protocol version is refused with 4409 before the hello, both ways, and dialled
+// again at the backoff; the refusal is said once a minute (B130).
+func TestALeaderOfAnotherVersionIsRefusedWith4409(t *testing.T) {
+	t.Parallel()
+	frames := make(chan string, 8)
+	upgrader := websocket.Upgrader{Subprotocols: []string{"builder-agent.1"}}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, data, err := conn.ReadMessage()
+		var closed *websocket.CloseError
+		if errors.As(err, &closed) {
+			frames <- strconv.Itoa(closed.Code)
+			return
+		}
+		frames <- string(data)
+	}))
+	t.Cleanup(server.Close)
+	side := run(t, server.URL, "bld_key", quick)
+	require.Equal(t, strconv.Itoa(protocol.CloseVersion), <-frames, "closed with 4409, no hello")
+	require.Equal(t, strconv.Itoa(protocol.CloseVersion), <-frames, "and dials again: a server's upgrade heals it")
+	require.False(t, side.socket.Connected())
+	require.Len(t, side.connectionEvents(), 1, "said once a minute, not at every dial")
+}
+
+// Only a refusal for another version is said once a minute: every other ended connection, a refused
+// key's among them, is said at each dial (B82, B130).
+func TestARefusedKeyIsSaidAtEveryDial(t *testing.T) {
+	t.Parallel()
+	revoked := newFrameServer(t, closeWith(protocol.CloseUnauthorized))
+	side := run(t, revoked.server.URL, "bld_key", quick)
+	require.Eventually(t, func() bool { return len(side.connectionEvents()) >= 3 }, 5*time.Second, 10*time.Millisecond,
+		"each refused dial on its event")
+}
+
 // Two agents on one key replace each other: a connection that ends with 4000 does not reset the
 // backoff, so the conflict settles at the cap instead of a replacement at once (B82).
 func TestAReplacedConnectionKeepsItsBackoff(t *testing.T) {
@@ -448,7 +486,7 @@ func TestAMalformedKnownFrameClosesWith1007(t *testing.T) {
 	t.Parallel()
 	fake := newFrameServer(t, func(conn *websocket.Conn) {
 		welcome(conn)
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"assign","run":"not a uuid"}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"assign","assignment":"not a uuid"}`))
 	})
 	run(t, fake.server.URL, "bld_key", quick)
 	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-fake.codes)
@@ -668,11 +706,12 @@ func TestALeaderThatNeverAnswersTheCloseIsLeftAfterTheCloseTimeout(t *testing.T)
 func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 	t.Parallel()
 	for name, testCase := range map[string]struct {
-		answer  bool
-		outcome string
+		answer, drop bool
+		outcome      string
 	}{
-		"the leader answers":       {answer: true, outcome: socket.StopAnswered},
-		"the leader never answers": {answer: false, outcome: socket.StopTimedOut},
+		"the leader answers":          {answer: true, outcome: socket.StopAnswered},
+		"the leader never answers":    {outcome: socket.StopTimedOut},
+		"the leader drops the socket": {drop: true, outcome: socket.StopEnded}, // a reset or an EOF, no deadline
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -680,6 +719,9 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			t.Cleanup(func() { close(hold) })
 			fake := newFrameServer(t, func(conn *websocket.Conn) {
 				conn.SetCloseHandler(func(code int, _ string) error {
+					if testCase.drop {
+						return conn.UnderlyingConn().Close() // no answer: the connection just ends
+					}
 					if !testCase.answer {
 						<-hold
 						return nil
@@ -695,8 +737,8 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			<-side.welcomes
 			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
 			bound := 300 * time.Millisecond
-			if testCase.answer {
-				bound = 5 * time.Second
+			if testCase.answer || testCase.drop {
+				bound = 5 * time.Second // the end comes from the leader, long before this bound
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), bound)
 			defer cancel()
@@ -704,16 +746,7 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			stopping := time.Now()
 			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
 			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
-			require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
-			agentFields, _ := side.connectionEvents()[0]["agent"].(map[string]any)
-			if testCase.answer {
-				require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
-				require.NotContains(t, agentFields, "close_unanswered")
-			} else {
-				require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
-				require.Equal(t, true, side.connectionEvents()[0]["degraded"])
-				require.Contains(t, fmt.Sprint(agentFields["connection_end"]), "timeout", "the read's own end: the close's bound")
-			}
+			requireConnectionEnd(t, side, testCase.outcome)
 			if testCase.answer {
 				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
 				fake.mutex.Lock()
@@ -722,5 +755,26 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 				require.Equal(t, 1, count, "no dial after the stop")
 			}
 		})
+	}
+}
+
+// requireConnectionEnd checks that the connection's event says how the stop's close ended.
+func requireConnectionEnd(t *testing.T, side *agentSide, outcome string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
+	event := side.connectionEvents()[0]
+	agentFields, _ := event["agent"].(map[string]any)
+	switch outcome {
+	case socket.StopAnswered:
+		require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
+		require.NotContains(t, agentFields, "close_unanswered")
+	case socket.StopTimedOut:
+		require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+		require.Equal(t, true, event["degraded"])
+		require.Equal(t, true, agentFields["close_timed_out"], "the close's bound: %v", agentFields)
+	default:
+		require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+		require.Equal(t, true, event["degraded"])
+		require.NotContains(t, agentFields, "close_timed_out", "ended by the leader, not by a deadline")
 	}
 }

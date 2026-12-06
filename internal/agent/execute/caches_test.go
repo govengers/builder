@@ -42,7 +42,7 @@ func newCachedAgent(t *testing.T) cachedAgent {
 func (a cachedAgent) execute(t *testing.T, image string) execute.Result {
 	t.Helper()
 	result := a.executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: a.project, Sandbox: uuid.New(), Image: image, Command: []string{"true"},
+		ID: uuid.New(), Fence: 1, Project: a.project, Sandbox: uuid.New(), Image: image, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)

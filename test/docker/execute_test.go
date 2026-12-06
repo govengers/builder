@@ -147,13 +147,13 @@ func (s *agentSide) executeJob(t *testing.T, job agentexecute.Assignment) (agent
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	assignment := agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: job.Image, Command: job.Command, Timeout: job.Timeout,
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: job.Image, Command: job.Command, Timeout: job.Timeout,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: job.Limits.Memory, Processes: 128, Tmpfs: job.Limits.Tmpfs}, Directory: job.Directory,
 	}
 	result := s.executor.Execute(ctx, assignment)
 	require.NoError(t, result.Release(ctx))
 	require.NoDirExists(t, filepath.Join(s.data, "agent", "sandboxes", assignment.Sandbox.String()), "the release removes the sandbox's directory")
-	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.Run.String(), "log"))
+	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.ID.String(), "log"))
 	if !errors.Is(err, os.ErrNotExist) {
 		require.NoError(t, err)
 	}
@@ -306,7 +306,7 @@ func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	result := side.executor.Execute(ctx, agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128},
 		Inputs: []agentexecute.Input{{Name: "plan.json", Path: input}},
 		Command: []string{"sh", "-c", `cat /opt/builder/inputs/plan.json > /opt/builder/outputs/seen &&

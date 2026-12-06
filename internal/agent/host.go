@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,8 @@ import (
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
 // container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
 // Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
-// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
+// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
+// what it names (HostArchitecture, B130). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
 // client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
 // stop is done (B86): the bound of every sandbox's removal. Store keeps their outcomes and
@@ -37,6 +39,7 @@ type HostOptions struct {
 	DockerSocket string
 	Runs         int
 	Limits       protocol.Limits
+	Architecture protocol.Architecture
 	Version      string
 	Emitter      wideevent.Emitter
 	Registerer   prometheus.Registerer
@@ -100,6 +103,9 @@ func NewHost(options *HostOptions) (*Host, error) {
 		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil || options.WorkspaceBounds == nil {
 		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
 			"Executions, the Store and the WorkspaceBounds are required")
+	}
+	if err := protocol.CheckArchitecture(options.Architecture); err != nil {
+		return nil, fmt.Errorf("agent: the Architecture: %w", err)
 	}
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
@@ -187,7 +193,11 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	}()
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
-		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
+		Hello: func() protocol.Hello {
+			hello := machine.Hello(identity.Session, h.options.Version, h.options.Limits)
+			hello.Architecture = h.options.Architecture
+			return hello
+		},
 		Welcomed: relay.welcomedOf(machine, h.options.WorkspaceBounds), Frame: relay.frameOf(machine), Delivering: relay.deliveringOf(machine),
 		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
 		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
@@ -278,7 +288,7 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) 
 			closed = connection.Stop(bounded)
 		}
 		we.String("agent.close", closed)
-		if closed == socket.StopTimedOut {
+		if closed == socket.StopTimedOut || closed == socket.StopEnded {
 			we.Bool("degraded", true) // the leader may lack what it had not read: the next start sends a kept outcome's log again
 		}
 		we.Success()
@@ -432,14 +442,24 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 	}
 }
 
-// unpinStale removes the pins of runs the machine does not hold (B92); a failure costs only space,
-// is said on a wide event and stops nothing: the next start tries again.
+// unpinStale removes the pins of pairs the machine does not hold (B92); a failure costs only space,
+// is said on a wide event and stops nothing: the next start tries again. A pin whose fence cannot
+// be read stays and is named on the same event.
 func (h *Host) unpinStale(ctx context.Context, executions Executions, machine *runs.Machine) {
-	if err := executions.UnpinStale(ctx, machine.Holds); err != nil {
-		we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
-		we.Bool("degraded", true).Failure(err)
-		we.Emit()
+	malformed, err := executions.UnpinStale(ctx, machine.HoldsPair)
+	if err == nil && len(malformed) == 0 {
+		return
 	}
+	we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
+	defer we.Emit()
+	if len(malformed) > 0 { // kept: a pin whose fence cannot be read is no pair's to take
+		we.Int("agent.pins_malformed", len(malformed)).String("agent.pins_malformed_names", strings.Join(malformed, ","))
+	}
+	if err != nil {
+		we.Bool("degraded", true).Failure(err)
+		return
+	}
+	we.Success()
 }
 
 // fence says that the self-fence stops the running sandboxes and keeps those runs abandoned (B85).
