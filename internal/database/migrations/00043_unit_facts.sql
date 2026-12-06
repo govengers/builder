@@ -30,7 +30,9 @@ CREATE TABLE unit_attempt_facts (
     duration_milliseconds   bigint CHECK (duration_milliseconds >= 0),
     retry                   boolean NOT NULL,
     -- until W14 the flaky notices live here and nowhere else (B129)
-    notice                  text CHECK (notice IN ('compile-failed', 'no-report', 'not-cached', 'stored-red', 'flaky')),
+    -- invalid-name: a unit whose import path or directory was not valid UTF-8 or held a NUL, decided
+    -- red at once and named quoted (strconv.QuoteToASCII) in run_units and here
+    notice                  text CHECK (notice IN ('compile-failed', 'no-report', 'not-cached', 'invalid-name', 'stored-red', 'flaky')),
     -- none for a unit that never ran: a compile failure, a package the build did not report
     full_key                bytea CHECK (octet_length(full_key) = 32),
     -- an executed attempt's assignment and the agent that ran it

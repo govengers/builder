@@ -212,8 +212,8 @@ func TestARunsUnitFactsReadWholeBetweenTwoDrainBatches(t *testing.T) {
 	}
 }
 
-// A test test_facts cannot take (an empty name, a name over 4096 bytes, an unknown outcome) is left
-// out and counted as omitted: an agent's optional detail never keeps its run from its fact (B123).
+// A test test_facts cannot take (an empty name, a name over 4096 bytes, an unknown outcome, a name
+// with a NUL or bytes that are not UTF-8) is left out and counted as omitted: an agent's optional detail never keeps its run from its fact (B123).
 func TestATestFactsCannotTakeIsOmittedNotFatal(t *testing.T) {
 	t.Parallel()
 	facts, pool := factsOn(t)
@@ -227,12 +227,14 @@ func TestATestFactsCannotTakeIsOmittedNotFatal(t *testing.T) {
 			{Name: "", Outcome: "pass"},
 			{Name: strings.Repeat("x", 4097), Outcome: "pass"},
 			{Name: "TestOdd", Outcome: "maybe"},
+			{Name: "TestNul\x00", Outcome: "pass"},
+			{Name: "TestNotUTF8\xff", Outcome: "pass"},
 		},
 	}}})
 	require.NoError(t, err)
 	var omitted, tests int64
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT tests_omitted FROM unit_attempt_facts WHERE run_id = $1", run.ID).Scan(&omitted))
-	require.Equal(t, int64(1+3), omitted, "the agent's own count and the three left out")
+	require.Equal(t, int64(1+5), omitted, "the agent's own count and the five left out")
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM test_facts WHERE run_id = $1", run.ID).Scan(&tests))
 	require.Equal(t, int64(1), tests)
 }

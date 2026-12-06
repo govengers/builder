@@ -27,6 +27,7 @@ const (
 	UnitCompileFailed UnitNotice = "compile-failed"
 	UnitNoReport      UnitNotice = "no-report"
 	UnitNotCached     UnitNotice = "not-cached"
+	UnitInvalidName   UnitNotice = "invalid-name" // a unit named with a NUL or bytes not UTF-8, decided red, its name quoted
 	UnitStoredRed     UnitNotice = "stored-red"
 	UnitFlaky         UnitNotice = "flaky"
 )
