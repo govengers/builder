@@ -147,7 +147,7 @@ func (d *AgentDispatch) disarmBackstop(run uuid.UUID) {
 func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	disconnected := map[uuid.UUID]bool{}
 	for _, run := range running {
-		if run.AgentID == nil {
+		if run.AgentID == nil || run.IsUnits() { // a units run's deadlines are its build's and units'
 			continue
 		}
 		d.armBackstop(run)
@@ -220,12 +220,18 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		return
 	}
 	for _, run := range running {
+		if run.IsUnits() {
+			continue // its build and units are given up below
+		}
 		end.run, end.fence = run.ID, run.Fence()
 		d.giveUp(ctx, end)
 	}
 	for _, unit := range d.unitsOf(key) {
 		end.run, end.fence = unit.ID, unit.Fence
 		d.giveUp(ctx, end)
+	}
+	if d.stillValid(valid) {
+		d.agentLost(ctx, key) // the agent's units runs that still wait end (B85, PR 4)
 	}
 }
 
@@ -374,7 +380,7 @@ func reconcileHello(hello model.AgentConnection, held []model.Assignment) helloA
 func heldBy(running []model.Run, units []model.Assignment) []model.Assignment {
 	held := make([]model.Assignment, 0, len(running)+len(units))
 	for _, run := range running {
-		if run.Assignment != nil {
+		if run.Assignment != nil && !run.IsUnits() { // a units run's build is among units
 			held = append(held, *run.Assignment)
 		}
 	}

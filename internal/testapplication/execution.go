@@ -371,8 +371,8 @@ type ExecutionOptions struct {
 	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
 	AgentRhythm controller.AgentRhythm
 	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
-	// AgentDecider decides the ends of builds' and units' assignments (W11), nil for none.
-	AgentDecider service.AssignmentDecider
+	// AgentUnits is the planning of units runs on the agents (W11), nil for none.
+	AgentUnits service.UnitsSource
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool

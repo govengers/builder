@@ -180,7 +180,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
-		CountTimeout: options.CountTimeout, ServerVersion: "test",
+		CountTimeout: options.CountTimeout, ServerVersion: "test", RunCancelled: runCancelledOf(options.AgentUnits),
 	})
 	require.NoError(t, err)
 	application.newRecords(t, repositories, prepared.registerer(options), cmp.Or(options.TimeZone, time.UTC))
@@ -453,4 +453,12 @@ func (a *Application) IssueKey(t *testing.T, name string, role model.Role) (uuid
 func NoonZone(now time.Time) *time.Location {
 	offset := 12 - now.UTC().Hour() // -11 to +12 hours
 	return time.FixedZone(fmt.Sprintf("noon%+d", offset), offset*int(time.Hour/time.Second))
+}
+
+// runCancelledOf is the cancel hook of a units source, nil without one.
+func runCancelledOf(units service.UnitsSource) func(ctx context.Context, run model.Run) error {
+	if units == nil {
+		return nil
+	}
+	return units.RunCancelled
 }

@@ -27,7 +27,7 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
-		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind),
+		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind), Payload: next.Payload,
 		ExpectedFence: expectedFence, ExpectedState: expectedState,
 	}
 	if next.Attempt > 0 {
@@ -45,8 +45,8 @@ func sameAssignment(next, current model.Assignment) bool {
 	return next.ID == current.ID && next.Fence == current.Fence && next.State == current.State
 }
 
-// withAssignments sets each agent run's one assignment, an M3 run's whose id is the run's (B130);
-// runs no agent took have none.
+// withAssignments sets each agent run's first assignment: an M3 run's command, whose id is the
+// run's (B130), or a units run's build (B120); runs no agent took have none.
 func withAssignments(ctx context.Context, queries *sqlc.Queries, runs []*model.Run) error {
 	ids := make([]uuid.UUID, 0, len(runs))
 	for _, run := range runs {
@@ -57,13 +57,13 @@ func withAssignments(ctx context.Context, queries *sqlc.Queries, runs []*model.R
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := queries.ListAssignmentsByIDs(ctx, ids)
+	rows, err := queries.ListHeadAssignmentsOfRuns(ctx, ids)
 	if err != nil {
 		return fmt.Errorf("read the runs' assignments: %w", err)
 	}
 	assignments := make(map[uuid.UUID]*model.Assignment, len(rows))
 	for _, row := range rows {
-		assignments[row.ID] = toAssignment(row)
+		assignments[row.RunID] = toAssignment(row)
 	}
 	for _, run := range runs {
 		run.Assignment = assignments[run.ID]
@@ -96,6 +96,7 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	if row.SandboxID != nil {
 		assignment.SandboxID = *row.SandboxID
 	}
+	assignment.Payload = row.Payload
 	return assignment
 }
 
@@ -176,4 +177,23 @@ func toAssignments(rows []sqlc.Assignment) []model.Assignment {
 		held = append(held, *toAssignment(row))
 	}
 	return held
+}
+
+// CreateAssignment writes a new assignment, a unit's the planning hands out (B123), in the
+// transaction ctx carries; model.ErrConflict when its id, or its run's kind, unit and attempt,
+// exist already (00045).
+func (r *RunRepository) CreateAssignment(ctx context.Context, assignment model.Assignment) (*model.Assignment, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	kept, err := writeAssignment(ctx, queries, &assignment, nil)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("create assignment %s: %w", assignment.ID, mapError(err))
+	case !kept:
+		return nil, fmt.Errorf("create assignment %s: %w", assignment.ID, model.ErrConflict)
+	}
+	row, err := queries.GetAssignment(ctx, assignment.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read assignment %s: %w", assignment.ID, mapError(err))
+	}
+	return toAssignment(row), nil
 }

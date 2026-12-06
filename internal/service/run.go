@@ -3,6 +3,7 @@ package service
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -24,10 +25,12 @@ import (
 // says; the executor reports the moves of a run through Queue, Start and Finish. It counts a
 // run's tree once at its intake and judges it by B71's bounds (B92).
 type RunService struct {
-	runs   *repository.RunRepository
-	pins   Pins
-	trees  Trees
-	bounds model.TreeBounds
+	runs *repository.RunRepository
+	// runCancelled tells the planning of units runs of a cancel (RunServiceOptions.RunCancelled).
+	runCancelled func(ctx context.Context, run model.Run) error
+	pins         Pins
+	trees        Trees
+	bounds       model.TreeBounds
 	// version is what the runs this server executes or ends record as its version (B41).
 	version string
 	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
@@ -100,6 +103,9 @@ type RunServiceOptions struct {
 	// ServerVersion is what the runs this server executes or ends record as its version (B41),
 	// "dev" by default.
 	ServerVersion string
+	// RunCancelled is called in a units run's cancel transaction (UnitsSource.RunCancelled), nil
+	// where no units run is executed.
+	RunCancelled func(ctx context.Context, run model.Run) error
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
@@ -112,7 +118,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		version: cmp.Or(options.ServerVersion, "dev"),
 		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
-		flights: map[flightKey]*flight{},
+		flights: map[flightKey]*flight{}, runCancelled: options.RunCancelled,
 	}, nil
 }
 
@@ -527,9 +533,18 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 		return nil, err
 	}
 	wideevent.FromContext(ctx).UUID("run.id", id)
-	return s.runs.Move(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
+	return s.runs.MoveThen(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
 		return current.Cancelled(caller)
-	})
+	}, s.unitsCancelled)
+}
+
+// unitsCancelled tells the planning of units runs that a units run was cancelled, in the cancel's
+// transaction: its queued units go with it (B123, PR 4). Nothing for an M3 run.
+func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
+	if s.runCancelled == nil || !run.IsUnits() {
+		return nil
+	}
+	return s.runCancelled(ctx, run)
 }
 
 // Queue queues a waiting run whose snapshot arrived (B10, B11), or a run with ref with its
@@ -600,7 +615,20 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 // manifest recorded (B83): one guarded move.
 func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
-		assigned, err := current.Assigned(take.Agent, take.Session, take.Taken, take.Digest(current.ProjectID, current.Image))
+		digest := take.Digest(current.ProjectID, current.Image)
+		if current.IsUnits() { // its first assignment is its build (B120)
+			if take.Build == nil {
+				return model.Run{}, fmt.Errorf("run %s has units, and this dispatch builds none: %w", current.ID, model.ErrInvalid)
+			}
+			payload, err := take.Build(current)
+			if err != nil {
+				return model.Run{}, err
+			}
+			assigned, err := current.BuildAssigned(take.Agent, take.Session, take.Taken, digest, payload)
+			assigned.ServerVersion = s.version
+			return assigned, err
+		}
+		assigned, err := current.Assigned(take.Agent, take.Session, take.Taken, digest)
 		assigned.ServerVersion = s.version
 		return assigned, err
 	})
@@ -612,6 +640,8 @@ type AgentTake struct {
 	Agent, Session uuid.UUID
 	Taken          time.Time
 	Digest         DigestOf
+	// Build answers the payload of a units run's build (B120), nil where no units run is built.
+	Build func(run model.Run) (json.RawMessage, error)
 }
 
 // DigestOf answers the digest a run's manifest binds a project's image reference to (B83, B91),
@@ -659,6 +689,11 @@ func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, 
 // HeldAssignments answers the builds' and units' assignments agents hold (B83, B85).
 func (s *RunService) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
 	return s.runs.HeldAssignments(ctx)
+}
+
+// CreateAssignment writes a unit's new assignment in the transaction ctx carries (B123).
+func (s *RunService) CreateAssignment(ctx context.Context, assignment model.Assignment) (*model.Assignment, error) {
+	return s.runs.CreateAssignment(ctx, assignment)
 }
 
 // AssignmentByID reads an assignment, or model.ErrNotFound.

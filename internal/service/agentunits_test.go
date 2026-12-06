@@ -14,6 +14,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -34,6 +35,18 @@ func (d *decisions) Decided(_ context.Context, ended model.Assignment, results j
 	d.ended, d.results = append(d.ended, ended), append(d.results, results)
 	return nil
 }
+
+// The rest of a units source: a units run's build, units, cancel and lost agent are 3b-2's tests'.
+func (*decisions) BuildOf(context.Context, model.Run) (protocol.BuildAssignment, error) {
+	return protocol.BuildAssignment{}, nil
+}
+
+func (*decisions) Next(context.Context, uuid.UUID, int, func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
+	return nil
+}
+func (*decisions) RunCancelled(context.Context, model.Run) error     { return nil }
+func (*decisions) AgentLost(context.Context, uuid.UUID) error        { return nil }
+func (*decisions) PinnedAgents(context.Context) ([]uuid.UUID, error) { return nil, nil }
 
 func (d *decisions) seen() ([]model.Assignment, []json.RawMessage) {
 	d.mutex.Lock()
@@ -60,7 +73,7 @@ func newUnitsSetup(t *testing.T, afterFunc func(time.Duration, func()) func() bo
 	decided := &decisions{}
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
-		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentDecider: decided, AgentAfterFunc: afterFunc},
+		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentUnits: decided, AgentAfterFunc: afterFunc},
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()

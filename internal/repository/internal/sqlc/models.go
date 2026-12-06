@@ -59,6 +59,7 @@ type Assignment struct {
 	AgentStages  []byte
 	SandboxKind  *string
 	SandboxID    *string
+	Payload      []byte
 }
 
 type Leadership struct {

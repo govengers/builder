@@ -23,11 +23,11 @@ type AssignmentDecider interface {
 
 // decidedOf is the decision of an assignment's end with results, nil without a decider.
 func (d *AgentDispatch) decidedOf(results json.RawMessage) func(ctx context.Context, ended model.Assignment) error {
-	if d.decider == nil {
+	if d.source == nil {
 		return nil
 	}
 	return func(ctx context.Context, ended model.Assignment) error {
-		return d.decider.Decided(ctx, ended, results)
+		return d.source.Decided(ctx, ended, results)
 	}
 }
 
@@ -74,6 +74,7 @@ func (d *AgentDispatch) armUnitBackstop(assignment model.Assignment, run model.R
 // (B83): its run runs on.
 func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	d.mutex.Lock()
+	unit := d.units[id]
 	if held, found := d.running[id]; found && held.agent == key && held.fence == fence {
 		delete(d.units, id)
 		d.dropVerdicts(id)
@@ -83,10 +84,16 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 		delete(d.running, id)
 	}
 	agent := d.agents[key]
+	_, running := d.unitRuns[unit.Run]
+	build := unit.Kind == model.AssignmentKindBuild && running
+	if build { // its binaries serve the run's units: settled once the run ended (the lead's ruling 1)
+		d.buildEnded(unit, key, fence)
+	}
 	d.mutex.Unlock()
-	if agent != nil {
+	if agent != nil && !build {
 		agent.settle(id, fence, model.RunStateFinished)
 	}
+	d.assign() // the units the end made ready, or the slot it freed, go out (B123)
 }
 
 // readEnd reads how an assignment the dispatch had stands in the record, as a run: an M3 run's is

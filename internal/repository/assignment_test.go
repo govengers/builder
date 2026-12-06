@@ -260,7 +260,7 @@ func backfill(t *testing.T, pool interface {
 	require.NoError(t, err)
 }
 
-// The runs' assignments are read by their ids through the primary key, never a scan.
+// The runs' first assignments are read by their runs through an index, never a scan.
 func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	t.Parallel()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
@@ -274,9 +274,9 @@ func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	_, err = pool.Exec(t.Context(), "ANALYZE assignments")
 	require.NoError(t, err)
 
-	plan := explain(t, pool, "EXPLAIN SELECT * FROM assignments WHERE id = ANY ($1::uuid[])", []uuid.UUID{run.ID, uuid.New()})
+	plan := explain(t, pool, "EXPLAIN SELECT * FROM assignments WHERE run_id = ANY($1::uuid[]) AND kind IN ('command', 'build')", []uuid.UUID{run.ID, uuid.New()})
 
-	require.Contains(t, plan, "assignments_pkey", plan)
+	require.Regexp(t, `assignments_run|assignments_one_per_attempt`, plan)
 	require.NotContains(t, plan, "Seq Scan", plan)
 }
 

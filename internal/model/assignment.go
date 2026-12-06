@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -65,6 +66,9 @@ type Assignment struct {
 	// SandboxID the sandbox's id (its released, B90). Empty while unknown.
 	SandboxKind string
 	SandboxID   string
+	// Payload is what a build's or unit's assign carries beside its run's (B123, B130), as the
+	// protocol encodes it; nil for an M3 command.
+	Payload json.RawMessage
 }
 
 // FinishedOn answers the assignment finished as its agent reported it under fence (B83): a report

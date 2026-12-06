@@ -2,6 +2,7 @@ package model
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"regexp"
@@ -131,11 +132,36 @@ type Run struct {
 	// refused.
 	MaintenanceUntil *time.Time
 	// AgentID is the key of the agent the run is assigned to, nil for a run no agent took (B83):
-	// every assignment of a run goes to one agent. Assignment is an M3 run's one assignment (its
-	// id the run's), whose copy the run is (B123, B130); nil for a run no agent took, and in the
-	// API's reads, which do not need it.
+	// every assignment of a run goes to one agent. Assignment is the run's first: an M3 run's one
+	// (its id the run's), whose copy the run is (B123, B130), or a units run's build, whose end is
+	// its own (B120); nil for a run no agent took, and in the API's reads, which do not need it.
 	AgentID    *uuid.UUID
 	Assignment *Assignment
+}
+
+// IsUnits says whether the run is cut into units (B119): its assignments are its build and its
+// units, never a command of its own.
+func (r Run) IsUnits() bool { return r.Recipe.Units != nil }
+
+// BuildAssigned answers the queued units run running on the agent of key and session with its
+// build's assignment (B120, B123): one guarded move, the build a fresh assignment of the run with
+// its payload. The run's agent is the one every unit of it runs on.
+func (r Run) BuildAssigned(agent, session uuid.UUID, taken time.Time, digest string, payload json.RawMessage) (Run, error) {
+	if !r.IsUnits() {
+		return Run{}, fmt.Errorf("run %s has no units to build: %w", r.ID, ErrInvalid)
+	}
+	moved, err := r.Assigned(agent, session, taken, digest)
+	if err != nil {
+		return Run{}, err
+	}
+	build, err := uuid.NewV7()
+	if err != nil {
+		return Run{}, fmt.Errorf("an id for the build of run %s: %w", r.ID, err)
+	}
+	moved.Assignment = &Assignment{
+		ID: build, Run: r.ID, Kind: AssignmentKindBuild, Agent: agent, Session: session, Fence: 1, State: AssignmentStateAssigned, Payload: payload,
+	}
+	return moved, nil
 }
 
 // Fence is the fence of the run's assignment, 0 for a run no agent took (B83).

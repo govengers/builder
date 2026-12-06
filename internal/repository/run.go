@@ -276,7 +276,13 @@ func auditRequest(audited map[string]string, created CreatedRun) {
 // run entered the state. A move to the state the run is in writes nothing and answers the run.
 // operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.move(ctx, id, operation, nil, move)
+	return r.move(ctx, id, operation, nil, move, nil)
+}
+
+// MoveThen is Move with after, which runs in the move's transaction once it wrote, with the run as
+// it is then; its error rolls the move back. A move that wrote nothing runs no after.
+func (r *RunRepository) MoveThen(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), after func(ctx context.Context, moved model.Run) error) (*model.Run, error) {
+	return r.move(ctx, id, operation, nil, move, after)
 }
 
 // MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
@@ -284,14 +290,16 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 // was armed for: a window that moved it meanwhile wins, and the move is decided again on the run
 // as it is then (B66, B117).
 func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operation string, maintenanceUntil *time.Time, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move)
+	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move, nil)
 }
 
 // maintenanceGuard is the end of a collection's window a move expects the run to hold.
 type maintenanceGuard struct{ until *time.Time }
 
 // move is Move, guarded besides on the run's maintenance end when guard is set.
-func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error),
+	after func(ctx context.Context, moved model.Run) error,
+) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
@@ -326,7 +334,10 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 			return errNoChange
 		}
 		moved, err = getRun(ctx, queries, id)
-		return err
+		if err != nil || after == nil {
+			return err
+		}
+		return after(ctx, *moved)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))

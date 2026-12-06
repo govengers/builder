@@ -155,16 +155,34 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 	for _, held := range hello.Holding {
 		agent.delivered[held.Run] = true
 	}
-	for _, unit := range units { // a build's or unit's: the agent's still; its delivery again is 3b-2's
-		if !d.endedMeanwhile[unit.ID] {
-			d.units[unit.ID] = unit
-			d.running[unit.ID] = dispatched{agent: agent.key, fence: unit.Fence}
+	runs := map[uuid.UUID]model.Run{}
+	for _, run := range running {
+		if run.IsUnits() && !d.endedMeanwhile[run.ID] {
+			runs[run.ID] = run
+			d.unitRuns[run.ID] = run
+		}
+	}
+	for _, unit := range units { // a build's or unit's: delivered again as it was assigned (B86)
+		run, known := runs[unit.Run]
+		if d.endedMeanwhile[unit.ID] || d.endedMeanwhile[unit.Run] {
+			continue
+		}
+		d.units[unit.ID] = unit
+		d.running[unit.ID] = dispatched{agent: agent.key, fence: unit.Fence}
+		if actions.excluded[unit.ID] {
+			agent.delivered[unit.ID] = true
+		}
+		if known && unit.Session == hello.Session && !agent.delivered[unit.ID] {
+			frame, err := unitFrame(run, unit, 0, d.copySizeLocked(unit.ID))
+			if err == nil {
+				assignments = append(assignments, frame)
+			}
 			agent.delivered[unit.ID] = true
 		}
 	}
 	for _, run := range running {
-		if d.endedMeanwhile[run.ID] {
-			continue // ended after the read: its settled, if any, follows the welcome
+		if d.endedMeanwhile[run.ID] || run.IsUnits() {
+			continue // ended after the read (its settled, if any, follows the welcome), or a units run's
 		}
 		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence()}
 		d.track(run)
@@ -216,6 +234,12 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 			return assignment.ID == held.Run && assignment.Fence == held.Fence
 		}) {
 			continue
+		}
+		if withheld, err := d.keepsBuild(ctx, key, held); err != nil || withheld {
+			if err != nil {
+				return nil, err
+			}
+			continue // a build of a running units run: settled once its run ended (ruling 1)
 		}
 		run, err := d.readEnd(ctx, held.Run)
 		switch {
