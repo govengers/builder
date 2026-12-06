@@ -61,6 +61,11 @@ type Push struct {
 	Deadline time.Time
 	// Began is when the push was authenticated; it may take PushDuration from then.
 	Began time.Time
+	// InterruptInput, when set, ends a read of the push's body that waits for a client that went
+	// silent (the HTTP server's read deadline set to now): receive-pack's end does not end it, and
+	// os/exec waits for the read that copies the body into git, so without it the receive would
+	// outlive its context until the client sent more or the connection's own deadline.
+	InterruptInput func()
 	// release ends the push's registration against the run's deadline (Authenticate, Done).
 	release func()
 	// stages are what its receive measured (B8), queued with its run whenever its intake is taken.
@@ -348,7 +353,13 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		}
 	}
 	counted := &packMeter{reader: input}
+	stopInterrupt := func() bool { return false }
+	if push.InterruptInput != nil {
+		// The receive ends with its context, a silent client's body read too.
+		stopInterrupt = context.AfterFunc(held, push.InterruptInput)
+	}
 	receiveError := s.remote.Receive(held, push.Project, push.Run, counted, output)
+	stopInterrupt()
 	release()
 	if receiveError == nil && counted.count <= int64(len(flushPacket)) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
