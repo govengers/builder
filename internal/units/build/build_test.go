@@ -222,19 +222,15 @@ func TestAMalformedPlanWritesNoReport(t *testing.T) {
 	}
 }
 
-// The frozen environment overrides the job's, the target's settings are the toolchain's defaults,
-// and cgo and the level are the toolchain's unless UNIT_CGO_ENABLED, UNIT_GOAMD64 or UNIT_GOARM64
-// names them (B120, B130).
+// The frozen settings override the job's; the target's settings are the job frame's, the run's
+// keyed Go environment (B120, B130).
 func TestTheEnvironmentIsFrozen(t *testing.T) {
 	t.Parallel()
 	frozen := []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT="}
-	require.Equal(t, append([]string{"PATH=/bin"}, frozen...), build.Environment([]string{
-		"PATH=/bin", "GOENV=/home/builder/env", "CGO_ENABLED=1", "GOTOOLCHAIN=auto", "GOARCH=amd64", "GOFLAGS=-mod=vendor",
-		"GOWORK=/workspace/go.work", "GOEXPERIMENT=arenas", "GOOS=windows", "GOAMD64=v3", "GOARM64=v9.0",
-	}), "the image's target settings go: the toolchain's defaults")
-	require.Equal(t, append(append([]string{"PATH=/bin"}, frozen...), "CGO_ENABLED=0", "GOAMD64=v3", "GOARM64=v8.2"),
-		build.Environment([]string{"GOARM64=v9.0", "UNIT_GOARM64=v8.2", "CGO_ENABLED=1", "UNIT_CGO_ENABLED=0", "PATH=/bin", "GOAMD64=v1", "UNIT_GOAMD64=v3"}),
-		"the overrides name the settings, never the image's own values")
+	require.Equal(t, append([]string{"PATH=/bin", "GOARCH=amd64", "GOAMD64=v3", "CGO_ENABLED="}, frozen...), build.Environment([]string{
+		"PATH=/bin", "GOENV=/home/builder/env", "GOTOOLCHAIN=auto", "GOARCH=amd64", "GOFLAGS=-mod=vendor",
+		"GOWORK=/workspace/go.work", "GOEXPERIMENT=arenas", "GOAMD64=v3", "CGO_ENABLED=",
+	}), "the frozen settings over the job's, the target's settings as the job frame gives them")
 }
 
 // writePlan writes a plan into a new inputs directory and answers its path.

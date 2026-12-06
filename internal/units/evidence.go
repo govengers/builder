@@ -97,14 +97,35 @@ type Evidence struct {
 // its deferred end flushes the input log, so another goroutine's exit with status 1 between the two
 // stores a red under a log that misses its tail, a stale red at worst.
 func ReadEvidence(stream io.Reader, exitStatus int) (Evidence, error) {
+	read, err := ReadStream(stream)
+	if err != nil {
+		return Evidence{}, err
+	}
+	return read.Evidence(exitStatus), nil
+}
+
+// Stream is a unit's test2json-mode stream as read to its end, waiting for the exit status the
+// runner reaps (an agent reads the stream while the binary runs, ReadEvidence's two halves).
+type Stream struct {
+	reading frameworkLines
+}
+
+// ReadStream reads a unit's stream to its end.
+func ReadStream(stream io.Reader) (*Stream, error) {
+	read := &Stream{reading: frameworkLines{open: map[runKey]int{}}}
+	if err := read.reading.read(stream); err != nil {
+		return nil, err
+	}
+	return read, nil
+}
+
+// Evidence is the stream's evidence with the exit status the runner reaped, as ReadEvidence says.
+func (s *Stream) Evidence(exitStatus int) Evidence {
 	evidence := Evidence{Outcome: OutcomeRed}
 	if exitStatus == 0 {
 		evidence.Outcome = OutcomeGreen
 	}
-	reading := frameworkLines{open: map[runKey]int{}}
-	if err := reading.read(stream); err != nil {
-		return Evidence{}, err
-	}
+	reading := s.reading
 	evidence.Tests, evidence.Summarised = reading.tests, reading.summarised
 	evidence.Passed, evidence.Failed, evidence.Skipped = reading.counts["PASS"], reading.counts["FAIL"], reading.counts["SKIP"]
 	switch {
@@ -121,7 +142,7 @@ func ReadEvidence(stream io.Reader, exitStatus int) (Evidence, error) {
 	default:
 		evidence.Complete = true
 	}
-	return evidence, nil
+	return evidence
 }
 
 // runKey holds a test's name in fixed size: the first 16 bytes of its sha256 and its length.

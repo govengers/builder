@@ -82,6 +82,8 @@ type agentSettings struct {
 	cgroupRoot                   string
 	unitGoAMD64                  string
 	unitGoARM64                  string
+	// unitOutputsGibibytes bounds a build's outputs the agent copies (B123).
+	unitOutputsGibibytes int
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
 }
@@ -110,12 +112,14 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                                     // the agent's own image, B88's cgroup probe
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
 		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
+		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
-	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 {
-		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES and SANDBOX_PROCESSES must be at least 1")
+	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
+		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
+			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
 	}
 	if err := model.CheckSandboxTmpfs(int64(values.sandboxTmpfsMebibytes)*mebibyte, int64(values.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w",
@@ -227,6 +231,7 @@ func executionsOf(
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
 			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits,
 			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
+			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30,
 		}), nil
 	}
 }
