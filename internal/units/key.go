@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -17,7 +19,8 @@ import (
 // so a file that appears later changes the key.
 const Absent = "absent"
 
-// maximumLinkHops bounds the symbolic links followed from one path, as the kernel does (40).
+// maximumLinkHops bounds the symbolic links followed from one path, as the kernel does (40);
+// the links crossed before the bound stay keyed by their text.
 const maximumLinkHops = 40
 
 // KeyEntry is one entry of a unit's key: a path of the tree with its mode and object id, or with
@@ -76,17 +79,64 @@ func FullKey(static string, tree []KeyEntry, environment map[string]string) stri
 // Inputs are what a unit's tree part covers beyond its closure (B121): the recipe's `inputs` for
 // its package, B119's dialect (a path.Match pattern relative to the root, optionally ending in
 // "/..." for the subtree), and the paths outside the closure its static key's stored input set
-// names, each resolved against the working directory as the log's `chdir` entries left it.
+// names. Extra holds tree paths, clean and relative to the root (TreePath turns a logged read
+// into one); TreePart refuses any other.
 type Inputs struct {
 	Declared []string
 	Extra    []string
 }
 
+// errExtraPath is an extra path that is no clean path of the tree.
+var errExtraPath = errors.New("units: an extra path is no clean path of the tree")
+
+// workspace is where a sandbox holds the tree (B92): an absolute path below it is a tree path.
+const workspace = "/workspace"
+
+// TreePath answers a read the input log records as a clean path of the tree: an absolute path
+// below /workspace, or a relative one against the working directory the log's `chdir` entries left
+// (a tree path itself); false for a path outside the tree, which the image digest keys (B121).
+func TreePath(logged, workingDirectory string) (string, bool) {
+	var joined string
+	switch {
+	case logged == workspace:
+		return "", true
+	case strings.HasPrefix(logged, workspace+"/"):
+		joined = path.Clean(strings.TrimPrefix(logged, workspace+"/"))
+	case strings.HasPrefix(logged, "/"):
+		return "", false
+	default:
+		joined = path.Join(workingDirectory, logged)
+	}
+	if joined == "." {
+		return "", true
+	}
+	if joined == ".." || strings.HasPrefix(joined, "../") {
+		return "", false
+	}
+	return joined, true
+}
+
+// InClosure says whether a tree path is one of the closure's own entries as TreePart keys them: in
+// a closure directory, or below one in subdirectories that are no package of their own. A read the
+// closure keys this way needs no place in an input set.
+func (l *Layout) InClosure(closure []string, treePath string) bool {
+	for directory := parentOf(treePath); ; directory = parentOf(directory) {
+		if slices.Contains(closure, directory) {
+			return true
+		}
+		if directory == "" || l.ownPackage(directory) || l.modules[directory] {
+			return false
+		}
+	}
+}
+
 // TreePart answers the tree part of a unit's key, sorted (B121): every file and symbolic link of
 // each closure directory and of its subdirectories that are no package of their own (`testdata`
 // among them), recursively; go.mod and go.sum; every path inputs name, or its absence; and for
-// every symbolic link among them its target's entries, resolved within the tree as the file
-// system would (a link that leaves the tree is keyed by its own entry, its text, alone).
+// every symbolic link among them what it resolves to. Every path is resolved component by
+// component as the file system would (resolve): a link at any component is followed and keyed by
+// its own entry, its text; a directory is keyed by its own entry, whose tree id changes with
+// anything below it; a path the tree does not hold is keyed as absent.
 func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) ([]KeyEntry, error) {
 	keyed := map[string]KeyEntry{}
 	add := func(entry Entry) { keyed[entry.Path] = KeyEntry(entry) }
@@ -94,26 +144,27 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 		l.addDirectory(directory, add, true)
 	}
 	for _, name := range []string{"go.mod", "go.sum"} {
-		l.addPath(name, keyed)
+		if err := l.keyPath(ctx, name, keyed); err != nil {
+			return nil, err
+		}
 	}
 	for _, glob := range inputs.Declared {
-		if !l.addGlob(glob, add) {
-			keyed[glob] = KeyEntry{Path: glob, Mode: Absent}
+		if err := l.keyGlob(ctx, glob, keyed); err != nil {
+			return nil, err
 		}
 	}
 	for _, extra := range inputs.Extra {
-		l.addPath(path.Clean(extra), keyed)
+		if extra != path.Clean(extra) || strings.HasPrefix(extra, "/") || extra == ".." || strings.HasPrefix(extra, "../") {
+			return nil, fmt.Errorf("%w: %q", errExtraPath, extra)
+		}
+		if err := l.keyPath(ctx, extra, keyed); err != nil {
+			return nil, err
+		}
 	}
-	if err := l.addLinkTargets(ctx, keyed); err != nil {
+	if err := l.keyLinkTargets(ctx, keyed); err != nil {
 		return nil, err
 	}
-	return sortedEntries(slices.Collect(func(yield func(KeyEntry) bool) {
-		for _, entry := range keyed {
-			if !yield(entry) {
-				return
-			}
-		}
-	})), nil
+	return sortedEntries(slices.Collect(maps.Values(keyed))), nil
 }
 
 // addDirectory adds every file and symbolic link of directory, and recursively of its
@@ -127,7 +178,7 @@ func (l *Layout) addDirectory(directory string, add func(Entry), top bool) {
 		entry := l.entries[child]
 		switch {
 		case entry.Mode == ModeDirectory:
-			if _, ownPackage := l.goFiles[child]; ownPackage && !l.excluded(child) {
+			if l.ownPackage(child) {
 				continue // a package of its own: keyed only when the closure holds it
 			}
 			l.addDirectory(child, add, false)
@@ -137,17 +188,93 @@ func (l *Layout) addDirectory(directory string, add func(Entry), top bool) {
 	}
 }
 
-// addPath adds the entry at entryPath, every file below it for a directory, or its absence.
-func (l *Layout) addPath(entryPath string, keyed map[string]KeyEntry) {
-	entry, found := l.entries[entryPath]
-	switch {
-	case !found:
-		keyed[entryPath] = KeyEntry{Path: entryPath, Mode: Absent}
-	case entry.Mode == ModeDirectory:
-		l.addSubtree(entryPath, func(found Entry) { keyed[found.Path] = KeyEntry(found) })
-	default:
-		keyed[entryPath] = KeyEntry(entry)
+// ownPackage: a directory a pattern could select as a package of its own.
+func (l *Layout) ownPackage(directory string) bool {
+	_, holds := l.goFiles[directory]
+	return holds && !l.excluded(directory)
+}
+
+// keyPath resolves a tree path and keys what it reaches (resolve).
+func (l *Layout) keyPath(ctx context.Context, treePath string, keyed map[string]KeyEntry) error {
+	reached, err := l.resolve(ctx, treePath, true, keyed)
+	if err != nil {
+		return err
 	}
+	switch {
+	case reached.outside:
+	case !reached.found:
+		keyed[reached.path] = KeyEntry{Path: reached.path, Mode: Absent}
+	default:
+		keyed[reached.entry.Path] = KeyEntry(reached.entry)
+	}
+	return nil
+}
+
+// keyGlob keys every path a declared input matches, component by component below the literal part
+// of the pattern (links followed as resolve follows them), and the files below each match for
+// "/..."; a pattern that matches nothing is keyed as absent under its own text.
+func (l *Layout) keyGlob(ctx context.Context, glob string, keyed map[string]KeyEntry) error {
+	pattern, subtree := strings.CutSuffix(glob, "/...")
+	matches, err := l.expand(ctx, "", strings.Split(pattern, "/"), keyed)
+	if err != nil {
+		return err
+	}
+	if len(matches) == 0 {
+		keyed[glob] = KeyEntry{Path: glob, Mode: Absent}
+		return nil
+	}
+	for _, match := range matches {
+		if err := l.keyPath(ctx, match, keyed); err != nil {
+			return err
+		}
+		if !subtree {
+			continue
+		}
+		reached, err := l.resolve(ctx, match, true, keyed)
+		if err != nil {
+			return err
+		}
+		if reached.found && reached.entry.Mode == ModeDirectory {
+			l.addSubtree(reached.entry.Path, func(found Entry) { keyed[found.Path] = KeyEntry(found) })
+		}
+	}
+	return nil
+}
+
+// expand answers the tree paths that match the pattern's segments below prefix: a literal segment
+// is taken as it is (resolve keys it present or absent), one with a pattern's metacharacters is
+// matched against the children of the directory prefix resolves to.
+func (l *Layout) expand(ctx context.Context, prefix string, segments []string, keyed map[string]KeyEntry) ([]string, error) {
+	if len(segments) == 0 {
+		if prefix == "" {
+			return nil, nil
+		}
+		return []string{prefix}, nil
+	}
+	segment, rest := segments[0], segments[1:]
+	if !strings.ContainsAny(segment, `*?[\`) {
+		return l.expand(ctx, path.Join(prefix, segment), rest, keyed)
+	}
+	directory := prefix
+	if prefix != "" {
+		reached, err := l.resolve(ctx, prefix, true, keyed)
+		if err != nil || !reached.found || reached.entry.Mode != ModeDirectory {
+			return nil, err
+		}
+		directory = reached.entry.Path
+	}
+	var matches []string
+	for _, child := range l.children[directory] {
+		if matched, err := path.Match(segment, path.Base(child)); err != nil || !matched {
+			continue
+		}
+		found, err := l.expand(ctx, path.Join(prefix, path.Base(child)), rest, keyed)
+		if err != nil {
+			return nil, err
+		}
+		matches = append(matches, found...)
+	}
+	return matches, nil
 }
 
 // addSubtree adds every file and symbolic link below directory, whatever packages it holds.
@@ -164,69 +291,110 @@ func (l *Layout) addSubtree(directory string, add func(Entry)) {
 	}
 }
 
-// addGlob adds every entry a declared input matches, and the subtree below each for "/...";
-// false when it matches nothing.
-func (l *Layout) addGlob(glob string, add func(Entry)) bool {
-	pattern, subtree := strings.CutSuffix(glob, "/...")
-	matched := false
-	for entryPath, entry := range l.entries {
-		if ok, err := path.Match(pattern, entryPath); err != nil || !ok {
-			continue
-		}
-		matched = true
-		switch {
-		case entry.Mode == ModeDirectory && subtree:
-			l.addSubtree(entryPath, add)
-		case entry.Mode != ModeDirectory && entry.Mode != ModeSubmodule:
-			add(entry)
+// keyLinkTargets keys what every symbolic link keyed resolves to. The links resolve crosses are
+// keyed as it crosses them; one that resolve reaches past its bound stays keyed by its text.
+func (l *Layout) keyLinkTargets(ctx context.Context, keyed map[string]KeyEntry) error {
+	var links []string
+	for entryPath, entry := range keyed {
+		if entry.Mode == ModeSymlink {
+			links = append(links, entryPath)
 		}
 	}
-	return matched
-}
-
-// addLinkTargets adds, for every symbolic link keyed, its target's entries within the tree; a
-// link among those is followed in the next round, at most maximumLinkHops rounds, as the kernel
-// bounds a chain; a target the tree does not hold is keyed as absent (addPath).
-func (l *Layout) addLinkTargets(ctx context.Context, keyed map[string]KeyEntry) error {
-	followed := map[string]bool{}
-	for range maximumLinkHops {
-		pending := make([]string, 0)
-		for entryPath, entry := range keyed {
-			if entry.Mode == ModeSymlink && !followed[entryPath] {
-				pending = append(pending, entryPath)
-			}
-		}
-		if len(pending) == 0 {
-			return nil
-		}
-		ids := make([]string, 0, len(pending))
-		for _, link := range pending {
-			ids = append(ids, l.entries[link].ID)
-		}
-		texts, err := l.tree.Blobs(ctx, ids)
-		if err != nil {
-			return fmt.Errorf("units: read the symbolic links: %w", err)
-		}
-		for _, link := range pending {
-			followed[link] = true
-			if target, inside := resolveLink(link, string(texts[l.entries[link].ID])); inside {
-				l.addPath(target, keyed) // a link that leaves the tree: keyed by its own entry, its text
-			}
+	slices.Sort(links)
+	for _, link := range links {
+		if err := l.keyPath(ctx, link, keyed); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// resolveLink answers a link's target as a path of the tree, false when it leaves the tree.
-func resolveLink(link, text string) (string, bool) {
-	if strings.HasPrefix(text, "/") {
-		return "", false
+// reached is where resolve ends: the entry it reached, or the tree path the tree does not hold
+// (found false), or outside the tree (a link that leaves it, or one past the bound of hops).
+type reached struct {
+	entry   Entry
+	path    string
+	found   bool
+	outside bool
+}
+
+// resolve walks a tree path component by component as the file system does: a symbolic link at any
+// component, the last one included when follow says so, is keyed by its own entry and replaced by
+// its text, a relative text against the link's directory, an absolute one below /workspace against
+// the root; ".." goes to the parent of the directory reached so far. A link that leaves the tree,
+// or one past maximumLinkHops in all, ends the walk outside: the links crossed stay keyed by their
+// text, as the kernel would refuse the read. A component the tree does not hold ends it absent.
+func (l *Layout) resolve(ctx context.Context, treePath string, follow bool, keyed map[string]KeyEntry) (reached, error) {
+	components := splitPath(treePath)
+	current := ""
+	for hops := 0; len(components) > 0; {
+		component := components[0]
+		components = components[1:]
+		switch component {
+		case ".":
+			continue
+		case "..":
+			if current == "" {
+				return reached{outside: true}, nil
+			}
+			current = parentOf(current)
+			continue
+		}
+		next := path.Join(current, component)
+		entry, found := l.entries[next]
+		if !found {
+			return reached{path: path.Join(append([]string{next}, components...)...)}, nil
+		}
+		if entry.Mode != ModeSymlink || (len(components) == 0 && !follow) {
+			current = next
+			continue
+		}
+		keyed[entry.Path] = KeyEntry(entry)
+		if hops++; hops > maximumLinkHops {
+			return reached{outside: true}, nil
+		}
+		text, err := l.linkText(ctx, entry)
+		if err != nil {
+			return reached{}, err
+		}
+		switch {
+		case text == workspace || strings.HasPrefix(text, workspace+"/"):
+			current, components = "", append(splitPath(strings.TrimPrefix(text, workspace)), components...)
+		case strings.HasPrefix(text, "/"):
+			return reached{outside: true}, nil
+		default:
+			components = append(splitPath(text), components...)
+		}
 	}
-	target := path.Join(parentOf(link), text)
-	if target == ".." || strings.HasPrefix(target, "../") || target == "." {
-		return "", false
+	return reached{entry: l.entries[current], path: current, found: true}, nil
+}
+
+// linkText reads a symbolic link's text once.
+func (l *Layout) linkText(ctx context.Context, link Entry) (string, error) {
+	if text, read := l.links[link.ID]; read {
+		return text, nil
 	}
-	return target, true
+	err := l.tree.Blobs(ctx, []string{link.ID}, linkTextBytes, func(_ string, head []byte, complete bool) error {
+		if !complete {
+			return fmt.Errorf("units: the link %s is over %d bytes", link.Path, linkTextBytes)
+		}
+		l.links[link.ID] = string(head)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return l.links[link.ID], nil
+}
+
+func splitPath(treePath string) []string {
+	var components []string
+	for component := range strings.SplitSeq(treePath, "/") {
+		if component != "" {
+			components = append(components, component)
+		}
+	}
+	return components
 }
 
 func sortedEntries(entries []KeyEntry) []KeyEntry {

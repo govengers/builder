@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"path"
 	"slices"
@@ -18,6 +19,15 @@ import (
 // the run ends red at planning, never with the pattern silently dropped.
 var ErrPattern = errors.New("units: a pattern selects no package of the main module")
 
+// The heads the plan reads: a .go file up to the end of its import clauses (its head beyond the
+// bound and import clauses that do not end within it fall back, as an unparsed file), go.mod
+// whole, and a symbolic link's text, which git and the file system bound at a path's length.
+const (
+	goHeadBytes   = 64 << 10
+	goModBytes    = 1 << 20
+	linkTextBytes = 4096
+)
+
 // Layout is a run's tree as the plan reads it: its entries by path, its directories' .go files,
 // the directories of other modules and the main module's path (B120, `GOWORK=off`: the module
 // whose go.mod sits at the tree's root).
@@ -28,21 +38,18 @@ type Layout struct {
 	children   map[string][]string // a directory's direct entries' paths; "" is the root
 	goFiles    map[string][]Entry  // a directory's direct .go files
 	modules    map[string]bool     // directories, the root excluded, with a go.mod of their own
-	imports    map[string][]string // a directory's import paths, read once (readImports)
-	unparsed   bool                // a .go file whose import clauses do not parse: every closure is the whole module
+	imports    map[string][]string // a directory's import paths, once parsed
+	unparsed   map[string]string   // a directory whose import clauses could not all be read: the file
+	links      map[string]string   // a symbolic link's text, once read, by its object id
 }
 
 // Read lists the tree and its main module's path.
 func Read(ctx context.Context, tree Tree) (*Layout, error) {
-	listed, err := tree.Entries(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("units: list the tree: %w", err)
-	}
 	layout := &Layout{
-		tree: tree, entries: make(map[string]Entry, len(listed)), children: map[string][]string{},
-		goFiles: map[string][]Entry{}, modules: map[string]bool{},
+		tree: tree, entries: map[string]Entry{}, children: map[string][]string{}, goFiles: map[string][]Entry{},
+		modules: map[string]bool{}, imports: map[string][]string{}, unparsed: map[string]string{}, links: map[string]string{},
 	}
-	for _, entry := range listed {
+	err := tree.Entries(ctx, func(entry Entry) error {
 		layout.entries[entry.Path] = entry
 		directory := parentOf(entry.Path)
 		layout.children[directory] = append(layout.children[directory], entry.Path)
@@ -53,16 +60,28 @@ func Read(ctx context.Context, tree Tree) (*Layout, error) {
 		if name == "go.mod" && directory != "" && entry.Mode != ModeDirectory {
 			layout.modules[directory] = true
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("units: list the tree: %w", err)
 	}
+	layout.entries[""] = Entry{Path: "", Mode: ModeDirectory, ID: tree.Root()}
 	module, found := layout.entries["go.mod"]
 	if !found || module.Mode == ModeDirectory {
 		return nil, fmt.Errorf("%w: the tree has no go.mod at its root", ErrPattern)
 	}
-	blobs, err := tree.Blobs(ctx, []string{module.ID})
+	var content []byte
+	err = tree.Blobs(ctx, []string{module.ID}, goModBytes, func(_ string, head []byte, complete bool) error {
+		if !complete {
+			return fmt.Errorf("units: go.mod is over %d bytes", goModBytes)
+		}
+		content = head
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("units: read go.mod: %w", err)
 	}
-	if layout.modulePath = modfile.ModulePath(blobs[module.ID]); layout.modulePath == "" {
+	if layout.modulePath = modfile.ModulePath(content); layout.modulePath == "" {
 		return nil, fmt.Errorf("%w: go.mod names no module", ErrPattern)
 	}
 	return layout, nil
@@ -102,31 +121,34 @@ func (l *Layout) Candidates(patterns []string) ([]string, error) {
 			return nil, fmt.Errorf("%w: the pattern %s names no package directory", ErrPattern, pattern)
 		}
 	}
-	return slices.Sorted(func(yield func(string) bool) {
-		for directory := range found {
-			if !yield(directory) {
-				return
-			}
-		}
-	}), nil
+	return sortedSet(found), nil
 }
 
-// Closure answers the directories of the package in directory and of every package of the main
-// module it imports, transitively, sorted: from the import clauses of every .go file whatever its
-// build constraints (B121), so it is a superset of any build's. A .go file of the module whose
-// import clauses do not parse makes every closure the whole module.
-func (l *Layout) Closure(ctx context.Context, directory string) ([]string, error) {
-	if err := l.readImports(ctx); err != nil {
-		return nil, err
-	}
-	if l.unparsed {
-		return l.moduleDirectories(), nil
-	}
+// Closure is a package's closure (B121): its directory and the directories of every package of
+// the main module it imports, transitively, sorted. Fallback names the file whose import clauses
+// could not be read when the closure is every directory of the module for it.
+type Closure struct {
+	Directories []string
+	Fallback    string
+}
+
+// Closure answers the closure of the package in directory, from the import clauses of every .go
+// file whatever its build constraints, so it is a superset of any build's. A directory is parsed
+// when the walk reaches it: a broken file below testdata, vendor or a directory starting with `.`
+// or `_` counts only for a package that imports that directory by its path. A file the walk
+// reaches whose import clauses cannot be read makes the closure every directory of the module.
+func (l *Layout) Closure(ctx context.Context, directory string) (Closure, error) {
 	seen := map[string]bool{directory: true}
 	queue := []string{directory}
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
+		if err := l.parse(ctx, current); err != nil {
+			return Closure{}, err
+		}
+		if file, broken := l.unparsed[current]; broken {
+			return Closure{Directories: l.moduleDirectories(), Fallback: file}, nil
+		}
 		for _, imported := range l.imports[current] {
 			next, inModule := l.directoryOf(imported)
 			if !inModule || seen[next] {
@@ -136,66 +158,87 @@ func (l *Layout) Closure(ctx context.Context, directory string) ([]string, error
 			queue = append(queue, next)
 		}
 	}
-	return slices.Sorted(func(yield func(string) bool) {
-		for found := range seen {
-			if !yield(found) {
-				return
-			}
-		}
-	}), nil
+	return Closure{Directories: sortedSet(seen)}, nil
 }
 
-// readImports parses the import clauses of every .go file of the main module once.
-func (l *Layout) readImports(ctx context.Context) error {
-	if l.imports != nil {
+// parse reads the import clauses of a directory's .go files once, each file's head only.
+func (l *Layout) parse(ctx context.Context, directory string) error {
+	if _, done := l.imports[directory]; done {
 		return nil
 	}
-	var ids []string
-	for directory, files := range l.goFiles {
-		if l.inOtherModule(directory) {
+	l.imports[directory] = []string{}
+	files := l.goFiles[directory]
+	ids := make([]string, 0, len(files))
+	paths := map[string][]string{}
+	for _, file := range files {
+		if file.Mode == ModeSymlink {
+			l.unparsed[directory] = file.Path // a linked .go file: its target is not read here
 			continue
 		}
-		for _, file := range files {
-			if file.Mode != ModeSymlink {
-				ids = append(ids, file.ID)
-			}
+		ids = append(ids, file.ID)
+		paths[file.ID] = append(paths[file.ID], file.Path)
+	}
+	positions := token.NewFileSet()
+	return l.tree.Blobs(ctx, ids, goHeadBytes, func(id string, head []byte, complete bool) error {
+		imports, ok := importClauses(positions, paths[id][0], head, complete)
+		if !ok {
+			l.unparsed[directory] = paths[id][0]
+			return nil
 		}
-	}
-	blobs, err := l.tree.Blobs(ctx, ids)
-	if err != nil {
-		return fmt.Errorf("units: read the .go files: %w", err)
-	}
-	l.imports = map[string][]string{}
-	files := token.NewFileSet()
-	for directory, entries := range l.goFiles {
-		if !l.inOtherModule(directory) {
-			l.imports[directory] = l.importsOf(files, entries, blobs)
+		for range paths[id] {
+			l.imports[directory] = append(l.imports[directory], imports...)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
-// importsOf answers the import paths of a directory's .go files; a file whose import clauses do
-// not parse, or a linked .go file, whose target is not read here, marks the layout unparsed.
-func (l *Layout) importsOf(files *token.FileSet, entries []Entry, blobs map[string][]byte) []string {
-	var imports []string
-	for _, entry := range entries {
-		if entry.Mode == ModeSymlink {
-			l.unparsed = true
-			continue
+// importClauses answers a file's import paths from its head, false when they cannot be read: the
+// clauses do not parse, or the head was cut before a token that ends them (another declaration).
+func importClauses(positions *token.FileSet, name string, head []byte, complete bool) ([]string, bool) {
+	parsed, err := parser.ParseFile(positions, name, head, parser.ImportsOnly)
+	if err != nil {
+		return nil, false
+	}
+	if !complete {
+		end := parsed.Name.End()
+		if len(parsed.Imports) > 0 {
+			end = parsed.Decls[len(parsed.Decls)-1].End()
 		}
-		parsed, err := parser.ParseFile(files, entry.Path, blobs[entry.ID], parser.ImportsOnly)
-		if err != nil {
-			l.unparsed = true
-			continue
-		}
-		for _, spec := range parsed.Imports {
-			if imported, err := strconv.Unquote(spec.Path.Value); err == nil {
-				imports = append(imports, imported)
-			}
+		if !declarationFollows(head, positions.Position(end).Offset) {
+			return nil, false
 		}
 	}
-	return imports
+	var imports []string
+	for _, spec := range parsed.Imports {
+		if imported, err := strconv.Unquote(spec.Path.Value); err == nil {
+			imports = append(imports, imported)
+		}
+	}
+	return imports, true
+}
+
+// declarationFollows: after offset the head holds a token that is no import, so no import clause
+// can follow beyond the head's cut.
+func declarationFollows(head []byte, offset int) bool {
+	if offset < 0 || offset > len(head) {
+		return false
+	}
+	var lexer scanner.Scanner
+	rest := token.NewFileSet().AddFile("", -1, len(head)-offset)
+	lexer.Init(rest, head[offset:], nil, 0)
+	for {
+		_, found, literal := lexer.Scan()
+		switch {
+		case found == token.EOF:
+			return false
+		case found == token.SEMICOLON && literal == "\n":
+			continue
+		case found == token.SEMICOLON:
+			continue
+		default:
+			return found != token.IMPORT
+		}
+	}
 }
 
 // directoryOf answers the directory of an import path of the main module that the tree holds.
@@ -266,8 +309,17 @@ func within(directory, root string) bool {
 }
 
 func parentOf(entryPath string) string {
-	if parent := path.Dir(entryPath); parent != "." {
+	if parent := path.Dir(entryPath); parent != "." && parent != "/" {
 		return parent
 	}
 	return ""
+}
+
+func sortedSet(set map[string]bool) []string {
+	sorted := make([]string, 0, len(set))
+	for member := range set {
+		sorted = append(sorted, member)
+	}
+	slices.Sort(sorted)
+	return sorted
 }

@@ -16,7 +16,7 @@ const (
 )
 
 // Entry is one entry of a tree: its path relative to the tree's root (as /workspace holds it),
-// its git mode and its object id.
+// its git mode and its object id. The root itself is the entry with the path "".
 type Entry struct {
 	Path string
 	Mode string
@@ -24,10 +24,14 @@ type Entry struct {
 }
 
 // Tree is a run's tree as the leader reads it from the project's repository (B80: the git objects
-// of the bare repository, no checkout).
+// of the bare repository, no checkout). Both reads stream: a bound that is passed is an error,
+// never a partial answer.
 type Tree interface {
-	// Entries answers every entry of the tree, recursively, its directories included.
-	Entries(ctx context.Context) ([]Entry, error)
-	// Blobs answers the content of each blob of ids.
-	Blobs(ctx context.Context, ids []string) (map[string][]byte, error)
+	// Root answers the tree's own object id.
+	Root() string
+	// Entries hands every entry of the tree to visit, recursively, its directories included.
+	Entries(ctx context.Context, visit func(Entry) error) error
+	// Blobs hands each blob of ids to visit, at most maximum bytes of its head, and whether that
+	// head is the whole blob.
+	Blobs(ctx context.Context, ids []string, maximum int, visit func(id string, head []byte, complete bool) error) error
 }

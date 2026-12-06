@@ -1,8 +1,10 @@
 package git_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -30,25 +32,68 @@ func TestATreeReadsItsEntriesAndBlobs(t *testing.T) {
 	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/units")
 
 	read := repositories.Tree(project, tree)
-	entries, err := read.Entries(t.Context())
-	require.NoError(t, err)
+	require.Equal(t, tree, read.Root())
 	byPath := map[string]units.Entry{}
-	for _, entry := range entries {
+	require.NoError(t, read.Entries(t.Context(), func(entry units.Entry) error {
 		byPath[entry.Path] = entry
-	}
+		return nil
+	}))
 	require.Equal(t, units.ModeDirectory, byPath["a"].Mode)
 	require.Equal(t, units.ModeFile, byPath["a/a.go"].Mode)
 	require.Equal(t, units.ModeFile, byPath["a/odd\nname.txt"].Mode, "a newline in a path survives the listing")
 	require.Equal(t, units.ModeExecutable, byPath["run.sh"].Mode)
 	require.Equal(t, units.ModeSymlink, byPath["link"].Mode)
 
-	blobs, err := read.Blobs(t.Context(), []string{byPath["a/a.go"].ID, byPath["link"].ID, byPath["go.mod"].ID})
-	require.NoError(t, err)
-	require.Equal(t, "package a\n", string(blobs[byPath["a/a.go"].ID]))
-	require.Equal(t, "a/a.go", string(blobs[byPath["link"].ID]), "a link's blob is its text")
-	require.Equal(t, "module example.com/m\n", string(blobs[byPath["go.mod"].ID]))
+	blobs := map[string]string{}
+	complete := map[string]bool{}
+	require.NoError(t, read.Blobs(t.Context(), []string{byPath["a/a.go"].ID, byPath["link"].ID, byPath["go.mod"].ID}, 9, func(id string, head []byte, whole bool) error {
+		blobs[id], complete[id] = string(head), whole
+		return nil
+	}))
+	require.Equal(t, "package a", blobs[byPath["a/a.go"].ID], "a head of at most 9 bytes")
+	require.False(t, complete[byPath["a/a.go"].ID])
+	require.Equal(t, "a/a.go", blobs[byPath["link"].ID], "a link's blob is its text")
+	require.True(t, complete[byPath["link"].ID])
+	require.Equal(t, "module ex", blobs[byPath["go.mod"].ID])
 
 	layout, err := units.Read(t.Context(), read)
 	require.NoError(t, err)
 	require.Equal(t, "example.com/m", layout.ModulePath())
+}
+
+// A listing longer than any captured output (4 MiB) streams whole: every entry, none cut, and a
+// blob far over its head's bound costs the head alone.
+func TestALongListingStreamsWhole(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	big := strings.Repeat("x", 8<<20)
+	content, err := caller.runInput(big, "hash-object", "-w", "--stdin")
+	require.NoError(t, err)
+	bigBlob := strings.TrimSpace(content)
+	var listing strings.Builder
+	const files = 40000
+	for index := range files {
+		fmt.Fprintf(&listing, "100644 blob %s\ta-rather-long-file-name-as-fixtures-have-them-%06d.txt\n", bigBlob, index)
+	}
+	tree, err := caller.runInput(listing.String(), "mktree")
+	require.NoError(t, err)
+	tree = strings.TrimSpace(tree)
+	caller.git("push", "--quiet", repositories.Path(project), caller.commit(tree)+":refs/bases/long")
+
+	read := repositories.Tree(project, tree)
+	count := 0
+	require.NoError(t, read.Entries(t.Context(), func(units.Entry) error { count++; return nil }))
+	require.Equal(t, files, count, "every entry of a listing over 4 MiB")
+
+	var heads int
+	require.NoError(t, read.Blobs(t.Context(), []string{bigBlob, bigBlob}, 64<<10, func(_ string, head []byte, whole bool) error {
+		require.Len(t, head, 64<<10)
+		require.False(t, whole)
+		heads++
+		return nil
+	}))
+	require.Equal(t, 2, heads, "an 8 MiB blob read past twice in one reader")
 }
