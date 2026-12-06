@@ -54,6 +54,7 @@ func (g gate) wait(ctx context.Context, _ int) error {
 
 func awaitLeaderState(t *testing.T, leader *leadership.Leader, state leadership.State) {
 	t.Helper()
+	bound := time.After(time.Minute) // past a few resumes: each backs off up to 18 s with jitter, plus up to 10 s of lock wait
 	for {
 		current, changed := leader.State()
 		if current == state {
@@ -61,7 +62,7 @@ func awaitLeaderState(t *testing.T, leader *leadership.Leader, state leadership.
 		}
 		select {
 		case <-changed:
-		case <-t.Context().Done():
+		case <-bound:
 			t.Fatalf("the leader stayed %s, never %s", current, state)
 		}
 	}
@@ -151,9 +152,16 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	close(command.release) // the command ends and its log becomes whole while the database is away
 	whole := int64(len("before the database went\nafter the database went\n"))
 	var size int64
+	whileAway, cancelWhileAway := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelWhileAway()
 	for size < whole { // each wait ends with more bytes of the log, an event of the log
-		size, _, err = reader.Wait(t.Context(), size)
-		require.NoError(t, err)
+		// A wait answers at once once the log is complete, whatever its context: the loop checks
+		// the bound itself, and a log complete short of whole fails at once.
+		require.NoError(t, whileAway.Err(), "the log never became whole while the database was away")
+		var complete bool
+		size, complete, err = reader.Wait(whileAway, size)
+		require.NoError(t, err, "the log never became whole while the database was away")
+		require.False(t, complete && size < whole, "the log completed at %d bytes, short of %d", size, whole)
 	}
 	time.Sleep(absence) //nolint:forbidigo // the outage itself, not a synchronisation: nothing of the pause may count time
 	database.Start(t)
@@ -172,11 +180,14 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	require.Equal(t, int32(1), command.executed.Load(), "executed once")
 	require.Len(t, application.Execution.Sandboxes.Jobs(), 1)
 	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(run), "outcome.json"), "the record holds it now")
+	ending, cancelEnding := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelEnding()
 	for complete := false; !complete; { // the log ends with the verdict in the record
-		_, complete, err = reader.Wait(t.Context(), size)
-		require.NoError(t, err)
+		require.NoError(t, ending.Err(), "the log never ended with the verdict")
+		size, complete, err = reader.Wait(ending, size)
+		require.NoError(t, err, "the log never ended with the verdict")
 	}
-	ended, err := reader.Ended(t.Context())
+	ended, err := reader.Ended(ending)
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictGreen, ended.Verdict, "the reader's end frame")
 	log := readLog(t, application, run)
@@ -343,14 +354,16 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 // state: an event of the database, not a poll.
 func awaitRunState(t *testing.T, observer *pgx.Conn, run uuid.UUID, state model.RunState) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) // the read and the wait share it
+	defer cancel()
 	for {
 		var current string
-		require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", run).Scan(&current))
+		require.NoError(t, observer.QueryRow(ctx, "SELECT state FROM runs WHERE id = $1", run).Scan(&current), "run %s never %s within 30 s", run, state)
 		if current == string(state) {
 			return
 		}
-		_, err := observer.WaitForNotification(t.Context())
-		require.NoError(t, err)
+		_, err := observer.WaitForNotification(ctx)
+		require.NoError(t, err, "run %s stayed %s, never %s within 30 s", run, current, state)
 	}
 }
 
@@ -776,7 +789,7 @@ func awaitCancelled(ctx context.Context, t *testing.T) {
 	t.Helper()
 	select {
 	case <-ctx.Done():
-	case <-t.Context().Done():
+	case <-time.After(30 * time.Second):
 		t.Fatal("the commit never went out")
 	}
 }
@@ -891,15 +904,17 @@ func TestAFilteredSubscribeWhoseSocketClosesDuringItsCommitLeavesTheServerLeadin
 // test's database (pg_locks shows every database's locks).
 func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) // the look's queries too
+	defer cancel()
 	for {
 		var waiting bool
-		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
-			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting))
+		require.NoError(t, observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting), "no commit waits within 30 s")
 		if waiting {
 			return
 		}
 		select {
-		case <-t.Context().Done():
+		case <-ctx.Done():
 			t.Fatal("no commit waits")
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
@@ -909,14 +924,16 @@ func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
 // awaitFilters waits until the record holds count stored filters.
 func awaitFilters(t *testing.T, observer *pgx.Conn, count int) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) // the look's queries too
+	defer cancel()
 	for {
 		var stored int
-		require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_filters").Scan(&stored))
+		require.NoError(t, observer.QueryRow(ctx, "SELECT count(*) FROM livewire_filters").Scan(&stored), "%d filters not stored within 30 s", count)
 		if stored == count {
 			return
 		}
 		select {
-		case <-t.Context().Done():
+		case <-ctx.Done():
 			t.Fatalf("%d filters stored, not %d", stored, count)
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // a commit of another session has no event here
 		}

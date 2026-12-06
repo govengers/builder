@@ -31,16 +31,30 @@ func onAgents(t *testing.T) *testapplication.Application {
 	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true})
 }
 
+// awaitRun looks at the run every 10 ms, each look bounded at 5 s (a slow look is looked at
+// again), until done says so, at most 20 s; a failure names the last state it read.
 func awaitRun(t *testing.T, application *testapplication.Application, id uuid.UUID, done func(model.Run) bool) model.Run {
 	t.Helper()
-	var current *model.Run
-	require.Eventually(t, func() bool {
-		var err error
-		current, err = application.Runs.ByID(t.Context(), id)
-		require.NoError(t, err)
-		return done(*current)
-	}, 20*time.Second, 10*time.Millisecond)
-	return *current
+	const bound = 20 * time.Second
+	deadline := time.Now().Add(bound)
+	last := "no look answered within 5 s"
+	for {
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		read, err := application.Runs.ByID(look, id)
+		answered := look.Err() == nil
+		cancel()
+		if answered {
+			require.NoError(t, err)
+			if done(*read) {
+				return *read
+			}
+			last = "the record held it " + string(read.State)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s never got there within %s; %s", id, bound, last)
+		}
+		time.Sleep(10 * time.Millisecond) //nolint:forbidigo // the record has no event for a test's look
+	}
 }
 
 func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
