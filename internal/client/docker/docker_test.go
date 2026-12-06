@@ -638,26 +638,28 @@ func TestTheDeadlineHoldsWhileTheExitIsAwaited(t *testing.T) {
 // container running and then each of later, one per inspect (the last one repeated); its event
 // stream shows the create and then stays open without a die until ctx ends, unless closeAfter.
 // awaited is how awaitedRun's job runs: its timeout, when the events stream closes without a die
-// (zero: never), and, when set, what is called once the container started and the run waits for
-// its exit.
+// (zero: never), and, when set, what is called at the verdict's first state read, once the run saw
+// the container running and waits for its exit.
 type awaited struct {
 	timeout, closeAfter time.Duration
-	started             func()
+	waiting             func()
 }
 
 // awaitedRun runs a job whose start's attachment breaks and waits for its exit.
 func awaitedRun(ctx context.Context, t *testing.T, how awaited, later ...string) (model.Termination, *fakeRuntime) {
-	timeout, closeAfter, waiting := how.timeout, how.closeAfter, how.started
+	timeout, closeAfter, waiting := how.timeout, how.closeAfter, how.waiting
 	t.Helper()
 	runtime := newFakeRuntime()
-	runtime.set("start", answer{exit: 1, stderr: "the attachment broke", run: func(context.Context, process.Invocation) {
-		if waiting != nil {
-			waiting() // the container started: the run waits for its exit from here on
-		}
-	}})
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
 	states := append([]string{`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`}, later...)
 	var next func(context.Context, process.Invocation)
 	next = func(context.Context, process.Invocation) {
+		if waiting != nil {
+			// The verdict's first state read: the run saw the container running and waits for
+			// its exit from here on.
+			waiting()
+			waiting = nil
+		}
 		if len(states) > 1 {
 			states = states[1:]
 		}
@@ -710,9 +712,10 @@ func TestACancelEndsTheWaitForTheExit(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	began := time.Now()
-	// The cancel comes once the container started, not after a fixed 100 ms: a creation slower than
-	// that on a loaded host cancelled the run before its start, with nothing to remove.
-	termination, runtime := awaitedRun(ctx, t, awaited{timeout: time.Minute, started: cancel})
+	// The cancel comes with the verdict's first state read, so the run is inside the wait for the
+	// exit when it sees it, not after a fixed 100 ms: a creation slower than that on a loaded host
+	// cancelled the run before its start, with nothing to remove.
+	termination, runtime := awaitedRun(ctx, t, awaited{timeout: time.Minute, waiting: cancel})
 	require.Equal(t, model.Termination{Kind: model.TerminationCancelled}, termination)
 	require.Less(t, time.Since(began), 5*time.Second, "not the 30 s bound")
 	require.NotEmpty(t, runtime.commandsStartingWith("rm"), "the container is removed")
