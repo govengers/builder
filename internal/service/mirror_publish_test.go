@@ -100,6 +100,11 @@ func (s *mirrorStore) ImportMirror(uuid.UUID, *git.MirrorFetched) error {
 
 func (s *mirrorStore) RepositoryBytes(uuid.UUID) (int64, error) { return s.bytes, nil }
 
+func (s *mirrorStore) MarkMirror(context.Context, uuid.UUID, int64) (bool, error) {
+	s.record("mark")
+	return false, nil
+}
+
 func (s *mirrorStore) ResetMirror(context.Context, uuid.UUID, int64) error {
 	s.record("reset")
 	return nil
@@ -187,6 +192,7 @@ type publishingStore interface {
 	PackCount(project uuid.UUID) (int, error)
 	FirstParentForward(ctx context.Context, directory, old, new string, limits model.FetchLimits) (bool, error)
 	ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error
+	MarkMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error)
 }
 
 func publication(step service.MirrorStep, listed map[string]string, fetched map[string]string) service.MirrorPublication {
@@ -377,14 +383,14 @@ func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond) // the publication waits for its hold
 	free := make(chan struct{})
-	go func() { locks.Lock(publication.Project)(); close(free) }()
+	go func() { mustLock(locks, publication.Project)(); close(free) }()
 	select {
 	case <-free:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the publication holds the project's lock while it waits for its hold")
 	}
 
-	unlock := locks.Lock(publication.Project)
+	unlock := mustLock(locks, publication.Project)
 	close(store.holdUntil)
 	<-store.importing
 	time.Sleep(50 * time.Millisecond)
@@ -399,7 +405,7 @@ func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *
 	store := &mirrorStore{heads: map[string]string{"release/old": "o"}}
 	publication := publication(service.MirrorStepProtected, map[string]string{}, nil)
 	ctx, cancel := context.WithCancel(t.Context())
-	unlock := locks.Lock(publication.Project)
+	unlock := mustLock(locks, publication.Project)
 	done := make(chan error, 1)
 	go func() {
 		_, err := newLockingPublisher(t, store, locks).PublishDeletions(ctx, publication)
@@ -454,11 +460,11 @@ func TestAnUnchangedStepTakesNoHold(t *testing.T) {
 func TestProjectLocksSerialiseAProjectOnly(t *testing.T) {
 	locks := service.NewProjectLocks()
 	project, other := uuid.New(), uuid.New()
-	unlock := locks.Lock(project)
-	locks.Lock(other)() // another project's lock is free
+	unlock := mustLock(locks, project)
+	mustLock(locks, other)() // another project's lock is free
 
 	taken := make(chan struct{})
-	go func() { locks.Lock(project)(); close(taken) }()
+	go func() { mustLock(locks, project)(); close(taken) }()
 	select {
 	case <-taken:
 		t.Fatal("the project's lock was taken twice")
@@ -541,4 +547,24 @@ func emptyCommit(t *testing.T, repository string) string {
 	}
 	tree := git("", "hash-object", "-w", "-t", "tree", "--stdin")
 	return git("", "commit-tree", "-m", "empty", tree)
+}
+
+func TestTheMarkWaitsForTheProjectsLockNoLongerThanItsContext(t *testing.T) {
+	t.Parallel()
+	store := &mirrorStore{heads: map[string]string{}}
+	locks := service.NewProjectLocks()
+	publisher := newLockingPublisher(t, store, locks)
+	project := uuid.New()
+	unlock := mustLock(locks, project) // a reset of the origin in flight
+	waiting, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := publisher.Mark(waiting, project, 1)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, store.recorded(), "the marker is compared only under the lock")
+	unlock()
+	_, err = publisher.Mark(t.Context(), project, 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"mark"}, store.recorded())
 }

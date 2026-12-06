@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/livewire/query"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/actor"
@@ -36,6 +38,7 @@ func ProjectFields() query.Fields {
 // ProjectRepository stores projects and their recipes.
 type ProjectRepository struct {
 	transactions transactions
+	mirroredPage int32 // how many projects one read of the mirrored ones answers
 }
 
 // ProjectRepositoryOptions are the dependencies of a ProjectRepository; both are required.
@@ -53,7 +56,7 @@ func NewProjectRepository(options *ProjectRepositoryOptions) (*ProjectRepository
 	if err != nil {
 		return nil, err
 	}
-	return &ProjectRepository{transactions: created}, nil
+	return &ProjectRepository{transactions: created, mirroredPage: 1000}, nil
 }
 
 // List reads one page of projects under the query's filter, sort and page.
@@ -115,10 +118,26 @@ func (r *ProjectRepository) Create(ctx context.Context, project model.NewProject
 // every changed field before and after, all in one transaction (DAT-008, INT-002). A change that
 // changes nothing writes nothing (INT-003).
 func (r *ProjectRepository) Update(ctx context.Context, name string, change func(current model.Project) (model.Project, error)) (*model.Project, error) {
+	return r.update(ctx, name, 0, change)
+}
+
+// UpdateWaitingAtMost is Update whose wait for the row's lock ends after lockTimeout with
+// model.ErrConflict, the project busy: a caller holding the project's admission boundary never
+// waits for a row a holder of the row might hold while it waits for that boundary (B110). The
+// rest of the transaction keeps its own lock timeout.
+func (r *ProjectRepository) UpdateWaitingAtMost(
+	ctx context.Context, name string, lockTimeout time.Duration, change func(current model.Project) (model.Project, error),
+) (*model.Project, error) {
+	return r.update(ctx, name, lockTimeout, change)
+}
+
+func (r *ProjectRepository) update(
+	ctx context.Context, name string, lockTimeout time.Duration, change func(current model.Project) (model.Project, error),
+) (*model.Project, error) {
 	var updated *model.Project
 	audit := Change{Operation: "updateProject", Parameters: map[string]string{"name": name}}
 	err := r.transactions.write(ctx, audit, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.LockProjectByName(ctx, name)
+		row, err := r.lockProject(ctx, queries, name, lockTimeout)
 		if err != nil {
 			return err
 		}
@@ -144,6 +163,32 @@ func (r *ProjectRepository) Update(ctx context.Context, name string, change func
 		return nil, fmt.Errorf("update project %q: %w", name, mapError(err))
 	}
 	return updated, nil
+}
+
+// lockProject locks the project's row, within lockTimeout when it is positive: the transaction's
+// lock_timeout is set for that statement and restored after it.
+func (r *ProjectRepository) lockProject(ctx context.Context, queries *sqlc.Queries, name string, lockTimeout time.Duration) (sqlc.Project, error) {
+	if lockTimeout <= 0 {
+		return queries.LockProjectByName(ctx, name)
+	}
+	database := r.transactions.database(ctx)
+	var former string
+	if err := database.QueryRow(ctx, "SELECT current_setting('lock_timeout')").Scan(&former); err != nil {
+		return sqlc.Project{}, err
+	}
+	if _, err := database.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", strconv.FormatInt(lockTimeout.Milliseconds(), 10)+"ms"); err != nil {
+		return sqlc.Project{}, err
+	}
+	row, err := queries.LockProjectByName(ctx, name)
+	var postgresError *pgconn.PgError
+	if errors.As(err, &postgresError) && postgresError.Code == lockNotAvailable {
+		return row, fmt.Errorf("the project %q is busy, try again: %w", name, model.ErrConflict)
+	}
+	if err != nil {
+		return row, err
+	}
+	_, err = database.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", former)
+	return row, err
 }
 
 // projectChangedOperation names the audit row of a project's changed fields.
@@ -302,6 +347,34 @@ func (r *ProjectRepository) SettledOriginGeneration(ctx context.Context, project
 		return 0, fmt.Errorf("origin generation of %s: %w", project, mapError(err))
 	}
 	return generation, nil
+}
+
+// ByID reads a project with its recipes, or model.ErrNotFound.
+func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
+	database := r.transactions.database(ctx)
+	row, err := sqlc.New(database).GetProjectByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("project %s: %w", id, mapError(err))
+	}
+	return withRecipes(ctx, database, row)
+}
+
+// MirroredIDs answers the projects whose origin the server mirrors, read in pages.
+func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	var ids []uuid.UUID
+	after := uuid.Nil
+	for {
+		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
+		if err != nil {
+			return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
+		}
+		ids = append(ids, page...)
+		if len(page) < int(r.mirroredPage) {
+			return ids, nil
+		}
+		after = page[len(page)-1]
+	}
 }
 
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's
