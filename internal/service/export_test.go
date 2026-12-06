@@ -201,11 +201,9 @@ func (s *FactService) RollUp(ctx context.Context) {
 	s.rollUp(ctx)
 }
 
-// UsesImageCaches says whether the run's use of its image's caches is noted (imageCacheUse).
+// UsesImageCaches says whether the run's use of its image's caches is noted (imagecache.Uses).
 func (s *ExecutionService) UsesImageCaches(run uuid.UUID) bool {
-	s.cacheUse.mutex.Lock()
-	defer s.cacheUse.mutex.Unlock()
-	_, used := s.cacheUse.runs[run]
+	used := s.cacheUse.Uses(run)
 	return used
 }
 

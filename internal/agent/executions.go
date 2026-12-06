@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,8 +77,16 @@ type executions struct {
 	probeImage string
 }
 
-// Background removes the runs' pins until ctx, the agent's shutdown, ends.
-func (e *executions) Background(ctx context.Context) error { return e.unpins.Run(ctx) }
+// Background removes the runs' pins and sweeps the caches of images the sandboxes left (B70, B90)
+// until ctx, the agent's shutdown, ends.
+func (e *executions) Background(ctx context.Context) error {
+	var sweeping sync.WaitGroup
+	var swept error
+	sweeping.Go(func() { swept = e.executor.SweepCachesEvery(ctx, execute.CacheSweepInterval) })
+	unpinned := e.unpins.Run(ctx)
+	sweeping.Wait()
+	return errors.Join(unpinned, swept)
+}
 
 func (e *executions) ProveCgroups(ctx context.Context) error {
 	id, err := e.runtime.Digest(ctx, e.probeImage)
