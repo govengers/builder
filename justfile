@@ -12,7 +12,7 @@ gotestsum := "go tool gotestsum"
 # The launcher, behind hack/postgrestest.sh: it makes the tmpfs target of the sandbox image's link first (B70, B90)
 postgrestest := "hack/postgrestest.sh"
 coverage_threshold := "80"
-coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/runner/runnertest/|/test/|/pkg/"
+coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/testprocess/|/internal/runner/runnertest/|/test/|/pkg/"
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
 e2e_inputs := "test/e2e"

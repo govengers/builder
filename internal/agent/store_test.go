@@ -106,6 +106,24 @@ func TestALateRemovalOfAnOlderFenceKeepsTheNextFencesResults(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Results that cannot be read to verify their fence (JSON of another shape) stop the outcome's
+// removal: both stay and the removal is tried again, as an unreadable outcome does (B123).
+func TestUnreadableResultsKeepTheirOutcome(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	store := agent.NewFileStore(directory, newEvents().emitter())
+	run := uuid.New()
+	require.NoError(t, store.WriteOutcome(protocol.Held{Assignment: run, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	results := filepath.Join(execute.RunDirectory(directory, run), "units.json")
+	require.NoError(t, os.WriteFile(results, []byte(`{"assignment":"`+run.String()+`","fence":"one"}`), 0o600))
+
+	require.Error(t, store.RemoveOutcome(runs.Pair{Assignment: run, Fence: 1}))
+	outcomes, err := store.Outcomes()
+	require.NoError(t, err)
+	require.Len(t, outcomes, 1, "the outcome stays with results whose fence cannot be read")
+	require.FileExists(t, results)
+}
+
 // A damaged file is said on a wide event and left out: one run does not keep the agent from
 // starting.
 func TestADamagedOutcomeIsLeftOut(t *testing.T) {

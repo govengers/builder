@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	wideevent "github.com/govengers/wide-event-logger"
 )
@@ -49,7 +50,7 @@ type cacheEntry struct {
 // modification time across every image (an image the project left goes first), only entries
 // untouched for an hour, and progresses while runs of the project execute: an entry a running
 // build looks up is touched by Go and so is no longer taken. Each entry is looked at again right
-// before it goes, under a claim of its image (imageCacheUse), which a run of that image that
+// before it goes, under a claim of its image (imagecache.Uses), which a run of that image that
 // starts meanwhile waits for. The eviction is on the pass's event.
 func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.Root, project uuid.UUID, report *passReport) error {
 	now := s.now()
@@ -95,7 +96,7 @@ func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.R
 // evictEntry removes one entry under its image's claim, when it is still the file it was with the
 // time it had (an entry a build looked up since has a new one); it answers whether it went. A claim another removal holds skips it.
 func (s *HousekeepingService) evictEntry(images *os.Root, project uuid.UUID, candidate cacheEntry) (bool, error) {
-	release, claimed := s.executions.cacheUse.claimEviction(imageCacheKey(project, candidate.image))
+	release, claimed := s.executions.cacheUse.ClaimEviction(imagecache.Key(project, candidate.image))
 	if !claimed {
 		return false, nil
 	}
@@ -109,7 +110,7 @@ func (s *HousekeepingService) evictEntry(images *os.Root, project uuid.UUID, can
 	}
 	// Go marks an entry it looks up only when its time is an hour old: a run that began before the
 	// entry was an hour old may have looked it up without marking it, and reads it still.
-	if started, used := s.executions.cacheUse.oldestUse(imageCacheKey(project, candidate.image)); used && !candidate.modified.Add(cacheEvictionAge).Before(started) {
+	if started, used := s.executions.cacheUse.OldestUse(imagecache.Key(project, candidate.image)); used && !candidate.modified.Add(cacheEvictionAge).Before(started) {
 		return false, nil
 	}
 	if err := images.Remove(candidate.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
