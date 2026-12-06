@@ -580,7 +580,7 @@ func orphanGit(t *testing.T) (string, string) {
 }
 
 // killOrphans kills every child orphanGit left whose git's arguments do not contain keep (none
-// when keep is empty), and waits until each is gone.
+// when keep is empty), and waits until each is gone or a zombie.
 func killOrphans(pids string, keep ...string) {
 	written, _ := os.ReadFile(pids) //nolint:gosec // G304: the test's own file
 	for line := range strings.Lines(string(written)) {
@@ -590,13 +590,31 @@ func killOrphans(pids string, keep ...string) {
 		}
 		if number, err := strconv.Atoi(pid); err == nil {
 			_ = syscall.Kill(number, syscall.SIGKILL)
-			// The kill is delivered on its own time: wait until the process is gone (reaped by
-			// init, its parent git having ended), so its descriptors are closed.
-			for deadline := time.Now().Add(5 * time.Second); syscall.Kill(number, 0) == nil && time.Now().Before(deadline); {
+			// The kill is delivered on its own time: wait until the process is gone or a zombie,
+			// so its descriptors are closed.
+			for deadline := time.Now().Add(5 * time.Second); running(number) && time.Now().Before(deadline); {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
 	}
+}
+
+// running says whether the process still runs. A zombie has ended and closed its descriptors: it
+// counts as gone, since its reaper may never come. PID 1 of B70's sandbox (just, in the sandbox
+// workflow) waits for its own child only and never reaps an orphan, so kill(pid, 0), which a
+// zombie answers, would wait the whole bound for each one. Without /proc (macOS, whose launchd
+// reaps), kill(pid, 0) alone.
+func running(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	// "pid (command) state ...": the state follows the last ')', the command may hold any
+	_, after, found := strings.Cut(string(stat[bytes.LastIndexByte(stat, ')')+1:]), " ")
+	return !found || !strings.HasPrefix(after, "Z")
 }
 
 // A git of the server that writes refs holds the repository's refs lock shared, inherited, so a
