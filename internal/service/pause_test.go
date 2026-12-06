@@ -702,8 +702,9 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
-	ctx, cancel := context.WithTimeout(adminContext(t, application), time.Second)
-	defer cancel()
+	// The mutation's bound starts at its commit: a second from whenever the commit asks, so a loaded
+	// host's slow insert never ends the mutation before the commit it must run into (B81).
+	ctx := boundAtCommit{Context: adminContext(t, application), bound: time.Second}
 
 	_, _, err := application.Engine.Call(ctx, createProject())
 	require.Error(t, err)
@@ -716,6 +717,16 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM projects").Scan(&projects))
 	require.Zero(t, projects, "the drain ended the held commit before the server led again")
 }
+
+// boundAtCommit is a context whose deadline lies bound after whenever it is asked: the commit's
+// bound (database.CommitContext reads the deadline at the commit) starts with the commit, and no
+// step before it is cut. It is never done before its parent.
+type boundAtCommit struct {
+	context.Context //nolint:containedctx // a context that answers its own deadline
+	bound           time.Duration
+}
+
+func (b boundAtCommit) Deadline() (time.Time, bool) { return time.Now().Add(b.bound), true }
 
 // A socket's unit runs on the socket's context, which its close ends; a mutation whose socket
 // closes during its commit still commits (database.CommitContext), and the server keeps leading.
