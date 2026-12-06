@@ -130,12 +130,16 @@ const engineReadTimeout = 10 * time.Second
 
 // reportExecution says at the start which EXECUTION the server runs and whether the default chose
 // it: since W8g the default is the agents, so a host that left EXECUTION unset switched with its
-// upgrade (docs/deployment.md, "Switching to agents").
+// upgrade (docs/deployment.md, "Switching to agents"): such a start is degraded, so it stands out.
 // Its gauge, builder_execution, lets the alerts tell a server with agents from one without
 // (deploy/prometheus: no agent connected).
 func reportExecution(emitter wideevent.Emitter, registerer prometheus.Registerer, values executionConfiguration) error {
 	we := wideevent.Begin(emitter, "startup.execution")
-	we.String("execution.mode", values.executionMode).Bool("execution.defaulted", values.executionDefaulted).Success()
+	we.String("execution.mode", values.executionMode).Bool("execution.defaulted", values.executionDefaulted)
+	if values.executionDefaulted {
+		we.Bool("degraded", true)
+	}
+	we.Success()
 	we.Emit()
 	return server.RegisterExecution(registerer, values.executionMode)
 }
@@ -143,7 +147,9 @@ func reportExecution(emitter wideevent.Emitter, registerer prometheus.Registerer
 // reportEngine says once, at the start, whether the runtime's engine reports every kill for
 // memory (B63, docker.MinimumReliableEngine): in a wide event, degraded when it does not, and in
 // the gauge builder_runtime_memory_kills_reported. Readiness does not fail for it: an older engine
-// still runs every run, and may report a kill for memory as red with exit 137.
+// still runs every run, and may report a kill for memory as red with exit 137. An engine the server
+// cannot read at all fails the start (W8g): a host that runs M1's executor without
+// compose.server-execution.yaml has no socket, and would error every run.
 func reportEngine(sandboxes *docker.Sandboxes, emitter wideevent.Emitter, registerer prometheus.Registerer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), engineReadTimeout)
 	defer cancel()
@@ -152,7 +158,10 @@ func reportEngine(sandboxes *docker.Sandboxes, emitter wideevent.Emitter, regist
 	we := wideevent.Begin(emitter, "startup.runtime")
 	we.String("engine.version", version).String("engine.minimum_reliable", docker.MinimumReliableEngine).Bool("engine.reports_every_memory_kill", reported)
 	if err != nil {
-		we.Err("engine.error", err)
+		we.Failure(err)
+		we.Emit()
+		return fmt.Errorf("EXECUTION=server: the container runtime cannot be reached (a compose host adds compose.server-execution.yaml, "+
+			"docs/deployment.md, \"Changes an upgrade needs\"): %w", err)
 	}
 	if !reported {
 		we.Bool("degraded", true)

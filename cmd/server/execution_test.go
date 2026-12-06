@@ -75,7 +75,6 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 		"supported":           {runner: engineRunner{version: "29.6.1"}, reported: true},
 		"old":                 {runner: engineRunner{version: "28.0.4"}},
 		"malformed":           {runner: engineRunner{version: "29.6.1garbage"}},
-		"failed read":         {runner: engineRunner{fail: true}},
 		"a newer pre-release": {runner: engineRunner{version: "29.7.0-rc1"}, reported: true},
 	}
 	for name, testCase := range cases {
@@ -86,7 +85,7 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 			var events bytes.Buffer
 			registry := prometheus.NewRegistry()
 
-			require.NoError(t, reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), registry), "never fatal")
+			require.NoError(t, reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), registry), "an old engine is no failure")
 
 			var event map[string]any
 			require.NoError(t, json.Unmarshal(events.Bytes(), &event))
@@ -95,9 +94,6 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 			require.Equal(t, testCase.reported, engine["reports_every_memory_kill"])
 			require.Equal(t, docker.MinimumReliableEngine, engine["minimum_reliable"])
 			require.Equal(t, !testCase.reported, event["degraded"] == true)
-			if testCase.runner.fail {
-				require.NotEmpty(t, engine["error"])
-			}
 			expected := 0.0
 			if testCase.reported {
 				expected = 1
@@ -105,6 +101,19 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 			require.InDelta(t, expected, gaugeValue(t, registry), 0)
 		})
 	}
+}
+
+// An engine the server cannot read at all fails a start that executes on it, and names the
+// override file a compose host lacks then (W8g).
+func TestAnUnreachableEngineFailsTheStart(t *testing.T) {
+	t.Parallel()
+	sandboxes, err := docker.New(&docker.Options{Runner: engineRunner{fail: true}, Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 20, Processes: 1})
+	require.NoError(t, err)
+	var events bytes.Buffer
+	err = reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), prometheus.NewRegistry())
+	require.ErrorContains(t, err, "compose.server-execution.yaml")
+	require.Contains(t, events.String(), `"startup.runtime"`)
+	require.Contains(t, events.String(), "Cannot connect to the Docker daemon")
 }
 
 // gaugeValue is the value of the registry's one gauge, builder_runtime_memory_kills_reported.
@@ -253,6 +262,11 @@ func TestTheExecutionDefaultsToTheAgentsAndSaysSo(t *testing.T) { //nolint:paral
 	registry := prometheus.NewRegistry()
 	require.NoError(t, reportExecution(wideevent.EmitterFunc(func(we *wideevent.Event) { said = we.FieldsMap() }), registry, values.execution))
 	require.Equal(t, map[string]any{"mode": "server", "defaulted": false}, said["execution"])
+	require.Nil(t, said["degraded"], "a chosen mode is no degraded start")
+	defaulted := values.execution
+	defaulted.executionMode, defaulted.executionDefaulted = executionAgent, true
+	require.NoError(t, reportExecution(wideevent.EmitterFunc(func(we *wideevent.Event) { said = we.FieldsMap() }), prometheus.NewRegistry(), defaulted))
+	require.Equal(t, true, said["degraded"], "the default's choice stands out")
 	families, err := registry.Gather()
 	require.NoError(t, err)
 	modes := map[string]float64{}
