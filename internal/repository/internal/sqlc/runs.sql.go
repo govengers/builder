@@ -250,6 +250,27 @@ func (q *Queries) GetRunAt(ctx context.Context, id uuid.UUID) (GetRunAtRow, erro
 	return i, err
 }
 
+const getRunIDByRequest = `-- name: GetRunIDByRequest :one
+SELECT id FROM runs
+WHERE requested_by = $1 AND project_id = $2 AND request_id = $3
+FOR UPDATE
+`
+
+type GetRunIDByRequestParams struct {
+	RequestedBy uuid.UUID
+	ProjectID   uuid.UUID
+	RequestID   *uuid.UUID
+}
+
+// The run a request with this request id created (B131), held against a change until the
+// transaction ends.
+func (q *Queries) GetRunIDByRequest(ctx context.Context, arg GetRunIDByRequestParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, getRunIDByRequest, arg.RequestedBy, arg.ProjectID, arg.RequestID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getRunPushTokenHash = `-- name: GetRunPushTokenHash :one
 SELECT push_token_hash FROM runs WHERE id = $1
 `
@@ -1324,4 +1345,38 @@ ON CONFLICT (run_id) DO NOTHING
 func (q *Queries) RecordSourceEnd(ctx context.Context, id uuid.UUID) error {
 	_, err := q.db.Exec(ctx, recordSourceEnd, id)
 	return err
+}
+
+const repeatRun = `-- name: RepeatRun :one
+UPDATE runs SET
+    push_token_hash = CASE WHEN state = 'waiting' AND push_token_hash IS NOT NULL THEN $1 ELSE push_token_hash END
+WHERE id = $2 AND recipe = $3 AND fresh = $4
+  AND (push_token_hash IS NULL) = ($1::bytea IS NULL)
+  AND ($1::bytea IS NOT NULL OR commit_hash = $5)
+RETURNING push_token_hash
+`
+
+type RepeatRunParams struct {
+	PushTokenHash []byte
+	ID            uuid.UUID
+	Recipe        string
+	Fresh         bool
+	CommitHash    *string
+}
+
+// A request repeated under its request id, against the run the first one created (B131): it
+// answers that run when the repeat asks the same as InsertRun's conflict compares it (recipe,
+// fresh, a push or the same ref; else no row, a conflict), and gives a run that still waits for
+// its push the new push token's hash.
+func (q *Queries) RepeatRun(ctx context.Context, arg RepeatRunParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, repeatRun,
+		arg.PushTokenHash,
+		arg.ID,
+		arg.Recipe,
+		arg.Fresh,
+		arg.CommitHash,
+	)
+	var push_token_hash []byte
+	err := row.Scan(&push_token_hash)
+	return push_token_hash, err
 }

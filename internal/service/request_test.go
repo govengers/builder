@@ -21,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // heldCommits is a leading application whose next commit, once armed, lands in the database while
@@ -258,4 +259,45 @@ func TestTheCLIGetsTheRunItsUnknownCommitCreated(t *testing.T) {
 	caller.Write("main.go", "package main\n")
 	output, err := caller.Push(held.application.Server.URL+"/git/builder.git", requested.Run.ID, requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, "its token pushes: %s", output)
+}
+
+// The nil UUID is no request id: it would make every client that forgot to set one share one
+// request (B131).
+func TestARunRequestWithTheNilRequestIDIsRefused(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+
+	_, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", RequestID: &uuid.Nil}, nil)
+
+	var refusal *client.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, http.StatusBadRequest, refusal.Status)
+}
+
+// A repeat is answered by its run before the project is asked: one whose recipe the project lost
+// since still gets its run, while a new request of that recipe is refused (B131).
+func TestARepeatWhoseRecipeTheProjectLostAnswersItsRun(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	admin := application.Client(t, testapplication.AdminKey)
+	requestID := uuid.Must(uuid.NewV7())
+	request := api.RequestRunRequest{Project: "builder", Recipe: "check", RequestID: &requestID}
+	first, err := admin.RequestRun(t.Context(), request, nil)
+	require.NoError(t, err)
+	_, err = admin.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{
+		Recipes: []api.Recipe{{Name: "lint", Command: []string{"just", "lint"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+	}, nil)
+	require.NoError(t, err)
+
+	again, err := admin.RequestRun(t.Context(), request, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, first.ID, again.ID)
+	require.NotNil(t, again.PushToken, "the run still waits for its push")
+	_, err = admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	var refusal *client.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, http.StatusBadRequest, refusal.Status, "a new request of the lost recipe is refused")
 }

@@ -158,7 +158,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	if err != nil {
 		return nil, fmt.Errorf("make a run id: %w", err)
 	}
-	created, err := s.runs.Request(ctx, run.Project, func(project model.Project) (repository.NewRunParameters, error) {
+	var repeat *repository.Repeat
+	if run.RequestID != nil {
+		repeat = &repository.Repeat{
+			RequestedBy: caller.KeyID, RequestID: *run.RequestID, Recipe: run.Recipe, Fresh: run.Fresh, Commit: run.Ref, PushTokenHash: token.Hash,
+		}
+	}
+	created, err := s.runs.Request(ctx, run.Project, repeat, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(run.Recipe)
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
