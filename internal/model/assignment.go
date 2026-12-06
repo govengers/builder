@@ -85,22 +85,30 @@ func (a Assignment) FinishedOn(verdict AgentVerdict) (Assignment, error) {
 	return ended, nil
 }
 
-// GivenUpOn answers the assignment of agent's fence given up errored with summary, as the leader
-// ends it without its agent's verdict (B85, B86): one that is not held by that agent and fence any
-// more is ErrConflict, so the end is never written twice. What the leader saw of it (its delivery)
-// stays.
-func (a Assignment) GivenUpOn(agent uuid.UUID, fence int64, summary string, seen Stages) (Assignment, error) {
-	if !a.IsOf(agent, fence) {
+// GiveUp is the leader's end of an agent's assignment without its verdict (B85, B86): the agent and
+// fence that hold it, the summary of why, and the stages the leader saw of it (its delivery).
+type GiveUp struct {
+	Agent   uuid.UUID
+	Fence   int64
+	Summary string
+	Seen    Stages
+}
+
+// GivenUpOn answers the assignment given up errored as the leader ends it without its agent's
+// verdict (B85, B86): one that is not held by the give-up's agent and fence any more is
+// ErrConflict, so the end is never written twice. What the leader saw of it (its delivery) stays.
+func (a Assignment) GivenUpOn(end GiveUp) (Assignment, error) {
+	if !a.IsOf(end.Agent, end.Fence) {
 		return Assignment{}, fmt.Errorf("give up assignment %s of fence %d for agent %s: it is %s with fence %d: %w",
-			a.ID, fence, agent, a.State, a.Fence, ErrConflict)
+			a.ID, end.Fence, end.Agent, a.State, a.Fence, ErrConflict)
 	}
-	outcome := Errored(summary)
+	outcome := Errored(end.Summary)
 	if err := outcome.validate(); err != nil {
 		return Assignment{}, err
 	}
 	ended := a
 	ended.State, ended.Outcome = AssignmentStateGivenUp, outcome
-	ended.Delivered = seen.Delivered
+	ended.Delivered = end.Seen.Delivered
 	return ended, nil
 }
 

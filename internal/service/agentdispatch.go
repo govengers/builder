@@ -75,7 +75,7 @@ type AgentDispatch struct {
 	endedSince func(ctx context.Context, since time.Time) ([]model.Run, error)
 	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
 	reconciled func(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
-	giveUpOn   func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string, seen model.Stages) (*model.Run, error)
+	giveUpOn   func(ctx context.Context, id uuid.UUID, end model.GiveUp) (*model.Run, error)
 	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
 	recordSandbox func(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,

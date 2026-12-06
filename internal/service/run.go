@@ -622,11 +622,11 @@ func (s *RunService) RecordSandbox(ctx context.Context, assignment, agent uuid.U
 	return s.runs.RecordSandbox(ctx, assignment, agent, fence, sandbox)
 }
 
-// GiveUpOnAgent finishes the run of agent's assignment of fence errored with summary (B85, B86):
-// guarded by state, agent and fence; seen are the stages the leader saw of it (its delivery).
-func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, summary string, seen model.Stages) (*model.Run, error) {
+// GiveUpOnAgent finishes the run of an agent's assignment errored as end says (B85, B86): guarded
+// by state, agent and fence.
+func (s *RunService) GiveUpOnAgent(ctx context.Context, id uuid.UUID, end model.GiveUp) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "giveUpRun", func(current model.Run) (model.Run, error) {
-		given, err := current.GivenUpOn(agent, fence, summary, seen)
+		given, err := current.GivenUpOn(end)
 		given.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return given, err
 	})

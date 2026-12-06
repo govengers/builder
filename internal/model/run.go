@@ -207,20 +207,20 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 // GivenUpOn answers the run of agent's assignment of fence finished errored with summary, as the
 // leader ends it without its agent's verdict (B85, B86): a run that is not running under that agent
 // and fence any more is model.ErrConflict, so the end is never written twice (B83).
-func (r Run) GivenUpOn(agent uuid.UUID, fence int64, summary string, seen Stages) (Run, error) {
-	if !r.heldBy(agent, fence) {
-		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.Fence(), ErrConflict)
+func (r Run) GivenUpOn(end GiveUp) (Run, error) {
+	if !r.heldBy(end.Agent, end.Fence) {
+		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, end.Fence, end.Agent, r.State, r.Fence(), ErrConflict)
 	}
-	moved, err := r.Finished(Outcome{Verdict: VerdictErrored, Summary: summary})
+	moved, err := r.Finished(Outcome{Verdict: VerdictErrored, Summary: end.Summary})
 	if err != nil {
 		return Run{}, err
 	}
-	ended, err := r.Assignment.GivenUpOn(agent, fence, summary, seen) // the run is its copy (B123)
+	ended, err := r.Assignment.GivenUpOn(end) // the run is its copy (B123)
 	if err != nil {
 		return Run{}, err
 	}
 	moved.Assignment = &ended
-	moved.Stages.Delivered = cmp.Or(moved.Stages.Delivered, seen.Delivered) // what the leader saw of it (B99)
+	moved.Stages.Delivered = cmp.Or(moved.Stages.Delivered, end.Seen.Delivered) // what the leader saw of it (B99)
 	return moved, nil
 }
 

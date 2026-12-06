@@ -59,14 +59,14 @@ func TestAnAssignmentIsGivenUpOnceByItsAgentAndFence(t *testing.T) {
 	held := heldUnit(agent)
 	delivered := time.Now()
 
-	givenUp, err := held.GivenUpOn(agent, 2, model.SummaryLostAgent, model.Stages{Delivered: &delivered})
+	givenUp, err := held.GivenUpOn(model.GiveUp{Agent: agent, Fence: 2, Summary: model.SummaryLostAgent, Seen: model.Stages{Delivered: &delivered}})
 
 	require.NoError(t, err)
 	require.Equal(t, model.AssignmentStateGivenUp, givenUp.State)
 	require.Equal(t, model.Errored(model.SummaryLostAgent), givenUp.Outcome)
 	require.Equal(t, &delivered, givenUp.Delivered)
-	_, err = givenUp.GivenUpOn(agent, 2, model.SummaryLostAgent, model.Stages{})
+	_, err = givenUp.GivenUpOn(model.GiveUp{Agent: agent, Fence: 2, Summary: model.SummaryLostAgent})
 	require.ErrorIs(t, err, model.ErrConflict, "given up once")
-	_, err = held.GivenUpOn(agent, 3, model.SummaryLostAgent, model.Stages{})
+	_, err = held.GivenUpOn(model.GiveUp{Agent: agent, Fence: 3, Summary: model.SummaryLostAgent})
 	require.ErrorIs(t, err, model.ErrConflict, "another fence")
 }

@@ -162,7 +162,7 @@ func TestARunEndedByTheLeaderGivesItsAssignmentUp(t *testing.T) {
 
 	seen := time.Now().UTC().Truncate(time.Microsecond)
 	givenUp, err := repositories.Runs.Move(t.Context(), lost.ID, "giveUp", func(current model.Run) (model.Run, error) {
-		return current.GivenUpOn(agent, 1, model.SummaryLostAgent, model.Stages{Delivered: &seen})
+		return current.GivenUpOn(model.GiveUp{Agent: agent, Fence: 1, Summary: model.SummaryLostAgent, Seen: model.Stages{Delivered: &seen}})
 	})
 	require.NoError(t, err)
 	admin := asAdmin(t, repositories.Keys)
