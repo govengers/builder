@@ -63,7 +63,7 @@ func (c imageCaches) sweep(t *testing.T, beforeMove func(path string)) *passRepo
 func TestAnImageCacheInUseIsNeverRemoved(t *testing.T) {
 	t.Parallel()
 	caches := newImageCaches(t)
-	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), caches.run.ID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))))
+	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), caches.run.ID, caches.run.ProjectID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))))
 	caches.sweep(t, nil)
 	require.DirExists(t, caches.old, "in use")
 

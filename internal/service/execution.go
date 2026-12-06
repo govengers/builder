@@ -675,7 +675,7 @@ func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (strin
 // every use.
 func (s *ExecutionService) ensureCaches(ctx context.Context, run *model.Run, digest string) ([]model.Cache, error) {
 	project, name := run.ProjectID, imageCacheName(digest)
-	if err := s.cacheUse.acquire(ctx, run.ID, imageCacheKey(project, name)); err != nil {
+	if err := s.cacheUse.acquire(ctx, run.ID, project, imageCacheKey(project, name)); err != nil {
 		return nil, fmt.Errorf("wait for the removal of the image's caches: %w", err)
 	}
 	namespace := filepath.Join(s.caches, project.String(), imageCachesDirectory, name)

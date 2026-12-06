@@ -337,6 +337,8 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
+	// CacheProjectMaximumBytes bounds a project's image caches; zero is the service's default.
+	CacheProjectMaximumBytes int64
 	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero;
 	// KeepReserve is the part of it kept for keeping a push without a free count, the intake
 	// service's default when zero: 6 s, but half of a window below 12 s.
@@ -505,7 +507,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
+		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping

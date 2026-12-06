@@ -38,6 +38,7 @@ health check of the compose deployment.
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
+| `CACHE_PROJECT_MAXIMUM_GIBIBYTES` | `10` | Bound of a project's image caches, `go-build` and `golangci-lint` of every image together (design B70), 1 to 10240. Each housekeeping pass evicts the oldest entries of a project over it, untouched for an hour, down to 90 %, never while a run of the project uses them. Go trims its own cache (results unused for 5 days), so the bound caps a busy week; a busy project with a large build (many packages, many test variants) may need more, or it rebuilds what the eviction took. The downloads (`go-mod`, `bun`) are not counted. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
 | `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |
@@ -177,7 +178,7 @@ difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of the image a
 living project uses (`cache/<project id>/`), which Go trims on its own (build and test results unused for 5 days)
-but nothing else bounds yet. Watch `builder_data_directory_bytes{kind="cache"}`.
+and `CACHE_PROJECT_MAXIMUM_GIBIBYTES` bounds; the downloads (`go-mod`, `bun`) grow with the modules and packages used. Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes

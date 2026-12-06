@@ -97,6 +97,8 @@ type HousekeepingService struct {
 	reconciled func(ctx context.Context) error
 	data       string
 	retention  time.Duration
+	// cacheBound bounds a project's image caches (boundImageCaches).
+	cacheBound int64
 	now        func() time.Time
 	// settleLockTimeout bounds a settlement's wait for a mark still committing.
 	settleLockTimeout time.Duration
@@ -122,10 +124,12 @@ type HousekeepingServiceOptions struct {
 	Reconciled       func(ctx context.Context) error
 	DataDirectory    string
 	Retention        time.Duration
-	Registerer       prometheus.Registerer
-	Namespace        string
-	Now              func() time.Time
-	BeforeOpen       func(name string)
+	// CacheProjectMaximumBytes bounds a project's image caches (B70); zero is 10 GiB.
+	CacheProjectMaximumBytes int64
+	Registerer               prometheus.Registerer
+	Namespace                string
+	Now                      func() time.Time
+	BeforeOpen               func(name string)
 	// SettleLockTimeout bounds a settlement's wait for a mark still committing, 5 s when zero.
 	SettleLockTimeout time.Duration
 	// Room admits a collection's window (B117): the data volume's one ledger, built once in main,
@@ -143,7 +147,8 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now,
-		remover: remover{beforeOpen: options.BeforeOpen}, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
+		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, defaultCacheProjectMaximumBytes),
+		remover:    remover{beforeOpen: options.BeforeOpen}, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -649,7 +654,8 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 		})
 		removed()
 	}
-	return nil
+	// What is left is bounded: the oldest entries go while the project holds more than its bound.
+	return s.boundImageCaches(ctx, images, project, report)
 }
 
 // imageCachesByUse answers a project's image caches as inspected, by name, and the newest by use.
@@ -794,8 +800,10 @@ type passReport struct {
 	// the pass requested.
 	collections    []collectionReport
 	collectionJobs int
-	// cacheRemovals are the project caches the pass removed (B70): project, cache, unused seconds.
-	cacheRemovals []map[string]any
+	// cacheRemovals are the project caches the pass removed (B70): project, cache, unused seconds;
+	// cacheEvictions what it evicted from projects over their bound (boundImageCaches).
+	cacheRemovals  []map[string]any
+	cacheEvictions []map[string]any
 	// staleLocks are the stale ref locks the pass removed, per repository; refLocksBusy the
 	// repositories whose refs lock a live writer held past the pass's wait (B75).
 	staleLocks   []staleLock
@@ -907,7 +915,8 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 		collections = append(collections, collection.fields())
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
-	we.Set("housekeeping.cache_removals", append([]map[string]any{}, r.cacheRemovals...))
+	we.Set("housekeeping.cache_removals", append([]map[string]any{}, r.cacheRemovals...)).
+		Set("housekeeping.cache_evictions", append([]map[string]any{}, r.cacheEvictions...))
 	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks)).Set("housekeeping.ref_locks_busy", r.refLocksBusy)
 }
 

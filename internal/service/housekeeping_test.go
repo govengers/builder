@@ -327,6 +327,35 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	require.NotContains(t, events[0], "degraded", "a removal alone is no degradation")
 }
 
+// A pass bounds a living project's image caches: over the bound, the oldest entries go and the
+// eviction is on the pass's event (B70).
+func TestAPassEvictsTheOldestEntriesOfAProjectOverItsCacheBound(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{CacheProjectMaximumBytes: 1000})
+	image := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images", strings.Repeat("a", 64))
+	entry := func(name string, age time.Duration) string {
+		file := filepath.Join(image, "go-build", name[:2], name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+		require.NoError(t, os.WriteFile(file, []byte(strings.Repeat("x", 600)), 0o600))
+		used := clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(file, used, used))
+		return file
+	}
+	oldest, newer := entry("aa-d", 30*time.Hour), entry("bb-d", 2*time.Hour)
+	now := clock.now()
+	require.NoError(t, os.Chtimes(image, now, now)) // the image a run used last: no sweep removes it
+
+	fields := pass(t, application)
+
+	require.NoFileExists(t, oldest)
+	require.FileExists(t, newer)
+	evictions := fields["housekeeping"].(map[string]any)["cache_evictions"].([]map[string]any)
+	require.Len(t, evictions, 1)
+	require.Equal(t, projectID.String(), evictions[0]["project"])
+	require.Equal(t, 1, evictions[0]["files"])
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}

@@ -228,6 +228,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
+		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.housekeeping.cacheProjectMaximumGibibytes),
 	}, options)
 	if err != nil {
 		return nil, err
