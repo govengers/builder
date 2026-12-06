@@ -628,9 +628,11 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	}
 	d.metrics.assignments.WithLabelValues(counted).Inc()
 	switch {
-	case outcome == assignFailed && errors.Is(err, ErrRunEnded):
-		we.String("assign.outcome", assignEnded).Success()
-		d.assign() // the source ended the run instead of its build: the next run
+	case outcome == assignFailed && movedMeanwhile(err):
+		// The run moved, went, or its source ended it instead of its build: it never waits again,
+		// and its slot goes to the next run.
+		we.String("assign.outcome", counted).Success()
+		d.assign()
 		return
 	case outcome == assignFailed:
 		we.Failure(err)

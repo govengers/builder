@@ -28,6 +28,8 @@ type planOf struct {
 	// end, when set, ends the run in BuildOf instead of building it, as the planning does with a
 	// plan that is no longer the one checked at the queue.
 	end func(ctx context.Context, run model.Run) error
+	// meanwhile, when set, moves the run after its build was answered, before the build is written.
+	meanwhile func(ctx context.Context, run model.Run) error
 
 	mutex     sync.Mutex
 	builds    int
@@ -46,13 +48,18 @@ func environment() model.GoEnvironment { return model.GoEnvironment{GoArch: "amd
 func (p *planOf) BuildOf(ctx context.Context, run model.Run) (protocol.BuildAssignment, error) {
 	p.mutex.Lock()
 	p.builds++
-	end := p.end
+	end, meanwhile := p.end, p.meanwhile
 	p.mutex.Unlock()
 	if end != nil {
 		if err := end(ctx, run); err != nil {
 			return protocol.BuildAssignment{}, err
 		}
 		return protocol.BuildAssignment{}, service.ErrRunEnded
+	}
+	if meanwhile != nil {
+		if err := meanwhile(ctx, run); err != nil {
+			return protocol.BuildAssignment{}, err
+		}
 	}
 	return protocol.BuildAssignment{Plan: units.Plan{Patterns: []string{"./..."}, Candidates: []string{"."}}, Environment: environment()}, nil
 }
@@ -288,26 +295,73 @@ func TestACancelledUnitsRunsUnitsAreGivenUp(t *testing.T) {
 }
 
 // A units run the planning ends in BuildOf (its plan no longer the one checked at the queue) gets
-// no build, never waits again, and the agent's slot goes to the next run at once (PR 4).
+// no build, never waits again, and the agent's slot goes to the next run at once (PR 4). The end
+// is a move of its own, under a short lock timeout: BuildOf runs before the assign's transaction
+// opens, so no row of the run is locked against it.
 func TestARunEndedInsteadOfItsBuildYieldsToTheNextRun(t *testing.T) {
 	t.Parallel()
 	plan := &planOf{units: 1}
 	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
-	application, agent := setup.application, setup.agent
+	application := setup.application
 	plan.mutex.Lock()
 	plan.end = func(ctx context.Context, run model.Run) error {
-		_, err := application.Pool.Exec(ctx, "UPDATE runs SET state = 'finished', verdict = 'errored', finished_at = now() WHERE id = $1 AND state = 'queued'", run.ID)
-		return err
+		return endRun(ctx, application, run.ID, "UPDATE runs SET state = 'finished', verdict = 'errored', finished_at = now() WHERE id = $1 AND state = 'queued'")
 	}
 	plan.mutex.Unlock()
-	next := requestRef(t, application, setup.commit)
+	assertNextRunTakesTheSlot(t, setup, plan)
+	require.Equal(t, model.RunStateFinished, awaitRun(t, application, setup.run, func(model.Run) bool { return true }).State)
+}
 
-	agent.Capacity(2, 1, 0)
+// A units run cancelled between its build's answer and its write gets no build: the assign's
+// guard refuses it, and the slot goes to the next run (B62, B120).
+func TestARunCancelledWhileItsBuildIsAnsweredGetsNoBuild(t *testing.T) {
+	t.Parallel()
+	plan := &planOf{units: 1}
+	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
+	application := setup.application
+	plan.mutex.Lock()
+	plan.meanwhile = func(ctx context.Context, run model.Run) error {
+		return endRun(ctx, application, run.ID, "UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1 AND state = 'queued'")
+	}
+	plan.mutex.Unlock()
+	assertNextRunTakesTheSlot(t, setup, plan)
+	require.Equal(t, model.RunStateCancelled, awaitRun(t, application, setup.run, func(model.Run) bool { return true }).State)
+	var builds int
+	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM assignments WHERE run_id = $1", setup.run).Scan(&builds))
+	require.Zero(t, builds, "no build written for the cancelled run")
+}
+
+// endRun ends a queued run in a transaction of its own that waits at most 1 s for a lock, as the
+// planning's guarded move does.
+func endRun(ctx context.Context, application *testapplication.Application, run uuid.UUID, statement string) error {
+	transaction, err := application.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = transaction.Rollback(ctx) }()
+	if _, err := transaction.Exec(ctx, "SET LOCAL lock_timeout = '1s'"); err != nil {
+		return err
+	}
+	tag, err := transaction.Exec(ctx, statement, run)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("run %s was not queued", run)
+	}
+	return transaction.Commit(ctx)
+}
+
+// assertNextRunTakesTheSlot requests a command run after the units run of setup and frees a slot:
+// the command run is assigned at once, and the units run's build was answered exactly once.
+func assertNextRunTakesTheSlot(t *testing.T, setup unitsRunSetup, plan *planOf) {
+	t.Helper()
+	next := requestRef(t, setup.application, setup.commit)
+	setup.agent.Capacity(2, 1, 0)
 	var assign protocol.Assign
-	agent.Read(protocol.TypeAssign, &assign)
+	setup.agent.Read(protocol.TypeAssign, &assign)
 	require.Equal(t, next, assign.Run, "the next run takes the slot")
 	require.Equal(t, protocol.KindCommand, assign.Kind)
-	require.Equal(t, model.RunStateFinished, awaitRun(t, application, setup.run, func(model.Run) bool { return true }).State)
 	time.Sleep(2 * time.Second) // twice the dispatch's retry of a failed write
 	plan.mutex.Lock()
 	defer plan.mutex.Unlock()

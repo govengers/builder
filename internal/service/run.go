@@ -612,17 +612,41 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 }
 
 // Assign moves a queued run to running on the agent take names, with its fence raised and its
-// manifest recorded (B83): one guarded move.
+// manifest recorded (B83): one guarded move. A units run's build payload is answered by take.Build
+// before that move's transaction opens, never inside it (its source may end the run in a
+// transaction of its own): the first move finds the run unbuilt and writes nothing, the second
+// carries the payload, and its guard refuses a run that ended meanwhile (B120).
 func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
+	var unbuilt *model.Run
+	assigned, err := s.runs.Move(ctx, id, "assignRun", s.assignMove(take, nil, &unbuilt))
+	if !errors.Is(err, errUnbuilt) || unbuilt == nil {
+		return assigned, err
+	}
+	if take.Build == nil {
+		return nil, fmt.Errorf("run %s has units, and this dispatch builds none: %w", id, model.ErrInvalid)
+	}
+	payload, err := take.Build(*unbuilt)
+	if err != nil {
+		return nil, err
+	}
+	return s.runs.Move(ctx, id, "assignRun", s.assignMove(take, payload, &unbuilt))
+}
+
+// errUnbuilt is the assign move of a units run whose build payload is not answered yet.
+var errUnbuilt = errors.New("the run's build is not answered yet")
+
+// assignMove is Assign's move: a units run with payload as its build's, or, without a payload, the
+// run kept in unbuilt and errUnbuilt.
+func (s *RunService) assignMove(take AgentTake, payload json.RawMessage, unbuilt **model.Run) func(current model.Run) (model.Run, error) {
+	return func(current model.Run) (model.Run, error) {
 		digest := take.Digest(current.ProjectID, current.Image)
 		if current.IsUnits() { // its first assignment is its build (B120)
-			if take.Build == nil {
-				return model.Run{}, fmt.Errorf("run %s has units, and this dispatch builds none: %w", current.ID, model.ErrInvalid)
-			}
-			payload, err := take.Build(current)
-			if err != nil {
-				return model.Run{}, err
+			if payload == nil {
+				if current.State != model.RunStateQueued {
+					return current.Assigned(take.Agent, take.Session, take.Taken, digest) // the guard's own answer
+				}
+				*unbuilt = &current
+				return model.Run{}, errUnbuilt
 			}
 			assigned, err := current.BuildAssigned(take.Agent, take.Session, take.Taken, digest, payload)
 			assigned.ServerVersion = s.version
@@ -631,7 +655,7 @@ func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (
 		assigned, err := current.Assigned(take.Agent, take.Session, take.Taken, digest)
 		assigned.ServerVersion = s.version
 		return assigned, err
-	})
+	}
 }
 
 // AgentTake is a queued run's assignment to an agent (B83): the agent's key and the session of its
