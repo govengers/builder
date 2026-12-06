@@ -2605,6 +2605,10 @@
           },
           "ref": {
             "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [

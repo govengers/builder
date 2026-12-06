@@ -18,6 +18,8 @@ import (
 // APIClient is API on the generated client of the server's API (pkg/apiclient).
 type APIClient struct {
 	client *apiclient.Client
+	// retryWait is how long the request of a run waits before its attempt after attempt (1, 2, ...).
+	retryWait func(attempt int) time.Duration
 }
 
 // APIClientOptions configure an APIClient. ServerURL is the server's base URL without the API's
@@ -26,6 +28,9 @@ type APIClientOptions struct {
 	ServerURL      string
 	APIKey         string
 	RequestTimeout time.Duration
+	// RetryWait replaces the waits between the attempts of a run's request (tests); nil waits
+	// requestRetryWait.
+	RetryWait func(attempt int) time.Duration
 }
 
 // defaultRequestTimeout bounds a request of the API when the options name none.
@@ -59,24 +64,79 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("api client: %w", err)
 	}
-	return &APIClient{client: generated}, nil
+	retryWait := options.RetryWait
+	if retryWait == nil {
+		retryWait = requestRetryWait
+	}
+	return &APIClient{client: generated, retryWait: retryWait}, nil
 }
 
-// RequestRun requests a run. It is not retried: a repeat of a call that showed its push token
-// answers 409 (the token is shown once).
+// The attempts of a run's request (B131): at most maximumRequestAttempts, the n-th retry after
+// requestRetryWait(n), within the request's own bound (requestTimeout).
+const maximumRequestAttempts = 6
+
+// requestRetryWait is 1, 2, 4 s, then the 5 s a paused server's Retry-After asks.
+func requestRetryWait(attempt int) time.Duration {
+	return min(time.Second<<(attempt-1), 5*time.Second)
+}
+
+// RequestRun requests a run under one request id it makes for this call, and sends the request
+// again with the same id when the server answers 502, 503 or 504 (a pause after a commit whose
+// outcome is unknown, B81) or the answer never came: the server answers a repeat with the run the
+// first request created, so a retry never makes a second run (B131). Any other refusal is final.
 func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (RequestedRun, error) {
-	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe}
+	requestID, err := uuid.NewV7()
+	if err != nil {
+		return RequestedRun{}, fmt.Errorf("make a request id: %w", err)
+	}
+	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe, RequestID: &requestID}
 	if request.Ref != "" {
 		body.Ref = &request.Ref
 	}
 	if request.Fresh {
 		body.Fresh = &request.Fresh
 	}
-	requested, err := c.client.RequestRun(ctx, body, nil)
-	if err != nil {
-		return RequestedRun{}, err
+	for attempt := 1; ; attempt++ {
+		requested, err := c.client.RequestRun(ctx, body, nil)
+		if err == nil {
+			return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+		}
+		if attempt == maximumRequestAttempts || !retryable(ctx, err) {
+			return RequestedRun{}, err
+		}
+		if err := waitFor(ctx, c.retryWait(attempt)); err != nil {
+			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
+		}
 	}
-	return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+}
+
+// retryable says whether a run's request may be sent again: the server answered that it cannot
+// serve now (502, 503, 504), or no answer came while ctx still lives.
+func retryable(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var refusal *client.Error
+	if errors.As(err, &refusal) {
+		switch refusal.Status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return true // a transport failure: the request may or may not have reached the server
+}
+
+// waitFor waits wait, or until ctx ends.
+func waitFor(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Run reads one run.

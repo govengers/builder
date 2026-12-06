@@ -126,6 +126,7 @@ type Run struct {
 	MaintenanceUntil   *time.Time
 	DeliveredAt        *time.Time
 	ReportedAt         *time.Time
+	RequestID          *uuid.UUID
 }
 
 type RunFact struct {

@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -111,6 +112,22 @@ type NewRunParameters struct {
 	Commit        *string
 	PushTokenHash []byte
 	RequestedBy   uuid.UUID
+	// RequestID is the client's id of the request (B131), nil without one: a request repeated
+	// with it answers the run the first one created.
+	RequestID *uuid.UUID
+}
+
+// ErrOtherRequest is a request id the key already used for the project for a request that asked
+// something else (another recipe, fresh, kind or ref): a client's mistake, a conflict (B131).
+var ErrOtherRequest = fmt.Errorf("the request id names another request of the project: %w", model.ErrConflict)
+
+// CreatedRun is a run Create stored or found: Repeated says a request with the same request id
+// created it before; TokenTaken says the run holds the push token hash the caller gave, so the
+// caller's token pushes (a new run, or a repeat whose run still waits for its push).
+type CreatedRun struct {
+	Run        *model.Run
+	Repeated   bool
+	TokenTaken bool
 }
 
 // Create stores a run of the project of that name: it holds the project with its recipes against
@@ -118,7 +135,15 @@ type NewRunParameters struct {
 // the run, all in one transaction, so the run copies an image and recipes that belong together
 // (B61). An unknown project is model.ErrNotFound.
 func (r *RunRepository) Create(ctx context.Context, projectName string, prepare func(project model.Project) (NewRunParameters, error)) (*model.Run, error) {
-	var created *model.Run
+	created, err := r.Request(ctx, projectName, prepare)
+	return created.Run, err
+}
+
+// Request stores a run as Create does and says whether it is a request repeated under its request
+// id (B131): then it answers the run the first request created, and whether that run took the
+// push token hash prepare gave.
+func (r *RunRepository) Request(ctx context.Context, projectName string, prepare func(project model.Project) (NewRunParameters, error)) (CreatedRun, error) {
+	var created CreatedRun
 	change := Change{Operation: "requestRun", Parameters: map[string]string{"project": projectName}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		row, err := queries.ShareProjectByName(ctx, projectName)
@@ -139,20 +164,25 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 				return fmt.Errorf("make a run id: %w", err)
 			}
 		}
-		id, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
+		stored, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
 			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
+			RequestID: parameters.RequestID,
 		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrOtherRequest // the request id's run exists and asks something else
+		}
 		if err != nil {
 			return err
 		}
-		created, err = getRun(ctx, queries, id)
+		created.Repeated, created.TokenTaken = stored.ID != parameters.ID, bytes.Equal(stored.PushTokenHash, parameters.PushTokenHash)
+		created.Run, err = getRun(ctx, queries, stored.ID)
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create a run of project %q: %w", projectName, mapError(err))
+		return CreatedRun{}, fmt.Errorf("create a run of project %q: %w", projectName, mapError(err))
 	}
 	return created, nil
 }
