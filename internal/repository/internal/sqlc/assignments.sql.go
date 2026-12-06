@@ -21,8 +21,8 @@ WHERE state = 'running' AND agent_id IS NOT NULL AND agent_session IS NOT NULL
 ON CONFLICT (id) DO NOTHING
 `
 
-// The assignments of the running runs a server before 00040 took after the migration (a rollback
-// and its roll forward): from the runs' own columns, as 00041 fills them, each once.
+// The assignments of the running runs a server before 00041 took after the migration (a rollback
+// and its roll forward): from the runs' own columns, as 00042 fills them, each once.
 func (q *Queries) AdoptRunningAssignments(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, adoptRunningAssignments)
 	if err != nil {

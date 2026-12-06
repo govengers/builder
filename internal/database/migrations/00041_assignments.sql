@@ -11,7 +11,7 @@ SET LOCAL statement_timeout = '60s';
 -- run cancelled). Its outcome, its log's length and the stages the leader saw and the agent
 -- reported are its own; the run row of an M3 run is a copy of its one assignment, written in the
 -- same transaction. runs.agent_id stays the run's agent: every assignment of a run goes to one
--- agent. 00041 fills the table from the runs agents took before it.
+-- agent. 00042 fills the table from the runs agents took before it.
 CREATE TABLE assignments (
     id            uuid PRIMARY KEY,
     -- NO ACTION: a run is never deleted while it has assignments

@@ -1,6 +1,6 @@
 -- +goose NO TRANSACTION
 -- +goose Up
--- The assignments of the runs agents took before 00040 (B83): one per run, its id the run's, from
+-- The assignments of the runs agents took before 00041 (B83): one per run, its id the run's, from
 -- the run's columns. In batches of 1000 runs in id order, each committed on its own, so no lock is
 -- held for the history's length (DAT-006); a run that has its assignment already, or a batch
 -- taken again, inserts nothing twice. A finished run's assignment reads finished with the run's

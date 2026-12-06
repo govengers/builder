@@ -282,7 +282,7 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 }
 
 // runningWithAssignments reads the running runs at the start of a leading period, after giving
-// every running agent run its assignment: one a server before 00040 took after the migration (a
+// every running agent run its assignment: one a server before 00041 took after the migration (a
 // rollback and its roll forward) has none, so no verdict or deadline of it could ever end it.
 func (d *AgentDispatch) runningWithAssignments(ctx context.Context) ([]model.Run, error) {
 	if _, err := d.runs.AdoptRunningAssignments(ctx); err != nil {

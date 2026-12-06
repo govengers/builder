@@ -27,8 +27,8 @@ WHERE assignments.fence = @expected_fence AND assignments.state = @expected_stat
 SELECT * FROM assignments WHERE id = ANY(@ids::uuid[]);
 
 -- name: AdoptRunningAssignments :execrows
--- The assignments of the running runs a server before 00040 took after the migration (a rollback
--- and its roll forward): from the runs' own columns, as 00041 fills them, each once.
+-- The assignments of the running runs a server before 00041 took after the migration (a rollback
+-- and its roll forward): from the runs' own columns, as 00042 fills them, each once.
 INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at)
 SELECT id, id, 'command', agent_id, agent_session, greatest(assignment_fence, 1), 'assigned', coalesce(started_at, slot_granted_at, created_at)
 FROM runs

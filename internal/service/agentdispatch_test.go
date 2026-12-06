@@ -315,7 +315,7 @@ func TestTheRecordAnswersNothingUnderAgents(t *testing.T) {
 	require.Contains(t, event["answer"].(map[string]any)["reason"], "agents")
 }
 
-// A run a server of the release before 00040 assigned after the migration (a rollback, then the
+// A run a server of the release before 00041 assigned after the migration (a rollback, then the
 // roll forward) has no assignment row: the resume adopts it from the run's own columns, so it is
 // delivered and its verdict ends it (B83, B86).
 func TestAResumeAdoptsARunningRunWithoutItsAssignment(t *testing.T) {
@@ -337,7 +337,7 @@ func TestAResumeAdoptsARunningRunWithoutItsAssignment(t *testing.T) {
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'running', agent_id = $2, agent_session = $3,
-		assignment_fence = 1 WHERE id = $1`, old, keyID, hello.Session) // as the release before 00040 assigns
+		assignment_fence = 1 WHERE id = $1`, old, keyID, hello.Session) // as the release before 00041 assigns
 	require.NoError(t, err)
 
 	resumes <- struct{}{}

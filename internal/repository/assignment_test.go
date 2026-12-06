@@ -181,7 +181,7 @@ func TestARunEndedByTheLeaderGivesItsAssignmentUp(t *testing.T) {
 }
 
 // The runs agents took before the table get their assignments from their own columns, in
-// batches (00041): one per run, its id the run's; a run no agent took gets none, and a run
+// batches (00042): one per run, its id the run's; a run no agent took gets none, and a run
 // that has one keeps it.
 func TestTheAssignmentsOfEarlierAgentRunsAreFilledIn(t *testing.T) {
 	t.Parallel()
@@ -189,7 +189,7 @@ func TestTheAssignmentsOfEarlierAgentRunsAreFilledIn(t *testing.T) {
 	agent := agentKey(t, repositories)
 	template := queuedOf(t, repositories)
 	kept := assigned(t, repositories, agent, uuid.New())
-	// 2500 runs as a server before 00040 wrote them: running, finished and cancelled on the agent,
+	// 2500 runs as a server before 00041 wrote them: running, finished and cancelled on the agent,
 	// and some no agent took
 	_, err := pool.Exec(t.Context(), `
 		INSERT INTO runs (project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at,
@@ -237,7 +237,7 @@ func TestTheAssignmentsOfEarlierAgentRunsAreFilledIn(t *testing.T) {
 	require.Equal(t, filled+1, again)
 }
 
-// backfill runs 00041's statement as goose runs the NO TRANSACTION file: outside a transaction.
+// backfill runs 00042's statement as goose runs the NO TRANSACTION file: outside a transaction.
 func backfill(t *testing.T, pool interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 },
@@ -301,7 +301,7 @@ func TestAnAssignmentOfAnotherAgentThanTheRunsIsRefused(t *testing.T) {
 	require.Equal(t, model.RunStateRunning, read.State, "nothing written")
 }
 
-// A running run a server before 00040 took after the migration (a rollback and its roll forward)
+// A running run a server before 00041 took after the migration (a rollback and its roll forward)
 // has no assignment: the leader's start adopts it from the run's own columns, once, so its
 // verdict ends it (B83).
 func TestARunningRunWithoutItsAssignmentIsAdopted(t *testing.T) {
@@ -310,7 +310,7 @@ func TestARunningRunWithoutItsAssignmentIsAdopted(t *testing.T) {
 	agent, session := agentKey(t, repositories), uuid.New()
 	run := queuedOf(t, repositories)
 	_, err := pool.Exec(t.Context(), `UPDATE runs SET state = 'running', started_at = now(), agent_id = $2, agent_session = $3,
-		assignment_fence = 1 WHERE id = $1`, run.ID, agent, session) // as the release before 00040 assigns
+		assignment_fence = 1 WHERE id = $1`, run.ID, agent, session) // as the release before 00041 assigns
 	require.NoError(t, err)
 	old, err := repositories.Runs.ByID(t.Context(), run.ID)
 	require.NoError(t, err)
