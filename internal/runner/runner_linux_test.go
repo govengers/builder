@@ -599,7 +599,11 @@ func TestAStalledAgentIsALostConnection(t *testing.T) {
 		started := runnertest.Expect[protocol.Started](agent.Agent) // the agent reads nothing after it
 		begun := time.Now()
 		require.Equal(t, 1, agent.waitForExit(), testCase.script)
-		require.Less(t, time.Since(begun), 5*time.Second, testCase.script)
+		// Within its bounds (write and drain, 300 ms each), not the stall's: a runner that waited for
+		// the agent would never end, which waitForExit's 20 s catches. On a loaded sandbox with -race
+		// the end takes seconds (6.1 s seen), so the margin is wide; it still tells a bounded end from
+		// one that waits.
+		require.Less(t, time.Since(begun), 15*time.Second, testCase.script)
 		writer := testCase.writer(agent, started)
 		require.Eventually(t, func() bool { return hasEnded(writer) }, 10*time.Second, 10*time.Millisecond, testCase.script)
 	}
