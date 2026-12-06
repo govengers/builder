@@ -226,7 +226,7 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(ste
 	}
 	return model.AnswerKey{
 		Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: digest, ExecutionPolicy: s.policy,
-		Command: run.Recipe.Command, Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
+		Command: run.Recipe.Command, Units: run.Recipe.UnitsCanonical(), Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
 	}, nil
 }
 
