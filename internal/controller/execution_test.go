@@ -177,25 +177,44 @@ func TestReceivePacksKeepalivesReachTheClientWhileTheServerWorks(t *testing.T) {
 	requested := requestRun(t, application, "builder")
 	hooks := filepath.Join(application.Execution.DataDirectory, "hooks")
 	require.NoError(t, os.Rename(filepath.Join(hooks, "pre-receive"), filepath.Join(hooks, "pre-receive-original")))
-	release := filepath.Join(t.TempDir(), "release")
+	pipes := t.TempDir()
+	release, holding := filepath.Join(pipes, "release"), filepath.Join(pipes, "holding")
 	require.NoError(t, syscall.Mkfifo(release, 0o600))
-	held := "#!/bin/sh\nread -r _ < '" + release + "'\nexec \"$(dirname \"$0\")/pre-receive-original\"\n"
+	require.NoError(t, syscall.Mkfifo(holding, 0o600))
+	held := "#!/bin/sh\necho > '" + holding + "'\nread -r _ < '" + release + "'\nexec \"$(dirname \"$0\")/pre-receive-original\"\n"
 	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-receive"), []byte(held), 0o700)) //nolint:gosec // G306: a hook runs
-	// Opened for reading and writing, so the open does not wait for the hook: the line waits in the
-	// pipe until the hook reads it.
+	// Opened for reading and writing, so neither open waits for the hook: the release line waits in
+	// its pipe until the hook reads it, the hook's line in its pipe until the test does.
 	fifo, err := os.OpenFile(release, os.O_RDWR, 0) //nolint:gosec // G304: the test's own pipe
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = fifo.Close() })
+	holds, err := os.OpenFile(holding, os.O_RDWR, 0) //nolint:gosec // G304: the test's own pipe
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holds.Close() })
 	proxy := newWatchingProxy(t, application.Server.Listener.Addr().String())
 	observed := make(chan bool, 1)
 	go func() {
+		defer func() { _, _ = fifo.WriteString("go\n") }() // the hook goes on
+		// The wait for a keepalive starts once the hook holds the push, not with the push: on a
+		// loaded host git's start, the upload and index-pack may eat a wait that began before them;
+		// receive-pack sends its first keepalive after 1 s of silence (receive.keepAlive=1).
+		started := make(chan struct{})
+		go func() {
+			_, _ = holds.Read(make([]byte, 1))
+			close(started)
+		}()
+		select {
+		case <-started:
+		case <-time.After(testapplication.AwaitDeadline):
+			observed <- false
+			return
+		}
 		select {
 		case <-proxy.seen:
 			observed <- true
-		case <-time.After(10 * time.Second):
+		case <-time.After(testapplication.AwaitDeadline):
 			observed <- false
 		}
-		_, _ = fifo.WriteString("go\n") // the hook goes on
 	}()
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")

@@ -87,7 +87,7 @@ func runDispatcher(t *testing.T, dispatcher *service.Dispatcher) {
 	go func() { stopped <- dispatcher.Run(ctx) }()
 	t.Cleanup(func() {
 		stop()
-		require.NoError(t, <-stopped)
+		require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 	})
 }
 
@@ -139,7 +139,7 @@ func TestAResyncWhoseReadFailedIsTriedAgain(t *testing.T) {
 	})
 	runDispatcher(t, dispatcher)
 
-	retry := <-armed // the resync failed: one retry round is armed, nothing is tried in place
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed") // the resync failed: one retry round is armed, nothing is tried in place
 	refusing.Refuse.Store(false)
 	retry()
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the queued run the failed resync left executes")
@@ -158,8 +158,8 @@ func TestAChangeWhoseReadFailedIsReadAgain(t *testing.T) {
 	run := requestRef(t, application, commit)
 
 	refusing.Refuse.Store(true)
-	changes <- changed(run)
-	retry := <-armed
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	refusing.Refuse.Store(false)
 	retry()
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the queued run whose change was not read executes")
@@ -180,12 +180,12 @@ func TestFailedReadsOfOneRunWaitForOneRetryRoundAtATime(t *testing.T) {
 	run := requestRef(t, application, commit)
 
 	refusing.Refuse.Store(true)
-	changes <- changed(run)
-	retry := <-armed
-	changes <- changed(run) // changed again while it waits: kept once, no second round
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes") // changed again while it waits: kept once, no second round
 	for range 3 {
 		retry() // the round reads it again, and fails again: the next round is armed
-		retry = <-armed
+		retry = testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 		require.Empty(t, armed, "one round at a time")
 	}
 	refusing.Refuse.Store(false)
@@ -209,9 +209,9 @@ func TestTooManyFailedReadsBecomeOneResynchronisation(t *testing.T) {
 	older, younger := requestRef(t, application, commit), requestRef(t, application, commit)
 
 	refusing.Refuse.Store(true)
-	changes <- changed(older)
-	retry := <-armed
-	changes <- changed(younger) // a second run kept is one too many
+	testapplication.Send(t, changes, changed(older), testapplication.AwaitDeadline, "changes")
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
+	testapplication.Send(t, changes, changed(younger), testapplication.AwaitDeadline, "changes") // a second run kept is one too many
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": younger.String(), "outcome": "failure"})
 	refusing.Refuse.Store(false)
 	retry()
@@ -235,9 +235,9 @@ func TestRunsWhoseReadsFailedAreOfferedInQueuedOrder(t *testing.T) {
 	older, younger := requestRef(t, application, commit), requestRef(t, application, commit)
 
 	refusing.Refuse.Store(true)
-	changes <- changed(younger)
-	retry := <-armed
-	changes <- changed(older)
+	testapplication.Send(t, changes, changed(younger), testapplication.AwaitDeadline, "changes")
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
+	testapplication.Send(t, changes, changed(older), testapplication.AwaitDeadline, "changes")
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": older.String(), "outcome": "failure"})
 	refusing.Refuse.Store(false)
 	retry()
@@ -272,7 +272,7 @@ func TestAReadThatFailedForGoodIsReportedAndWaitsForTheNextResync(t *testing.T) 
 	require.Equal(t, model.RunStateQueued, queued.State, "the run stays queued")
 
 	refusing.Break.Store(false)
-	resyncs <- struct{}{}
+	testapplication.Send(t, resyncs, struct{}{}, testapplication.AwaitDeadline, "resyncs")
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the next resync offers it")
 	require.NoError(t, dispatcher.Ready(t.Context()))
 }
@@ -291,12 +291,12 @@ func TestAChangeWhoseReadFailedForGoodIsReportedUntilTheRunIsReadAgain(t *testin
 	application.Events.AwaitFields(t, map[string]string{"name": "run.resync", "outcome": "success"})
 
 	refusing.Break.Store(true)
-	changes <- changed(run)
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "outcome": "failure", "read.permanent": "true"})
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
 
 	refusing.Break.Store(false)
-	changes <- changed(run)
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
 	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
 		"the run's next read ends the report")
 }
@@ -316,7 +316,7 @@ func TestACancelFreesTheSlotOfAnExecutionWhoseReadFails(t *testing.T) {
 	})
 	runDispatcher(t, dispatcher)
 
-	<-refusing.Refused // the first run has the slot; its read fails
+	testapplication.Receive(t, refusing.Refused, testapplication.AwaitDeadline, "refusing.Refused") // the first run has the slot; its read fails
 	require.Eventually(t, func() bool {
 		executing, waiting := dispatcher.Counts()
 		return executing == 1 && waiting == 1
@@ -324,7 +324,7 @@ func TestACancelFreesTheSlotOfAnExecutionWhoseReadFails(t *testing.T) {
 
 	_, err := application.Runs.Cancel(asAdmin(t, application), first)
 	require.NoError(t, err)
-	changes <- changed(first)
+	testapplication.Send(t, changes, changed(first), testapplication.AwaitDeadline, "changes")
 	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": first.String(), "run.skipped": "no longer queued", "run.state": "cancelled"})
 	refusing.Refuse.Store(false)
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, second).Verdict, "the second run had the slot")
@@ -375,7 +375,7 @@ func TestAnExecutionsReadFailedForGoodIsForgottenWhenItsRunEnds(t *testing.T) {
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
 	_, err := application.Runs.Cancel(asAdmin(t, application), run)
 	require.NoError(t, err)
-	changes <- changed(run)
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
 	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
 		"the run ended: nothing waits for it")
 }
@@ -400,7 +400,7 @@ func TestAResyncReadsARunWhoseExecutionReadFailedForGood(t *testing.T) {
 	refusing.Break.Store(false)
 	_, err := application.Runs.Cancel(asAdmin(t, application), run) // the feed reports no change
 	require.NoError(t, err)
-	resyncs <- struct{}{}
+	testapplication.Send(t, resyncs, struct{}{}, testapplication.AwaitDeadline, "resyncs")
 	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
 		"the resync read the ended run")
 }
@@ -421,12 +421,12 @@ func TestAResyncEndsTheReportOfAnEndedRunWhoseChangeReadFailedForGood(t *testing
 	application.Events.AwaitFields(t, map[string]string{"name": "run.resync", "outcome": "success"})
 
 	refusing.Break.Store(true)
-	changes <- changed(run)
+	testapplication.Send(t, changes, changed(run), testapplication.AwaitDeadline, "changes")
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": run.String(), "outcome": "failure", "read.permanent": "true"})
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
 
 	refusing.Break.Store(false)
-	resyncs <- struct{}{}
+	testapplication.Send(t, resyncs, struct{}{}, testapplication.AwaitDeadline, "resyncs")
 	require.Eventually(t, func() bool { return dispatcher.Ready(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond,
 		"the clean resync read the ended run")
 }
@@ -472,9 +472,9 @@ func TestAnExecutionWhoseReadFailedReadsAgain(t *testing.T) {
 		defer close(executed)
 		executions.Execute(t.Context(), run)
 	}()
-	<-refusing.Refused
+	testapplication.Receive(t, refusing.Refused, testapplication.AwaitDeadline, "refusing.Refused")
 	refusing.Refuse.Store(false)
-	<-executed
+	testapplication.Receive(t, executed, testapplication.AwaitDeadline, "executed")
 	finished, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateFinished, finished.State, "the execution read the run again and ran it")
@@ -491,12 +491,12 @@ func TestADeadlineWhoseWriteFailedIsWrittenOnceTheRecordAnswers(t *testing.T) {
 	afterFunc, armed := timers()
 	dispatcher, _ := newDispatcher(t, application, dispatching{runs: refusing.Service, afterFunc: afterFunc, feed: scriptedFeed{}})
 	runDispatcher(t, dispatcher)
-	expire := <-armed
+	expire := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	application.Events.Await(t, "name", "run.resync") // the dispatcher reads nothing more on its own
 
 	refusing.Refuse.Store(true)
 	expire() // the deadline is due; its write to the record is refused
-	<-refusing.Refused
+	testapplication.Receive(t, refusing.Refused, testapplication.AwaitDeadline, "refusing.Refused")
 	refusing.Refuse.Store(false)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 	cancelled, err := application.Runs.ByID(t.Context(), requested.ID)
