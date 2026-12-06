@@ -209,7 +209,7 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	ctx := d.ctx
 	d.mutex.Unlock()
 	if found && agent != nil {
-		agent.settle(run, held.fence, ended.State, d.promotes(ctx, ended, held.fence))
+		agent.settle(run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence))
 	}
 }
 
@@ -405,7 +405,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		}
 		d.mutex.Unlock()
 		if err == nil && agent != nil && current.State.Ended() {
-			agent.settle(run, held.fence, current.State, d.promotes(ctx, *current, held.fence))
+			agent.settle(run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence))
 		}
 	}
 	d.mutex.Lock()

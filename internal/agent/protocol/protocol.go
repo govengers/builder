@@ -707,6 +707,9 @@ func (s *Settled) validate() error {
 	if s.Type != TypeSettled || s.Assignment == uuid.Nil {
 		return errors.New("settled: an assignment")
 	}
+	if s.Promote && s.State != "" && s.State != "finished" { // only a run that finished green is promoted (B94)
+		return errors.New("settled: promote with a state other than finished")
+	}
 	return nil
 }
 

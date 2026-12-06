@@ -219,4 +219,8 @@ func TestASettledCarriesPromote(t *testing.T) {
 	var settled protocol.Settled
 	require.NoError(t, protocol.Decode([]byte(`{"type":"settled","assignment":"`+uuid.NewString()+`","fence":1,"state":"finished"}`), &settled))
 	require.False(t, settled.Promote, "a leader before W9c promotes nothing")
+	require.Error(t, protocol.Decode([]byte(`{"type":"settled","assignment":"`+uuid.NewString()+`","fence":1,"state":"cancelled","promote":true}`), &protocol.Settled{}),
+		"promote only with finished")
+	require.NoError(t, protocol.Decode([]byte(`{"type":"settled","assignment":"`+uuid.NewString()+`","fence":1,"promote":true}`), &protocol.Settled{}),
+		"a settled without its state is not judged")
 }

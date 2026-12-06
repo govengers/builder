@@ -212,7 +212,7 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 			return nil, err
 		}
 		settled = append(settled, protocol.Settled{
-			Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State), Promote: d.promotes(ctx, *run, held.Fence),
+			Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State), Promote: d.promotes(ctx, *run, key, held.Fence),
 		})
 		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
 			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
