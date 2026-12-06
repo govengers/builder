@@ -1,0 +1,148 @@
+package checkout_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/checkout"
+	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
+	"github.com/govengers/builder/internal/model"
+)
+
+// The test binary is the fetch's supervisor too, as the agent's binary is.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "agent" && os.Args[2] == hostshare.SupervisorCommand {
+		os.Exit(hostshare.Supervise(os.Args[3:], os.Stdin, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+func TestACheckoutPreparesTheFetchedTreeAndLetsItsPinGo(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t)
+	commit := fixture.commit(map[string]string{"a.txt": "a\n", "dir/b.txt": "b\n"})
+	assignment := fixture.fetched(t, commit)
+	directory := filepath.Join(t.TempDir(), "workspace")
+
+	require.NoError(t, fixture.checkout(t, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20})(t.Context(), assignment, directory))
+
+	content, err := os.ReadFile(filepath.Join(directory, "dir", "b.txt")) //nolint:gosec // G304: the test's own workspace
+	require.NoError(t, err)
+	require.Equal(t, "b\n", string(content))
+	require.Equal(t, commit, git(t, filepath.Join(directory, ".git"), "rev-parse", "HEAD"))
+	require.Empty(t, git(t, fixture.store.GitDirectory(fixture.project), "for-each-ref", "refs/pins/"), "the run's pin went")
+}
+
+func TestACheckoutNamesB92sSummaries(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t)
+	files := map[string]string{}
+	for index := range 10 {
+		files[fmt.Sprintf("f%d.txt", index)] = "x\n"
+	}
+	commit := fixture.commit(files)
+	assignment := fixture.fetched(t, commit)
+
+	err := fixture.checkout(t, model.TreeBounds{MaximumFiles: 2, MaximumBytes: 1 << 20})(t.Context(), assignment, filepath.Join(t.TempDir(), "workspace"))
+
+	summarized, ok := errors.AsType[*execute.SummaryError](err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, "the tree cannot be written: more than 4 files and directories", summarized.Summary)
+}
+
+func TestACheckoutBeforeTheLeadersBoundsIsRefused(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t)
+	run, err := checkout.New(&checkout.Options{Store: fixture.store, Home: t.TempDir(), Bounds: &checkout.Bounds{}})
+	require.NoError(t, err)
+
+	err = run(t.Context(), execute.Assignment{Run: uuid.New(), Project: fixture.project}, t.TempDir())
+
+	require.ErrorIs(t, err, checkout.ErrNoBounds)
+}
+
+type fixture struct {
+	data       string
+	project    uuid.UUID
+	repository string
+	store      *hostshare.Store
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	created := &fixture{data: t.TempDir(), project: uuid.New()}
+	created.repository = filepath.Join(created.data, "git", created.project.String()+".git")
+	git(t, "", "init", "--quiet", "--bare", created.repository)
+	for _, name := range []string{"builder-collection.gate", "builder-collection.lock"} {
+		require.NoError(t, os.WriteFile(filepath.Join(created.repository, name), nil, 0o644)) //nolint:gosec // G306: as the server makes them
+	}
+	store, err := hostshare.New(&hostshare.Options{DataDirectory: created.data, Home: t.TempDir(), Registerer: prometheus.NewRegistry()})
+	require.NoError(t, err)
+	created.store = store
+	return created
+}
+
+func (f *fixture) commit(files map[string]string) string {
+	var listing strings.Builder
+	for name, content := range files {
+		blob := gitInput(f.repository, content, "hash-object", "-w", "--stdin")
+		fmt.Fprintf(&listing, "100644 %s\t%s\n", blob, name)
+	}
+	index := filepath.Join(os.TempDir(), "checkout-index-"+uuid.NewString())
+	defer func() { _ = os.Remove(index) }()
+	gitWith(f.repository, listing.String(), []string{"GIT_INDEX_FILE=" + index}, "update-index", "--add", "--index-info")
+	tree := gitWith(f.repository, "", []string{"GIT_INDEX_FILE=" + index}, "write-tree")
+	return gitInput(f.repository, "", "commit-tree", tree, "-m", "test")
+}
+
+// fetched pins the commit in the agent's store as the runs path does, under the run's id.
+func (f *fixture) fetched(t *testing.T, commit string) execute.Assignment {
+	t.Helper()
+	run := uuid.New()
+	_, err := f.store.Fetch(t.Context(), f.project, run.String(), commit)
+	require.NoError(t, err)
+	return execute.Assignment{Run: run, Project: f.project, Commit: commit, Tree: gitInput(f.repository, "", "rev-parse", commit+"^{tree}")}
+}
+
+func (f *fixture) checkout(t *testing.T, bounds model.TreeBounds) execute.Checkout {
+	t.Helper()
+	known := &checkout.Bounds{}
+	known.Set(bounds)
+	run, err := checkout.New(&checkout.Options{Store: f.store, Home: t.TempDir(), Bounds: known})
+	require.NoError(t, err)
+	return run
+}
+
+func git(t *testing.T, gitDirectory string, arguments ...string) string {
+	t.Helper()
+	return gitInput(gitDirectory, "", arguments...)
+}
+
+func gitInput(gitDirectory, input string, arguments ...string) string {
+	return gitWith(gitDirectory, input, nil, arguments...)
+}
+
+func gitWith(gitDirectory, input string, environment []string, arguments ...string) string {
+	if gitDirectory != "" {
+		arguments = append([]string{"--git-dir=" + gitDirectory}, arguments...)
+	}
+	command := exec.CommandContext(context.Background(), "git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.com"}, arguments...)...)
+	command.Env = append(os.Environ(), append([]string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}, environment...)...)
+	command.Stdin = strings.NewReader(input)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		panic(fmt.Sprintf("git %v: %v: %s", arguments, err, output))
+	}
+	return strings.TrimSpace(string(output))
+}
