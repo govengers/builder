@@ -438,7 +438,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 		if key.Run != settled.Run || (settled.Fence != 0 && key.Fence != settled.Fence) {
 			continue
 		}
-		m.tellSettled(key, kept, EndSettled) // before its outcome's removal: told, then forgotten
+		m.tellSettled(key, kept, EndSettled) // queued before its outcome's removal; an agent ending between them leaves an orphan log, the next start's sweep (B89)
 		switch kept.state {
 		case Received:
 			kept.state, kept.occupies = Settled, false
@@ -820,6 +820,14 @@ func (m *Machine) Flush(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// Holds says whether the machine holds a pair of run, in any state: its log is the relay's or a
+// pair's to come, never an orphan's (B89).
+func (m *Machine) Holds(run uuid.UUID) bool {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	return slices.ContainsFunc(slices.Collect(maps.Keys(m.pairs)), func(key Pair) bool { return key.Run == run })
 }
 
 // Holding says whether the agent holds a running run: it then dials at least every second (B82).

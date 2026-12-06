@@ -987,13 +987,14 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
 }
 
-// The start's leftovers include every run's log that no kept outcome names: an agent that ended
-// between a pair's end and its relay's removal left it (B89). A kept outcome's log stays.
+// The start removes every run's log that no kept outcome names and the state machine does not
+// hold: an agent that ended between a pair's end and its relay's removal left it (B89). A kept
+// outcome's log, a held run's log and an orphan's release file stay (B84).
 func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
-	kept, orphan := uuid.New(), uuid.New()
-	for _, run := range []uuid.UUID{kept, orphan} {
+	kept, held, orphan := uuid.New(), uuid.New(), uuid.New()
+	for _, run := range []uuid.UUID{kept, held, orphan} {
 		directory := execute.RunDirectory(filepath.Join(data, "agent"), run)
 		require.NoError(t, os.MkdirAll(directory, 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(directory, "log"), []byte("output\n"), 0o600))
@@ -1005,7 +1006,11 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 		Runtime: runtime, Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
-	require.NoError(t, executor.RemoveLeftovers(t.Context()))
+	orphanDirectory := execute.RunDirectory(filepath.Join(data, "agent"), orphan)
+	require.NoError(t, execute.WriteReleased(orphanDirectory, agentprotocol.Released{Type: agentprotocol.TypeReleased, Run: orphan, Fence: 1}))
+	require.NoError(t, executor.RemoveOrphanLogs(func(run uuid.UUID) bool { return run == held }))
 	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), kept), "log"))
-	require.NoDirExists(t, execute.RunDirectory(filepath.Join(data, "agent"), orphan))
+	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), held), "log"), "a held run's log stays")
+	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
+	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
 }
