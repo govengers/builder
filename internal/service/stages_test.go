@@ -72,7 +72,9 @@ func TestAnExecutedRunRecordsItsStagesInOrder(t *testing.T) {
 	require.Positive(t, *stages.CheckoutBytes)
 	require.Equal(t, int64(len("ok\n")), *stages.LogBytes, "the log's size")
 	require.Nil(t, stages.PushBegan, "a run with its commit was never pushed")
-	require.Nil(t, stages.ImageReady, "the test's runtime reports no steps of its creation; events covers them")
+	require.NotNil(t, stages.ImageReady, "the image's step is the executor's own, before the caches (B70)")
+	require.False(t, stages.ImageReady.Before(*stages.SandboxPrepared), "the image after the sandbox's preparation (B8)")
+	require.False(t, stages.SandboxCreated.Before(*stages.ImageReady), "the sandbox after its image (B8)")
 	require.Equal(t, "test", run.ServerVersion)
 
 	execution := application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.ID.String()})

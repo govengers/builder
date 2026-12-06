@@ -937,3 +937,51 @@ func TestTheOutcomeOfASetupThatFailedIsSyncedBeforeTheRecordIsWritten(t *testing
 	require.Equal(t, model.VerdictErrored, finished.Verdict)
 	require.NoFileExists(t, filepath.Join(directory, "outcome.json"), "the record holds it, the file goes")
 }
+
+// The caches of what the image's tools made are the image's (B70): a run on another image gets a
+// fresh go-build and golangci-lint cache, a run on the same image its own again, and the download
+// caches are the project's, whatever the image.
+func TestAnImageSwitchGivesTheToolsCachesAFreshStart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, commit := project(t, application)
+	fresh := true
+	executed := func() model.Job {
+		t.Helper()
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit, Fresh: &fresh}, nil)
+		require.NoError(t, err)
+		require.Equal(t, model.VerdictGreen, awaitExecution(t, application, application.AwaitIntake(t, requested.ID).ID).Verdict)
+		jobs := application.Execution.Sandboxes.Jobs()
+		return jobs[len(jobs)-1]
+	}
+	path := func(job model.Job, name string) string {
+		for _, cache := range job.Caches {
+			if cache.Name == name {
+				return cache.Path
+			}
+		}
+		t.Fatalf("no cache %s", name)
+		return ""
+	}
+
+	first := executed()
+	require.Equal(t, testapplication.DigestOf("example.com/sandbox:1"), first.ImageDigest, "the job names the image it was given")
+	require.NoError(t, os.WriteFile(filepath.Join(path(first, "go-build"), "testexpire.txt"), []byte("a result of the old tools"), 0o600))
+	application.Execution.Sandboxes.SetDigest("example.com/sandbox:1", "sha256:"+strings.Repeat("b", 64)) // the tag moved to a new image
+	switched := executed()
+	require.NotEqual(t, path(first, "go-build"), path(switched, "go-build"), "another image, a fresh build cache")
+	require.NoFileExists(t, filepath.Join(path(switched, "go-build"), "testexpire.txt"))
+	require.NotEqual(t, path(first, "golangci-lint"), path(switched, "golangci-lint"))
+	require.Equal(t, path(first, "go-mod"), path(switched, "go-mod"), "downloads are the project's")
+	require.Equal(t, path(first, "bun"), path(switched, "bun"))
+	require.Equal(t, filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-mod"), path(switched, "go-mod"))
+
+	namespace := filepath.Dir(path(switched, "go-build"))
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(namespace, old, old))
+	again := executed()
+	require.Equal(t, path(switched, "go-build"), path(again, "go-build"), "the same image, its own cache again")
+	used, err := os.Stat(namespace)
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now(), used.ModTime(), time.Hour, "every use marks it, so housekeeping keeps it")
+}

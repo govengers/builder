@@ -3,6 +3,8 @@ package service
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,8 @@ import (
 // Sandboxes run jobs: the boundary an agent takes over in version 2 (design "Parts", B50);
 // internal/client/docker is the one of M1.
 type Sandboxes interface {
+	// Image answers the image's id, pulling it when the runtime lacks it (Create's first step).
+	Image(ctx context.Context, image string, log io.Writer) (string, error)
 	Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error)
 	Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error)
 	Remove(ctx context.Context, run uuid.UUID) error
@@ -535,18 +539,22 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 		return model.Termination{}, false, err
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
-	caches, err := s.ensureCaches(run.ProjectID)
-	if err != nil {
-		return model.Termination{}, false, err
-	}
-	job.Caches = caches
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
 		return model.Termination{}, false, err
 	}
 	stages.SandboxPrepared = now()
+	// The image first: the caches of what its tools made are its own (B70).
+	job.ImageDigest, err = s.sandboxes.Image(ctx, run.Image, log)
+	stages.ImageReady = now()
+	if err != nil {
+		return model.Termination{}, false, err
+	}
+	if job.Caches, err = s.ensureCaches(run.ProjectID, job.ImageDigest); err != nil {
+		return model.Termination{}, false, err
+	}
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
 	// A failed creation still answers the steps it measured.
-	stages.ImageReady, stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.ImageReady), reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
+	stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
 	if err != nil {
 		return model.Termination{}, false, err
 	}
@@ -656,17 +664,39 @@ func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (strin
 }
 
 // ensureCaches creates the project's cache directories, owned by the server's user, which is
-// the sandbox's (B70).
-func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error) {
+// the sandbox's (B70): a download cache at <cache>/<project>/<name>, a cache of what the image's
+// tools made at <cache>/<project>/images/<sha256 of the digest>/<name>, so another image starts
+// with a fresh one and the same image keeps its own. An image's directory gets its modification
+// time set at every use: housekeeping removes the ones no run used for imageCacheLife.
+func (s *ExecutionService) ensureCaches(project uuid.UUID, digest string) ([]model.Cache, error) {
+	images := filepath.Join(s.caches, project.String(), imageCachesDirectory)
+	namespace := filepath.Join(images, imageCacheName(digest))
 	caches := make([]model.Cache, 0, len(model.SandboxCaches))
 	for _, cache := range model.SandboxCaches {
 		cache.Path = filepath.Join(s.caches, project.String(), cache.Name)
+		if cache.PerImage {
+			cache.Path = filepath.Join(namespace, cache.Name)
+		}
 		if err := os.MkdirAll(cache.Path, 0o750); err != nil {
 			return nil, fmt.Errorf("create the cache %s: %w", cache.Name, err)
 		}
 		caches = append(caches, cache)
 	}
+	used := time.Now()
+	if err := os.Chtimes(namespace, used, used); err != nil {
+		return nil, fmt.Errorf("mark the use of the image's caches: %w", err)
+	}
 	return caches, nil
+}
+
+// imageCachesDirectory holds a project's caches per image (ensureCaches).
+const imageCachesDirectory = "images"
+
+// imageCacheName is the directory of an image's caches: the sha256 of its digest, a name the
+// server writes for any runtime's form of the digest.
+func imageCacheName(digest string) string {
+	sum := sha256.Sum256([]byte(digest))
+	return hex.EncodeToString(sum[:])
 }
 
 // CountFailure counts a run that ended errored before its command ran by its failure's class

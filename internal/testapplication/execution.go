@@ -123,6 +123,16 @@ func (s *Sandboxes) Removed() []uuid.UUID {
 	return append([]uuid.UUID(nil), s.removed...)
 }
 
+// Image implements service.Sandboxes: the image's digest, pulled when it is not held.
+func (s *Sandboxes) Image(_ context.Context, image string, _ io.Writer) (string, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if digest := s.digestOf(image); digest != "" {
+		return digest, nil
+	}
+	return DigestOf(image), nil
+}
+
 // Create implements service.Sandboxes.
 func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model.Sandbox, error) {
 	s.mutex.Lock()

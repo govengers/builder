@@ -3,6 +3,8 @@ package service
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -537,7 +539,8 @@ func (s *HousekeepingService) Consolidate(ctx context.Context, project uuid.UUID
 	return nil
 }
 
-// sweepCaches removes the cache directories of projects the record does not hold.
+// sweepCaches removes the cache directories of projects the record does not hold, and of the
+// projects it holds the image caches no run used for imageCacheLife (sweepImageCaches).
 func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover, report *passReport) error {
 	caches, _, err := removing.openDirectory(removing.data, cachesDirectory, false)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -557,17 +560,71 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover,
 			return err
 		}
 		for _, id := range batch {
-			if !existing[id] {
-				inspected, err := caches.Lstat(id.String())
-				if err != nil {
-					report.failures = append(report.failures, err)
-					continue
+			if existing[id] {
+				if err := s.sweepImageCaches(ctx, removing, caches, id, report); err != nil {
+					report.failures = append(report.failures, fmt.Errorf("the image caches of project %s: %w", id, err))
 				}
-				report.discard(ctx, removing, cachesDirectory+"/"+id.String(), inspected, model.RemovedCache)
+				continue
 			}
+			inspected, err := caches.Lstat(id.String())
+			if err != nil {
+				report.failures = append(report.failures, err)
+				continue
+			}
+			report.discard(ctx, removing, cachesDirectory+"/"+id.String(), inspected, model.RemovedCache)
 		}
 	}
 	return nil
+}
+
+// imageCacheLife is how long an image's caches of a project stay after their last use (B70): far
+// longer than a run that mounts them lives (a recipe's timeout is at most a day, B61), so no
+// sandbox still writes into one that goes. The newest of a project always stays.
+const imageCacheLife = 7 * 24 * time.Hour
+
+// sweepImageCaches removes the image caches of the project (cache/<project>/images/<name>, a
+// name the server writes, 64 hex digits) whose last use (their modification time, set at every
+// mount) lies more than imageCacheLife back, but the newest one.
+func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing remover, caches *os.Root, project uuid.UUID, report *passReport) error {
+	projectCaches, _, err := removing.openDirectory(caches, project.String(), false)
+	if err != nil {
+		return ignoreMissing(err)
+	}
+	defer func() { _ = projectCaches.Close() }() // a directory handle
+	images, _, err := removing.openDirectory(projectCaches, imageCachesDirectory, false)
+	if err != nil {
+		return ignoreMissing(err)
+	}
+	defer func() { _ = images.Close() }() // a directory handle
+	names, err := directoryNames(ctx, images, isImageCacheName)
+	if err != nil {
+		return err
+	}
+	inspected := make(map[string]fs.FileInfo, len(names))
+	newest := ""
+	for _, name := range names {
+		information, err := images.Lstat(name)
+		if err != nil || !information.IsDir() {
+			continue
+		}
+		inspected[name] = information
+		if newest == "" || information.ModTime().After(inspected[newest].ModTime()) {
+			newest = name
+		}
+	}
+	expired := s.now().Add(-imageCacheLife)
+	for name, information := range inspected {
+		if name != newest && information.ModTime().Before(expired) {
+			report.discard(ctx, removing, cachesDirectory+"/"+project.String()+"/"+imageCachesDirectory+"/"+name, information, model.RemovedCache)
+		}
+	}
+	return nil
+}
+
+// isImageCacheName says whether name is one ensureCaches writes: 64 lower-case hex digits.
+func isImageCacheName(name string) bool {
+	decoded, err := hex.DecodeString(name)
+	return err == nil && len(decoded) == sha256.Size && hex.EncodeToString(decoded) == name
 }
 
 // measure records the sizes of git/, runs/ and cache/ and the age of the oldest run whose files
@@ -600,20 +657,38 @@ func (s *HousekeepingService) measure(ctx context.Context, report *passReport) e
 // server writes them, in id order; anything else is never touched. It reads the directory a
 // bounded batch at a time and stops when ctx ends.
 func directoryIDs(ctx context.Context, directory *os.Root) ([]uuid.UUID, error) {
+	names, err := directoryNames(ctx, directory, func(name string) bool {
+		id, err := uuid.Parse(name)
+		return err == nil && id.String() == name
+	})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]uuid.UUID, 0, len(names))
+	for _, name := range names {
+		ids = append(ids, uuid.MustParse(name))
+	}
+	slices.SortFunc(ids, func(left, right uuid.UUID) int { return slices.Compare(left[:], right[:]) })
+	return ids, nil
+}
+
+// directoryNames answers the names of directory's entries that keep accepts; anything else is
+// never touched. It reads the directory a bounded batch at a time and stops when ctx ends.
+func directoryNames(ctx context.Context, directory *os.Root, keep func(name string) bool) ([]string, error) {
 	listing, err := directory.Open(".")
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
 	}
 	defer func() { _ = listing.Close() }() // a directory handle
-	var ids []uuid.UUID
+	var kept []string
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		names, err := listing.Readdirnames(readBatch)
 		for _, name := range names {
-			if id, parseError := uuid.Parse(name); parseError == nil && id.String() == name {
-				ids = append(ids, id)
+			if keep(name) {
+				kept = append(kept, name)
 			}
 		}
 		if errors.Is(err, io.EOF) || len(names) == 0 {
@@ -623,8 +698,7 @@ func directoryIDs(ctx context.Context, directory *os.Root) ([]uuid.UUID, error) 
 			return nil, fmt.Errorf("list %s: %w", directory.Name(), err)
 		}
 	}
-	slices.SortFunc(ids, func(left, right uuid.UUID) int { return slices.Compare(left[:], right[:]) })
-	return ids, nil
+	return kept, nil
 }
 
 // passReport is what one pass did, for its wide event and its metrics.

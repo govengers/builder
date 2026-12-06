@@ -190,6 +190,44 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
 }
 
+// An image's caches of a project go once no run used them for a week, but the project's newest;
+// a name the server does not write is never touched (B70, B75).
+func TestAPassRemovesTheImageCachesNoRunUsedForAWeek(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	images := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images")
+	namespace := func(fill byte, age time.Duration) string {
+		directory := filepath.Join(images, strings.Repeat(string(fill), 64))
+		require.NoError(t, os.MkdirAll(filepath.Join(directory, "go-build"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(directory, "go-build", "entry"), []byte("x"), 0o600))
+		used := clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(directory, used, used))
+		return directory
+	}
+	expired := namespace('a', 10*24*time.Hour)
+	justExpired := namespace('b', 8*24*time.Hour)
+	recent := namespace('c', 2*24*time.Hour)
+	newest := namespace('d', time.Hour)
+	foreign := filepath.Join(images, "not-ours")
+	require.NoError(t, os.MkdirAll(foreign, 0o750))
+	old := clock.now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(foreign, old, old))
+
+	pass(t, application)
+
+	require.NoDirExists(t, expired)
+	require.NoDirExists(t, justExpired)
+	require.DirExists(t, recent, "used within the week")
+	require.DirExists(t, newest)
+	require.DirExists(t, foreign, "a name the server does not write")
+
+	clock.offset.Store(int64(30 * 24 * time.Hour))
+	pass(t, application)
+	require.DirExists(t, newest, "the project's newest stays, however old")
+	require.NoDirExists(t, recent)
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
@@ -403,7 +441,7 @@ func TestAPassReportsItsMeasures(t *testing.T) {
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
 	run, _ := pushedRun(t, application, "package measured\n")
 	endedAgo(t, application, run, 10*24*time.Hour)
-	cache := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-build")
+	cache := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-mod")
 	require.NoError(t, os.WriteFile(filepath.Join(cache, "entry"), []byte("cached"), 0o600))
 
 	fields := pass(t, application)
