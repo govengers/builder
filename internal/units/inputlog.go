@@ -157,8 +157,7 @@ func (r *inputReading) treePath(logged string) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("%w: %q", err, logged)
 	}
-	treePath, inside := TreePath(placed, "")
-	return treePath, inside, nil
+	return TreePath(placed, "") // place refused a process's links already
 }
 
 // place answers logged behind base, an absolute directory the log reached physically (Go logs a
@@ -224,34 +223,6 @@ func (p *placing) add(component string, physical bool) error {
 		return ErrInputUnplaced
 	}
 	return nil
-}
-
-// throughProcess says whether a path goes through a process's links to its directories and files:
-// /proc/<self, thread-self or a pid>, or one of its tasks /task/<tid>, then cwd or root, or past
-// its fd directory (a descriptor); and past /dev/fd. The fd directories' own listings lead
-// nowhere and stay readable.
-func throughProcess(components []string) bool {
-	if len(components) > 2 && components[0] == "dev" && components[1] == "fd" {
-		return true
-	}
-	if len(components) < 3 || components[0] != "proc" || !processID(components[1]) {
-		return false
-	}
-	below := components[2:]
-	if below[0] == "task" && len(below) > 2 && numeric(below[1]) {
-		below = below[2:]
-	}
-	return below[0] == "cwd" || below[0] == "root" || below[0] == "fd" && len(below) > 1
-}
-
-// processID says whether a component of /proc names a process: self, thread-self or a pid.
-func processID(component string) bool {
-	return component == "self" || component == "thread-self" || numeric(component)
-}
-
-// numeric says whether a component is a number.
-func numeric(component string) bool {
-	return component != "" && strings.Trim(component, "0123456789") == ""
 }
 
 // read adds a read of the tree to the set unless the closure keys it already.

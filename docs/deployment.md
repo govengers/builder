@@ -67,6 +67,7 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `/api/v1/version` | `LISTEN_ADDRESS` | none |
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
+| `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
 

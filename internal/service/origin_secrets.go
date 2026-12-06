@@ -169,27 +169,44 @@ func (s *OriginSecrets) RotateWebhookSecret(project model.Project, now time.Time
 	return &RotatedWebhookSecret{Secret: secret, Secrets: secrets, FormerUntil: secrets.FormerWebhookSecretUntil}, nil
 }
 
-// OpenWebhookSecrets opens the project's webhook secret and, while it is valid at now, the former
-// one; either is empty when there is none. A former secret that does not open (its key left
-// SEAL_KEYS) counts as none: it must not hold back the current one.
-func (s *OriginSecrets) OpenWebhookSecrets(project model.Project, now time.Time) (current, former string, err error) {
+// WebhookKeys are a project's webhook secrets as the webhook route verifies with them: the current
+// one and the former one with the time until which it is still accepted; either empty when absent.
+type WebhookKeys struct {
+	Current     string
+	Former      string
+	FormerUntil time.Time
+}
+
+// OpenWebhookKeys opens the project's webhook secrets. A former secret that does not open (its key
+// left SEAL_KEYS) counts as none: it must not hold back the current one.
+func (s *OriginSecrets) OpenWebhookKeys(project model.Project) (WebhookKeys, error) {
+	var keys WebhookKeys
 	if project.Secrets.WebhookSecret == nil {
-		return "", "", nil
+		return keys, nil
 	}
 	if s.sealer == nil {
-		return "", "", ErrSealingUnavailable
+		return keys, ErrSealingUnavailable
 	}
 	opened, err := s.sealer.Open(webhookData(project), *project.Secrets.WebhookSecret)
 	if err != nil {
-		return "", "", fmt.Errorf("open the webhook secret: %w", err)
+		return keys, fmt.Errorf("open the webhook secret: %w", err)
 	}
-	current = string(opened)
-	if project.Secrets.FormerWebhookSecret != nil && project.Secrets.FormerWebhookSecretUntil != nil && now.Before(*project.Secrets.FormerWebhookSecretUntil) {
-		if openedFormer, err := s.sealer.Open(webhookData(project), *project.Secrets.FormerWebhookSecret); err == nil {
-			former = string(openedFormer)
+	keys.Current = string(opened)
+	if project.Secrets.FormerWebhookSecret != nil && project.Secrets.FormerWebhookSecretUntil != nil {
+		if former, err := s.sealer.Open(webhookData(project), *project.Secrets.FormerWebhookSecret); err == nil {
+			keys.Former, keys.FormerUntil = string(former), *project.Secrets.FormerWebhookSecretUntil
 		}
 	}
-	return current, former, nil
+	return keys, nil
+}
+
+// Valid answers the secrets a delivery may be signed with at now: the former one only within its
+// 24 hours.
+func (k WebhookKeys) Valid(now time.Time) (current, former string) {
+	if k.Former != "" && now.Before(k.FormerUntil) {
+		return k.Current, k.Former
+	}
+	return k.Current, ""
 }
 
 func webhookData(project model.Project) seal.AssociatedData {

@@ -211,3 +211,8 @@ func (s *ExecutionService) UsesImageCaches(run uuid.UUID) bool {
 func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
 	return &RoomLedger{free: free, memory: func() (int64, bool) { return 0, false }}
 }
+
+// StandInKey is the key that stands in for an absent webhook secret.
+func (s *WebhookService) StandInKey() []byte {
+	return s.standIn
+}
