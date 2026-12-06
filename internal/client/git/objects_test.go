@@ -64,9 +64,9 @@ func TestATreeReadsItsEntriesAndBlobs(t *testing.T) {
 }
 
 // A listing longer than any captured output (4 MiB) streams whole: every entry, none cut, and a
-// blob far over its head's bound costs the head alone.
-func TestALongListingStreamsWhole(t *testing.T) {
-	t.Parallel()
+// blob far over its head's bound costs the head alone. Not parallel: its 40 000 entries and 8 MiB
+// blob would load the package's timed tests (the collection's windows) that run beside it.
+func TestALongListingStreamsWhole(t *testing.T) { //nolint:paralleltest // see above
 	repositories := newRepositories(t)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
