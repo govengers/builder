@@ -1,6 +1,7 @@
 package execute
 
 import (
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,3 +68,13 @@ func OnDiedTaken(options Options, taken func()) Options {
 
 // DirectoryMade is the seam between a run's directory and its temporary file.
 var DirectoryMade = &directoryMade
+
+// CopyInput copies an input into directory as placeInputs does where it cannot link.
+func CopyInput(directory string, input Input) error {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return copyInput(root, input)
+}
