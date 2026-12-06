@@ -3,7 +3,9 @@ package repository_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -274,6 +276,20 @@ func TestATieNeverHidesARed(t *testing.T) {
 	require.Equal(t, model.VerdictRed, store.replay(project, key("full"), model.TrustSnapshot).Outcome)
 }
 
+// Two rows of one key and outcome judged at the same instant: a snapshot run replays the clean one.
+func TestATieOfEqualOutcomesReplaysTheCleanRow(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	clean := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen)
+	store.store(clean)
+	store.store(execution(project, key("static"), key("full"), model.TrustSnapshot, model.VerdictGreen))
+	_, err := store.pool.Exec(t.Context(), "UPDATE unit_results SET judged_at = date_trunc('second', clock_timestamp()) WHERE project_id = $1", project)
+	require.NoError(t, err)
+
+	require.Equal(t, clean.Result.Run, store.replay(project, key("full"), model.TrustSnapshot).Run)
+}
+
 // Two projects whose units have the same static and full keys share nothing: no set, no result
 // (Working defaults of M4).
 func TestTwoProjectsShareNoSetAndNoResult(t *testing.T) {
@@ -435,6 +451,13 @@ func TestTestsPastTheBoundAreSummarised(t *testing.T) {
 	require.Positive(t, replayed.TestsOmitted)
 	require.Equal(t, 20000, len(replayed.Tests)+replayed.TestsOmitted)
 	require.Equal(t, "fail", replayed.Tests[0].Outcome, "the failed test is kept first")
+	kept, err := json.Marshal(replayed.Tests)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(kept), 1<<20, "the kept tests fit 1 MiB as the store encodes them")
+	// the failed test first, then the others in order: the next one would not have fit
+	withNext, err := json.Marshal(append(slices.Clone(replayed.Tests), executed.Result.Tests[len(replayed.Tests)-1]))
+	require.NoError(t, err)
+	require.Greater(t, len(withNext), 1<<20, "the largest prefix that fits is kept")
 }
 
 // An input set as large as B123's 1 MiB input log can name is stored.
