@@ -303,18 +303,21 @@ func TestRunAsksAgainWhenItsPushTokenWasReplaced(t *testing.T) {
 func TestRunAsksAgainForItsPushTokenOnlyOnce(t *testing.T) {
 	refused := fmt.Errorf("%w: %w", push.ErrNotSent, push.ErrTokenRefused)
 	testCases := []struct {
-		name       string
-		tokens     []string
-		pushErrors []error
-		wantTokens []string
+		name          string
+		tokens        []string
+		repeatedRunID string
+		pushErrors    []error
+		wantTokens    []string
 	}{
 		{name: "refused again", tokens: []string{pushToken, "replaced-token", "third-token"}, pushErrors: []error{refused, refused}, wantTokens: []string{pushToken, "replaced-token"}},
 		{name: "no longer waiting", tokens: []string{pushToken, ""}, pushErrors: []error{refused}, wantTokens: []string{pushToken}},
+		{name: "another run", tokens: []string{pushToken, "other-token"}, repeatedRunID: sourceRunID, pushErrors: []error{refused}, wantTokens: []string{pushToken}},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			harness := newHarness(t)
 			harness.api.tokens = testCase.tokens
+			harness.api.repeatedRunID = testCase.repeatedRunID
 			harness.pushErrors = testCase.pushErrors
 
 			require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
@@ -801,6 +804,8 @@ type fakeAPI struct {
 	// tokens, when set, are the push tokens of the requests in turn; "" answers a run that no
 	// longer waits for its push.
 	tokens []string
+	// repeatedRunID, when set, is the run every request after the first answers.
+	repeatedRunID string
 	// retryFailure, when set, is a failed first attempt the fake reports as retried.
 	retryFailure error
 	cancels      []string
@@ -825,8 +830,12 @@ func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.R
 	if len(f.tokens) > 0 {
 		token = f.tokens[min(len(f.requests), len(f.tokens))-1]
 	}
-	requested := cli.Run{ID: runID, Project: request.Project, Recipe: request.Recipe, State: cli.RunStateWaiting}
-	return cli.RequestedRun{Run: requested, RefName: "refs/runs/" + runID, PushToken: token}, nil
+	id := runID
+	if f.repeatedRunID != "" && len(f.requests) > 1 {
+		id = f.repeatedRunID
+	}
+	requested := cli.Run{ID: id, Project: request.Project, Recipe: request.Recipe, State: cli.RunStateWaiting}
+	return cli.RequestedRun{Run: requested, RefName: "refs/runs/" + id, PushToken: token}, nil
 }
 
 func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
