@@ -104,9 +104,6 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	})
 	require.NoError(t, err)
 	side.executor = executor
-	// the work directories the releases moved there hold the kernel's root-owned work/work (B101):
-	// the trash's one-shot container empties it before the data directory goes
-	t.Cleanup(func() { require.NoError(t, executor.EmptyTrash(context.Background())) })
 	ctx, cancel := context.WithCancel(context.Background())
 	watched := make(chan error, 1)
 	go func() { watched <- side.engine.Watch(ctx) }()
@@ -116,6 +113,9 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 		_ = side.engine.Close()
 	})
 	t.Cleanup(func() { side.requireNothingLeft(t) }) // runs before the stream ends
+	// the work directories the releases moved there hold the kernel's root-owned work/work (B101): the
+	// trash's one-shot container empties it before the engine closes and the data directory goes
+	t.Cleanup(func() { require.NoError(t, executor.EmptyTrash(context.Background())) })
 	select {
 	case <-opened: // events of the first sandbox reach it
 	case <-time.After(10 * time.Second):
