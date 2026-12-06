@@ -301,11 +301,14 @@ func (r *relayed) frameOf(machine *runs.Machine) func(frameType string, data []b
 
 // welcomedOf keeps a welcome's bounds of a workspace for the checkout, then tells the machine of
 // the welcome and the relay, which only reads it: the connection delivers nothing yet. The bounds
-// come first, so no assignment of the welcome runs a checkout before them.
+// come first, so no assignment of the welcome runs a checkout before them. A welcome that names
+// none (an older leader) clears earlier ones: its runs are refused at their checkout (B82).
 func (r *relayed) welcomedOf(machine *runs.Machine, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
-		if named := welcome.WorkspaceBounds; named != nil { // an older leader names none (B82)
+		if named := welcome.WorkspaceBounds; named != nil {
 			bounds.Set(model.TreeBounds{MaximumFiles: named.MaximumFiles, MaximumBytes: named.MaximumBytes})
+		} else {
+			bounds.Clear()
 		}
 		machine.Welcomed(welcome)
 		if r.relay != nil {
