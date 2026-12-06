@@ -431,6 +431,32 @@ func TestTheEndedAgentRunsCarryTheirAssignments(t *testing.T) {
 	require.True(t, ended[0].TakenBy(session))
 }
 
+// A move that raises the fence and loses its write to another raise is decided again on the
+// record that won: raising it once more is no repeat of the move that won, so it is
+// model.ErrConflict, never the other move's run answered as this one's (B83, retryLostMove).
+func TestAFenceRaiseThatLostToAnotherIsAConflict(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run := assigned(t, repositories, agent, uuid.New())
+	digest := "sha256:" + strings.Repeat("a", 64)
+	raise := func(current model.Run) (model.Run, error) { return current.ImageMoved(agent, current.Fence(), digest) }
+	calls := 0
+	_, err := repositories.Runs.Move(t.Context(), run.ID, "imageMoved", func(current model.Run) (model.Run, error) {
+		calls++
+		if calls == 1 { // another raise commits between this move's read and its write
+			_, err := repositories.Runs.Move(context.WithoutCancel(t.Context()), run.ID, "imageMoved", raise)
+			require.NoError(t, err)
+		}
+		return raise(current)
+	})
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.Equal(t, 2, calls, "decided again on the record that won")
+	latest, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), latest.Fence(), "the other raise, once")
+}
+
 // A run has one build, and each attempt of a unit one assignment (B123): a second row of either
 // is refused.
 func TestARunHasOneBuildAndOneAssignmentPerUnitAttempt(t *testing.T) {

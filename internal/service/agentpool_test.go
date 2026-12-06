@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -101,4 +102,32 @@ func TestAStaleAssignsTheRunAgainUntilTheImagesKeptMoving(t *testing.T) {
 	require.Equal(t, int64(4), ended.Fence(), "the earlier fence's stale changed nothing")
 	require.Equal(t, "errored", string(ended.Verdict))
 	require.Equal(t, "the images kept moving", ended.Summary)
+}
+
+// A stale whose write committed but whose answer was lost pauses the leader (B81); after the resume
+// the next attempt finds the run at the next fence with the digest the stale read, and its assign
+// goes all the same (B83).
+func TestAStaleWhoseAnswerWasLostStillSendsItsAssign(t *testing.T) {
+	t.Parallel()
+	held := newHeldCommitsWith(t, testapplication.ExecutionOptions{OnAgents: true})
+	application := held.application
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, commit := project(t, application)
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(2, 1, 0)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	moved := "sha256:" + strings.Repeat("e", 64)
+	held.arm("INSERT INTO assignments")
+	agent.Send(protocol.Stale{Type: protocol.TypeStale, Assignment: run, Fence: 1, Digests: map[string]string{"example.com/sandbox:1": moved}})
+	held.landAndLose(t, "SELECT count(*) FROM assignments WHERE id = $1 AND fence = 2", run)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	held.resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, int64(2), assign.Fence)
+	require.Equal(t, []protocol.ManifestImage{{Reference: "example.com/sandbox:1", Digest: moved}}, assign.Manifest)
 }
