@@ -244,4 +244,13 @@ func TestAStopMidCopyDeliversTheLog(t *testing.T) {
 			t.Log(fields)
 		}
 	}
+	recorded.mutex.Lock()
+	defer recorded.mutex.Unlock()
+	var closes []any
+	for _, fields := range recorded.fields {
+		if fields["name"] == "agent.stop" {
+			closes = append(closes, fields["agent"].(map[string]any)["close"])
+		}
+	}
+	require.Equal(t, []any{socket.StopAnswered}, closes, "the leader answered the stop's close: it read the tail first (B89)")
 }

@@ -115,6 +115,8 @@ type Socket struct {
 
 	mutex   sync.Mutex
 	current *connection // the connection that delivers, nil without one
+	// stopped says the agent's stop closed the connection (Stop): Run dials no more.
+	stopped atomic.Bool
 
 	greeted     chan struct{} // closed once the first hello was written
 	greetedOnce sync.Once
@@ -231,6 +233,9 @@ func (s *Socket) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if s.stopped.Load() {
+			return nil // the stop closed the connection: no dial follows
+		}
 		if errors.Is(ended.err, errNoWelcome) {
 			continue // the next dial starts at once (B82)
 		}
@@ -333,7 +338,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 		return ending{err: err}
 	}
 	defer func() { _ = conn.Close() }()
-	current := &connection{conn: conn, deadline: deadline}
+	current := &connection{conn: conn, deadline: deadline, ended: make(chan struct{})}
 	s.listen(current)
 	welcome, err := s.greet(current, deadline)
 	if err != nil {
@@ -359,6 +364,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	s.mutex.Lock()
 	s.current = nil
 	s.mutex.Unlock()
+	close(current.ended) // the stop's wait for the leader's close ends here
 	return ending{welcomed: true, err: err}
 }
 
@@ -452,7 +458,9 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
 			if current.closing.Load() {
-				return ctx.Err() // the leader's close came, or the close's bound passed: the stop's end
+				var closed *websocket.CloseError
+				current.answered.Store(errors.As(err, &closed))
+				return errors.Join(ctx.Err(), errStopped) // the leader's close came, or the close's bound passed
 			}
 			return err
 		}
@@ -489,7 +497,7 @@ func (s *Socket) ping(ctx context.Context, current *connection, done <-chan stru
 		case <-done:
 			return
 		case <-ctx.Done():
-			s.closeAtStop(current)
+			s.closeAtStop(current, time.Now().Add(s.rhythm.CloseTimeout))
 			return
 		case <-ticker.C:
 			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
@@ -507,16 +515,65 @@ func (s *Socket) ping(ctx context.Context, current *connection, done <-chan stru
 // the leader's frames sit unread, or one the leader writes to after the close (its ping, a
 // `settled`), answers with a reset, which on Linux discards whatever the leader had not read yet,
 // a cancelled run's log tail among it. A close that cannot be written ends the connection at once.
-func (s *Socket) closeAtStop(current *connection) {
-	current.closing.Store(true)
+func (s *Socket) closeAtStop(current *connection, deadline time.Time) {
+	if current.closing.Swap(true) {
+		return // the stop's close went out already
+	}
 	closing := websocket.FormatCloseMessage(websocket.CloseGoingAway, "the agent stops")
-	err := current.conn.WriteControl(websocket.CloseMessage, closing, time.Now().Add(writeTimeout))
+	err := current.conn.WriteControl(websocket.CloseMessage, closing, earlier(deadline, time.Now().Add(writeTimeout)))
 	if err == nil {
-		err = current.conn.SetReadDeadline(time.Now().Add(s.rhythm.CloseTimeout))
+		err = current.conn.SetReadDeadline(deadline)
 	}
 	if err != nil {
 		_ = current.conn.Close() // ends the read
 	}
+}
+
+// earlier is the earlier of two times.
+func earlier(one, other time.Time) time.Time {
+	if other.Before(one) {
+		return other
+	}
+	return one
+}
+
+// errStopped is the end of a connection the agent's stop closed.
+var errStopped = errors.New("the agent stopped")
+
+// The outcomes of Stop.
+const (
+	StopAnswered     = "answered"      // the leader answered the close: it read every frame before it
+	StopTimedOut     = "timed out"     // the bound passed first: the connection ended without the answer
+	StopNoConnection = "no connection" // nothing delivered: nothing to close
+)
+
+// Stop closes the delivering connection at the agent's stop and waits for its end, by ctx's
+// deadline and at most CloseTimeout (B86's bound): it writes 1001 and reads on until the leader's
+// close, so the frames written before it, a run's last log bytes among them, are the leader's
+// (closeAtStop); then Run dials no more. It answers how the connection ended.
+func (s *Socket) Stop(ctx context.Context) string {
+	s.stopped.Store(true)
+	s.mutex.Lock()
+	current := s.current
+	s.mutex.Unlock()
+	if current == nil {
+		return StopNoConnection
+	}
+	deadline := time.Now().Add(s.rhythm.CloseTimeout)
+	if bound, ok := ctx.Deadline(); ok {
+		deadline = earlier(deadline, bound)
+	}
+	s.closeAtStop(current, deadline)
+	select {
+	case <-current.ended:
+	case <-ctx.Done():
+		_ = current.conn.Close() // the stop's bound: the read ends now
+		<-current.ended
+	}
+	if current.answered.Load() {
+		return StopAnswered
+	}
+	return StopTimedOut
 }
 
 // isTimeout says whether err is a read deadline that passed.
@@ -531,8 +588,11 @@ type connection struct {
 	conn       *websocket.Conn
 	writing    sync.Mutex
 	delivering atomic.Bool
-	// closing says the agent's close went out at its stop: the read only waits for the leader's.
+	// closing says the agent's close went out at its stop: the read only waits for the leader's;
+	// answered says the leader's close came; ended is closed once the connection's serve ended.
 	closing    atomic.Bool
+	answered   atomic.Bool
+	ended      chan struct{}
 	deadline   time.Time
 	generation int64 // the welcome's, set before the connection is published
 }

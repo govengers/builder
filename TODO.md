@@ -14,6 +14,7 @@ it came from.
 - Leadership (W8b): the real 60 s outage (`just test-outage`, build tag `outage`) runs in no CI job: the shared workflow has no scheduled job of this repository's own recipes; until it has, run it by hand before a change of `internal/leadership` or of the pause is merged.
 - Alerts (W8b): a server paused or standby for minutes (`builder_leadership_state`) wants an alert in `deploy/prometheus` once that directory exists (pull request #12).
 - Alerts: a `promtool test rules` file for `deploy/prometheus/alerts.yml` with a firing and a recovering series per rule, run by `just check` once promtool is in the toolchain; `internal/service/alerts_test.go` proves only that the rules use registered metrics and labels (review of pull request #12, round 2).
+- Agent socket: the leader's own shutdown (AgentSocketController.Close) closes an agent's connection with 1001 without waiting for the agent's close answer, so frames still unread in the leader's kernel are reset away. Harmless alone (the next leader's welcome names its file's length and the agent sends the rest, B89), but if the agent stops at the same moment, a settled run's tail it already counted as sent is lost with its log. Complete the close handshake on the leader's side too (review of PR #166).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 

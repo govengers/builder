@@ -87,7 +87,9 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
 	go func() { ended <- created.Run(ctx) }()
 	side.stop = sync.OnceFunc(func() {
 		cancel()
-		require.ErrorIs(t, <-ended, context.Canceled)
+		if err := <-ended; err != nil { // nil: a Stop ended it, and it dialled no more
+			require.ErrorIs(t, err, context.Canceled)
+		}
 	})
 	t.Cleanup(side.stop)
 	return side
@@ -626,4 +628,48 @@ func TestALeaderThatNeverAnswersTheCloseIsLeftAfterTheCloseTimeout(t *testing.T)
 	side.stop()
 	require.Less(t, time.Since(stopping), 2*time.Second, "ended at the close's bound")
 	require.GreaterOrEqual(t, time.Since(stopping), 300*time.Millisecond, "after waiting for the leader's close")
+}
+
+// The agent's stop closes the connection by its own bound and says how it ended: answered when
+// the leader's close came, then the socket dials no more; timed out when the stop's deadline
+// passed first (B86).
+func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
+	t.Parallel()
+	for name, testCase := range map[string]struct {
+		answer  bool
+		outcome string
+	}{
+		"the leader answers":       {answer: true, outcome: socket.StopAnswered},
+		"the leader never answers": {answer: false, outcome: socket.StopTimedOut},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hold := make(chan struct{})
+			t.Cleanup(func() { close(hold) })
+			fake := newFrameServer(t, func(conn *websocket.Conn) {
+				if !testCase.answer {
+					conn.SetCloseHandler(func(int, string) error { <-hold; return nil })
+				}
+				welcome(conn)
+			})
+			rhythm := quick
+			rhythm.IdleTimeout, rhythm.CloseTimeout = time.Hour, time.Hour // only the stop's deadline bounds the close
+			side := run(t, fake.server.URL, "bld_key", rhythm)
+			<-side.welcomes
+			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+
+			stopping := time.Now()
+			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
+			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
+			if testCase.answer {
+				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
+				fake.mutex.Lock()
+				count := len(fake.dials)
+				fake.mutex.Unlock()
+				require.Equal(t, 1, count, "no dial after the stop")
+			}
+		})
+	}
 }
