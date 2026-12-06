@@ -154,7 +154,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		dispatch.verdictBackoff = options.VerdictBackoff
 	}
 	if dispatch.afterFunc == nil {
-		dispatch.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+		dispatch.afterFunc = hostAfterFunc
 	}
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
