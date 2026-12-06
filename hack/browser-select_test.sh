@@ -32,12 +32,22 @@ expect docs/design.md @smoke
 expect test/e2e/main_test.go @smoke
 expect ui/e2e/fleet.spec.ts '@smoke|fleet\.spec\.ts'
 
-# a go list that fails selects every journey (fail closed): an invalid GOFLAGS makes every go list of this call fail
-got="$(GOFLAGS=-mod=invalid just browser-select docs/design.md internal/service/run_test.go 2> /dev/null || true)"
-if [ "$got" != all ]; then
-    echo "FAIL go list failing: want 'all', got '$got'" >&2
-    failures=$((failures + 1))
-fi
+# a go list that fails selects every journey (fail closed), even for paths that alone select @smoke
+expect_failing() {
+    local name="$1" got
+    shift
+    got="$(env "$@" just browser-select docs/design.md internal/service/run.go 2> /dev/null || true)"
+    if [ "$got" != all ]; then
+        echo "FAIL go list failing ($name): want 'all', got '$got'" >&2
+        failures=$((failures + 1))
+    fi
+}
+# go list -m fails: a vendor mode without a vendor directory
+expect_failing vendor GOFLAGS=-mod=vendor
+# go list -deps fails: offline with an empty module cache
+empty_cache="$(mktemp -d)"
+trap 'rm -rf "$empty_cache"' EXIT
+expect_failing offline GOPROXY=off GOFLAGS=-mod=mod GOMODCACHE="$empty_cache"
 
 if [ "$failures" -gt 0 ]; then
     exit 1
