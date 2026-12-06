@@ -37,7 +37,7 @@ WHERE runs.state = 'finished' AND runs.finished_at >= @since::timestamptz
 ORDER BY runs.finished_at, runs.id
 LIMIT @maximum;
 
--- The day partitions' maintenance (00012, 00038) of one fact table, its parent: run_facts, and
+-- The day partitions' maintenance (00012, 00040) of one fact table, its parent: run_facts, and
 -- the fact tables of B129 alike.
 
 -- name: FactDaysDue :many

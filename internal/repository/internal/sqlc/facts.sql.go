@@ -132,7 +132,7 @@ type FactDaysDueParams struct {
 	FirstDay  pgtype.Date
 }
 
-// The day partitions' maintenance (00012, 00038) of one fact table, its parent: run_facts, and
+// The day partitions' maintenance (00012, 00040) of one fact table, its parent: run_facts, and
 // the fact tables of B129 alike.
 func (q *Queries) FactDaysDue(ctx context.Context, arg FactDaysDueParams) ([]pgtype.Date, error) {
 	rows, err := q.db.Query(ctx, factDaysDue, arg.Parent, arg.DaysAhead, arg.FirstDay)

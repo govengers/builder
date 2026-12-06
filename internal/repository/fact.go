@@ -94,7 +94,7 @@ func (r *FactRepository) Missing(ctx context.Context, since time.Time, after mod
 }
 
 // FactTable is a fact table of B41, a parent partitioned by UTC day whose partitions Maintain keeps
-// (00012, 00038): its default partition <table>_default, its staged days <table>_staged, a day's
+// (00012, 00040): its default partition <table>_default, its staged days <table>_staged, a day's
 // table <table>_YYYYMMDD.
 type FactTable string
 
@@ -144,7 +144,7 @@ func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy M
 }
 
 // maintenanceLock names the session lock of one table's maintenance: builder_run_facts_maintain
-// for run_facts, as before 00038.
+// for run_facts, as before 00040.
 func (t FactTable) maintenanceLock() string { return "builder_" + string(t) + "_maintain" }
 
 // unlockTimeout bounds the maintenance's unlock and, when that fails, the close of its session:

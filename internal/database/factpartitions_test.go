@@ -15,7 +15,7 @@ import (
 )
 
 // factMaintenance is one generation of run_facts' day maintenance as SQL: 00012's and 00028's
-// functions for run_facts by name, or 00038's, which take the parent.
+// functions for run_facts by name, or 00040's, which take the parent.
 type factMaintenance struct {
 	deleteExpired, daysDue, stage, drain, seal, validate, attach, expired, drop string
 }
@@ -45,7 +45,7 @@ var (
 	}
 )
 
-// The day maintenance taken from run_facts' own functions to the ones that take the parent (00038)
+// The day maintenance taken from run_facts' own functions to the ones that take the parent (00040)
 // leaves the same tables, rows, marks and CHECKs after the same steps on the same facts, and every
 // step answers the same: deleting the default partition's expired rows, the days due, staging,
 // draining in batches, sealing, validating, attaching, a row of a staged day rerouted into its
