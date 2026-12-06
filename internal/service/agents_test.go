@@ -195,7 +195,7 @@ func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() { _ = hub.Run(ctx) }()
-	<-records.listing
+	testapplication.Receive(t, records.listing, testapplication.AwaitDeadline, "records.listing")
 
 	connecting, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
@@ -301,7 +301,7 @@ func TestTheReconciliationRunsUntilAPassMarksEveryStaleRow(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 	cancel()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 }
 
 // revocableKeys answer an active agent key until revoke.
@@ -348,7 +348,7 @@ func TestARevocationDoesNotWaitForAReconciliation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() { _ = hub.Run(ctx) }()
-	<-records.listing // the reconciliation waits on the database
+	testapplication.Receive(t, records.listing, testapplication.AwaitDeadline, "records.listing") // the reconciliation waits on the database
 
 	keys.revoked.Store(true)
 	feed.changes <- livewire.Change{Table: "api_keys", ID: key.String()}

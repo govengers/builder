@@ -707,7 +707,7 @@ func (o IntakeOutcome) Decided() bool { return o.Run != nil }
 func (o IntakeOutcome) Queued() bool { return o.Run != nil && o.Run.State == model.RunStateQueued }
 
 // Ended says whether the intake ended the run (B92): nothing is left to try again (B66).
-func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State != model.RunStateQueued }
+func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State.Ended() }
 
 // Reconcile takes a waiting run's intake (B66, B92) and answers what it decided: the run queued,
 // or ended (a count that ran out of time, a tree over the bounds, a commit the repository lacks),
@@ -962,7 +962,8 @@ func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, c
 	dropping, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 	defer cancel()
 	if discardError := s.remote.Discard(dropping, push.Project, push.Run); discardError != nil {
-		we.Err("run.discard_error", discardError).Bool("degraded", true)
+		// The run's id in the error: the start's reconciliation shares one event among its runs.
+		we.Err("run.discard_error", fmt.Errorf("run %s: %w", push.Run, discardError)).Bool("degraded", true)
 	}
 	return refused, err
 }

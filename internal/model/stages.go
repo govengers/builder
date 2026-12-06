@@ -22,7 +22,7 @@ type Stages struct {
 	CheckoutEnded    *time.Time
 	CheckoutFiles    *int64
 	CheckoutBytes    *int64
-	SandboxPrepared  *time.Time // caches created, an earlier attempt's sandbox removed
+	SandboxPrepared  *time.Time // an earlier attempt's sandbox removed (the caches follow the image)
 	ImageReady       *time.Time // the image inspected, or pulled
 	NetworkCreated   *time.Time // the run's network
 	ContainerCreated *time.Time // the container, not started
