@@ -191,8 +191,9 @@ func (s OriginSecrets) withoutCredential(reason string) OriginSecrets {
 	return s.WithoutCredential(reason, time.Now())
 }
 
-// withoutWebhookSecrets drops the webhook secret and the former one.
-func (s OriginSecrets) withoutWebhookSecrets() OriginSecrets {
+// WithoutWebhookSecrets drops the webhook secret and the former one: the origin they were made for
+// is gone, or another host now (B110).
+func (s OriginSecrets) WithoutWebhookSecrets() OriginSecrets {
 	s.WebhookSecret, s.WebhookSecretRotatedAt, s.FormerWebhookSecret, s.FormerWebhookSecretUntil = nil, nil, nil, nil
 	return s
 }
@@ -368,7 +369,7 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
-		changed.Secrets = changed.Secrets.withoutWebhookSecrets() // a later origin gets a secret of its own
+		changed.Secrets = changed.Secrets.WithoutWebhookSecrets() // a later origin gets a secret of its own
 	}
 	if c.ClearCredential || c.ClearOriginURL {
 		changed.Secrets = changed.Secrets.withoutCredential(CredentialClearedByAdmin)

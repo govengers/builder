@@ -157,7 +157,8 @@ func (s *OriginSecrets) RotateWebhookSecret(project model.Project, now time.Time
 }
 
 // OpenWebhookSecrets opens the project's webhook secret and, while it is valid at now, the former
-// one; either is empty when there is none.
+// one; either is empty when there is none. A former secret that does not open (its key left
+// SEAL_KEYS) counts as none: it must not hold back the current one.
 func (s *OriginSecrets) OpenWebhookSecrets(project model.Project, now time.Time) (current, former string, err error) {
 	if project.Secrets.WebhookSecret == nil {
 		return "", "", nil
@@ -171,11 +172,9 @@ func (s *OriginSecrets) OpenWebhookSecrets(project model.Project, now time.Time)
 	}
 	current = string(opened)
 	if project.Secrets.FormerWebhookSecret != nil && project.Secrets.FormerWebhookSecretUntil != nil && now.Before(*project.Secrets.FormerWebhookSecretUntil) {
-		openedFormer, err := s.sealer.Open(webhookData(project), *project.Secrets.FormerWebhookSecret)
-		if err != nil {
-			return "", "", fmt.Errorf("open the former webhook secret: %w", err)
+		if openedFormer, err := s.sealer.Open(webhookData(project), *project.Secrets.FormerWebhookSecret); err == nil {
+			former = string(openedFormer)
 		}
-		former = string(openedFormer)
 	}
 	return current, former, nil
 }

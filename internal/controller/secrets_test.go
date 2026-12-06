@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -22,6 +24,12 @@ const (
 // rawAPI sends a request with the admin's key and answers the status and the raw body.
 func rawAPI(t *testing.T, application *testapplication.Application, method, path string, body any) (int, string) {
 	t.Helper()
+	return rawAPIAs(t, application, testapplication.AdminKey, "", method, path, body)
+}
+
+// rawAPIAs sends a request with the key and, when set, an Idempotency-Key.
+func rawAPIAs(t *testing.T, application *testapplication.Application, key, idempotencyKey, method, path string, body any) (int, string) {
+	t.Helper()
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -30,8 +38,11 @@ func rawAPI(t *testing.T, application *testapplication.Application, method, path
 	}
 	request, err := http.NewRequestWithContext(t.Context(), method, application.BaseURL()+path, reader)
 	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer "+testapplication.AdminKey)
+	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Content-Type", "application/json")
+	if idempotencyKey != "" {
+		request.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 	response, err := application.Server.Client().Do(request)
 	require.NoError(t, err)
 	defer func() { _ = response.Body.Close() }()
@@ -87,7 +98,8 @@ func TestTheOriginSecretsNeverLeaveTheServer(t *testing.T) {
 	require.Contains(t, both, "clearOriginCredential")
 	requireNoSecret(t, "the refusal", both, originToken)
 
-	status, rotated := rawAPI(t, application, http.MethodPost, "/projects/private/origin-webhook-secret", nil)
+	idempotency := uuid.NewString()
+	status, rotated := rawAPIAs(t, application, testapplication.AdminKey, idempotency, http.MethodPost, "/projects/private/origin-webhook-secret", nil)
 	require.Equal(t, http.StatusOK, status, rotated)
 	var secret api.OriginWebhookSecretItem
 	require.NoError(t, json.Unmarshal([]byte(rotated), &secret))
@@ -96,6 +108,12 @@ func TestTheOriginSecretsNeverLeaveTheServer(t *testing.T) {
 	status, again := rawAPI(t, application, http.MethodGet, "/projects/private", nil)
 	require.Equal(t, http.StatusOK, status)
 	requireNoSecret(t, "a later read", again, originToken, secret.Secret)
+	status, repeated := rawAPIAs(t, application, testapplication.AdminKey, idempotency, http.MethodPost, "/projects/private/origin-webhook-secret", nil)
+	require.Equal(t, http.StatusConflict, status, "a repeat of the key does not answer the secret again")
+	requireNoSecret(t, "a repeat's answer", repeated, secret.Secret)
+	var records string
+	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT coalesce(string_agg(record::text, ' '), '') FROM livewire_idempotency AS record").Scan(&records))
+	requireNoSecret(t, "the idempotency records", records, originToken, secret.Secret)
 	status, next := rawAPI(t, application, http.MethodPost, "/projects/private/origin-webhook-secret", nil)
 	require.Equal(t, http.StatusOK, status)
 	require.NotContains(t, next, secret.Secret, "a second rotation answers a new secret, never the former one")
@@ -119,4 +137,28 @@ func TestTheOriginSecretsNeverLeaveTheServer(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	require.Positive(t, audited)
+}
+
+func TestOnlyAnAdminWritesTheOriginSecretsAndOnlyForAnHTTPSOrigin(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	status, _ := rawAPI(t, application, http.MethodPost, "/projects", projectRequest("private"))
+	require.Equal(t, http.StatusCreated, status)
+	_, memberKey := application.IssueKey(t, "member", model.RoleMember)
+	credential := map[string]any{"originCredential": map[string]string{"user": "builder", "token": originToken}}
+
+	status, _ = rawAPIAs(t, application, memberKey, "", http.MethodPatch, "/projects/private", credential)
+	require.Equal(t, http.StatusForbidden, status, "a member sets no credential")
+	status, body := rawAPIAs(t, application, memberKey, "", http.MethodPost, "/projects/private/origin-webhook-secret", nil)
+	require.Equal(t, http.StatusForbidden, status, "a member makes no webhook secret")
+	require.NotContains(t, body, "whsec_")
+
+	ssh := projectRequest("by-ssh")
+	ssh.OriginURL, ssh.DefaultBranch = new("ssh://example.com/by-ssh.git"), nil
+	status, _ = rawAPI(t, application, http.MethodPost, "/projects", ssh)
+	require.Equal(t, http.StatusCreated, status)
+	status, refused := rawAPI(t, application, http.MethodPatch, "/projects/by-ssh", credential)
+	require.Equal(t, http.StatusBadRequest, status, "a credential only with an https origin")
+	require.Contains(t, refused, "originCredential")
+	requireNoSecret(t, "the refusal", refused, originToken)
 }

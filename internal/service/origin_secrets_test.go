@@ -153,3 +153,65 @@ func TestTheKeyCheckOpensACredentialForItsOrigin(t *testing.T) {
 	require.ErrorContains(t, service.NewOriginSecrets(nil).CheckKeys([]model.SealedSecret{stored}), "SEAL_KEYS is required")
 	require.NoError(t, service.NewOriginSecrets(nil).CheckKeys(nil))
 }
+
+func TestAMoveToAnotherHostClearsTheWebhookSecrets(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Secrets: newSecrets(t)})
+	require.NoError(t, err)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	ctx := (&services{keys: keys}).acting(t, model.RoleAdmin)
+	_, err = projects.Create(ctx, model.NewProject{
+		Name: "hooked", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"),
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	_, err = projects.RotateWebhookSecret(ctx, "hooked")
+	require.NoError(t, err)
+	_, err = projects.RotateWebhookSecret(ctx, "hooked") // a former secret too
+	require.NoError(t, err)
+
+	samePlace, err := projects.Update(ctx, "hooked", model.ProjectChange{OriginURL: new("https://example.com/b.git")})
+	require.NoError(t, err)
+	require.NotNil(t, samePlace.Secrets.WebhookSecret, "the same scheme, host and port keep it")
+	moved, err := projects.Update(ctx, "hooked", model.ProjectChange{OriginURL: new("https://example.org/a.git")})
+
+	require.NoError(t, err)
+	require.Nil(t, moved.Secrets.WebhookSecret, "the former host knows it and could sign deliveries")
+	require.Nil(t, moved.Secrets.FormerWebhookSecret)
+}
+
+func TestAWebhookSecretOpensOnlyForItsProject(t *testing.T) {
+	t.Parallel()
+	secrets := newSecrets(t)
+	project := model.Project{ID: uuid.New()}
+	rotated, err := secrets.RotateWebhookSecret(project, time.Now())
+	require.NoError(t, err)
+	project.Secrets = rotated.Secrets
+	current, _, err := secrets.OpenWebhookSecrets(project, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, rotated.Secret, current)
+
+	other := project
+	other.ID = uuid.New()
+	_, _, err = secrets.OpenWebhookSecrets(other, time.Now())
+	require.Error(t, err, "a value moved to another project does not open")
+}
+
+func TestAFormerWebhookSecretThatDoesNotOpenHoldsNothingBack(t *testing.T) {
+	t.Parallel()
+	secrets := newSecrets(t)
+	project := model.Project{ID: uuid.New()}
+	rotated, err := secrets.RotateWebhookSecret(project, time.Now())
+	require.NoError(t, err)
+	project.Secrets = rotated.Secrets
+	until := time.Now().Add(time.Hour)
+	project.Secrets.FormerWebhookSecret, project.Secrets.FormerWebhookSecretUntil = new("v1.gone.AAAA"), &until
+
+	current, former, err := secrets.OpenWebhookSecrets(project, time.Now())
+
+	require.NoError(t, err)
+	require.Equal(t, rotated.Secret, current)
+	require.Empty(t, former, "its key left SEAL_KEYS: no former secret")
+}
