@@ -240,6 +240,13 @@ func finishedOf(run uuid.UUID) func(any) bool {
 	return func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Assignment == run }
 }
 
+func acceptedOf(assignment uuid.UUID) func(any) bool {
+	return func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeAccepted && e.Assignment == assignment
+	}
+}
+
 func releasedOf(run uuid.UUID) func(any) bool {
 	return func(frame any) bool { r, ok := frame.(protocol.Released); return ok && r.Assignment == run }
 }
@@ -449,10 +456,16 @@ func TestAnAssignWithoutAFreeSlotWaits(t *testing.T) {
 	first, second := uuid.New(), uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, first, 1, 1)))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, second, 1, 2)))
-	// The capacity that acknowledges the second assign goes after the starts it allows: none.
+	// The capacity that acknowledges the second assign goes after the starts it allows: none. A
+	// start is its accepted, queued under the machine's lock; the executor is called later, on a
+	// goroutine of its own, so its calls say nothing about the order.
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).SeenSeq == 2 }, 5*time.Second, 5*time.Millisecond)
-	require.Equal(t, []runs.Pair{{Assignment: first, Fence: 1}}, agent.executions.callsOf(), "the second waits")
-	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free)
+	sent := agent.wire.sent()
+	require.Equal(t, 1, count(sent, acceptedOf(first)), "the first starts")
+	require.Zero(t, count(sent, acceptedOf(second)), "the second waits")
+	require.Equal(t, 0, lastCapacity(sent).Free)
+	require.Eventually(t, func() bool { return len(agent.executions.callsOf()) > 0 }, 5*time.Second, 5*time.Millisecond)
+	require.Equal(t, []runs.Pair{{Assignment: first, Fence: 1}}, agent.executions.callsOf(), "only the first executes")
 	agent.executions.end(runs.Pair{Assignment: first, Fence: 1})
 	agent.wire.await(t, func(frame any) bool {
 		e, ok := frame.(protocol.AssignmentEvent)

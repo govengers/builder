@@ -301,7 +301,7 @@ func (s *Socket) connect(ctx context.Context) ending {
 		ended.code = closed.Code
 		we.Int("agent.close_code", closed.Code)
 	}
-	if errors.Is(ended.err, errStopped) && closed == nil {
+	if errors.Is(ended.err, errStopped) && !leadersClose(ended.err) {
 		// The stop's close went unanswered: the leader may lack what it had not read (B89).
 		we.Bool("agent.close_unanswered", true).Bool("degraded", true)
 	}
@@ -391,7 +391,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	s.mutex.Lock()
 	s.current = nil
 	s.mutex.Unlock()
-	close(current.ended) // the stop's wait for the leader's close ends here
+	current.end(we)
 	return ending{welcomed: true, err: err}
 }
 
@@ -505,14 +505,7 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 	for {
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
-			if current.closing.Load() {
-				var closed *websocket.CloseError
-				current.answered.Store(errors.As(err, &closed))
-				// The read's own end, the leader's close (its code) or the close's bound, stays on the
-				// connection's event (connect); errStopped says it was the stop's.
-				return errors.Join(err, errStopped)
-			}
-			return err
+			return current.readEnded(err)
 		}
 		if current.closing.Load() {
 			continue // after the agent's close the leader's frames are read only to reach its close
@@ -594,6 +587,13 @@ func earlier(one, other time.Time) time.Time {
 	return one
 }
 
+// leadersClose says whether err is the leader's close frame: gorilla reports a connection that
+// ended without one as a close too, with 1006 (abnormal closure), which no peer sends.
+func leadersClose(err error) bool {
+	var closed *websocket.CloseError
+	return errors.As(err, &closed) && closed.Code != websocket.CloseAbnormalClosure
+}
+
 // errStopped is the end of a connection the agent's stop closed.
 var errStopped = errors.New("the agent stopped")
 
@@ -601,6 +601,7 @@ var errStopped = errors.New("the agent stopped")
 const (
 	StopAnswered     = "answered"      // the leader answered the close: it read every frame before it
 	StopTimedOut     = "timed out"     // the bound passed first: the connection ended without the answer
+	StopEnded        = "ended"         // the connection ended otherwise first (a reset, an EOF): no answer
 	StopNoConnection = "no connection" // nothing delivered: nothing to close
 )
 
@@ -624,13 +625,17 @@ func (s *Socket) Stop(ctx context.Context) string {
 	select {
 	case <-current.ended:
 	case <-ctx.Done():
-		_ = current.conn.Close() // the stop's bound: the read ends now
+		current.timedOut.Store(true) // the stop's bound: the read ends now
+		_ = current.conn.Close()
 		<-current.ended
 	}
-	if current.answered.Load() {
+	switch {
+	case current.answered.Load():
 		return StopAnswered
+	case current.timedOut.Load():
+		return StopTimedOut
 	}
-	return StopTimedOut
+	return StopEnded
 }
 
 // isTimeout says whether err is a read deadline that passed.
@@ -649,11 +654,35 @@ type connection struct {
 	// answered says the leader's close came; ended is closed once the connection's serve ended.
 	closing  atomic.Bool
 	answered atomic.Bool
+	timedOut atomic.Bool // the close's wait ended by a deadline, the read's or the stop's
 	ended    chan struct{}
 	// closeBy is the close's read deadline, in Unix nanoseconds, stored before closing is set.
 	closeBy    atomic.Int64
 	deadline   time.Time
 	generation int64 // the welcome's, set before the connection is published
+}
+
+// readEnded is the end of the connection's read with err. After the stop's close it notes how
+// the wait ended, the leader's close or a deadline, and keeps the read's own error (its close code
+// for connect's event) with errStopped.
+func (c *connection) readEnded(err error) error {
+	if !c.closing.Load() {
+		return err
+	}
+	c.answered.Store(leadersClose(err))
+	if isTimeout(err) {
+		c.timedOut.Store(true)
+	}
+	return errors.Join(err, errStopped)
+}
+
+// end ends the connection's serve: a close that waited out its deadline says so on the
+// connection's event, and the stop's wait (Stop) ends here.
+func (c *connection) end(we *wideevent.Event) {
+	if c.timedOut.Load() {
+		we.Bool("agent.close_timed_out", true)
+	}
+	close(c.ended)
 }
 
 // closeDeadline is the read deadline of the stop's close.
