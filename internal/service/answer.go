@@ -63,9 +63,9 @@ type AnswerServiceOptions struct {
 
 // NewAnswerService fails without a dependency or when its metrics are registered already.
 func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
-	if options == nil || options.RunService == nil || options.RunRepository == nil || options.Remote == nil || options.Images == nil ||
+	if options == nil || options.RunService == nil || options.RunRepository == nil || options.Remote == nil || (!options.Disabled && options.Images == nil) ||
 		options.Logs == nil || options.ExecutionPolicy == "" || options.Emitter == nil || options.MaximumAge <= 0 || options.Registerer == nil {
-		return nil, errors.New("answer service: the services, repository, Remote, Images, Logs, ExecutionPolicy, Emitter, Registerer and a positive MaximumAge are required")
+		return nil, errors.New("answer service: the services, repository, Remote, Images (unless Disabled), Logs, ExecutionPolicy, Emitter, Registerer and a positive MaximumAge are required")
 	}
 	service := &AnswerService{
 		runs: options.RunService, records: options.RunRepository, remote: options.Remote, images: options.Images, logs: options.Logs,

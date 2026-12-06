@@ -70,7 +70,7 @@ func TestAHelloNamesAnArchitectureGoAccepts(t *testing.T) {
 func TestAWelcomesWorkspaceBoundsArePositiveOrMissing(t *testing.T) {
 	t.Parallel()
 	welcome := protocol.Welcome{
-		Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{}, PoolTargets: []json.RawMessage{},
+		Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{}, PoolTargets: []protocol.PoolTarget{},
 		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: 2, MaximumBytes: 3},
 	}
 	data, err := json.Marshal(welcome)
@@ -153,4 +153,34 @@ func TestAResultsReferenceNamesResultsAFrameCanCarry(t *testing.T) {
 			require.ErrorIs(t, protocol.Decode(hello, &protocol.Hello{}), protocol.ErrMalformed, "the hello's held entry: %+v", reference)
 		}
 	}
+}
+
+// The pool's frames (B83, B91): targets name their project and image under a generation, a report
+// and a stale answer name image ids, and a stale answer names what it read.
+func TestThePoolsFramesCarryWhatTheyNeed(t *testing.T) {
+	t.Parallel()
+	project, digest := uuid.New(), "sha256:"+strings.Repeat("ab", 32)
+	encode := func(frame any) []byte {
+		data, err := json.Marshal(frame)
+		require.NoError(t, err)
+		return data
+	}
+	target := protocol.PoolTarget{Project: project, Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}}
+	require.NoError(t, protocol.Decode(encode(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: 1, Targets: []protocol.PoolTarget{target}}), &protocol.PoolTargets{}))
+	require.ErrorIs(t, protocol.Decode(encode(protocol.PoolTargets{Type: protocol.TypePoolTargets, Targets: []protocol.PoolTarget{target}}), &protocol.PoolTargets{}),
+		protocol.ErrMalformed, "no generation")
+	require.ErrorIs(t, protocol.Decode(encode(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: 1, Targets: []protocol.PoolTarget{{Project: project}}}), &protocol.PoolTargets{}),
+		protocol.ErrMalformed, "a target without its image")
+	require.ErrorIs(t, protocol.Decode(encode(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, PoolTargets: []protocol.PoolTarget{{Image: "x"}}}), &protocol.Welcome{}),
+		protocol.ErrMalformed, "the welcome's targets are checked too")
+
+	report := protocol.Pool{Type: protocol.TypePool, Generation: 1, Projects: []protocol.PoolProject{{Project: project, Digests: map[string]string{target.Image: digest}}}}
+	require.NoError(t, protocol.Decode(encode(report), &protocol.Pool{}))
+	report.Projects[0].Digests[target.Image] = "latest"
+	require.ErrorIs(t, protocol.Decode(encode(report), &protocol.Pool{}), protocol.ErrMalformed, "a digest that is no image id")
+
+	stale := protocol.Stale{Type: protocol.TypeStale, Assignment: uuid.New(), Fence: 1, Digests: map[string]string{target.Image: digest}}
+	require.NoError(t, protocol.Decode(encode(stale), &protocol.Stale{}))
+	stale.Digests = nil
+	require.ErrorIs(t, protocol.Decode(encode(stale), &protocol.Stale{}), protocol.ErrMalformed, "a stale answer names the digests it read")
 }

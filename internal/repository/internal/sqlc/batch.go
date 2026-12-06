@@ -297,3 +297,121 @@ func (b *InsertRunFactBatchResults) Close() error {
 	b.closed = true
 	return b.br.Close()
 }
+
+const insertUnitAttemptFact = `-- name: InsertUnitAttemptFact :batchexec
+INSERT INTO unit_attempt_facts (
+    run_id, finished_on, finished_at, project_id, project, recipe, unit, directory, attempt, source, outcome,
+    duration_milliseconds, retry, notice, full_key, assignment_id, agent_id, agent_session, queue_milliseconds,
+    deliver_milliseconds, fetch_milliseconds, claim_milliseconds, fixtures_milliseconds, apply_milliseconds,
+    handoff_milliseconds, command_milliseconds, collect_milliseconds, report_milliseconds, tests_omitted
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+    $12, $13, $14, $15, $16, $17,
+    $18, $19, $20, $21,
+    $22, $23, $24,
+    $25, $26, $27,
+    $28, $29
+)
+ON CONFLICT (finished_on, run_id, unit, attempt) DO NOTHING
+`
+
+type InsertUnitAttemptFactBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type InsertUnitAttemptFactParams struct {
+	RunID                uuid.UUID
+	FinishedOn           pgtype.Date
+	FinishedAt           time.Time
+	ProjectID            uuid.UUID
+	Project              string
+	Recipe               string
+	Unit                 string
+	Directory            string
+	Attempt              int64
+	Source               string
+	Outcome              string
+	DurationMilliseconds *int64
+	Retry                bool
+	Notice               *string
+	FullKey              []byte
+	AssignmentID         *uuid.UUID
+	AgentID              *uuid.UUID
+	AgentSession         *uuid.UUID
+	QueueMilliseconds    *int64
+	DeliverMilliseconds  *int64
+	FetchMilliseconds    *int64
+	ClaimMilliseconds    *int64
+	FixturesMilliseconds *int64
+	ApplyMilliseconds    *int64
+	HandoffMilliseconds  *int64
+	CommandMilliseconds  *int64
+	CollectMilliseconds  *int64
+	ReportMilliseconds   *int64
+	TestsOmitted         int64
+}
+
+// One fact per decided unit attempt of a finished run (B129), written with the run's fact in its
+// transaction; a fact that exists already (a second replica, a catch-up) is kept as it is.
+func (q *Queries) InsertUnitAttemptFact(ctx context.Context, arg []InsertUnitAttemptFactParams) *InsertUnitAttemptFactBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.RunID,
+			a.FinishedOn,
+			a.FinishedAt,
+			a.ProjectID,
+			a.Project,
+			a.Recipe,
+			a.Unit,
+			a.Directory,
+			a.Attempt,
+			a.Source,
+			a.Outcome,
+			a.DurationMilliseconds,
+			a.Retry,
+			a.Notice,
+			a.FullKey,
+			a.AssignmentID,
+			a.AgentID,
+			a.AgentSession,
+			a.QueueMilliseconds,
+			a.DeliverMilliseconds,
+			a.FetchMilliseconds,
+			a.ClaimMilliseconds,
+			a.FixturesMilliseconds,
+			a.ApplyMilliseconds,
+			a.HandoffMilliseconds,
+			a.CommandMilliseconds,
+			a.CollectMilliseconds,
+			a.ReportMilliseconds,
+			a.TestsOmitted,
+		}
+		batch.Queue(insertUnitAttemptFact, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &InsertUnitAttemptFactBatchResults{br, len(arg), false}
+}
+
+func (b *InsertUnitAttemptFactBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *InsertUnitAttemptFactBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}

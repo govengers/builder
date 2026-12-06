@@ -73,6 +73,9 @@ func runtimeStreaming(t *testing.T, streams bool) (string, func(), *atomic.Int32
 			writer.WriteHeader(http.StatusOK)
 			writer.(http.Flusher).Flush()
 			<-request.Context().Done()
+		case strings.Contains(request.URL.Path, "/images/") && strings.HasSuffix(request.URL.Path, "/json"):
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"Id":"` + runtimeImageID + `"}`)) // every image is the same one
 		default:
 			http.NotFound(writer, request)
 		}

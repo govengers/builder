@@ -1218,3 +1218,13 @@ func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) 
 	_, err = application.Execution.LogService.Follow(t.Context(), run)
 	require.ErrorIs(t, err, model.ErrFilesPruned, "the mark landed: the log is closed for good")
 }
+
+// Under the agents the server has no container runtime (W8g): a pass asks none and completes.
+func TestAPassUnderTheAgentsAsksNoRuntime(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	// a run's directory, whose sweep asks which runs are in use
+	require.NoError(t, os.MkdirAll(filepath.Join(application.Execution.DataDirectory, "runs", uuid.NewString()), 0o750))
+	fields := pass(t, application)
+	require.NotNil(t, fields["housekeeping"], "the pass ran to its end")
+}

@@ -255,21 +255,17 @@ func (s *Socket) Run(ctx context.Context) error {
 }
 
 // healable says whether a leader's return can heal a loss that ended with code: not a refused key
-// (4401), which waits for an admin, nor another version (4409), which waits for an upgrade, nor
+// (4401), which waits for an admin, nor another version (4409), which waits for an upgrade, nor a
+// server that executes the runs itself (4410), which waits for its host's switch, nor
 // another connection of the key that replaced this one (4000), whatever the agent holds. Each is
 // dialled again at the backoff, without the holding cap.
 func healable(code int) bool {
-	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseReplaced
+	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseServerExecutes && code != protocol.CloseReplaced
 }
 
-// pause waits before the next dial: wait with up to a fifth of jitter, then at most BackoffCap,
-// and at most HoldingCap while the agent holds a running run and a leader's return can heal the
-// loss (B82).
+// pause waits before the next dial for nextWait's time (B82).
 func (s *Socket) pause(ctx context.Context, wait time.Duration, healable bool) error {
-	wait = min(wait+rand.N(wait/5+1), s.rhythm.BackoffCap) //nolint:gosec // G404: jitter needs no cryptographic randomness
-	if healable && s.holding != nil && s.holding() {
-		wait = min(wait, s.rhythm.HoldingCap)
-	}
+	wait = s.rhythm.nextWait(wait, rand.N(wait/5+1), healable, s.holding != nil && s.holding()) //nolint:gosec // G404: jitter needs no cryptographic randomness
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
@@ -278,6 +274,17 @@ func (s *Socket) pause(ctx context.Context, wait time.Duration, healable bool) e
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// nextWait is the wait before the next dial (B82): the backoff wait with jitter (up to a fifth of
+// it, drawn by the caller), then at most BackoffCap, and at most HoldingCap while the agent holds a
+// running run and a leader's return can heal the loss.
+func (r Rhythm) nextWait(wait, jitter time.Duration, healable, holding bool) time.Duration {
+	wait = min(wait+jitter, r.BackoffCap)
+	if healable && holding {
+		wait = min(wait, r.HoldingCap)
+	}
+	return wait
 }
 
 // errNoWelcome is a dial that got no welcome in time.
@@ -322,9 +329,10 @@ func (s *Socket) connect(ctx context.Context) ending {
 const versionSayInterval = time.Minute
 
 // sayRefusal says whether a connection that ended with code goes on a wide event: every one but a
-// refusal for another version, which only once per versionSayInterval.
+// refusal for another version or by a server that executes itself, which only once per
+// versionSayInterval.
 func (s *Socket) sayRefusal(code int, now time.Time) bool {
-	if code != protocol.CloseVersion {
+	if code != protocol.CloseVersion && code != protocol.CloseServerExecutes {
 		return true
 	}
 	if !s.versionSaid.IsZero() && now.Sub(s.versionSaid) < versionSayInterval {

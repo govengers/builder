@@ -38,7 +38,7 @@ func ProjectFields() query.Fields {
 // ProjectRepository stores projects and their recipes.
 type ProjectRepository struct {
 	transactions transactions
-	mirroredPage int32 // how many projects one read of the mirrored ones answers
+	mirroredPage int32 // how many projects one read of a list of them answers: the mirrored ones, the images
 	keyIDBound   int32 // how many key IDs in use the start check reads at most
 }
 
@@ -386,6 +386,26 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 			return ids, nil
 		}
 		after = page[len(page)-1]
+	}
+}
+
+// Images answers every project's id and image, the pool's targets (B91), page by page.
+func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	var images []model.ProjectImage
+	after := uuid.Nil
+	for {
+		page, err := queries.ListProjectImages(ctx, sqlc.ListProjectImagesParams{After: after, PageSize: r.mirroredPage})
+		if err != nil {
+			return nil, fmt.Errorf("projects' images: %w", mapError(err))
+		}
+		for _, row := range page {
+			images = append(images, model.ProjectImage{Project: row.ID, Image: row.Image})
+		}
+		if len(page) < int(r.mirroredPage) {
+			return images, nil
+		}
+		after = page[len(page)-1].ID
 	}
 }
 

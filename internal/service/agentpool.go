@@ -1,0 +1,176 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
+)
+
+// PoolProjects reads the pool's targets from the record: every project's image (B91).
+type PoolProjects interface {
+	Images(ctx context.Context) ([]model.ProjectImage, error)
+}
+
+// agentPool is the leader's side of the agents' pool (B83, B91), the first step of W9b: the
+// targets it sends, each change under a generation of its own, and the newest report of every
+// agent, whose digests resolve a run's manifest at its assignment. Ready sandboxes are W9b's: every
+// target asks for none, so a report names the targets' digests only.
+type agentPool struct {
+	projects PoolProjects
+
+	mutex      sync.Mutex
+	generation int64
+	targets    []protocol.PoolTarget
+	// reports are the newest report of each agent: per project, the digest it read per reference.
+	reports map[uuid.UUID]map[uuid.UUID]map[string]string
+}
+
+func newAgentPool(projects PoolProjects) *agentPool {
+	return &agentPool{projects: projects, targets: []protocol.PoolTarget{}, reports: map[uuid.UUID]map[uuid.UUID]map[string]string{}}
+}
+
+// Targets answers the current targets and their generation, a welcome's (B91).
+func (p *agentPool) Targets() ([]protocol.PoolTarget, int64) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.targets), p.generation
+}
+
+// refresh reads the targets from the record; changed, they get the next generation and the frame
+// that announces them, nil otherwise.
+func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) {
+	images, err := p.projects.Images(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("the pool's targets: %w", err)
+	}
+	targets := make([]protocol.PoolTarget, 0, len(images))
+	for _, image := range images {
+		targets = append(targets, protocol.PoolTarget{Project: image.Project, Image: image.Image, Fixtures: []json.RawMessage{}})
+	}
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.generation > 0 && slices.EqualFunc(p.targets, targets, sameTarget) {
+		return nil, nil //nolint:nilnil // nothing changed: no frame
+	}
+	p.generation++
+	p.targets = targets
+	return &protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: p.generation, Targets: slices.Clone(targets)}, nil
+}
+
+// sameTarget says whether two targets ask the same of an agent.
+func sameTarget(left, right protocol.PoolTarget) bool {
+	return left.Project == right.Project && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
+}
+
+// report keeps an agent's newest report, replacing the one before.
+func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
+	projects := make(map[uuid.UUID]map[string]string, len(pool.Projects))
+	for _, project := range pool.Projects {
+		projects[project.Project] = project.Digests
+	}
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.reports[agent] = projects
+}
+
+// forget drops an agent's report: its connection ended, its runtime may change meanwhile.
+func (p *agentPool) forget(agent uuid.UUID) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	delete(p.reports, agent)
+}
+
+// Digest answers the digest of reference in the agent's newest report of project (B83), empty when
+// it reported none: the manifest's entry then means the agent's current digest.
+func (p *agentPool) Digest(agent, project uuid.UUID, reference string) string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return p.reports[agent][project][reference]
+}
+
+// refreshPool reads the targets again and sends a change to every current connection (B91); a
+// failed read is said and leaves the targets as they were, until the next change or resynchronisation.
+func (h *AgentHub) refreshPool(ctx context.Context) {
+	frame, err := h.pool.refresh(ctx)
+	if err != nil {
+		we := wideevent.Begin(h.emitter, "agent.pool_targets")
+		we.Bool("degraded", true).Failure(err)
+		we.Emit()
+		return
+	}
+	if frame == nil {
+		return
+	}
+	h.mutex.Lock()
+	links := make([]*agentLink, 0, len(h.current))
+	for _, link := range h.current {
+		if link.welcomed { // one not welcomed yet gets the change from PoolWelcomed
+			links = append(links, link)
+		}
+	}
+	h.mutex.Unlock()
+	for _, link := range links {
+		_ = link.connection.Send(*frame) // a failed send ends the connection; the next welcome names the targets
+	}
+}
+
+// refreshPoolUntil refreshes the pool's targets at every wake until ctx ends (AgentHub.Run).
+func (h *AgentHub) refreshPoolUntil(ctx context.Context, wake <-chan struct{}) {
+	defer func() { _ = recover() }() // CON-001: a panic here only ends the pool's refreshes
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+			h.refreshPool(ctx)
+		}
+	}
+}
+
+// PoolWelcomed notes that the connection's welcome went out with the targets of sent (B91): from
+// now on a change reaches it, and one that came between the welcome's read and now is sent at once.
+func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
+	h.mutex.Lock()
+	link, found := h.current[key]
+	current := found && link.generation == generation
+	if current {
+		link.welcomed = true
+	}
+	h.mutex.Unlock()
+	if !current {
+		return
+	}
+	targets, now := h.pool.Targets()
+	if now > sent {
+		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targets})
+	}
+}
+
+// PoolTargets answers the pool's targets and their generation for a welcome (B91).
+func (h *AgentHub) PoolTargets() ([]protocol.PoolTarget, int64) {
+	return h.pool.Targets()
+}
+
+// PoolDigest answers the digest of reference the agent last reported for project, empty without one
+// (B83: the manifest's entry is then the agent's current digest).
+func (h *AgentHub) PoolDigest(agent, project uuid.UUID, reference string) string {
+	return h.pool.Digest(agent, project, reference)
+}
+
+// receivePool takes a pool report of an agent's current connection (B91).
+func (h *AgentHub) receivePool(key uuid.UUID, frame []byte) error {
+	var pool protocol.Pool
+	if err := protocol.Decode(frame, &pool); err != nil {
+		return err
+	}
+	h.pool.report(key, pool)
+	return nil
+}

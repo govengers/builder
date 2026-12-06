@@ -31,7 +31,7 @@ func newAgents(options *applicationOptions, businessServices *services, feedErro
 	}
 	businessServices.agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: businessServices.agentRecords, AgentKeys: businessServices.keyRecords, Leadership: options.Leader,
-		ChangeFeed: options.Leader.Feed(listener), Emitter: options.Emitter, Grace: options.AgentGrace, Registerer: options.Metrics,
+		ChangeFeed: options.Leader.Feed(listener), Emitter: options.Emitter, Grace: options.AgentGrace, PoolProjects: businessServices.projectRecords, Registerer: options.Metrics,
 		Namespace: server.Namespace,
 	})
 	if err != nil {
@@ -39,6 +39,7 @@ func newAgents(options *applicationOptions, businessServices *services, feedErro
 	}
 	sockets, err := controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
 		AgentHub: businessServices.agents, KeyService: businessServices.keys, WorkspaceBounds: options.Execution.treeBounds(),
+		ServerExecutes: options.Execution.executionMode == executionServer,
 	})
 	if err != nil {
 		return nil, err

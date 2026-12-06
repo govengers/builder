@@ -28,8 +28,9 @@ import (
 const AgentGrace = 75 * time.Second
 
 // newAgents wires the hub on a change feed of its own and the agents' socket, as the server does;
-// the socket's welcome names the application's bounds of a workspace.
-func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm controller.AgentRhythm, bounds model.TreeBounds) {
+// the socket's welcome names the application's bounds of a workspace, and it refuses every agent
+// when the server executes the runs itself (ExecutionOptions.ServerExecutes).
+func (a *Application) newAgents(t *testing.T, repositories *Repositories, options ExecutionOptions) {
 	t.Helper()
 	pool := a.Pool
 	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -45,11 +46,11 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 	a.AgentMetrics = prometheus.NewRegistry()
 	a.Agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: repositories.Agents, AgentKeys: repositories.Keys, Leadership: leader, ChangeFeed: a.feed(listener),
-		Emitter: a.Events, Grace: AgentGrace, Registerer: a.AgentMetrics, Namespace: server.Namespace,
+		Emitter: a.Events, Grace: AgentGrace, PoolProjects: repositories.Projects, Registerer: a.AgentMetrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	a.AgentSockets, err = controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
-		AgentHub: a.Agents, KeyService: a.Keys, Rhythm: rhythm, WorkspaceBounds: bounds,
+		AgentHub: a.Agents, KeyService: a.Keys, Rhythm: options.AgentRhythm, WorkspaceBounds: treeBounds(options), ServerExecutes: options.ServerExecutes,
 	})
 	require.NoError(t, err)
 }

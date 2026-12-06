@@ -702,6 +702,29 @@ func TestAMissingImageIsErroredBeforeAnythingIsCreated(t *testing.T) {
 	require.Nil(t, result.Stages.Claim, "the claim did not end")
 }
 
+// An image the runtime reads as another id than the manifest's is refused before anything is
+// created, Stale with the id read (B83); the manifest's own id runs, from that id.
+func TestAnImageThatMovedIsRefusedBeforeAnythingIsCreated(t *testing.T) {
+	t.Parallel()
+	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.shapeJob = func(assignment *execute.Assignment) { assignment.Digest = "sha256:0ld" }
+	})
+	require.True(t, result.Stale)
+	require.Equal(t, imageID, result.Digest)
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Equal(t, "the image moved: "+reference+" is "+imageID+", not sha256:0ld", result.Outcome.Summary)
+	require.Empty(t, runtime.specs, "no container")
+	require.Empty(t, runtime.networks, "no network")
+
+	bound, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.shapeJob = func(assignment *execute.Assignment) { assignment.Digest = imageID }
+	})
+	require.False(t, bound.Stale)
+	require.Equal(t, model.VerdictGreen, bound.Outcome.Verdict)
+	require.Len(t, runtime.specs, 1)
+	require.Equal(t, imageID, runtime.specs[0].Image, "the container comes from the id, never from the reference")
+}
+
 // A checkout's error that names its summary errors the run with exactly that summary; any other
 // gets the generic one (B92's errors through the Checkout seam).
 func TestACheckoutErrorMayNameItsSummary(t *testing.T) {
