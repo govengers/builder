@@ -33,12 +33,18 @@ type AgentLimits struct {
 	CPUs        float64
 	MemoryBytes int64
 	Processes   int
+	// TmpfsBytes is the tmpfs at /tmp of every sandbox, 0 for none (B90).
+	TmpfsBytes int64
 }
 
 // AgentConnection is what a hello declares about the agent's process.
 type AgentConnection struct {
-	Session  uuid.UUID
-	Version  string
+	Session uuid.UUID
+	Version string
+	// GoArch is the agent's architecture and GoLevel its level (GOAMD64 or GOARM64) as its hello
+	// names them (B130): part of its runs' execution policy (B74, B83).
+	GoArch   string
+	GoLevel  string
 	Limits   AgentLimits
 	Capacity int
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does

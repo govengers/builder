@@ -12,8 +12,8 @@ name: Sandbox and compose
 #   hardened as the file says, the server without a Docker socket (W8g); then one run end to end through the
 #   agent: a project, a run, its snapshot pushed through the real git route, a sandbox on the host's Docker
 #   started by the agent, the verdict green; and the real `builder` CLI judging a working tree green (exit 0)
-#   and red (exit 1) and re-attaching to a log by offset. Then the same tree twice, both executed: with the
-#   agents the record answers no run until "W8e agent answers" (B74, B91), both times in the job summary. Then the
+#   and red (exit 1) and re-attaching to a log by offset. Then the same tree twice: the second answered from
+#   the record with the agent's digest and policy (B74, B83), both times in the job summary. Then the
 #   path of a host that has not switched: compose.yaml with compose.server-execution.yaml (COMPOSE_FILE), the
 #   server with its socket back, one run through M1's executor; and an .env without EXECUTION is refused.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
@@ -231,7 +231,7 @@ jobs:
           first="$(head -n 1 green.log | wc -c)"
           "$RUNNER_TEMP/builder" log "$run" --offset "$first" > tail.log
           test "$(cat tail.log)" = "second line"
-      - name: The same tree twice, both executed until the agents' pool reports (B74, B91)
+      - name: The same tree twice, the second answered from the record under the agent (B74, B83)
         env:
           BUILDER_URL: http://127.0.0.1:8080
           BUILDER_PROJECT: m1
@@ -248,21 +248,25 @@ jobs:
           "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/executed.json"
           executed=$(( $(milliseconds) - began ))
           jq -e 'select(.event == "end") | .replayed == false' "$RUNNER_TEMP/executed.json" > /dev/null
+          source="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/executed.json")"
           began="$(milliseconds)"
           "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/answered.json"
           answered=$(( $(milliseconds) - began ))
-          # with the agents the record answers no run yet: the second run executes too ("W8e pool digests" turns
-          # this back into an answer without a sandbox)
-          jq -e 'select(.event == "end") | .replayed == false and .exit == 0' "$RUNNER_TEMP/answered.json" > /dev/null
+          jq -e --arg source "$source" 'select(.event == "end") | .replayed == true and .sourceRun == $source and .exit == 0' "$RUNNER_TEMP/answered.json" > /dev/null
+          run="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/answered.json")"
+          # no sandbox: the run never started
+          curl -sf -H "Authorization: Bearer $BUILDER_API_KEY" "$BUILDER_URL/api/v1/runs/$run" | jq -e '.startedAt == null and .replayed == true' > /dev/null
+          "$RUNNER_TEMP/builder" log --source "$run" | grep -q "green from $source"
           {
-            echo "### The same tree twice, with the agents (B74 answers wait for the pool reports)"
+            echo "### Answered from the record, with the agents (B74, B83)"
             echo ""
             echo "| builder run check | ms |"
             echo "|---|---|"
             echo "| executed | $executed |"
-            echo "| the same tree again, executed | $answered |"
+            echo "| the same tree again, answered | $answered |"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "executed in $executed ms, again in $answered ms"
+          echo "executed in $executed ms, answered in $answered ms"
+          test "$answered" -lt 1000
       - name: PID 1 reaps orphans (tini), and the server alone as PID 1 does not (control)
         working-directory: deploy/compose
         run: |

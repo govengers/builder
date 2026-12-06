@@ -843,3 +843,18 @@ func TestAKillForMemoryComesBeforeTheDeadlinesStop(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.Termination{Kind: model.TerminationOutOfMemory}, termination)
 }
+
+// M1's execution policy at the server's defaults (4 CPUs, 8 GiB, 4096 processes, a 4 GiB tmpfs,
+// the workspace's and the log's default bounds, the caches) keeps its fingerprint byte for byte: a
+// change here makes every stored green of M1 no answer (B74), so it must be one made on purpose.
+func TestM1sDefaultPolicyKeepsItsFingerprint(t *testing.T) {
+	t.Parallel()
+	sandboxes, err := docker.New(&docker.Options{
+		Runner: process.Exec{}, Program: "docker", Instance: "pinned", CPUs: 4, MemoryBytes: 8192 << 20, Processes: 4096, TmpfsBytes: 4096 << 20,
+	})
+	require.NoError(t, err)
+	policy := model.ExecutionPolicy{
+		Sandbox: sandboxes.Policy(), WorkspaceBytes: 2048 << 20, WorkspaceFiles: 200000, LogHead: 15 << 20, LogTail: 1 << 20, Caches: model.SandboxCaches,
+	}
+	require.Equal(t, "sha256:014b3a84285f5b13734c0a9e4f52dd933b3f89ed283766ec2ff87df5d8ce5327", policy.Fingerprint())
+}

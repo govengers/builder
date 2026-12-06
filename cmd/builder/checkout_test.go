@@ -93,7 +93,7 @@ func TestARunBeforeTheWorkspaceBoundsEndsErroredAtItsCheckout(t *testing.T) {
 	require.NoError(t, err)
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objectsAtHand{}, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
 	execution := executions.Execute(t.Context(), protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
+		Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)
 	require.Equal(t, "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents", execution.Outcome.Summary)
@@ -168,7 +168,7 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 		Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Unpins: unpins,
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
 	}).Execute(t.Context(), protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: run, Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
+		Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
 		Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 
@@ -227,7 +227,7 @@ func executedUntilItsCheckout(shutdown context.Context, t *testing.T, runtime ex
 	})
 	require.NoError(t, err)
 	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
-		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 }
 
@@ -299,7 +299,7 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{
 		Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Unpins: unpins,
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
-	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
+	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 	require.Less(t, time.Since(began), time.Minute, "the verdict came without the unpin, which never ends by itself")
 	require.Equal(t, summaryRefused, execution.Outcome.Summary)
@@ -348,7 +348,7 @@ func TestAFetchWaitsOutACollectionsWindow(t *testing.T) {
 	})
 	require.NoError(t, err)
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
-		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1", Timeout: 60},
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 	require.Equal(t, summaryRefused, execution.Outcome.Summary, "fetched after the window, on to the checkout")
 	_, err = execution.Release(t.Context())

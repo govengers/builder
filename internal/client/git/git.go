@@ -289,7 +289,10 @@ func BaseCommit(tree string) []byte {
 // starting git: git's object id of its bytes, "commit <size>\x00" and the content, in the object
 // format tree's id is in (SHA-1 for 40 hex digits, SHA-256 for 64). It is the id SnapshotCommit
 // answers once it wrote the commit (B67).
-func (r *Repositories) SnapshotCommitID(tree string) (string, error) {
+func (r *Repositories) SnapshotCommitID(tree string) (string, error) { return BaseCommitID(tree) }
+
+// BaseCommitID is the id of P(T) for tree, SnapshotCommitID without a repository.
+func BaseCommitID(tree string) (string, error) {
 	content := BaseCommit(tree)
 	object := append([]byte("commit "+strconv.Itoa(len(content))+"\x00"), content...)
 	switch len(tree) {

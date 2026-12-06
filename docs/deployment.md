@@ -299,7 +299,9 @@ executes a queued one again (design B66). Give the container a grace period of a
 **An existing deployment adds `EXECUTION=server` and `COMPOSE_FILE=compose.yaml:compose.server-execution.yaml` to
 its `.env` before it upgrades to a version with W8g ("Changes an upgrade needs"). It switches only as below, and
 not before the version with both "W8e pool digests" and "W8e agent answers" (docs/plan.md): until then a server
-with agents answers no run from the record (B74) and executes every one.**
+with agents answers no run from the record (B74) and executes every one.** After the switch the first run of each
+tree executes once more: an agent's sandbox is not M1's (its time zone, its runner), so the record's greens of M1
+answer no run of an agent, and the other way round (B74, B83).
 
 With `EXECUTION=agent` the server reaches no container runtime: it has no Docker socket, no group of it and no
 sandbox of its own; the host's agent (compose's service `agent`, the server's image as `builder agent`) runs the

@@ -32,7 +32,7 @@ func newAgents(options *applicationOptions, businessServices *services, feedErro
 	businessServices.agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: businessServices.agentRecords, AgentKeys: businessServices.keyRecords, Leadership: options.Leader,
 		ChangeFeed: options.Leader.Feed(listener), Emitter: options.Emitter, Grace: options.AgentGrace, PoolProjects: businessServices.projectRecords, Registerer: options.Metrics,
-		Namespace: server.Namespace,
+		Namespace: server.Namespace, ExecutionPolicy: service.AgentExecutionPolicy(options.Execution.treeBounds()),
 	})
 	if err != nil {
 		return nil, err

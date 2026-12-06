@@ -344,9 +344,9 @@ func TestARunWhoseImageMovedIsAssignedAgainAtMostThreeTimes(t *testing.T) {
 	t.Parallel()
 	agent, session := uuid.New(), uuid.New()
 	queued := model.Run{ID: uuid.New(), State: model.RunStateQueued}
-	_, err := queued.Assigned(agent, session, time.Now(), "latest")
+	_, err := queued.Assigned(model.Take{Agent: agent, Session: session, Taken: time.Now(), ImageDigest: "latest"})
 	require.ErrorIs(t, err, model.ErrInvalid, "a digest that is no image's id")
-	running, err := queued.Assigned(agent, session, time.Now(), imageDigest)
+	running, err := queued.Assigned(model.Take{Agent: agent, Session: session, Taken: time.Now(), ImageDigest: imageDigest})
 	require.NoError(t, err)
 	require.Equal(t, imageDigest, running.ImageDigest)
 	require.Equal(t, int64(1), running.Fence())
