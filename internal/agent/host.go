@@ -356,7 +356,7 @@ var errStopDone = errors.New("the agent stopped")
 // proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
 // created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
 func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
-	if err := h.removeLeftovers(ctx, executions); err != nil {
+	if err := h.removeLeftovers(ctx, executions, machine); err != nil {
 		return err
 	}
 	if err := executions.ProveCgroups(ctx); err != nil {
@@ -372,15 +372,19 @@ func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs
 	return nil
 }
 
-// removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
-// with backoff while something is left. It ends with ctx.
-func (h *Host) removeLeftovers(ctx context.Context, executions Executions) error {
+// removeLeftovers removes what an earlier process of the agent left in the runtime (B86) and the
+// logs no kept outcome names of runs the machine does not hold (B89), again with backoff while
+// something is left. It ends with ctx.
+func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machine *runs.Machine) error {
 	began := time.Now()
 	attempts := 0
 	wait := 500 * time.Millisecond
 	for {
 		attempts++
 		err := executions.RemoveLeftovers(ctx)
+		if err == nil { // and the logs no kept outcome names, but never one of a run the machine holds (B89)
+			err = executions.RemoveOrphanLogs(machine.Holds)
+		}
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
 		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
 		if err == nil {
