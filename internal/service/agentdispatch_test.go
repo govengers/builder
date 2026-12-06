@@ -503,9 +503,9 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 			return 100 * time.Millisecond
 		},
 	})
-	// Registered after the application, so it runs before the application's cleanup waits for the
-	// held verdict: a test that failed before the release leaves nothing hanging. A gate never
-	// lets the verdict go on its own: only the test, or its end, does.
+	// A test that failed before the release opens the gate at its end, so the gated goroutine never
+	// outlives the test (the application's cleanup does not wait for the held verdict). A gate
+	// never lets the verdict go on its own: only the test, or its end, does.
 	t.Cleanup(release)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	otherID, otherKey := application.IssueAgentKey(t, "agent-2")
