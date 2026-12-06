@@ -294,7 +294,7 @@ func (s *HousekeepingService) boundProject(ctx context.Context, caches *os.Root,
 		return ignoreMissing(err)
 	}
 	defer func() { _ = projectCaches.Close() }() // a directory handle
-	images, _, err := remover{}.openDirectory(projectCaches, imageCachesDirectory, false)
+	images, _, err := remover{}.openDirectory(projectCaches, model.ImageCachesDirName, false)
 	if err != nil {
 		return ignoreMissing(err)
 	}
