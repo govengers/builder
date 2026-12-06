@@ -1,6 +1,9 @@
 package model
 
 import (
+	"encoding/json"
+	"fmt"
+	"slices"
 	"time"
 )
 
@@ -19,7 +22,7 @@ type Stages struct {
 	CheckoutEnded    *time.Time
 	CheckoutFiles    *int64
 	CheckoutBytes    *int64
-	SandboxPrepared  *time.Time // caches created, an earlier attempt's sandbox removed
+	SandboxPrepared  *time.Time // an earlier attempt's sandbox removed (the caches follow the image)
 	ImageReady       *time.Time // the image inspected, or pulled
 	NetworkCreated   *time.Time // the run's network
 	ContainerCreated *time.Time // the container, not started
@@ -28,9 +31,11 @@ type Stages struct {
 	CommandEnded     *time.Time // the runtime answered the container's end
 	SandboxRemoved   *time.Time
 	LogBytes         *int64
-	// An agent's run (B99): the agent's receipt of its assign, the leader's receipt of its verdict.
+	// An agent's run (B99): the agent's receipt of its assign, the leader's receipt of its verdict,
+	// and the stages the agent measured between them and sent in its `finished`.
 	Delivered *time.Time
 	Reported  *time.Time
+	Agent     AgentStages
 }
 
 // With answers the stages with every field later sets taking its value; the others stay.
@@ -68,6 +73,9 @@ func (s Stages) With(later Stages) Stages {
 			*field.into = *field.from
 		}
 	}
+	if later.Agent != nil {
+		merged.Agent = later.Agent
+	}
 	return merged
 }
 
@@ -96,8 +104,16 @@ const (
 	// and record; the agent's own stages between deliver and report come with W8e.
 	StageAssign  Stage = "assign"  // to the assignment's commit
 	StageDeliver Stage = "deliver" // to the agent's receipt of its assign
-	StageReport  Stage = "report"  // to the leader's receipt of its verdict
-	StageRecord  Stage = "record"  // the verdict recorded
+	// The agent's own stages between deliver and report, as it measured them (B99): image,
+	// network, checkout, container and events are the ones inside claim, named as M1's.
+	StageFetch    Stage = "fetch"    // the run's objects in the agent's store
+	StageClaim    Stage = "claim"    // a ready sandbox taken, or a cold one prepared
+	StageFixtures Stage = "fixtures" // a fixture key that differs (B93)
+	StageApply    Stage = "apply"    // the run's tree applied (B92)
+	StageHandoff  Stage = "handoff"  // to the runner's acknowledgement of exec
+	StageCollect  Stage = "collect"  // to the outcome decided
+	StageReport   Stage = "report"   // to the leader's receipt of its verdict
+	StageRecord   Stage = "record"   // the verdict recorded
 	// StageTimeToVerdict spans them all: the request to the verdict.
 	StageTimeToVerdict Stage = "verdict"
 )
@@ -107,8 +123,8 @@ const (
 func AllStages() []Stage {
 	return []Stage{
 		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
-		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageReport,
-		StageRecord, StageTimeToVerdict,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageFetch,
+		StageClaim, StageFixtures, StageApply, StageHandoff, StageCollect, StageReport, StageRecord, StageTimeToVerdict,
 	}
 }
 
@@ -116,6 +132,88 @@ func AllStages() []Stage {
 type StageDuration struct {
 	Stage    Stage
 	Duration time.Duration
+}
+
+// agentStages are an agent's own stages between deliver and report, in B99's order; the stages
+// inside claim (AgentInnerStages) are not among them.
+var agentStages = []Stage{StageFetch, StageClaim, StageFixtures, StageApply, StageHandoff, StageCommand, StageCollect}
+
+// agentInnerStages are the stages inside an agent's claim (B99).
+var agentInnerStages = []Stage{StageImage, StageNetwork, StageCheckout, StageContainer, StageEvents}
+
+// AgentStages are the stages an agent measured of its run and sent in its `finished`, by name (B99).
+type AgentStages map[Stage]time.Duration
+
+// agentStageCeiling is the longest stage an agent may report: a recipe's longest timeout (B61), and
+// far below what overflows a duration in nanoseconds.
+const agentStageCeiling = 24 * time.Hour
+
+// ParseAgentStages reads a `finished`'s stages, milliseconds by name (B99): a stage it does not
+// know is left out (a newer agent's); a negative or fractional one, or one over agentStageCeiling,
+// is an error; none is nil.
+func ParseAgentStages(raw []byte) (AgentStages, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var milliseconds map[string]int64
+	if err := json.Unmarshal(raw, &milliseconds); err != nil {
+		return nil, fmt.Errorf("an agent's stages: %w", err)
+	}
+	known := map[Stage]bool{}
+	for _, stage := range append(slices.Clone(agentStages), agentInnerStages...) {
+		known[stage] = true
+	}
+	stages := AgentStages{}
+	for name, took := range milliseconds {
+		if took < 0 || took > agentStageCeiling.Milliseconds() {
+			return nil, fmt.Errorf("an agent's stage %s took %d ms, outside 0 to %d", name, took, agentStageCeiling.Milliseconds())
+		}
+		if known[Stage(name)] {
+			stages[Stage(name)] = time.Duration(took) * time.Millisecond
+		}
+	}
+	return stages, nil
+}
+
+// MarshalJSON writes the stages as milliseconds by name, as the agent sent them.
+func (a AgentStages) MarshalJSON() ([]byte, error) {
+	milliseconds := make(map[string]int64, len(a))
+	for stage, took := range a {
+		milliseconds[string(stage)] = took.Milliseconds()
+	}
+	return json.Marshal(milliseconds)
+}
+
+// UnmarshalJSON reads the stages as MarshalJSON writes them.
+func (a *AgentStages) UnmarshalJSON(raw []byte) error {
+	parsed, err := ParseAgentStages(raw)
+	if err != nil {
+		return err
+	}
+	*a = parsed
+	return nil
+}
+
+// AgentInnerStages answers the stages inside an agent's claim the run reported (B99), in their
+// order; they are part of claim, so StageDurations leaves them out. Each is capped at what is left
+// of claim's duration as StageDurations clamps it, so together they never pass claim; without a
+// claim in StageDurations there are none.
+func (r Run) AgentInnerStages() []StageDuration {
+	durations := r.StageDurations()
+	index := slices.IndexFunc(durations, func(stage StageDuration) bool { return stage.Stage == StageClaim })
+	if index < 0 {
+		return nil
+	}
+	left := durations[index].Duration
+	var inner []StageDuration
+	for _, stage := range agentInnerStages {
+		if took, found := r.Stages.Agent[stage]; found {
+			took = min(took, left)
+			left -= took
+			inner = append(inner, StageDuration{Stage: stage, Duration: took})
+		}
+	}
+	return inner
 }
 
 // StageDurations answers how long the run spent in each stage, in the order of AllStages: a stage
@@ -161,11 +259,20 @@ func (r Run) StageDurations() []StageDuration {
 			{StageRecord, r.FinishedAt},
 		}
 	}
-	durations := make([]StageDuration, 0, len(boundaries)+1)
+	durations := make([]StageDuration, 0, len(boundaries)+len(agentStages)+1)
 	previous := r.CreatedAt
 	for _, boundary := range boundaries {
 		if boundary.at == nil {
 			continue
+		}
+		if boundary.stage == StageReport { // the agent's own stages come before it, from its clock
+			for _, stage := range agentStages {
+				if took, found := stages.Agent[stage]; found {
+					took = min(took, max(boundary.at.Sub(previous), 0)) // never past the leader's own report
+					durations = append(durations, StageDuration{Stage: stage, Duration: took})
+					previous = previous.Add(took)
+				}
+			}
 		}
 		durations = append(durations, StageDuration{Stage: boundary.stage, Duration: max(boundary.at.Sub(previous), 0)})
 		previous = later(previous, *boundary.at)

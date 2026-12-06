@@ -485,17 +485,19 @@ func (d *Dispatcher) reconcileKeptStages(ctx context.Context, open []model.Run) 
 // a run with ref gets its deadline and its intake, as at its request (B92).
 func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []model.Run) []error {
 	var failures []error
-	queued := 0
+	queued, ended := 0, 0
 	for _, run := range waiting {
 		if !run.Pushed {
 			d.dispatch(server, run) // its deadline and its intake outlive the attempt
 			continue
 		}
-		taken, err := d.intake.Reconcile(ctx, run)
+		decided, err := d.intake.Reconcile(ctx, run)
 		var maintenance *model.MaintenanceError
 		switch {
-		case taken:
+		case decided.Queued():
 			queued++
+		case decided.Ended():
+			ended++ // its intake ended it: no deadline, nothing to try again
 		case err == nil, errors.Is(err, ErrPushInFlight):
 			d.arm(server, run)
 		case errors.As(err, &maintenance):
@@ -510,7 +512,7 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 			failures = append(failures, err)
 		}
 	}
-	wideevent.FromContext(ctx).Int("reconcile.waiting_queued", queued)
+	wideevent.FromContext(ctx).Int("reconcile.waiting_queued", queued).Int("reconcile.waiting_ended", ended)
 	return failures
 }
 
@@ -1365,14 +1367,18 @@ func (d *Dispatcher) expire(server context.Context, run model.Run, current expir
 		d.arm(server, run)
 		return
 	}
-	taken, err := d.intake.Reconcile(ctx, run)
+	decided, err := d.intake.Reconcile(ctx, run)
 	cancel()
 	if err != nil {
 		we.Err("run.reconcile_error", err)
 	}
 	switch {
-	case taken:
+	case decided.Queued():
 		we.String("run.expire", "its push had arrived; queued").Success()
+	case decided.Ended():
+		// The takeover decided the run by ending it (a count out of time, a tree over the
+		// bounds): nothing is left to try again (B66).
+		we.String("run.expire", "its intake ended the run ("+decided.Run.Summary+")").Success()
 	case fenced.Err() != nil:
 		we.String("run.expire", "ended by a pause or the server's stop").Success()
 	case d.deferred(server, we, &run, current, err):
