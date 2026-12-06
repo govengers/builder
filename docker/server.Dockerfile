@@ -46,7 +46,7 @@ RUN --mount=type=bind,target=/src,rw \
 # of distroless: a DEP-003 exception in .govengers.yml. Still not root: the user is numeric, uid 1000, the
 # sandbox's own user (design B70), so the workspaces and caches the server creates are the sandbox's. The
 # Docker socket's group is added at run time (docker run --group-add <gid>), see docs/deployment.md.
-FROM public.ecr.aws/docker/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+FROM public.ecr.aws/docker/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Pinned to their minor versions (DEP-004): Alpine keeps only the newest release of a package, so an exact pin
 # breaks the build at its next security fix; the base digest pins the rest. git 2.50 or later is the mirror's
 # prerequisite (B111): it prints `SHA-1: SHA1_DC` in `git version --build-options`, which the start checks.
