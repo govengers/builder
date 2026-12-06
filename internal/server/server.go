@@ -27,6 +27,7 @@ import (
 	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
 )
 
 // SocketPath is the route of the live socket.
@@ -195,7 +196,7 @@ func available(check func() error, fence func(ctx context.Context) (context.Cont
 				fenced, release := fence(ginContext.Request.Context())
 				defer release()
 				ginContext.Request = ginContext.Request.WithContext(fenced)
-				ginContext.Writer = &pauseWriter{ResponseWriter: ginContext.Writer, check: check, request: ginContext.Request}
+				ginContext.Writer = &pauseWriter{ResponseWriter: ginContext.Writer, request: ginContext.Request}
 			}
 			ginContext.Next()
 			return
@@ -213,22 +214,21 @@ const retryAfterSeconds = "5"
 // pauseWriter answers a server error of a request that ran into a pause with the 503 and
 // Retry-After every request of a paused server gets, never as final (B81): a mutation whose
 // commit's outcome is unknown may have committed, and one the pause cut can be tried again; the
-// client retries and learns the outcome then (B131). Any other answer passes as written.
+// client retries and learns the outcome then (B131). Whether the request ran into a pause is its
+// own fence's word (the cause leadership.ErrNotLeading on its context), whenever it answers: a
+// handler that outlasts the pause and answers after the resume is still the pause's, and a 5xx of
+// a request the pause never touched stays as written, a panic's too. A 4xx, and an answer whose
+// header already went out (a stream that then fails), pass as written.
 type pauseWriter struct {
 	gin.ResponseWriter
-	check   func() error
 	request *http.Request
 	// replaced says the answer is the 503: the handler's own status and body are dropped.
 	replaced bool
 }
 
 func (w *pauseWriter) WriteHeader(status int) {
-	if status < http.StatusInternalServerError || w.replaced {
-		w.ResponseWriter.WriteHeader(status)
-		return
-	}
-	err := w.check()
-	if err == nil {
+	err := context.Cause(w.request.Context())
+	if status < http.StatusInternalServerError || w.replaced || w.ResponseWriter.Written() || !errors.Is(err, leadership.ErrNotLeading) {
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}
