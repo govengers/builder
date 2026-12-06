@@ -93,6 +93,10 @@ var (
 	// ErrTooManyLinks is a tree part that would follow more than maximumLinksFollowed symbolic
 	// links: the unit is not cached and says so.
 	ErrTooManyLinks = errors.New("units: the key follows too many symbolic links")
+	// ErrLeftAndClimbed is a path that leaves the tree, through a link or a "..", and then climbs
+	// with another "..": outside, the image's directories decide where it lands, the tree among
+	// them, so its read cannot be keyed and the unit is not cached.
+	ErrLeftAndClimbed = errors.New("not cached: a path leaves the tree and climbs back towards it")
 )
 
 // maximumLinksFollowed bounds the symbolic links one tree part resolves, those inside the
@@ -456,7 +460,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		case "..":
 			var inside bool
 			if current, components, inside = l.climb(current, components); !inside {
-				return reached{outside: true, directory: -1}, nil
+				return reached{outside: true, directory: -1}, climbsOutside(treePath, components)
 			}
 			continue
 		}
@@ -475,7 +479,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 			}
 			var err error
 			if current, components, err = l.followLink(ctx, entry, current, components); err != nil || current < 0 {
-				return reached{outside: true, directory: -1}, err
+				return reached{outside: true, directory: -1}, errors.Join(err, climbsOutside(treePath, components))
 			}
 		case found.dir >= 0:
 			current = found.dir
@@ -488,7 +492,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 
 // followLink replaces a link by its text: a relative text goes on from the link's directory
 // (current), an absolute one below the mount point from the root; the directory -1 when the text
-// leaves the tree.
+// leaves the tree, with the components the walk would go on with outside.
 func (l *Layout) followLink(ctx context.Context, link Entry, current int32, components []string) (int32, []string, error) {
 	text, err := l.linkText(ctx, link)
 	if err != nil {
@@ -499,7 +503,7 @@ func (l *Layout) followLink(ctx context.Context, link Entry, current int32, comp
 	}
 	inTree, inside := belowMount(text)
 	if !inside {
-		return -1, nil, nil
+		return -1, append(splitPath(text), components...), nil
 	}
 	return 0, append(inTree, components...), nil
 }
@@ -518,6 +522,15 @@ func (l *Layout) climb(current int32, components []string) (int32, []string, boo
 		return 0, components[1:], true
 	}
 	return 0, components, false
+}
+
+// climbsOutside answers ErrLeftAndClimbed for a walk that left the tree with a ".." still ahead
+// of it outside: where that lands is the image's, possibly the tree again.
+func climbsOutside(treePath string, outside []string) error {
+	if slices.Contains(outside, "..") {
+		return fmt.Errorf("%w: %q", ErrLeftAndClimbed, treePath)
+	}
+	return nil
 }
 
 // linkText reads a symbolic link's text once.

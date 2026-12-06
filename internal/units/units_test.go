@@ -646,6 +646,33 @@ func TestTheLinkBoundAndTheMountPoint(t *testing.T) {
 	require.NotEqual(t, keyOfTree(t, files, upLink, units.Inputs{}), keyOfTree(t, changed, upLink, units.Inputs{}), "a link that climbs past the root to /workspace")
 }
 
+// A path that leaves the tree and then climbs with a ".." lands where the image's directories say,
+// possibly in the tree again (an outside link "/etc" followed by "../workspace/docs"): its read
+// cannot be keyed, so the unit is not cached. A path that only leaves, or climbs back at the mount
+// point itself, is keyed as before.
+func TestAPathThatLeavesTheTreeAndClimbsIsUncached(t *testing.T) {
+	t.Parallel()
+	tree := treeOf(module())
+	for link, text := range map[string]string{
+		"away": "/etc", "dotted": "/etc/../workspace/docs", "up": "../../etc", "inside": "/workspace/docs",
+	} {
+		tree.files[link] = file{content: text, mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	for _, extra := range []string{"away/../workspace/docs/readme.md", "dotted", "up/../workspace/docs", "../tmp/../workspace/docs"} {
+		_, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+		require.ErrorIs(t, err, units.ErrLeftAndClimbed, extra)
+	}
+	_, _, err = layout.ResolveDirectory(t.Context(), "away/../workspace/docs")
+	require.ErrorIs(t, err, units.ErrLeftAndClimbed, "a working directory too")
+
+	for _, extra := range []string{"away/passwd", "../workspace/docs/readme.md", "inside/../go.mod", "up"} {
+		_, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+		require.NoError(t, err, extra)
+	}
+}
+
 // An absence is keyed at the first component the tree does not hold.
 func TestAnAbsenceIsKeyedAtItsFirstMissingComponent(t *testing.T) {
 	t.Parallel()
