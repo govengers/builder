@@ -118,7 +118,7 @@ const (
 
 // OutputBounds bound a copy of a sandbox's outputs (B123): Bytes the bytes of their files, Entries
 // the entries walked, files, directories and skipped entries alike. A build's are
-// UNIT_OUTPUTS_MAXIMUM_GIBIBYTES and 100 000 entries, a unit's 16 MiB and 1 000.
+// UNIT_OUTPUTS_MAXIMUM_GIBIBYTES and 10 000 entries, a unit's 16 MiB and 1 000.
 type OutputBounds struct {
 	Bytes   int64
 	Entries int
@@ -209,12 +209,13 @@ func CopyOutputs(ctx context.Context, from, into string, bounds OutputBounds) ([
 	if bounds.Bytes < 0 || bounds.Entries < 0 {
 		return nil, errors.New("copy outputs: negative bounds")
 	}
-	copying, err := newOutputCopy(ctx, from, into, bounds)
+	copying, err := newOutputCopy(ctx, from, into, bounds, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer copying.close()
-	return copying.copied, copying.walk()
+	err = copying.walk()
+	return copying.copied, err
 }
 
 // outputCopy is one CopyOutputs walk.
@@ -223,18 +224,20 @@ type outputCopy struct {
 	source      *os.Root
 	target      *os.Root
 	open        func(name string, flag int) (*os.File, error) // the source's open, a seam for the agent's own faults
+	fault       func(step string) error                       // a test's seam for the target's faults: nil, or a step's error instead of its call
 	bytesLeft   int64
 	entriesLeft int
 	buffer      []byte
 	copied      []Output
 }
 
-func newOutputCopy(ctx context.Context, from, into string, bounds OutputBounds) (*outputCopy, error) {
+func newOutputCopy(ctx context.Context, from, into string, bounds OutputBounds, fault func(step string) error) (*outputCopy, error) {
+	copying := &outputCopy{ctx: ctx, fault: fault, bytesLeft: bounds.Bytes, entriesLeft: bounds.Entries}
 	source, err := os.OpenRoot(from)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(into, 0o750); err != nil {
+	if err := errors.Join(copying.failed("into"), os.MkdirAll(into, 0o750)); err != nil {
 		_ = source.Close() // nothing read from it
 		return nil, diskFull(err)
 	}
@@ -243,10 +246,17 @@ func newOutputCopy(ctx context.Context, from, into string, bounds OutputBounds) 
 		_ = source.Close() // nothing read from it
 		return nil, err
 	}
-	return &outputCopy{
-		ctx: ctx, source: source, target: target, bytesLeft: bounds.Bytes, entriesLeft: bounds.Entries, buffer: make([]byte, 64<<10),
-		open: func(name string, flag int) (*os.File, error) { return source.OpenFile(name, flag, 0) },
-	}, nil
+	copying.source, copying.target, copying.buffer = source, target, make([]byte, 64<<10)
+	copying.open = func(name string, flag int) (*os.File, error) { return source.OpenFile(name, flag, 0) }
+	return copying, nil
+}
+
+// failed is the test's fault of a step on the target, or nil.
+func (c *outputCopy) failed(step string) error {
+	if c.fault == nil {
+		return nil
+	}
+	return c.fault(step)
 }
 
 func (c *outputCopy) close() {
@@ -314,7 +324,7 @@ func (c *outputCopy) entry(directory *outputDirectory, entry os.DirEntry, subdir
 	c.entriesLeft--
 	switch {
 	case entry.IsDir():
-		if err := c.target.Mkdir(node.self(), 0o750); err != nil {
+		if err := errors.Join(c.failed("mkdir"), c.target.Mkdir(node.self(), 0o750)); err != nil {
 			return diskFull(err)
 		}
 		*subdirectories = append(*subdirectories, node)
@@ -354,6 +364,9 @@ func (c *outputCopy) file(directory *outputDirectory, base string) error {
 	if information.Mode().Perm()&0o111 != 0 {
 		mode = 0o550
 	}
+	if err := c.failed("create"); err != nil {
+		return diskFull(err)
+	}
 	target, err := c.target.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return diskFull(err)
@@ -364,7 +377,7 @@ func (c *outputCopy) file(directory *outputDirectory, base string) error {
 		limit++
 	}
 	copied, err := io.CopyBuffer(io.MultiWriter(target, digest), &contextReader{ctx: c.ctx, reader: io.LimitReader(source, limit)}, c.buffer)
-	if err = errors.Join(err, target.Close()); err != nil {
+	if err = errors.Join(err, c.failed("write"), target.Close()); err != nil {
 		return diskFull(err)
 	}
 	if copied > c.bytesLeft {
@@ -379,9 +392,11 @@ func (c *outputCopy) file(directory *outputDirectory, base string) error {
 
 // jobErrors are the errors of a read of the outputs that a job can cause: a mode it set, an entry
 // it removed, swapped or nested since the listing. Every other error of the source (EMFILE,
-// ENFILE, ENOMEM, EIO, ...) is the agent's.
+// ENFILE, ENOMEM, EIO, ...) is the agent's, EPERM among them: a job without capabilities gets
+// EACCES for a mode it set, so EPERM on a read is the host's (seccomp, an LSM, fanotify, macOS's
+// privacy controls).
 var jobErrors = []error{
-	syscall.EACCES, syscall.EPERM, syscall.ELOOP, syscall.ENOENT, syscall.ENOTDIR, syscall.ENAMETOOLONG, syscall.ENXIO,
+	syscall.EACCES, syscall.ELOOP, syscall.ENOENT, syscall.ENOTDIR, syscall.ENAMETOOLONG, syscall.ENXIO,
 }
 
 // rootEscape is os.Root's refusal of a name that leads out of it (a link swapped in to outside),

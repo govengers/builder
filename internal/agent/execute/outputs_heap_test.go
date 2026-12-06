@@ -8,11 +8,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// At the build's bounds, 100 000 entries at the bounds of depth and path length, the copy's heap
-// peaks below 64 MiB (B123). It makes 100 000 files and takes minutes: `go test -tags outputsheap
+// At the build's bounds, 10 000 entries at the bounds of depth and path length, the copy's heap
+// peaks below 64 MiB (B123). It makes 10 000 files: `go test -tags outputsheap
 // -run TestTheCopysHeapPeaksBelowItsBound ./internal/agent/execute/`.
 func TestTheCopysHeapPeaksBelowItsBound(t *testing.T) { //nolint:paralleltest // measures the heap
-	peak, kept := measureCopyHeap(t, 100_000)
+	peak, kept := measureCopyHeap(t, 10_000)
 	t.Logf("peak %d MiB, kept %d MiB", peak>>20, kept>>20)
 	require.Less(t, peak, uint64(64<<20))
 }

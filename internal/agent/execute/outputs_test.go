@@ -28,6 +28,12 @@ func digestOf(data string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// The outputs' bounds of shape (B123), pinned here as B123 states them.
+const (
+	outputsDepth     = 16
+	outputsPathBytes = 1024
+)
+
 // summaryOf is an output's size and digest for content.
 func summaryOf(content string) string { return strconv.Itoa(len(content)) + " " + digestOf(content) }
 
@@ -182,13 +188,13 @@ func writeBelow(t *testing.T, root, name, content string) {
 func TestTheOutputsDepthIsBounded(t *testing.T) {
 	t.Parallel()
 	from := t.TempDir()
-	chain := mkdirChain(t, from, "d", execute.OutputsDepth-1)
+	chain := mkdirChain(t, from, "d", outputsDepth-1)
 	writeBelow(t, from, chain+"/file", "deepest")
 	copied, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{chain + "/file": summaryOf("deepest")}, summaries(copied))
 
-	mkdirChain(t, from, "d", execute.OutputsDepth+1) // an empty directory at depth 16 is still copied, one at 17 is not
+	mkdirChain(t, from, "d", outputsDepth+1) // an empty directory at depth 16 is still copied, one at 17 is not
 	_, err = execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
 	require.ErrorIs(t, err, execute.ErrOutputsTooDeep)
 }
@@ -200,7 +206,7 @@ func TestTheOutputsPathLengthIsBounded(t *testing.T) {
 	from := t.TempDir()
 	long := strings.Repeat("n", 250)
 	chain := mkdirChain(t, from, long, 4) // 4 × 250 + 3 slashes: 1 003 bytes
-	last := strings.Repeat("f", execute.OutputsPathBytes-len(chain)-1)
+	last := strings.Repeat("f", outputsPathBytes-len(chain)-1)
 	writeBelow(t, from, chain+"/"+last, "longest")
 	copied, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
 	require.NoError(t, err)
@@ -218,14 +224,14 @@ func TestADeepChainStopsTheCopyAtOnce(t *testing.T) {
 	from := t.TempDir()
 	mkdirChain(t, from, "d", 2000)
 	began := time.Now()
-	_, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), execute.OutputBounds{Bytes: 1 << 20, Entries: 100_000})
+	_, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), execute.OutputBounds{Bytes: 1 << 20, Entries: 10_000})
 	require.ErrorIs(t, err, execute.ErrOutputsTooDeep)
 	require.Less(t, time.Since(began), time.Second)
 }
 
 // What a copy keeps grows with its entries' names, never with their depth or the length of their
 // paths: entries at the bounds of depth and path length keep about 320 bytes each once the copy
-// returned, the copied list included. At that rate the build's 100 000 entries stay below a peak
+// returned, the copied list included. At that rate the build's 10 000 entries stay below a peak
 // heap of 64 MiB with the garbage the collector lets grow beside it, which the test of the build tag
 // outputsheap measures (B123).
 func TestTheCopyKeepsLittlePerEntry(t *testing.T) { //nolint:paralleltest // measures the heap
@@ -241,11 +247,11 @@ func TestTheCopyKeepsLittlePerEntry(t *testing.T) { //nolint:paralleltest // mea
 func measureCopyHeap(t *testing.T, entries int) (peak, kept uint64) {
 	t.Helper()
 	from := t.TempDir()
-	prefix := mkdirChain(t, from, strings.Repeat("p", 52), execute.OutputsDepth-1) // 15 × 53 - 1: 794 bytes
+	prefix := mkdirChain(t, from, strings.Repeat("p", 52), outputsDepth-1) // 15 × 53 - 1: 794 bytes
 	opened, err := os.OpenRoot(filepath.Join(from, prefix))
 	require.NoError(t, err)
-	name := strings.Repeat("f", execute.OutputsPathBytes-len(prefix)-1-8) // 8 digits: a path of exactly the bound
-	for index := range entries - execute.OutputsDepth + 1 {
+	name := strings.Repeat("f", outputsPathBytes-len(prefix)-1-8) // 8 digits: a path of exactly the bound
+	for index := range entries - outputsDepth + 1 {
 		file, err := opened.Create(name + strconv.Itoa(10_000_000+index))
 		require.NoError(t, err)
 		require.NoError(t, file.Close())
@@ -271,7 +277,7 @@ func measureCopyHeap(t *testing.T, entries int) (peak, kept uint64) {
 	close(stop)
 	<-sampled
 	require.NoError(t, err)
-	require.Len(t, copied, entries-execute.OutputsDepth+1)
+	require.Len(t, copied, entries-outputsDepth+1)
 	runtime.GC()
 	kept = heapObjects() - baseline
 	runtime.KeepAlive(copied)
@@ -370,7 +376,7 @@ func TestTheAgentsFaultsAreNeverTheJobs(t *testing.T) {
 // disk under the target, which is the agent's with its own error (B123).
 func TestFailuresAreSplitByTheirCause(t *testing.T) {
 	t.Parallel()
-	for _, cause := range []error{syscall.EACCES, syscall.EPERM, syscall.ELOOP, syscall.ENOENT, syscall.ENOTDIR, syscall.ENAMETOOLONG, syscall.ENXIO} {
+	for _, cause := range []error{syscall.EACCES, syscall.ELOOP, syscall.ENOENT, syscall.ENOTDIR, syscall.ENAMETOOLONG, syscall.ENXIO} {
 		require.ErrorIs(t, execute.JobFault(&os.PathError{Op: "openat", Path: "x", Err: cause}), execute.ErrOutputsUnreadable, cause.Error())
 	}
 	root, err := os.OpenRoot(t.TempDir())
@@ -379,7 +385,7 @@ func TestFailuresAreSplitByTheirCause(t *testing.T) {
 	_, escaped := root.Open("../outside")
 	require.Error(t, escaped)
 	require.ErrorIs(t, execute.JobFault(escaped), execute.ErrOutputsUnreadable, "a link swapped in to outside")
-	for _, cause := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOMEM, syscall.EIO} {
+	for _, cause := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOMEM, syscall.EIO, syscall.EPERM} { // EPERM: the host's, never a job's
 		require.NotErrorIs(t, execute.JobFault(&os.PathError{Op: "openat", Path: "x", Err: cause}), execute.ErrOutputsUnreadable, cause.Error())
 	}
 	require.ErrorIs(t, execute.DiskFull(&os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC}), execute.ErrAgentDiskFull)
@@ -511,4 +517,18 @@ func TestAnInputIsCopiedWhereItCannotBeLinked(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join(inputs, "service.test")) //nolint:gosec // G304: the test's own directory
 	require.NoError(t, err)
 	require.Equal(t, "a test binary", string(content))
+}
+
+// A full disk under any step of the copy (making into, a directory, a file, writing one) is the
+// agent's, with its own error, never the job's (B123).
+func TestAFullDiskAtEveryStepIsTheAgents(t *testing.T) {
+	t.Parallel()
+	from := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(from, "directory"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(from, "file"), []byte("x"), 0o600))
+	for _, step := range []string{"into", "mkdir", "create", "write"} {
+		err := execute.CopyOutputsFaulted(t.Context(), from, filepath.Join(t.TempDir(), "copied"), step, syscall.ENOSPC)
+		require.ErrorIs(t, err, execute.ErrAgentDiskFull, step)
+		require.NotErrorIs(t, err, execute.ErrOutputsUnreadable, step)
+	}
 }

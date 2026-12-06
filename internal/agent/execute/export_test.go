@@ -83,7 +83,7 @@ func CopyInput(directory string, input Input) error {
 // CopyOutputFile copies one named entry of from into into as CopyOutputs does for a listed file:
 // the defences against an entry swapped since the listing.
 func CopyOutputFile(ctx context.Context, from, into, name string) ([]Output, error) {
-	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10})
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +95,7 @@ func CopyOutputFile(ctx context.Context, from, into, name string) ([]Output, err
 // CopyOutputDirectory lists one named entry of from as CopyOutputs does for a listed directory:
 // the defences against a directory swapped since the listing.
 func CopyOutputDirectory(ctx context.Context, from, into, name string) error {
-	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10})
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10}, nil)
 	if err != nil {
 		return err
 	}
@@ -107,7 +107,7 @@ func CopyOutputDirectory(ctx context.Context, from, into, name string) error {
 // CopyOutputsFailing is CopyOutputs whose opens of the source fail with fault where fails says so:
 // the agent's own faults, which no job can cause.
 func CopyOutputsFailing(ctx context.Context, from, into string, fails func(name string) bool, fault error) ([]Output, error) {
-	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 100})
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 100}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -119,14 +119,25 @@ func CopyOutputsFailing(ctx context.Context, from, into string, fails func(name 
 		}
 		return open(name, flag)
 	}
-	return copying.copied, copying.walk()
+	err = copying.walk()
+	return copying.copied, err
 }
 
-// OutputsDepth and OutputsPathBytes are the outputs' bounds of shape.
-const (
-	OutputsDepth     = outputsDepth
-	OutputsPathBytes = outputsPathBytes
-)
+// CopyOutputsFaulted is CopyOutputs whose step on the target ("into", "mkdir", "create" or
+// "write") fails with fault: the agent's own disk.
+func CopyOutputsFaulted(ctx context.Context, from, into, step string, fault error) error {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 100}, func(at string) error {
+		if at == step {
+			return &os.PathError{Op: step, Path: into, Err: fault}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	defer copying.close()
+	return copying.walk()
+}
 
 // JobFault and DiskFull are the copy's split of a failure between the job and the agent.
 var (
