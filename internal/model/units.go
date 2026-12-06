@@ -2,11 +2,13 @@ package model
 
 import (
 	"encoding/json"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // UnitKind is how a recipe's run is cut into units (B119): Go's test binaries in W11; Bun and
@@ -37,15 +39,34 @@ const (
 	maximumUnitInputs    = 50
 	maximumUnitPathBytes = 4096
 	maximumUnitTagBytes  = 64
-	defaultUnitTimeout   = 600 * time.Second
+	// maximumUnitsBytes bounds a declaration's canonical JSON, as the column's CHECK does (00032).
+	maximumUnitsBytes  = 64 << 10
+	defaultUnitTimeout = 600 * time.Second
 )
 
-var (
-	// unitPatternPattern is a package pattern relative to /workspace (B120): "." or "./dir", either
-	// optionally followed by "/...", with no segment that leaves or names the current directory.
-	unitPatternPattern = regexp.MustCompile(`^\.(/[A-Za-z0-9_][A-Za-z0-9._-]*)*(/\.\.\.)?$`)
-	unitTagPattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.]*$`)
-)
+var unitTagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.]*$`)
+
+// validUnitPattern: a package pattern relative to /workspace (B119, B120), "." or "./dir", either
+// optionally followed by "/...": every segment a directory name as Go takes one, in any script,
+// neither empty nor "." nor "..", without whitespace, and valid UTF-8 without NUL.
+func validUnitPattern(pattern string) bool {
+	if !storableText(pattern) || strings.ContainsFunc(pattern, unicode.IsSpace) {
+		return false
+	}
+	rest, found := strings.CutPrefix(pattern, ".")
+	if !found {
+		return false
+	}
+	rest = strings.TrimSuffix(rest, "/...")
+	if rest == "" {
+		return true
+	}
+	segments, found := strings.CutPrefix(rest, "/")
+	if !found {
+		return false
+	}
+	return !slices.ContainsFunc(strings.Split(segments, "/"), func(segment string) bool { return segment == "" || segment == "." || segment == ".." })
+}
 
 // Units is the declaration of a recipe whose run is cut into units (B119): the packages to test,
 // the build tags, the closed flags, one unit's timeout, per package pattern the paths of the tree
@@ -127,6 +148,19 @@ func (u Units) WithDefaults(recipeTimeout time.Duration) Units {
 	return u
 }
 
+// withUnitDefaults answers recipes with every units declaration's unset timeout filled in
+// (Units.WithDefaults); the caller's recipes stay as they are.
+func withUnitDefaults(recipes []Recipe) []Recipe {
+	filled := slices.Clone(recipes)
+	for index, recipe := range filled {
+		if recipe.Units != nil {
+			units := recipe.Units.WithDefaults(recipe.Timeout)
+			filled[index].Units = &units
+		}
+	}
+	return filled
+}
+
 // validateUnits names the broken rules of a recipe's units declaration under field (B119).
 func validateUnits(broken violations, field string, units Units, recipeTimeout time.Duration) {
 	if units.Kind != UnitKindGo {
@@ -135,9 +169,12 @@ func validateUnits(broken violations, field string, units Units, recipeTimeout t
 	if len(units.Packages) == 0 || len(units.Packages) > maximumUnitPatterns || !validPatterns(units.Packages) {
 		broken.add(field+".packages", "1 to 50 unique patterns, each \".\" or \"./dir\", optionally ending in \"/...\"")
 	}
-	if len(units.Tags) > maximumUnitTags || slices.ContainsFunc(units.Tags, func(tag string) bool {
+	switch {
+	case slices.Contains(units.Tags, "race"):
+		broken.add(field+".tags", "not race: the flag -race builds with the race detector, and its tag alone would not")
+	case len(units.Tags) > maximumUnitTags || slices.ContainsFunc(units.Tags, func(tag string) bool {
 		return len(tag) > maximumUnitTagBytes || !unitTagPattern.MatchString(tag)
-	}) || hasDuplicates(units.Tags) {
+	}) || hasDuplicates(units.Tags):
 		broken.add(field+".tags", "at most 20 unique build tags of letters, digits, '_' and '.', each at most 64 bytes")
 	}
 	if slices.ContainsFunc(units.Flags, func(flag string) bool { return !slices.Contains(UnitFlags(), flag) }) || hasDuplicates(units.Flags) {
@@ -150,30 +187,40 @@ func validateUnits(broken violations, field string, units Units, recipeTimeout t
 		broken.add(field+".inputs", "at most 50 package patterns")
 	}
 	for pattern, globs := range units.Inputs {
-		if !unitPatternPattern.MatchString(pattern) || len(globs) == 0 || len(globs) > maximumUnitInputs || !validInputGlobs(globs) {
-			broken.add(field+".inputs["+strconv.Quote(pattern)+"]", "a package pattern with 1 to 50 unique relative paths of the tree, without '..' or a leading '/'")
+		if !validUnitPattern(pattern) || len(globs) == 0 || len(globs) > maximumUnitInputs || !validInputGlobs(globs) {
+			broken.add(field+".inputs["+strconv.Quote(pattern)+"]",
+				"a package pattern with 1 to 50 unique paths of the tree, each a path.Match pattern relative to /workspace, without '..' or a leading '/', optionally ending in \"/...\" for the subtree")
 		}
 	}
 	if len(units.Uncached) > maximumUnitPatterns || !validPatterns(units.Uncached) {
 		broken.add(field+".uncached", "at most 50 unique package patterns")
 	}
+	if len(units.Canonical()) > maximumUnitsBytes {
+		broken.add(field, "at most 64 KiB as stored")
+	}
 }
 
 func validPatterns(patterns []string) bool {
-	return !hasDuplicates(patterns) && !slices.ContainsFunc(patterns, func(pattern string) bool { return !unitPatternPattern.MatchString(pattern) })
+	return !hasDuplicates(patterns) && !slices.ContainsFunc(patterns, func(pattern string) bool { return !validUnitPattern(pattern) })
 }
 
-// validInputGlobs: relative paths of the tree, without a segment ".." or "." and without a
-// leading '/', valid UTF-8 without NUL, each at most 4096 bytes, unique.
+// validInputGlobs: the dialect of B119's inputs, each entry a path.Match pattern relative to
+// /workspace (its '*', '?', '[...]' and '\\' escapes within one segment), optionally ending in
+// "/..." for the whole subtree below what it matches; without a segment "..", "." or empty and
+// without a leading '/', valid UTF-8 without NUL, each at most 4096 bytes, unique.
 func validInputGlobs(globs []string) bool {
 	if hasDuplicates(globs) {
 		return false
 	}
 	return !slices.ContainsFunc(globs, func(glob string) bool {
-		if glob == "" || len(glob) > maximumUnitPathBytes || !storableText(glob) || strings.HasPrefix(glob, "/") {
+		pattern := strings.TrimSuffix(glob, "/...")
+		if pattern == "" || len(glob) > maximumUnitPathBytes || !storableText(glob) || strings.HasPrefix(pattern, "/") {
 			return true
 		}
-		return slices.ContainsFunc(strings.Split(glob, "/"), func(segment string) bool { return segment == "" || segment == "." || segment == ".." })
+		if _, err := path.Match(pattern, ""); err != nil {
+			return true // path.ErrBadPattern: an unclosed '[' or a trailing '\\'
+		}
+		return slices.ContainsFunc(strings.Split(pattern, "/"), func(segment string) bool { return segment == "" || segment == "." || segment == ".." })
 	})
 }
 

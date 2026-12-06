@@ -609,3 +609,49 @@ func TestTheNewestVerdictIsTheLastJudgedWhateverTheClock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, green.ID, newest.ID, "a run judged before the order existed is no source")
 }
+
+// The answer's own re-check holds the key's units (B130): a newer judged run of another units
+// recipe of the same tree, whose declaration alone differs, neither refuses nor replaces the source.
+func TestAnAnswerRechecksItsSourceWithinTheSameUnitsDeclaration(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	caller, err := actor.Caller(ctx)
+	require.NoError(t, err)
+	declared := func(name string, flags ...string) model.Recipe {
+		return model.Recipe{
+			Name: name, Timeout: 30 * time.Minute, Kind: model.RecipeKindCheck,
+			Units: &model.Units{Kind: model.UnitKindGo, Packages: []string{"./..."}, Flags: flags, Timeout: 10 * time.Minute},
+		}
+	}
+	_, err = repositories.Projects.Create(ctx, model.NewProject{Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{declared("units"), declared("units-race", model.UnitFlagRace)}})
+	require.NoError(t, err)
+	queued := func(recipe int) uuid.UUID {
+		run, err := repositories.Runs.Create(ctx, "builder", func(shared model.Project) (repository.NewRunParameters, error) {
+			return repository.NewRunParameters{Recipe: shared.Recipes[recipe], Image: shared.Image, State: model.RunStateQueued, Commit: new(commitHash), RequestedBy: caller.KeyID}, nil
+		})
+		require.NoError(t, err)
+		return run.ID
+	}
+	system := context.Background()
+	executed := func(recipe int, outcome model.Outcome) *model.Run {
+		id := queued(recipe)
+		_, err := repositories.Runs.Move(system, id, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+		require.NoError(t, err)
+		run, err := repositories.Runs.Move(system, id, "finishRun", func(current model.Run) (model.Run, error) { return current.Finished(outcome) })
+		require.NoError(t, err)
+		return run
+	}
+	green := executed(0, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	executed(1, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"}) // the other declaration's, newer
+
+	key := green.AnswerKey()
+	found, err := repositories.Runs.NewestJudgedRun(system, key, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, green.ID, found.ID)
+	answered, err := repositories.Runs.Answer(system, queued(0), key, time.Hour, func(current model.Run) (model.Run, error) {
+		return current.Answered(*green, key, time.Now())
+	})
+	require.NoError(t, err, "the other declaration's red is not this key's newest judged run")
+	require.Equal(t, &green.ID, answered.AnsweredFrom)
+}

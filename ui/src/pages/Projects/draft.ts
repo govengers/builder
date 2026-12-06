@@ -50,6 +50,16 @@ export function recipesOf(draft: ProjectDraft): Recipe[] {
     : { name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind })
 }
 
+/**
+ * What the form says beside a units recipe's timeout when it falls below the stored unit timeout,
+ * which the form cannot change (B119: a unit never outlasts its run); undefined otherwise.
+ */
+export function unitTimeoutConflict(recipe: RecipeDraft): string | undefined {
+  const unit = recipe.units?.timeoutSeconds
+  if (unit === undefined || recipe.timeoutSeconds === null || recipe.timeoutSeconds >= unit) return undefined
+  return `At least ${unit} s: this recipe's unit timeout, which is set through the API.`
+}
+
 /** A units declaration in one line, as the project's pages show it: "go ./... (tags a, b; -race; 600 s a unit)". */
 export function unitsSummary(units: RecipeUnits): string {
   const details = [

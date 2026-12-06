@@ -10,19 +10,18 @@ import (
 func toRecipes(recipes []api.Recipe) []model.Recipe {
 	return mapItems(recipes, func(recipe api.Recipe) model.Recipe {
 		timeout := time.Duration(recipe.TimeoutSeconds) * time.Second
-		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units, timeout), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
+		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
 	})
 }
 
-func toUnits(units *api.RecipeUnits, recipeTimeout time.Duration) *model.Units {
+func toUnits(units *api.RecipeUnits) *model.Units {
 	if units == nil {
 		return nil
 	}
-	declared := model.Units{
-		Kind: model.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: units.Flags,
+	return &model.Units{
+		Kind: model.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: mapItems(units.Flags, func(flag api.UnitFlag) string { return string(flag) }),
 		Timeout: time.Duration(units.TimeoutSeconds) * time.Second, Inputs: units.Inputs, Uncached: units.Uncached,
-	}.WithDefaults(recipeTimeout)
-	return &declared
+	}
 }
 
 func toAPIRecipe(recipe model.Recipe) api.Recipe {
@@ -37,7 +36,7 @@ func toAPIUnits(units *model.Units) *api.RecipeUnits {
 		return nil
 	}
 	return &api.RecipeUnits{
-		Kind: api.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: units.Flags,
+		Kind: api.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: mapItems(units.Flags, func(flag string) api.UnitFlag { return api.UnitFlag(flag) }),
 		TimeoutSeconds: int(units.Timeout / time.Second), Inputs: units.Inputs, Uncached: units.Uncached,
 	}
 }

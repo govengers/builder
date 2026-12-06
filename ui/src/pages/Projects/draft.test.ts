@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import type { ProjectItem } from '@/api/types'
-import { createRequest, draftOf, lineOfEntry, recipesOf, unitsSummary, updateRequest } from './draft'
+import type { ProjectItem, RecipeUnits } from '@/api/types'
+import { createRequest, draftOf, lineOfEntry, recipesOf, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
 
 const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
 const project: ProjectItem = {
@@ -81,7 +81,7 @@ test('an emptied default branch is sent empty, which clears it', () => {
 })
 
 test('a recipe with units is kept as stored: no command, its declaration unchanged, and no update when nothing changed', () => {
-  const units = { kind: 'go' as const, packages: ['./...'], tags: ['integration'], flags: ['-race'], timeoutSeconds: 300 }
+  const units: RecipeUnits = { kind: 'go', packages: ['./...'], tags: ['integration'], flags: ['-race'], timeoutSeconds: 300 }
   const project = {
     id: '0192f0aa-0000-7000-8000-000000000001', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: [], warmRecipes: [],
     recipes: [{ name: 'units', command: null, units, timeoutSeconds: 1800, kind: 'check' as const }, { name: 'lint', command: ['just', 'lint'], timeoutSeconds: 600, kind: 'check' as const }],
@@ -94,4 +94,11 @@ test('a recipe with units is kept as stored: no command, its declaration unchang
   draft.image = 'example.com/go:2'
   expect(updateRequest(project, draft)).toEqual({ image: 'example.com/go:2' })
   expect(unitsSummary(units)).toBe('go ./... (tags integration; -race; 300 s a unit)')
+})
+
+test('a units recipe\'s timeout below its unit timeout is named beside the field', () => {
+  const recipe = { name: 'units', arguments: [], units: { kind: 'go' as const, packages: ['./...'], timeoutSeconds: 600 }, timeoutSeconds: 1800, kind: 'check' as const }
+  expect(unitTimeoutConflict(recipe)).toBeUndefined()
+  expect(unitTimeoutConflict({ ...recipe, timeoutSeconds: 300 })).toBe('At least 600 s: this recipe\'s unit timeout, which is set through the API.')
+  expect(unitTimeoutConflict({ name: 'check', arguments: ['just'], timeoutSeconds: 1, kind: 'check' })).toBeUndefined()
 })

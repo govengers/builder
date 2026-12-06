@@ -2586,7 +2586,7 @@
         "properties": {
           "flags": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/UnitFlag"
             },
             "type": "array"
           },
@@ -4507,6 +4507,14 @@
           "runs"
         ],
         "type": "object"
+      },
+      "UnitFlag": {
+        "enum": [
+          "-race",
+          "-shuffle=on",
+          "-short"
+        ],
+        "type": "string"
       },
       "UnitKind": {
         "enum": [

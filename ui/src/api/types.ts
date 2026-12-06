@@ -121,7 +121,7 @@ export interface RecipeUnits {
   kind: UnitKind
   packages: string[] | null
   tags?: string[]
-  flags?: string[]
+  flags?: UnitFlag[]
   timeoutSeconds?: number
   inputs?: Record<string, string[] | null>
   uncached?: string[]
@@ -246,6 +246,9 @@ export interface StageTotal {
   milliseconds: number
   runs: number
 }
+
+/** github.com/govengers/builder/pkg/api.UnitFlag */
+export type UnitFlag = '-race' | '-shuffle=on' | '-short'
 
 /** github.com/govengers/builder/pkg/api.UnitKind */
 export type UnitKind = 'go'

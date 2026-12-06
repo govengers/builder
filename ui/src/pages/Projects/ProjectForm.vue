@@ -19,7 +19,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
-import { createRequest, draftOf, lineOfEntry, type ProjectDraft, unitsSummary, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, type ProjectDraft, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
@@ -107,7 +107,7 @@ async function save(): Promise<void> {
         <div v-for="(recipe, index) in draft.recipes" :key="index" class="recipe">
           <Field label="Name" :error="fieldError(`recipes[${index}].name`)"><Input v-model="recipe.name" :name="`recipes.${index}.name`" /></Field>
           <Field label="Kind"><Select v-model="recipe.kind" :options="kinds" :name="`recipes.${index}.kind`" /></Field>
-          <Field label="Timeout (s)" :error="fieldError(`recipes[${index}].timeoutSeconds`)"><Input v-model="recipe.timeoutSeconds" type="number" min="1" :name="`recipes.${index}.timeoutSeconds`" /></Field>
+          <Field label="Timeout (s)" :error="fieldError(`recipes[${index}].timeoutSeconds`) ?? unitTimeoutConflict(recipe)"><Input v-model="recipe.timeoutSeconds" type="number" min="1" :name="`recipes.${index}.timeoutSeconds`" /></Field>
           <Button variant="ghost" size="sm" :label="`Remove recipe ${recipe.name}`" @click="draft.recipes.splice(index, 1)"><template #icon><Icon name="trash" /></template></Button>
           <p v-if="recipe.units" class="recipe__units" :data-units="recipe.name">
             Units: <span class="mono">{{ unitsSummary(recipe.units) }}</span>. Declared through the API; this form keeps them as they are.

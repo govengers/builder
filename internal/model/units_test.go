@@ -1,6 +1,8 @@
 package model_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +52,32 @@ func TestARecipesUnitsAreValidated(t *testing.T) {
 		{name: "an absolute input", change: func(recipe *model.Recipe) {
 			recipe.Units.Inputs = map[string][]string{"./...": {"/etc/passwd"}}
 		}, broken: []string{`recipes[0].units.inputs["./..."]`}},
+		{name: "a directory in another script", change: func(recipe *model.Recipe) { recipe.Units.Packages = []string{"./ä/...", "./v2.1"} }},
+		{name: "a pattern with a space", change: func(recipe *model.Recipe) { recipe.Units.Packages = []string{"./a b"} }, broken: []string{"recipes[0].units.packages"}},
+		{name: "the race tag", change: func(recipe *model.Recipe) { recipe.Units.Tags = []string{"race"} }, broken: []string{"recipes[0].units.tags"}},
+		{name: "inputs in the dialect", change: func(recipe *model.Recipe) {
+			recipe.Units.Inputs = map[string][]string{"./...": {"testdata/*.golden", "docs/[ab]?.md", "assets/...", `a\*b`}}
+		}},
+		{name: "an unclosed bracket", change: func(recipe *model.Recipe) {
+			recipe.Units.Inputs = map[string][]string{"./...": {"docs/["}}
+		}, broken: []string{`recipes[0].units.inputs["./..."]`}},
+		{name: "a trailing escape", change: func(recipe *model.Recipe) {
+			recipe.Units.Inputs = map[string][]string{"./...": {`docs\`}}
+		}, broken: []string{`recipes[0].units.inputs["./..."]`}},
+		{name: "a subtree marker alone", change: func(recipe *model.Recipe) {
+			recipe.Units.Inputs = map[string][]string{"./...": {"/..."}}
+		}, broken: []string{`recipes[0].units.inputs["./..."]`}},
+		{name: "an empty command beside units", change: func(recipe *model.Recipe) { recipe.Command = []string{} }, broken: []string{"recipes[0]"}},
+		{name: "over 64 KiB as stored", change: func(recipe *model.Recipe) {
+			globs := make([]string, 50)
+			for index := range globs {
+				globs[index] = fmt.Sprintf("testdata/%03d/%s", index, strings.Repeat("x", 200))
+			}
+			recipe.Units.Inputs = map[string][]string{}
+			for index := range 10 {
+				recipe.Units.Inputs[fmt.Sprintf("./p%d", index)] = globs
+			}
+		}, broken: []string{"recipes[0].units"}},
 		{name: "an uncached import path", change: func(recipe *model.Recipe) { recipe.Units.Uncached = []string{"example.com/m"} }, broken: []string{"recipes[0].units.uncached"}},
 	}
 	for _, testCase := range testCases {

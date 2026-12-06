@@ -84,6 +84,20 @@ const UnitKindGo UnitKind = "go"
 // UnitKinds are every kind of units, in the order the generated clients list them.
 func UnitKinds() []UnitKind { return []UnitKind{UnitKindGo} }
 
+// UnitFlag is a flag a recipe's units may carry (design B119): -race for the build, -shuffle=on
+// and -short for the run.
+type UnitFlag string
+
+// The flags of a recipe's units.
+const (
+	UnitFlagRace    UnitFlag = "-race"
+	UnitFlagShuffle UnitFlag = "-shuffle=on"
+	UnitFlagShort   UnitFlag = "-short"
+)
+
+// UnitFlags are every flag of a recipe's units, in the order the generated clients list them.
+func UnitFlags() []UnitFlag { return []UnitFlag{UnitFlagRace, UnitFlagShuffle, UnitFlagShort} }
+
 // RecipeUnits is a recipe's units declaration (design B119): the package patterns to test
 // ("./..." or "./dir", "./dir/..."), the build tags, flags of -race, -shuffle=on and -short, one
 // unit's timeout (0: 600 s, or the recipe's when shorter), per package pattern more paths of the
@@ -92,7 +106,7 @@ type RecipeUnits struct {
 	Kind           UnitKind            `json:"kind" validate:"required,oneof=go"`
 	Packages       []string            `json:"packages" validate:"required,min=1"`
 	Tags           []string            `json:"tags,omitempty"`
-	Flags          []string            `json:"flags,omitempty"`
+	Flags          []UnitFlag          `json:"flags,omitempty"`
 	TimeoutSeconds int                 `json:"timeoutSeconds,omitempty"`
 	Inputs         map[string][]string `json:"inputs,omitempty"`
 	Uncached       []string            `json:"uncached,omitempty"`

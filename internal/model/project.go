@@ -196,6 +196,13 @@ type NewProject struct {
 	OriginSettings
 }
 
+// WithDefaults answers the project with its recipes' defaults filled in: a units declaration's
+// unset timeout (B119).
+func (p NewProject) WithDefaults() NewProject {
+	p.Recipes = withUnitDefaults(p.Recipes)
+	return p
+}
+
 // Validate names the fields of the project that break a rule.
 func (p NewProject) Validate() error {
 	broken := violations{}
@@ -231,7 +238,7 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 		changed.OriginURL = c.OriginURL
 	}
 	if c.Recipes != nil {
-		changed.Recipes = slices.Clone(c.Recipes)
+		changed.Recipes = withUnitDefaults(c.Recipes)
 	}
 	switch {
 	case c.DefaultBranch != nil && *c.DefaultBranch == "":
@@ -351,7 +358,7 @@ func validateRecipes(broken violations, recipes []Recipe) {
 		}
 		seen[recipe.Name] = true
 		switch {
-		case recipe.Units != nil && len(recipe.Command) > 0:
+		case recipe.Units != nil && recipe.Command != nil:
 			broken.add(field, "exactly one of command and units")
 		case recipe.Units != nil && recipe.Kind == RecipeKindFull:
 			broken.add(field+".units", "only for a recipe of kind check: a full recipe's verdict may read the world")
