@@ -61,6 +61,24 @@ func (e GoEnvironment) Variables() []string {
 	return variables
 }
 
+// targetSettings are the Go settings of a build's target that a unit run's job frame always names,
+// set or empty (JobVariables).
+var targetSettings = []string{"GOOS", "GOARCH", "GOAMD64", "GOARM64", "CGO_ENABLED"}
+
+// JobVariables are Variables plus each target setting Variables leaves out, set empty: a job frame's
+// variables replace the image's (B87), and Go reads an empty one as unset, so an image's own GOOS,
+// GOARCH, level or CGO_ENABLED never reaches a unit run, which runs with exactly what was keyed
+// (B120, B130).
+func (e GoEnvironment) JobVariables() []string {
+	variables := e.Variables()
+	for _, name := range targetSettings {
+		if !slices.ContainsFunc(variables, func(variable string) bool { return strings.HasPrefix(variable, name+"=") }) {
+			variables = append(variables, name+"=")
+		}
+	}
+	return variables
+}
+
 // MarshalJSON encodes the environment as its variables, so a change of the frozen settings changes
 // every unit run's fingerprint.
 func (e GoEnvironment) MarshalJSON() ([]byte, error) {

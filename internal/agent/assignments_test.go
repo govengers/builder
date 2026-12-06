@@ -47,6 +47,8 @@ type fakeExecutions struct {
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
 
+func (fakeExecutions) Settled(runs.Pair) {}
+
 func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 	if f.removeLeftovers == nil {
 		return nil

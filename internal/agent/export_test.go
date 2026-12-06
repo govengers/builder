@@ -1,6 +1,12 @@
 package agent
 
-import "github.com/govengers/builder/internal/datadir"
+import (
+	"time"
+
+	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/datadir"
+)
 
 // SlowSender makes host call sending before it writes each frame, as a slow connection would.
 func SlowSender(host *Host, sending func()) { host.sending = sending }
@@ -13,3 +19,26 @@ func FailUnlocks(a *Agent, err error) {
 		return err
 	}
 }
+
+// JobView is what an assignment's kind makes of its sandbox's job.
+type JobView struct {
+	Command     []string
+	Environment []string
+	Directory   string
+	Timeout     time.Duration
+	Inputs      []execute.Input
+}
+
+// JobOf is the job executions build for assign, or the outcome it ends with before anything runs;
+// the job's host-side work is ended at once.
+func JobOf(e Executions, assign protocol.Assign) (JobView, *protocol.Outcome) {
+	made, refused := e.(*executions).jobOf(assign)
+	if refused != nil {
+		return JobView{}, refused
+	}
+	defer made.done()
+	return JobView{Command: made.command, Environment: made.environment, Directory: made.directory, Timeout: made.timeout, Inputs: made.inputs}, nil
+}
+
+// UnitResults are a unit's results from its execution's result and its stream.
+var UnitResults = unitResults

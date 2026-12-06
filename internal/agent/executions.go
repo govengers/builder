@@ -36,6 +36,9 @@ type Executions interface {
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
+	// Settled ends what the agent keeps of a pair past its execution: a build's binaries, once the
+	// build is settled after every unit of its run (B120).
+	Settled(pair runs.Pair)
 }
 
 // ExecutionsOf adapts W8f's executor to Executions: each assignment's objects are fetched into the
@@ -56,6 +59,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
+		architecture:  options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
 
@@ -76,7 +80,16 @@ type ExecutionsOptions struct {
 	// BoundInterval how often it bounds their size, execute.CacheBoundInterval when 0.
 	SweepInterval time.Duration
 	BoundInterval time.Duration
+	// Architecture is the agent's own (its hello's): a unit run's build or unit that names another
+	// GOARCH is refused (B120, B130).
+	Architecture protocol.Architecture
+	// BuildOutputsBytes bounds the outputs the agent copies of a build (UNIT_OUTPUTS_MAXIMUM_GIBIBYTES,
+	// B123), DefaultBuildOutputsBytes when 0.
+	BuildOutputsBytes int64
 }
+
+// DefaultBuildOutputsBytes is UNIT_OUTPUTS_MAXIMUM_GIBIBYTES' default, 4 GiB (B123).
+const DefaultBuildOutputsBytes = 4 << 30
 
 type executions struct {
 	executor      *execute.Executor
@@ -87,7 +100,14 @@ type executions struct {
 	probeImage    string
 	sweepInterval time.Duration
 	boundInterval time.Duration
+	architecture  protocol.Architecture
+	// buildOutputsBytes bounds a build's outputs (B123).
+	buildOutputsBytes int64
 }
+
+// Settled removes a build's binaries once it is settled (B120); what a failed removal leaves goes at
+// the next start (RemoveOrphanLogs).
+func (e *executions) Settled(pair runs.Pair) { _ = e.executor.RemoveBuild(pair.Assignment) }
 
 // Background removes the runs' pins, sweeps the caches of images the sandboxes left and bounds the
 // size of every project's image caches (B70, B90) until ctx, the agent's shutdown, ends.
@@ -133,32 +153,43 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
 		}
 	}
+	job, refused := e.jobOf(assign)
+	if refused != nil {
+		return runs.Execution{
+			Outcome: *refused, Stages: execute.Stages{Fetch: &fetched}.JSON(),
+			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil },
+		}
+	}
 	sandbox := uuid.New()
 	result := e.executor.Execute(ctx, execute.Assignment{
 		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
-		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		Environment: jobEnvironment(assign),
-		Limits:      e.limits, Started: started, PrepareBy: budget,
+		Image: assign.Image, Inputs: job.inputs, Command: job.command, Timeout: job.timeout, Environment: job.environment,
+		Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
 	})
 	result.Stages.Fetch = &fetched
+	outcome := protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary}
+	results, failed := job.results(ctx, result) // after `exited`, before the release (B123)
+	if failed != nil {
+		outcome, results = *failed, nil
+	}
 	return runs.Execution{
-		Outcome: protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary},
-		Digest:  result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(),
+		Outcome: outcome, Digest: result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(), UnitResults: results,
 		Release: func(ctx context.Context) (runs.Release, error) {
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
 			}
+			job.done()
 			unpin() // unless the checkout's success queued it: a failed checkout's pin, once the sandbox is gone; the slot does not wait for it
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
 }
 
-// jobEnvironment is what the job's frame adds to the sandbox's environment (B87, B90): the run's id and
-// the assignment's. BUILDER_RUN_ID is the run's, which an M3 assignment's id is; W11's units carry
-// their run in the assign (B130).
+// jobEnvironment is what a command's job frame adds to the sandbox's environment (B87, B90): the
+// run's id and the assignment's, equal for an M3 run (B130); a build's and a unit's frame is
+// model.UnitJobVariables.
 func jobEnvironment(assign protocol.Assign) []string {
-	return []string{"BUILDER_RUN_ID=" + assign.Assignment.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()}
+	return []string{model.RunIDVariable + "=" + assign.Assignment.String(), model.AssignmentIDVariable + "=" + assign.Assignment.String()}
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while

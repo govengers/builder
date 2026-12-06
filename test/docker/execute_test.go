@@ -5,6 +5,7 @@ package docker
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +35,8 @@ type agentSide struct {
 	data     string
 	// afterReads runs after B88's reads of a container's cgroup, before the probe; nil runs nothing
 	afterReads func(containerID string)
+	// tree are files the checkout writes into every workspace beside tree.txt, by their path
+	tree map[string]string
 }
 
 // newAgentSide wires an executor the way the agent does; dropOOM drops the runtime's oom events,
@@ -84,6 +87,17 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 					return err
 				}
 			}
+			if err := writableCaches(filepath.Join(side.data, "cache")); err != nil {
+				return err
+			}
+			for name, content := range side.tree {
+				if err := os.MkdirAll(filepath.Join(workspace, filepath.Dir(name)), 0o777); err != nil { //nolint:gosec // G301: the sandbox's user writes below it
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o644); err != nil { //nolint:gosec // G306: the sandbox's user reads it
+					return err
+				}
+			}
 			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
 		},
 		Logs: logs,
@@ -108,6 +122,17 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	side.imageID, err = side.engine.Digest(t.Context(), image)
 	require.NoError(t, err)
 	return side
+}
+
+// writableCaches makes the agent's cache directories writable by the sandbox's uid 1000 whatever
+// user runs the suite, as the agent's own uid 1000 does in production.
+func writableCaches(caches string) error {
+	return filepath.WalkDir(caches, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		return os.Chmod(path, 0o777) //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
+	})
 }
 
 // readsThen is the host's cgroups, with the side's afterReads run after the oom_kill read, the

@@ -36,17 +36,6 @@ type Options struct {
 	Environment []string
 }
 
-// unset are the settings the build removes from the job's environment, an image's ENV among it, so
-// the toolchain takes its own default (B120): the target system and architecture, which the agent's
-// job frame names from its hello once the run's architecture is the agent's, and the level and cgo,
-// unless an override names them.
-var unset = []string{"GOOS", "GOARCH", "GOAMD64", "GOARM64", "CGO_ENABLED"}
-
-// overrides are the optional settings of the build's job environment that name a toolchain setting
-// the build otherwise leaves to its default (B120, B130): the server's UNIT_CGO_ENABLED and the
-// agent's UNIT_GOAMD64 and UNIT_GOARM64, which its hello reports, in this order.
-var overrides = [][2]string{{"UNIT_CGO_ENABLED", "CGO_ENABLED"}, {"UNIT_GOAMD64", "GOAMD64"}, {"UNIT_GOARM64", "GOARM64"}}
-
 // waitDelay bounds how long a stopped toolchain's output may stay open after its process ended.
 const waitDelay = 5 * time.Second
 
@@ -86,32 +75,20 @@ type job struct {
 	listFailure string
 }
 
-// Environment is the job's environment with B120's frozen settings over it and the unset ones
-// removed: CGO_ENABLED, GOAMD64 and GOARM64 are set only where UNIT_CGO_ENABLED, UNIT_GOAMD64 or
-// UNIT_GOARM64 names them, else the toolchain decides (whether the image has a C compiler, its
-// default level).
+// Environment is the job's environment with B120's frozen settings over it. The target's settings
+// (GOOS, GOARCH, the level, CGO_ENABLED) are the job frame's as the agent gives them, the run's Go
+// environment with every unset one set empty (model.GoEnvironment.JobVariables), which the runner
+// puts over the image's own (B87, B130): what the leader keyed is what the build runs with.
 func Environment(job []string) []string {
 	frozen := model.FrozenGoSettings()
-	named := map[string]string{}
-	environment := make([]string, 0, len(job)+len(frozen)+len(overrides))
+	environment := make([]string, 0, len(job)+len(frozen))
 	for _, variable := range job {
-		name, value, _ := strings.Cut(variable, "=")
-		override := slices.IndexFunc(overrides, func(override [2]string) bool { return override[0] == name })
-		switch {
-		case override >= 0:
-			named[name] = value
-		case slices.Contains(unset, name) || slices.ContainsFunc(frozen, func(setting string) bool { return strings.HasPrefix(setting, name+"=") }):
-		default:
+		name, _, _ := strings.Cut(variable, "=")
+		if !slices.ContainsFunc(frozen, func(setting string) bool { return strings.HasPrefix(setting, name+"=") }) {
 			environment = append(environment, variable)
 		}
 	}
-	environment = append(environment, frozen...)
-	for _, override := range overrides {
-		if value := named[override[0]]; value != "" {
-			environment = append(environment, override[1]+"="+value)
-		}
-	}
-	return environment
+	return append(environment, frozen...)
 }
 
 func readPlan(path string) (units.Plan, error) {

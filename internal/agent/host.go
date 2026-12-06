@@ -173,7 +173,8 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
-		LogBytes: executions.LogBytes, Follow: relay.follow, Settled: relay.settled,
+		LogBytes: executions.LogBytes, Follow: relay.follow,
+		Settled: func(pair runs.Pair, why runs.Ending) { relay.settled(pair, why); executions.Settled(pair) },
 		Send: func(generation int64, frame any) error {
 			if h.sending != nil {
 				h.sending()

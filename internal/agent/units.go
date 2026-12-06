@@ -1,0 +1,197 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/units"
+)
+
+// unitTimeoutGrace is how long past a unit's own -test.timeout its sandbox's timeout comes: the
+// binary's timer normally ends the unit, with every goroutine's stack in its log; the agent's stop
+// is the backstop for a binary that hangs past it (B123).
+const unitTimeoutGrace = 30 * time.Second
+
+// The fixed flags of a unit's test binary (B123): test2json mode on the runner's pipe, a panic for
+// an os.Exit(0) as go test passes it, and the input log into the outputs.
+var unitFlags = []string{"-test.v=test2json", "-test.paniconexit0", "-test.testlogfile=" + units.OutputsDirectory + "/" + execute.InputLogName}
+
+// runFlags maps a recipe's run flags to the test binary's (B119): -shuffle=on and -short.
+var runFlags = map[string]string{model.UnitFlagShuffle: "-test.shuffle=on", model.UnitFlagShort: "-test.short"}
+
+// job is what an assignment's kind makes of its sandbox's job, and how its results are taken.
+type job struct {
+	command     []string
+	environment []string
+	directory   string
+	timeout     time.Duration
+	inputs      []execute.Input
+	output      func(data []byte) []byte
+	// results takes the job's results after its execution, an outcome that replaces the execution's
+	// when the agent could not take them; done ends what the job needs on the host.
+	results func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome)
+	done    func()
+}
+
+// jobOf is the job of an assignment by its kind (B123, B130): a command's recipe, a build's
+// `builder units build` with its plan, a unit's test binary of its build; an error is the outcome
+// the assignment ends with before anything runs.
+func (e *executions) jobOf(assign protocol.Assign) (job, *protocol.Outcome) {
+	switch assign.Kind {
+	case protocol.KindBuild:
+		return e.buildJob(assign)
+	case protocol.KindUnit:
+		return e.unitJob(assign)
+	}
+	return job{
+		command: assign.Command, environment: jobEnvironment(assign), timeout: time.Duration(assign.Timeout) * time.Second,
+		results: func(context.Context, execute.Result) (json.RawMessage, *protocol.Outcome) { return nil, nil }, done: func() {},
+	}, nil
+}
+
+// architectureOf refuses a unit run's Go environment that names another architecture than the
+// agent's own: what was keyed is what runs (B120, B130).
+func (e *executions) architectureOf(kind string, environment model.GoEnvironment) *protocol.Outcome {
+	if environment.GoArch == e.architecture.GoArch {
+		return nil
+	}
+	return &protocol.Outcome{
+		Verdict: string(model.VerdictErrored),
+		Summary: fmt.Sprintf("the %s names GOARCH %s, the agent runs %s", kind, environment.GoArch, e.architecture.GoArch),
+	}
+}
+
+// buildJob is a build's job (B120): the agent's own binary's `units build`, the plan as its input,
+// the run's Go environment; after it, the agent keeps its binaries and answers its results.
+func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
+	build := assign.Build
+	if refused := e.architectureOf("build", build.Environment); refused != nil {
+		return job{}, refused
+	}
+	plan, err := e.executor.WritePlan(assign.Assignment, build.Plan)
+	if err != nil {
+		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's plan could not be written"}
+	}
+	return job{
+		command: []string{"/opt/builder/builder", "units", "build"}, environment: model.UnitJobVariables(assign.Run, assign.Assignment, build.Environment),
+		timeout: time.Duration(assign.Timeout) * time.Second, inputs: []execute.Input{{Name: units.PlanName, Path: plan}},
+		results: func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+			return e.buildResults(ctx, assign.Assignment, result)
+		},
+		done: func() { _ = e.executor.RemovePlan(assign.Assignment) }, // what is left is the next start's (RemoveOrphanLogs)
+	}, nil
+}
+
+// buildResults keeps a build's binaries and answers its results (B120, B123). Outputs past their
+// bytes are the build's errored "the build's outputs exceed <n> GiB"; others the job made unreadable
+// or past their bounds leave it without a report, so its candidates did not report; the agent's own
+// faults are errored.
+func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+	if result.Outcome.ExitCode == nil || result.Outputs == "" {
+		return nil, nil // it never ran to its end: no results, the outcome says why
+	}
+	kept, err := e.executor.KeepBuild(ctx, build, result.Outputs, e.buildOutputsBytes)
+	switch {
+	case errors.Is(err, execute.ErrOutputsTooLarge):
+		return nil, &protocol.Outcome{
+			Verdict: string(model.VerdictErrored), Summary: fmt.Sprintf("the build's outputs exceed %d GiB", e.buildOutputsBytes>>30),
+		}
+	case errors.Is(err, execute.ErrOutputsTooMany), errors.Is(err, execute.ErrOutputsTooDeep), errors.Is(err, execute.ErrOutputsPathTooLong),
+		errors.Is(err, execute.ErrOutputsUnreadable):
+		kept = units.BuildResults{Report: json.RawMessage("null"), Binaries: []units.BuiltBinary{}, Logs: []units.CompileLog{}}
+	case err != nil:
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's outputs could not be kept"}
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's results could not be written"}
+	}
+	return encoded, nil
+}
+
+// unitJob is a unit's job (B123): its build's test binary, checked against the sha256 its build's
+// agent took, run in its package's directory with its flags and the fixed ones; its stream read as
+// it comes.
+func (e *executions) unitJob(assign protocol.Assign) (job, *protocol.Outcome) {
+	unit := assign.Unit
+	if refused := e.architectureOf("unit", unit.Environment); refused != nil {
+		return job{}, refused
+	}
+	binary, err := e.executor.BuildBinary(unit.Build, unit.Binary.Index, unit.Binary.SHA256)
+	if err != nil {
+		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's test binary is not its build's"}
+	}
+	name := units.BinaryName(unit.Binary.Index)
+	command := append([]string{units.InputsDirectory + "/" + name}, unitFlags...)
+	command = append(command, "-test.timeout="+strconv.FormatInt(unit.TimeoutSeconds, 10)+"s")
+	for _, flag := range unit.Flags {
+		command = append(command, runFlags[flag])
+	}
+	directory := unit.Directory
+	if directory == "." {
+		directory = "" // the workspace itself
+	}
+	reading, writing := io.Pipe()
+	text := &units.Text{}
+	streamed := make(chan *units.Stream, 1)
+	go func() {
+		read, _ := units.ReadStream(reading) // an unreadable stream is an incomplete one
+		_, _ = io.Copy(io.Discard, reading)  // the rest after a cut, so the output never waits
+		streamed <- read
+	}()
+	return job{
+		command: command, environment: model.UnitJobVariables(assign.Run, assign.Assignment, unit.Environment), directory: directory,
+		timeout: time.Duration(unit.TimeoutSeconds)*time.Second + unitTimeoutGrace, inputs: []execute.Input{{Name: name, Path: binary}},
+		output: func(data []byte) []byte {
+			_, _ = writing.Write(data)
+			return text.Convert(data) // the log is Go's plain test text, the stream the evidence's
+		},
+		results: func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+			_ = writing.Close()
+			return unitResults(ctx, result, <-streamed)
+		},
+		done: func() { _ = writing.Close() },
+	}, nil
+}
+
+// unitResults are a unit's results (B123): its exit status, its stream's evidence with it and its
+// input log, none past its bound with the notice. A unit that never exited has none.
+func unitResults(ctx context.Context, result execute.Result, stream *units.Stream) (json.RawMessage, *protocol.Outcome) {
+	if result.Outcome.ExitCode == nil || result.Outputs == "" {
+		return nil, nil
+	}
+	exitStatus := *result.Outcome.ExitCode
+	evidence := units.Evidence{Outcome: units.OutcomeRed, Reason: "the stream could not be read"}
+	if exitStatus == 0 {
+		evidence.Outcome = units.OutcomeGreen
+	}
+	if stream != nil {
+		evidence = stream.Evidence(exitStatus)
+	}
+	copied, err := os.MkdirTemp(filepath.Dir(result.Outputs), "copied-")
+	if err != nil {
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's outputs could not be read"}
+	}
+	defer func() { _ = os.RemoveAll(copied) }() // the agent's own copy
+	log, notice, err := execute.ReadInputLog(ctx, result.Outputs, filepath.Join(copied, "outputs"))
+	if err != nil {
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's outputs could not be read"}
+	}
+	encoded, err := json.Marshal(units.UnitRunResults{ExitStatus: exitStatus, Evidence: evidence, InputLog: log, Notice: notice})
+	if err != nil {
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's results could not be written"}
+	}
+	return encoded, nil
+}
