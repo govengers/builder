@@ -622,7 +622,8 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	}
 	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
 	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
-		return fmt.Errorf("mark the use of the image's caches: %w", err)
+		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err)
 	}
 	return nil
 }

@@ -96,8 +96,8 @@ var SandboxCaches = []Cache{
 	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE", PerImage: true},
 }
 
-// ImageCachesDirectory holds a project's caches per image, below its caches (B70).
-const ImageCachesDirectory = "images"
+// ImageCachesDirName is the name of the directory that holds a project's caches per image, below its caches (B70).
+const ImageCachesDirName = "images"
 
 // ImageCacheName is the directory of an image's caches: the sha256 of its digest, a name written
 // for any runtime's form of the digest (B70).
@@ -110,7 +110,7 @@ func ImageCacheName(digest string) string {
 // <caches>/<project>/images/<ImageCacheName(digest)> (B70). Its modification time is the caches'
 // last use.
 func ImageCaches(caches string, project uuid.UUID, digest string) string {
-	return filepath.Join(caches, project.String(), ImageCachesDirectory, ImageCacheName(digest))
+	return filepath.Join(caches, project.String(), ImageCachesDirName, ImageCacheName(digest))
 }
 
 // CacheDirectory is where one of a project's caches lives below caches, for a sandbox of the image
