@@ -266,9 +266,9 @@ func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	agent := agentKey(t, repositories)
 	run := assigned(t, repositories, agent, uuid.New())
 	_, err := pool.Exec(t.Context(), `
-		INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict)
-		SELECT gen_random_uuid(), $1, 'command', $2, gen_random_uuid(), 1, 'finished', now(), now(), 'green'
-		FROM generate_series(1, 30000)`, run.ID, agent)
+		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict)
+		SELECT gen_random_uuid(), $1, 'unit', 'example.com/unit/' || g, 1, $2, gen_random_uuid(), 1, 'finished', now(), now(), 'green'
+		FROM generate_series(1, 30000) AS g`, run.ID, agent)
 	require.NoError(t, err)
 	_, err = pool.Exec(t.Context(), "ANALYZE assignments")
 	require.NoError(t, err)
