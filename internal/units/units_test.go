@@ -646,29 +646,50 @@ func TestTheLinkBoundAndTheMountPoint(t *testing.T) {
 	require.NotEqual(t, keyOfTree(t, files, upLink, units.Inputs{}), keyOfTree(t, changed, upLink, units.Inputs{}), "a link that climbs past the root to /workspace")
 }
 
-// A path that leaves the tree and then climbs with a ".." lands where the image's directories say,
-// possibly in the tree again (an outside link "/etc" followed by "../workspace/docs"): its read
-// cannot be keyed, so the unit is not cached. A path that only leaves, or climbs back at the mount
-// point itself, is keyed as before.
+// A path that leaves the tree and goes on by a way the image decides, with a ".." (an outside
+// link "/etc" followed by "../workspace/docs") or through a process's links (/proc/self/root), may
+// land in the tree again: its read cannot be keyed, so the unit is not cached. A link to "/" or the
+// mount point followed by "workspace" leads into the tree and is keyed there; a path that only
+// leaves, or climbs back at the mount point itself, is keyed as before.
 func TestAPathThatLeavesTheTreeAndClimbsIsUncached(t *testing.T) {
 	t.Parallel()
-	tree := treeOf(module())
-	for link, text := range map[string]string{
+	links := map[string]string{
 		"away": "/etc", "dotted": "/etc/../workspace/docs", "up": "../../etc", "inside": "/workspace/docs",
+		"root": "/", "slashes": "//", "dot": "/.", "kernel": "/proc/self/root", "init": "/proc/1/root/workspace",
+		"cwd": "/proc/self/cwd", "task": "/proc/self/task/7/root", "descriptor": "/dev/fd/3", "relative": "../proc/self/root",
+	}
+	layout := func(readme string) *units.Layout {
+		files := module()
+		files["docs/readme.md"] = readme
+		tree := treeOf(files)
+		for link, text := range links {
+			tree.files[link] = file{content: text, mode: units.ModeSymlink}
+		}
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		return layout
+	}
+	before, after := layout("one\n"), layout("two\n")
+	for _, extra := range []string{
+		"away/../workspace/docs/readme.md", "dotted", "up/../workspace/docs", "../tmp/../workspace/docs",
+		"kernel/workspace/docs/readme.md", "init/docs/readme.md", "cwd/readme.md", "task/workspace/docs", "descriptor", "relative/workspace", "kernel",
 	} {
-		tree.files[link] = file{content: text, mode: units.ModeSymlink}
+		_, err := before.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+		require.ErrorIs(t, err, units.ErrUnkeyedPath, extra)
 	}
-	layout, err := units.Read(t.Context(), tree)
-	require.NoError(t, err)
-	for _, extra := range []string{"away/../workspace/docs/readme.md", "dotted", "up/../workspace/docs", "../tmp/../workspace/docs"} {
-		_, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
-		require.ErrorIs(t, err, units.ErrLeftAndClimbed, extra)
-	}
-	_, _, err = layout.ResolveDirectory(t.Context(), "away/../workspace/docs")
-	require.ErrorIs(t, err, units.ErrLeftAndClimbed, "a working directory too")
+	_, _, err := before.ResolveDirectory(t.Context(), "away/../workspace/docs")
+	require.ErrorIs(t, err, units.ErrUnkeyedPath, "a working directory too")
 
-	for _, extra := range []string{"away/passwd", "../workspace/docs/readme.md", "inside/../go.mod", "up"} {
-		_, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+	for _, extra := range []string{"root/workspace/docs/readme.md", "slashes/workspace/docs/readme.md", "dot/workspace/docs/readme.md", "root/../workspace/docs/readme.md"} {
+		key := func(layout *units.Layout) string {
+			part, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+			require.NoError(t, err, extra)
+			return units.FullKey("static", part, nil)
+		}
+		require.NotEqual(t, key(before), key(after), "%s leads into the tree", extra)
+	}
+	for _, extra := range []string{"away/passwd", "../workspace/docs/readme.md", "inside/../go.mod", "up", "root/etc"} {
+		_, err := before.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
 		require.NoError(t, err, extra)
 	}
 }

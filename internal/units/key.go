@@ -93,10 +93,10 @@ var (
 	// ErrTooManyLinks is a tree part that would follow more than maximumLinksFollowed symbolic
 	// links: the unit is not cached and says so.
 	ErrTooManyLinks = errors.New("units: the key follows too many symbolic links")
-	// ErrLeftAndClimbed is a path that leaves the tree, through a link or a "..", and then climbs
-	// with another "..": outside, the image's directories decide where it lands, the tree among
-	// them, so its read cannot be keyed and the unit is not cached.
-	ErrLeftAndClimbed = errors.New("not cached: a path leaves the tree and climbs back towards it")
+	// ErrUnkeyedPath is a path that leaves the tree, through a link or a "..", and then goes where
+	// the image decides, the tree among the places: on with a "..", or through a process's links
+	// (/proc/<pid>/root and the like). Its read cannot be keyed, so the unit is not cached.
+	ErrUnkeyedPath = errors.New("not cached: a path leaves the tree by a way the key cannot follow")
 )
 
 // maximumLinksFollowed bounds the symbolic links one tree part resolves, those inside the
@@ -460,7 +460,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		case "..":
 			var inside bool
 			if current, components, inside = l.climb(current, components); !inside {
-				return reached{outside: true, directory: -1}, climbsOutside(treePath, components)
+				return reached{outside: true, directory: -1}, leftByAnUnkeyedWay(treePath, components)
 			}
 			continue
 		}
@@ -479,7 +479,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 			}
 			var err error
 			if current, components, err = l.followLink(ctx, entry, current, components); err != nil || current < 0 {
-				return reached{outside: true, directory: -1}, errors.Join(err, climbsOutside(treePath, components))
+				return reached{outside: true, directory: -1}, errors.Join(err, leftByAnUnkeyedWay(treePath, components))
 			}
 		case found.dir >= 0:
 			current = found.dir
@@ -492,7 +492,8 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 
 // followLink replaces a link by its text: a relative text goes on from the link's directory
 // (current), an absolute one below the mount point from the root; the directory -1 when the text
-// leaves the tree, with the components the walk would go on with outside.
+// leaves the tree, with the components the walk would go on with outside. An absolute text is
+// judged with the components after it: a link to "/" followed by "workspace" leads into the tree.
 func (l *Layout) followLink(ctx context.Context, link Entry, current int32, components []string) (int32, []string, error) {
 	text, err := l.linkText(ctx, link)
 	if err != nil {
@@ -501,11 +502,13 @@ func (l *Layout) followLink(ctx context.Context, link Entry, current int32, comp
 	if !strings.HasPrefix(text, "/") {
 		return current, append(splitPath(text), components...), nil
 	}
-	inTree, inside := belowMount(text)
+	// judged with what follows it, as the kernel walks it: "/" then "workspace" is the tree's root
+	outside := append(splitPath(text), components...)
+	inTree, inside := belowMount("/" + strings.Join(outside, "/"))
 	if !inside {
-		return -1, append(splitPath(text), components...), nil
+		return -1, outside, nil
 	}
-	return 0, append(inTree, components...), nil
+	return 0, inTree, nil
 }
 
 // climb applies a ".." to the directory reached: its parent, or at the root "/", where further
@@ -524,13 +527,42 @@ func (l *Layout) climb(current int32, components []string) (int32, []string, boo
 	return 0, components, false
 }
 
-// climbsOutside answers ErrLeftAndClimbed for a walk that left the tree with a ".." still ahead
-// of it outside: where that lands is the image's, possibly the tree again.
-func climbsOutside(treePath string, outside []string) error {
-	if slices.Contains(outside, "..") {
-		return fmt.Errorf("%w: %q", ErrLeftAndClimbed, treePath)
+// leftByAnUnkeyedWay answers ErrUnkeyedPath for a walk that left the tree and goes on outside by
+// a way that may lead back into it: a ".." still ahead, which the image's links decide, or a
+// process's links.
+func leftByAnUnkeyedWay(treePath string, outside []string) error {
+	if slices.Contains(outside, "..") || throughProcess(outside) {
+		return fmt.Errorf("%w: %q", ErrUnkeyedPath, treePath)
 	}
 	return nil
+}
+
+// throughProcess says whether a path goes through a process's links to its directories and files:
+// /proc/<self, thread-self or a pid>, or one of its tasks /task/<tid>, then cwd or root, or past
+// its fd directory (a descriptor); and past /dev/fd. The fd directories' own listings lead
+// nowhere.
+func throughProcess(components []string) bool {
+	if len(components) > 2 && components[0] == "dev" && components[1] == "fd" {
+		return true
+	}
+	if len(components) < 3 || components[0] != "proc" || !processID(components[1]) {
+		return false
+	}
+	below := components[2:]
+	if below[0] == "task" && len(below) > 2 && numeric(below[1]) {
+		below = below[2:]
+	}
+	return below[0] == "cwd" || below[0] == "root" || below[0] == "fd" && len(below) > 1
+}
+
+// processID says whether a component of /proc names a process: self, thread-self or a pid.
+func processID(component string) bool {
+	return component == "self" || component == "thread-self" || numeric(component)
+}
+
+// numeric says whether a component is a number.
+func numeric(component string) bool {
+	return component != "" && strings.Trim(component, "0123456789") == ""
 }
 
 // linkText reads a symbolic link's text once.
