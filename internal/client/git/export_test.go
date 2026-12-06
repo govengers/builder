@@ -81,14 +81,15 @@ func RemoveLeftoversOpening(ctx context.Context, path string, open func(path str
 // TestCall is one git as the package runs it: in Directory, writing the refs of Refs (empty for
 // none), with limits when Limited, on Stdin.
 type TestCall struct {
-	Directory, Refs string
-	Limited         bool
-	Stdin           io.Reader
+	Directory, Refs            string
+	Limited                    bool
+	Stdin                      io.Reader
+	Configuration, Environment []string
 }
 
 // GitCall runs git with arguments as call says.
 func (r *Repositories) GitCall(ctx context.Context, call TestCall, arguments ...string) ([]byte, error) {
-	run := gitCall{arguments: arguments, refs: call.Refs, stdin: call.Stdin}
+	run := gitCall{arguments: arguments, refs: call.Refs, stdin: call.Stdin, configuration: call.Configuration, environment: call.Environment}
 	if call.Limited {
 		run.limits = &model.FetchLimits{}
 	}
@@ -97,6 +98,9 @@ func (r *Repositories) GitCall(ctx context.Context, call TestCall, arguments ...
 
 // ErrUnfencedRefWriter is the refusal of a ref writer without its refs lock.
 var ErrUnfencedRefWriter = errUnfencedRefWriter
+
+// ErrHiddenTarget is the refusal of a call whose subcommand or repository could be hidden.
+var ErrHiddenTarget = errHiddenTarget
 
 // ClassifyStepFailure classifies a failed git process of a step as the step does.
 func ClassifyStepFailure(ctx context.Context, err error) error {

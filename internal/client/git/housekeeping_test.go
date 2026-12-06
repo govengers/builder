@@ -2,6 +2,7 @@ package git_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -721,25 +722,40 @@ func TestARefWriterWithoutItsRefsLockIsRefused(t *testing.T) {
 	for name, call := range map[string]struct {
 		call      git.TestCall
 		arguments []string
+		refusal   error
 	}{
-		"update-ref":                 {git.TestCall{Directory: path}, []string{"update-ref", "refs/other/a", commit}},
-		"receive-pack":               {git.TestCall{Stdin: strings.NewReader("")}, []string{"receive-pack", "--stateless-rpc", path}},
-		"fetch":                      {git.TestCall{Directory: path}, []string{"fetch", other, "+refs/heads/*:refs/fetched/*"}},
-		"branch":                     {git.TestCall{Directory: path}, []string{"branch", "made", commit}},
-		"tag":                        {git.TestCall{Directory: path}, []string{"tag", "made", commit}},
-		"symbolic-ref":               {git.TestCall{Directory: path}, []string{"symbolic-ref", "refs/other/link", "refs/other/a"}},
-		"pack-refs":                  {git.TestCall{Directory: path}, []string{"pack-refs", "--all"}},
-		"gc":                         {git.TestCall{Directory: path}, []string{"gc"}},
-		"reflog":                     {git.TestCall{Directory: path}, []string{"reflog", "expire", "--all"}},
-		"--git-dir= first":           {git.TestCall{}, []string{"--git-dir=" + path, "update-ref", "refs/other/a", commit}},
-		"--git-dir first":            {git.TestCall{}, []string{"--git-dir", path, "branch", "made", commit}},
-		"-C first":                   {git.TestCall{}, []string{"-C", path, "tag", "made", commit}},
-		"-c first":                   {git.TestCall{Directory: path}, []string{"-c", "core.logAllRefUpdates=false", "update-ref", "refs/other/a", commit}},
-		"through a link":             {git.TestCall{Directory: linked}, []string{"update-ref", "refs/other/a", commit}},
-		"under its lock with limits": {git.TestCall{Directory: path, Refs: path, Limited: true}, []string{"update-ref", "refs/other/a", commit}},
+		"update-ref":                 {git.TestCall{Directory: path}, []string{"update-ref", "refs/other/a", commit}, git.ErrUnfencedRefWriter},
+		"receive-pack":               {git.TestCall{Stdin: strings.NewReader("")}, []string{"receive-pack", "--stateless-rpc", path}, git.ErrUnfencedRefWriter},
+		"fetch":                      {git.TestCall{Directory: path}, []string{"fetch", other, "+refs/heads/*:refs/fetched/*"}, git.ErrUnfencedRefWriter},
+		"branch":                     {git.TestCall{Directory: path}, []string{"branch", "made", commit}, git.ErrUnfencedRefWriter},
+		"tag":                        {git.TestCall{Directory: path}, []string{"tag", "made", commit}, git.ErrUnfencedRefWriter},
+		"symbolic-ref":               {git.TestCall{Directory: path}, []string{"symbolic-ref", "refs/other/link", "refs/other/a"}, git.ErrUnfencedRefWriter},
+		"pack-refs":                  {git.TestCall{Directory: path}, []string{"pack-refs", "--all"}, git.ErrUnfencedRefWriter},
+		"gc":                         {git.TestCall{Directory: path}, []string{"gc"}, git.ErrUnfencedRefWriter},
+		"reflog":                     {git.TestCall{Directory: path}, []string{"reflog", "expire", "--all"}, git.ErrUnfencedRefWriter},
+		"maintenance":                {git.TestCall{Directory: path}, []string{"maintenance", "run"}, git.ErrUnfencedRefWriter},
+		"notes":                      {git.TestCall{Directory: path}, []string{"notes", "add", "-m", "x", commit}, git.ErrUnfencedRefWriter},
+		"replace":                    {git.TestCall{Directory: path}, []string{"replace", commit, commit}, git.ErrUnfencedRefWriter},
+		"push into a project":        {git.TestCall{Directory: other}, []string{"push", "--quiet", path, "refs/heads/x:refs/pushed/x"}, git.ErrUnfencedRefWriter},
+		"through a link":             {git.TestCall{Directory: linked}, []string{"update-ref", "refs/other/a", commit}, git.ErrUnfencedRefWriter},
+		"under its lock with limits": {git.TestCall{Directory: path, Refs: path, Limited: true}, []string{"update-ref", "refs/other/a", commit}, git.ErrUnfencedRefWriter},
+		"--git-dir= first":           {git.TestCall{}, []string{"--git-dir=" + path, "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"--git-dir first":            {git.TestCall{}, []string{"--git-dir", path, "branch", "made", commit}, git.ErrHiddenTarget},
+		"-C first":                   {git.TestCall{}, []string{"-C", path, "tag", "made", commit}, git.ErrHiddenTarget},
+		"-c first":                   {git.TestCall{Directory: path}, []string{"-c", "core.logAllRefUpdates=false", "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"--namespace first":          {git.TestCall{Directory: path}, []string{"--namespace", "n", "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"--work-tree first":          {git.TestCall{Directory: path}, []string{"--work-tree", ".", "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"--exec-path first":          {git.TestCall{Directory: path}, []string{"--exec-path", "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"--config-env first":         {git.TestCall{Directory: path}, []string{"--config-env", "core.x=HOME", "update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"an alias":                   {git.TestCall{Directory: path, Configuration: []string{"alias.look=update-ref"}}, []string{"look", "refs/other/a", commit}, git.ErrHiddenTarget},
+		"GIT_DIR":                    {git.TestCall{Directory: other, Environment: []string{"GIT_DIR=" + path}}, []string{"update-ref", "refs/other/a", commit}, git.ErrHiddenTarget},
 	} {
 		_, err := repositories.GitCall(t.Context(), call.call, call.arguments...)
-		require.ErrorIs(t, err, git.ErrUnfencedRefWriter, name)
+		require.ErrorIs(t, err, call.refusal, name)
+		if errors.Is(call.refusal, git.ErrUnfencedRefWriter) {
+			subcommand := call.arguments[0]
+			require.Contains(t, err.Error(), ": "+subcommand+" ", "%s: the refusal names the subcommand", name)
+		}
 	}
 	require.Equal(t, "refs/seed/main", gitOutput(t, path, "for-each-ref", "--format=%(refname)"), "nothing ran")
 	require.NoFileExists(t, filepath.Join(path, "packed-refs"))
@@ -836,6 +852,51 @@ func TestAPushRecoversOnlyARefAStaleLockKeptOut(t *testing.T) {
 	refused := uuid.Must(uuid.NewV7())
 	require.Error(t, push(refused, "refs/runs/"+uuid.NewString(), "package three\n"), "the hook refuses another run's ref")
 	require.FileExists(t, other, "the run's ref missing without its lock: nothing recovered")
+
+	// The client goes once the answer starts: the request's context ends, the recovery runs on.
+	gone := uuid.Must(uuid.NewV7())
+	goneLock := filepath.Join(runs, gone.String()+".lock")
+	require.NoError(t, os.WriteFile(goneLock, nil, 0o600))
+	server := hangingUpServer(t, repositories, project, gone)
+	caller.write("main.go", "package four\n")
+	_, _ = caller.push(server.URL+"/git/"+gone.String()+".git", caller.snapshot()+":refs/runs/"+gone.String())
+	server.Close()
+	require.NoFileExists(t, goneLock, "recovered after the request's context ended")
+}
+
+// hangingUpServer serves pushes of run like runsServer, but ends the push's request context as
+// soon as receive-pack wrote its answer, as a client that hangs up after the report does.
+func hangingUpServer(t *testing.T, repositories *git.Repositories, project, run uuid.UUID) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/info/refs"):
+			writer.Header().Set("Content-Type", "application/x-git-receive-pack-advertisement")
+			_ = repositories.Advertise(request.Context(), project, writer)
+		case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/git-receive-pack"):
+			writer.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+			ctx, hangUp := context.WithCancel(request.Context())
+			defer hangUp()
+			_ = repositories.Receive(ctx, project, run, request.Body, hangingUp{writer: writer, hangUp: hangUp})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+}
+
+// hangingUp writes the answer and ends the request's context once the answer's last pkt-line,
+// the flush "0000", went out: the client has its whole answer and goes.
+type hangingUp struct {
+	writer io.Writer
+	hangUp context.CancelFunc
+}
+
+func (h hangingUp) Write(data []byte) (int, error) {
+	written, err := h.writer.Write(data)
+	if bytes.HasSuffix(data, []byte("0000")) {
+		h.hangUp()
+	}
+	return written, err
 }
 
 // preparedTransaction starts git update-ref --stdin on the repository with commands, holding the

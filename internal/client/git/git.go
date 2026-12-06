@@ -601,6 +601,9 @@ var errUnfencedRefWriter = errors.New("git: a ref writer of a project repository
 // (writesProjectRefs) without call.refs, and call.refs together with limits: limit-exec hands its
 // child descriptors 0 to 2 only, so the refs lock would be lost.
 func (r *Repositories) run(ctx context.Context, directory string, call gitCall) ([]byte, error) {
+	if err := hiddenTarget(call); err != nil {
+		return nil, err
+	}
 	if repository, writes := r.writesProjectRefs(directory, call.arguments); writes && call.refs == "" {
 		return nil, fmt.Errorf("%w: %s in %s without its refs lock", errUnfencedRefWriter, call.arguments[0], repository)
 	}
@@ -636,44 +639,62 @@ func (r *Repositories) run(ctx context.Context, directory string, call gitCall) 
 	return result.Stdout, nil
 }
 
+// errHiddenTarget is a git whose subcommand or repository the package could not tell from its
+// call: refused, never run (B75).
+var errHiddenTarget = errors.New("git: a call names its subcommand first, its repository by its directory, and no alias")
+
+// hiddenTarget refuses a call that could hide what it writes from writesProjectRefs: a global
+// option in its arguments (the package passes them only as the directory and the configuration;
+// an option that takes a separate value would hide the subcommand), an alias in its
+// configuration, or a repository named by the environment (GIT_DIR, GIT_COMMON_DIR).
+func hiddenTarget(call gitCall) error {
+	switch {
+	case len(call.arguments) == 0:
+		return fmt.Errorf("%w: no subcommand", errHiddenTarget)
+	case strings.HasPrefix(call.arguments[0], "-"):
+		return fmt.Errorf("%w: the global option %s", errHiddenTarget, call.arguments[0])
+	}
+	for _, entry := range call.configuration {
+		if strings.HasPrefix(strings.ToLower(entry), "alias.") {
+			return fmt.Errorf("%w: the alias %s", errHiddenTarget, entry)
+		}
+	}
+	for _, variable := range call.environment {
+		if strings.HasPrefix(variable, "GIT_DIR=") || strings.HasPrefix(variable, "GIT_COMMON_DIR=") {
+			return fmt.Errorf("%w: %s", errHiddenTarget, variable)
+		}
+	}
+	return nil
+}
+
 // refWriters are the git subcommands known to write a repository's refs (B75): run on a project
-// repository, each needs its refs lock. receive-pack's advertisement writes none.
-var refWriters = []string{"update-ref", "receive-pack", "fetch", "branch", "tag", "symbolic-ref", "pack-refs", "gc", "reflog"}
+// repository, each needs its refs lock. receive-pack's advertisement writes none; push writes the
+// repository it names.
+var refWriters = []string{
+	"update-ref", "receive-pack", "fetch", "branch", "tag", "symbolic-ref", "pack-refs", "gc", "reflog", "maintenance", "push", "notes", "replace",
+}
 
 // writesProjectRefs answers the project repository whose refs the git writes, if it writes any: a
-// subcommand of refWriters, in its directory as -C and --git-dir in arguments place it (receive-pack
-// in the repository it names), compared with <data>/git after both are resolved through their
-// links. A git in a repository outside <data>/git (a fetch's scratch repository, a workspace) is
-// none.
+// subcommand of refWriters (its first argument, hiddenTarget), in its directory (receive-pack and
+// push in the repository they name), compared with <data>/git after both are resolved through
+// their links. A git in a repository outside <data>/git (a fetch's scratch repository, a
+// workspace) is none.
 func (r *Repositories) writesProjectRefs(directory string, arguments []string) (string, bool) {
-	repository, gitDirectory := directory, ""
-	index := 0
-	for index < len(arguments) && strings.HasPrefix(arguments[index], "-") {
-		switch option := arguments[index]; {
-		case option == "-C" && index+1 < len(arguments):
-			repository = joinPath(repository, arguments[index+1])
-			index++
-		case option == "--git-dir" && index+1 < len(arguments):
-			gitDirectory = arguments[index+1]
-			index++
-		case strings.HasPrefix(option, "--git-dir="):
-			gitDirectory = strings.TrimPrefix(option, "--git-dir=")
-		case option == "-c" && index+1 < len(arguments):
-			index++
-		}
-		index++
-	}
-	if index == len(arguments) || !slices.Contains(refWriters, arguments[index]) {
+	if len(arguments) == 0 || !slices.Contains(refWriters, arguments[0]) {
 		return "", false
 	}
-	command := arguments[index:]
+	repository := directory
 	switch {
-	case command[0] == "receive-pack" && slices.Contains(command, "--advertise-refs"):
+	case arguments[0] == "receive-pack" && slices.Contains(arguments, "--advertise-refs"):
 		return "", false
-	case command[0] == "receive-pack":
-		repository = joinPath(repository, command[len(command)-1])
-	case gitDirectory != "":
-		repository = joinPath(repository, gitDirectory)
+	case arguments[0] == "receive-pack":
+		repository = joinPath(directory, arguments[len(arguments)-1])
+	case arguments[0] == "push":
+		remote := slices.IndexFunc(arguments[1:], func(argument string) bool { return !strings.HasPrefix(argument, "-") })
+		if remote < 0 {
+			return "", false
+		}
+		repository = joinPath(directory, arguments[1+remote])
 	}
 	resolved, base := resolvedPath(repository), resolvedPath(r.repositories)
 	inside, err := filepath.Rel(base, resolved)
