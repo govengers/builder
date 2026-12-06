@@ -1,8 +1,9 @@
 # builder with Docker Compose
 
-One Docker host runs the server, its PostgreSQL 18 and the sandboxes the server starts (docs/design.md
-B70). `docs/deployment.md` describes the server's configuration and the sandbox image. Every command below
-runs in this directory, `deploy/compose`.
+One Docker host runs the server, its PostgreSQL 18 and the agent, which starts the sandboxes (docs/design.md
+B80, B90). `docs/deployment.md` describes the configuration, the sandbox image and, in "Switching to agents", how
+an existing deployment moves from M1's executor (`EXECUTION=server`, `compose.server-execution.yaml`) to the
+agent. Every command below runs in this directory, `deploy/compose`.
 
 ## What runs
 
@@ -10,23 +11,29 @@ runs in this directory, `deploy/compose`.
 |---------|-------|-----------|
 | `server` | `${BUILDER_IMAGE}:${BUILDER_TAG}` | the API and the WebSocket in plain HTTP on `${BUILDER_BIND}:${BUILDER_PORT}` (loopback by default; container port 8080); metrics on 9090 only inside the compose network |
 | `postgres` | `postgres:18`, data in the volume `postgres` | nothing: a sandbox has open egress (B70), so the database is never reachable from the host's ports |
+| `agent` (profile `agent`) | the server's image, as `builder agent` under tini | nothing: it dials the server over the compose network; its metrics on 9091 inside it |
 
-The server runs as 1000:1000, the user B70 fixes for the sandboxes, joins the group of the Docker socket
-(`DOCKER_GID`) and mounts `/var/lib/builder` at the same path, because it hands host paths of workspaces and
-caches to the sandboxes it starts. The socket gives the server control of the host's Docker: treat the
-container like root on the host. Beyond that the container is locked down: a read-only root file system with
-a `/tmp` tmpfs, no capabilities, `no-new-privileges`.
+The server runs as 1000:1000, the user B70 fixes for the sandboxes, and mounts `/var/lib/builder` at the same
+path; it reaches no container runtime. The agent runs as 1000:1000 in the group of the Docker socket
+(`DOCKER_GID`), mounts the socket, the host's `/sys/fs/cgroup` read-only and its parts of `/var/lib/builder` at
+the same paths, because it hands host paths of workspaces and caches to the sandboxes it starts. The socket gives
+the agent control of the host's Docker: treat its container like root on the host. Beyond that both containers
+are locked down: a read-only root file system with a `/tmp` tmpfs, no capabilities, `no-new-privileges`.
 
 ## First start
 
 ```sh
-sudo mkdir -p /var/lib/builder && sudo chown 1000:1000 /var/lib/builder   # or the DATA_DIRECTORY of .env
+sudo mkdir -p /var/lib/builder/agent /var/lib/builder/cache   # or the DATA_DIRECTORY of .env
+sudo chown -R 1000:1000 /var/lib/builder
 cp .env.example .env && chmod 600 .env
 # fill in .env: BUILDER_TAG (a release tag with its digest), POSTGRES_PASSWORD (openssl rand -hex 32),
 # BOOTSTRAP_ADMIN_KEY (openssl rand -base64 32), DOCKER_GID (stat -c %g /var/run/docker.sock)
-docker compose -p builder up -d
-docker compose -p builder ps          # both services healthy
+docker compose -p builder up -d       # postgres and the server
+docker compose -p builder ps          # both healthy
 curl -s localhost:8080/api/v1/version
+# issue the agent's key (below), set BUILDER_AGENT_KEY in .env, then
+docker compose -p builder --profile agent up -d
+docker compose -p builder --profile agent ps   # the agent healthy too
 ```
 
 Put TLS in front of the published port (a reverse proxy, an ingress). The port listens on loopback; for a
@@ -53,6 +60,19 @@ curl -s -X DELETE -H "Authorization: Bearer $NEW_ADMIN_KEY" https://builder.exam
 
 The last active admin key cannot be revoked (409). With no active admin key left, a start without
 `BOOTSTRAP_ADMIN_KEY` fails.
+
+## The agent's key
+
+The agent authenticates with an API key of the role `agent` (design B82), which may do nothing else. Issue it with
+an admin key once the server is up; the answer names it once:
+
+```sh
+curl -s -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"agent-1","role":"agent"}' https://builder.example.com/api/v1/keys
+```
+
+Put it into `.env` as `BUILDER_AGENT_KEY` and start the profile `agent`. Revoking the key closes the agent's
+connection at once (4401); its runs end without the grace (B82).
 
 ## Update
 

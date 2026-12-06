@@ -7,12 +7,14 @@ name: Sandbox and compose
 #   its own, the four caches mounted, the server's environment, a workspace that is a snapshot without history
 #   (B67, B69). It runs twice, with empty and with warm caches, and prints both wall times.
 # - compose: deploy/compose/compose.yaml comes up with a locally built server image and a throw-away bootstrap
-#   key, both health checks pass, the API answers on the bound address, and the server container is as
-#   hardened as the file says; then one run end to end inside that hardened server: a project, a run, its
-#   snapshot pushed through the real git route, a sandbox on the host's Docker, the verdict green; and the
-#   real `builder` CLI judging a working tree green (exit 0) and red (exit 1) and re-attaching to a log by
-#   offset: the acceptance of milestone M1. Then the same tree twice: the second run answered from the record
-#   without a sandbox (B74), both times in the job summary.
+#   key, the agent's key is issued and the profile `agent` started (docs/deployment.md, "Switching to agents"),
+#   every health check passes, the API answers on the bound address, and the server and agent containers are as
+#   hardened as the file says, the server without a Docker socket (W8g); then one run end to end through the
+#   agent: a project, a run, its snapshot pushed through the real git route, a sandbox on the host's Docker
+#   started by the agent, the verdict green; and the real `builder` CLI judging a working tree green (exit 0)
+#   and red (exit 1) and re-attaching to a log by offset. Then the same tree twice, both executed: with the
+#   agents the record answers no run until the agents' pool reports (B74, B91, "W8e pool digests"), both times
+#   in the job summary.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
   # builder runs check-sandbox's recipes in its own sandbox on every change (`builder run check`), so this
@@ -102,7 +104,7 @@ jobs:
       - name: Up with a throw-away bootstrap key
         working-directory: deploy/compose
         run: |
-          sudo mkdir -p /var/lib/builder && sudo chown 1000:1000 /var/lib/builder
+          sudo mkdir -p /var/lib/builder/agent /var/lib/builder/cache && sudo chown -R 1000:1000 /var/lib/builder
           key="$(openssl rand -base64 32)"
           echo "::add-mask::$key"
           umask 077
@@ -120,6 +122,18 @@ jobs:
           } > .env
           docker compose -p builder up -d --wait --wait-timeout 180
           docker compose -p builder ps
+      - name: The agent's key and the profile agent (docs/deployment.md, "Switching to agents")
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          admin="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' .env)"
+          agent="$(curl -sf -H "Authorization: Bearer $admin" -H 'Content-Type: application/json' \
+            -d '{"name":"agent-1","role":"agent"}' http://127.0.0.1:8080/api/v1/keys | jq -r .key)"
+          echo "::add-mask::$agent"
+          test -n "$agent" && test "$agent" != null
+          echo "BUILDER_AGENT_KEY=$agent" >> .env
+          docker compose -p builder --profile agent up -d --wait --wait-timeout 180
+          docker compose -p builder --profile agent ps
       - name: Health, an authenticated call, the bound address, the hardening
         working-directory: deploy/compose
         run: |
@@ -132,6 +146,7 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" http://127.0.0.1:8080/api/v1/projects)" = 200
           test "$(docker inspect -f '{{.State.Health.Status}}' builder-server-1)" = healthy
           test "$(docker inspect -f '{{.State.Health.Status}}' builder-postgres-1)" = healthy
+          test "$(docker inspect -f '{{.State.Health.Status}}' builder-agent-1)" = healthy
           # published on the bound address only, the metrics port and PostgreSQL not at all
           test "$(docker port builder-server-1)" = "8080/tcp -> 127.0.0.1:8080"
           test -z "$(docker port builder-postgres-1)"
@@ -140,7 +155,17 @@ jobs:
           docker exec builder-server-1 ps -o pid,ppid,args
           test "$(docker exec builder-server-1 cat /proc/1/comm)" = tini
           test "$(docker exec builder-server-1 sh -c 'for p in /proc/[0-9]*; do [ "$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)" = 1 ] && tr "\0" " " < "$p/cmdline" && echo; done')" = "/server "
-      - name: A run end to end in the hardened server (M1)
+          # the server reaches no container runtime: no socket mounted, no group of it (W8g)
+          ! docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' builder-server-1 | grep -q docker.sock
+          test "$(docker inspect -f '{{.HostConfig.GroupAdd}}' builder-server-1)" = "[]"
+          # the agent: as hardened, under tini, its one child `builder agent`, the socket and the cgroups read-only
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.Config.User}}' builder-agent-1)" = "true [ALL] [no-new-privileges:true] 1000:1000"
+          test "$(docker exec builder-agent-1 cat /proc/1/comm)" = tini
+          test "$(docker exec builder-agent-1 sh -c 'for p in /proc/[0-9]*; do [ "$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)" = 1 ] && tr "\0" " " < "$p/cmdline" && echo; done')" = "/builder agent "
+          docker inspect -f '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}' builder-agent-1 | grep -q '/sys/fs/cgroup:false'
+          # the leader sees the agent connected (B82)
+          test "$(curl -sf -H "Authorization: Bearer $key" http://127.0.0.1:8080/api/v1/agents | jq '[.items[] | select(.disconnectedAt == null)] | length')" = 1
+      - name: A run end to end through the agent
         working-directory: deploy/compose
         run: |
           set -euo pipefail
@@ -171,13 +196,13 @@ jobs:
           call "$api/runs/$run" | jq .
           test "$(call "$api/runs/$run" | jq -r .verdict)" = green
           test "$(call "$api/runs/$run" | jq -r .tree)" = "$tree"
-          # nothing of the run is left but its log
-          test -z "$(docker ps --all --quiet --filter "label=builder.run=$run")"
+          # nothing of the run's sandbox is left, its log is the leader's copy (B89)
+          test -z "$(docker ps --all --quiet --filter "label=builder.project")"
           sudo grep -q "green from $run" "/var/lib/builder/runs/$run/log"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-      - name: The CLI judges a working tree (the acceptance of M1)
+      - name: The CLI judges a working tree (the acceptance of M1, through the agent)
         env:
           BUILDER_URL: http://127.0.0.1:8080
           BUILDER_PROJECT: m1
@@ -203,7 +228,7 @@ jobs:
           first="$(head -n 1 green.log | wc -c)"
           "$RUNNER_TEMP/builder" log "$run" --offset "$first" > tail.log
           test "$(cat tail.log)" = "second line"
-      - name: The same tree twice, the second answered from the record (B74)
+      - name: The same tree twice, both executed until the agents' pool reports (B74, B91)
         env:
           BUILDER_URL: http://127.0.0.1:8080
           BUILDER_PROJECT: m1
@@ -220,25 +245,21 @@ jobs:
           "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/executed.json"
           executed=$(( $(milliseconds) - began ))
           jq -e 'select(.event == "end") | .replayed == false' "$RUNNER_TEMP/executed.json" > /dev/null
-          source="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/executed.json")"
           began="$(milliseconds)"
           "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/answered.json"
           answered=$(( $(milliseconds) - began ))
-          jq -e --arg source "$source" 'select(.event == "end") | .replayed == true and .sourceRun == $source and .exit == 0' "$RUNNER_TEMP/answered.json" > /dev/null
-          run="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/answered.json")"
-          # no sandbox: the run never started
-          curl -sf -H "Authorization: Bearer $BUILDER_API_KEY" "$BUILDER_URL/api/v1/runs/$run" | jq -e '.startedAt == null and .replayed == true' > /dev/null
-          "$RUNNER_TEMP/builder" log --source "$run" | grep -q "green from $source"
+          # with the agents the record answers no run yet: the second run executes too ("W8e pool digests" turns
+          # this back into an answer without a sandbox)
+          jq -e 'select(.event == "end") | .replayed == false and .exit == 0' "$RUNNER_TEMP/answered.json" > /dev/null
           {
-            echo "### Answered from the record (B74)"
+            echo "### The same tree twice, with the agents (B74 answers wait for the pool reports)"
             echo ""
             echo "| builder run check | ms |"
             echo "|---|---|"
             echo "| executed | $executed |"
-            echo "| the same tree again, answered | $answered |"
+            echo "| the same tree again, executed | $answered |"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "executed in $executed ms, answered in $answered ms"
-          test "$answered" -lt 1000
+          echo "executed in $executed ms, again in $answered ms"
       - name: PID 1 reaps orphans (tini), and the server alone as PID 1 does not (control)
         working-directory: deploy/compose
         run: |
@@ -278,17 +299,19 @@ jobs:
           }
           orphan builder-server-1 gone
           orphan builder-control zombie
-      - name: SIGTERM reaches the server through tini, which drains and exits 0
+      - name: SIGTERM reaches the agent and the server through tini, which stop and exit 0
         working-directory: deploy/compose
         run: |
           set -euo pipefail
+          docker compose -p builder --profile agent stop agent
+          test "$(docker inspect -f '{{.State.ExitCode}}' builder-agent-1)" = 0
           docker compose -p builder stop server
           test "$(docker inspect -f '{{.State.ExitCode}}' builder-server-1)" = 0
       - name: Logs
         if: failure()
         working-directory: deploy/compose
         run: |
-          docker compose -p builder logs --no-color --tail 200
+          docker compose -p builder --profile agent logs --no-color --tail 200
           docker logs --tail 200 builder-control 2>&1 || true
       - name: Remove the control container
         if: always()
@@ -296,7 +319,7 @@ jobs:
       - name: Down
         if: always()
         working-directory: deploy/compose
-        run: docker compose -p builder down -v
+        run: docker compose -p builder --profile agent down -v
 
   # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
   # closes it; a run dispatched on a branch alerts nobody (TST-021)

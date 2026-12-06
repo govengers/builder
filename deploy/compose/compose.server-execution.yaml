@@ -1,0 +1,17 @@
+# A host that still runs M1's executor, the server's own (EXECUTION=server), until it switches to agents
+# (docs/deployment.md, "Switching to agents"); W8g-2 removes this file with M1:
+#
+#   docker compose -p builder -f compose.yaml -f compose.server-execution.yaml up -d
+#
+# The server gets back the Docker socket and its group, which compose.yaml's server no longer has, and the agent's
+# profile stays off.
+services:
+  server:
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
+    environment:
+      EXECUTION: server
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock

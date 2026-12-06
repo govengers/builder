@@ -8,7 +8,16 @@ and migrates the schema itself at start, on its leadership's lock session (below
 without serving, holding the same lock: it refuses with "a builder server leads this database" while a server
 runs, and a server that starts meanwhile waits for it.
 `server probe` asks the running server's `/api/ready` from inside its container and exits 0 when it is ready: the
-health check of the compose deployment.
+health check of the compose deployment. The same image carries `builder` (`/builder`), whose `builder agent` is the
+host's agent, which executes the runs (design B80, B101; "Switching to agents" below).
+
+## Changes an upgrade needs
+
+- **W8g: `EXECUTION` defaults to `agent`. An existing deployment sets `EXECUTION=server` explicitly, and adds
+  `compose.server-execution.yaml`, before it upgrades to a version with this change, and switches only as
+  "Switching to agents" says.** A host that leaves `EXECUTION` unset switches to agents with the upgrade; the
+  server's start says which execution it runs and whether the default chose it (the wide event
+  `startup.execution`, `execution.defaulted`).
 
 ## Configuration
 
@@ -26,7 +35,7 @@ health check of the compose deployment.
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
 | `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
-| `EXECUTION` | `server` | Who executes the runs (design B80): `server`, M1's executor in the server's process (until W8g), or `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84); `RUNS_AT_ONCE` counts only for `server`. |
+| `EXECUTION` | `agent` | Who executes the runs (design B80): `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84), or `server`, M1's executor in the server's process, which needs the Docker socket (`compose.server-execution.yaml`); `DOCKER_*`, `RUNS_AT_ONCE` and `SANDBOX_*` count only for `server`, the agent has its own (docs/cli.md). Read "Changes an upgrade needs" before an upgrade. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
@@ -269,6 +278,33 @@ within the rest of 25 s, closes the WebSockets with 1001 and stops the live engi
 stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
 executes a queued one again (design B66). Give the container a grace period of at least 30 s.
 
+## Switching to agents
+
+**An existing deployment sets `EXECUTION=server` in `.env` and runs compose with `compose.server-execution.yaml`
+before it upgrades to a version with W8g; it switches only as below, and not before the version that answers runs
+from the record under agents (the agents' `pool` reports, B74, B91): until then a server with agents answers no
+run from the record and executes every one.**
+
+With `EXECUTION=agent` the server reaches no container runtime: it has no Docker socket, no group of it and no
+sandbox of its own; the host's agent (compose's service `agent`, the server's image as `builder agent`) runs the
+sandboxes. The switch, on one host:
+
+1. Drain: no run of the host is `queued` or `running` (the Live page; stop new pushes for the time being). M1's
+   executor's sandboxes end with their runs; a run still running at the switch ends `errored` "the server
+   restarted" at the next start (B66).
+2. Make the agent's directories, owned by 1000:1000: `<data>/agent` and `<data>/cache` (M1's caches below
+   `<data>/cache` stay and are the agent's from then on; housekeeping bounds them, B70, B90).
+3. Issue the agent's key: an API key of the role `agent` (deploy/compose/README.md, "The agent's key"), into
+   `.env` as `BUILDER_AGENT_KEY`.
+4. Set `EXECUTION=agent` (or remove the line), then `docker compose -p builder up -d` without
+   `compose.server-execution.yaml`: the server restarts without the socket.
+5. `docker compose -p builder --profile agent up -d`: the agent starts, proves the host's cgroups (B88) and dials
+   the server; the Fleet page shows it connected, and the next run executes on it.
+
+Back to M1's executor: stop the agent (`docker compose -p builder --profile agent stop agent`), set
+`EXECUTION=server` and start with `compose.server-execution.yaml` again; the runs the agent held end as at an
+agent's restart (B86).
+
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
@@ -287,8 +323,8 @@ agent's store until it runs version 2 again, whose sweep removes them.
 
 ## Running with Docker Compose
 
-`deploy/compose` runs the server and PostgreSQL 18 on one Docker host; its `README.md` has the commands and
-`.env.example` the variables. Decisions it carries:
+`deploy/compose` runs the server, PostgreSQL 18 and the host's agent (the profile `agent`) on one Docker host; its
+`README.md` has the commands and `.env.example` the variables. Decisions it carries:
 
 - Every setting of the table above reaches the server: the container's own (listen addresses, `DOCKER_BINARY`,
   `DEVELOPMENT_LOGS`) are fixed in `compose.yaml`, the rest come from `.env` with the defaults of the table.
@@ -296,13 +332,16 @@ agent's store until it runs version 2 again, whose sweep removes them.
   compose file and `.env.example` disagree on a name or a default.
 - PostgreSQL publishes no port. A sandbox's egress is open in M1 (design B70), so nothing private may be
   reachable on the host's addresses.
-- The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and the Docker
-  socket, and runs as 1000:1000, the sandboxes' user, in the socket's group. The socket makes the server as
-  powerful as root on the host.
+- The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and runs as
+  1000:1000, the sandboxes' user; it has no Docker socket (W8g). The agent mounts `<data>/agent` and
+  `<data>/cache` read-write, `<data>/git` read-only, the host's `/sys/fs/cgroup` read-only (B88) and the Docker
+  socket, at the host's paths, and runs as 1000:1000 in the socket's group: the socket makes the agent as
+  powerful as root on the host. `compose.server-execution.yaml` gives the server the socket and its group back
+  for M1's executor (`EXECUTION=server`).
 - Only the API port is published, in plain HTTP and on loopback unless `BUILDER_BIND` names the interface a
   TLS proxy reaches; `/metrics` on 9090 stays inside the compose network.
-- Apart from the socket the server container is locked down: read-only root file system with a `/tmp`
-  tmpfs, no capabilities, `no-new-privileges`.
+- Both containers are locked down beyond the agent's socket: read-only root file system with a `/tmp` tmpfs, no
+  capabilities, `no-new-privileges`. The agent runs under tini, never as PID 1 (B117 (6)).
 - `BOOTSTRAP_ADMIN_KEY` is needed only until another admin key exists, then removed from `.env`.
 - The server starts in `/`: govengers/config looks for a `.env` in the working directory, and the runtime
   image's working directory may be unreadable for uid 1000, which fails the start.
