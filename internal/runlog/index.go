@@ -26,9 +26,12 @@ const (
 // index has, the cursor of the last entry, and how much went past the head, so an Index opened again
 // after a restart goes on where its state says.
 //
-// The state is written after the bytes it counts: a crash between the two writes the same part or
-// entry again when the leader goes on, a duplicate, never a loss. Each entry names its unit and
-// attempt, so a reader tells a repeated one (B128's stated limit). It is safe for concurrent use.
+// The state is written after the bytes it counts, and those are synced first, the log's and the
+// window's, the state itself by a synced file renamed into place: a crash between the two, of the
+// process or of the machine, writes the same part or entry again when the leader goes on, a
+// duplicate, never a loss. Each entry names its unit and attempt, so a reader tells a repeated one
+// (B128's stated limit). Finalize notes where the window begins before it appends it, so one cut off
+// in between completes it, never writes it twice. It is safe for concurrent use.
 type Index struct {
 	logs    *Logs
 	run     uuid.UUID
@@ -37,13 +40,18 @@ type Index struct {
 	written int64
 	state   indexState
 	closed  bool
+	// windowWritten, nil outside tests, is called once Finalize appended the window, before it
+	// notes the index finalized: an error there is a crash at that point.
+	windowWritten func() error
 }
 
 // indexState is what index.json holds.
 type indexState struct {
-	Build     int64  `json:"build"`     // the bytes of the build's log the index holds
-	Cursor    string `json:"cursor"`    // the caller's cursor of the last entry written
-	Over      int64  `json:"over"`      // the bytes that went past the head, into log.tail
+	Build  int64  `json:"build"`  // the bytes of the build's log the index holds
+	Cursor string `json:"cursor"` // the caller's cursor of the last entry written
+	Over   int64  `json:"over"`   // the bytes that went past the head, into log.tail
+	// WindowAt is the log's length where Finalize began to append the cut line and the window.
+	WindowAt  *int64 `json:"windowAt,omitempty"`
 	Finalized bool   `json:"finalized"` // the cut line and the window are in the log
 }
 
@@ -134,7 +142,8 @@ func (x *Index) Finalize() error {
 }
 
 // writeWindow writes the cut line and the window into the log, notes the index finalized and
-// removes log.tail; the caller holds the mutex.
+// removes log.tail; the caller holds the mutex. Where the window begins is noted first: a Finalize
+// cut off after part of the window went in appends only the rest.
 func (x *Index) writeWindow() error {
 	window, err := x.window()
 	if err != nil {
@@ -143,8 +152,21 @@ func (x *Index) writeWindow() error {
 	if dropped := x.state.Over - int64(len(window)); dropped > 0 {
 		window = append(fmt.Appendf(nil, "\n[builder] %d bytes of the log were cut here; it keeps the first and the last bytes (design B71)\n", dropped), window...)
 	}
-	if err := x.appendLog(window); err != nil {
-		return err
+	if x.state.WindowAt == nil {
+		x.state.WindowAt = new(x.written)
+		if err := x.save(); err != nil {
+			return err
+		}
+	}
+	if written := x.written - *x.state.WindowAt; written < int64(len(window)) {
+		if err := x.appendLog(window[written:]); err != nil {
+			return err
+		}
+	}
+	if x.windowWritten != nil {
+		if err := x.windowWritten(); err != nil {
+			return err
+		}
 	}
 	x.state.Finalized = true
 	if err := x.save(); err != nil {
@@ -183,6 +205,9 @@ func (x *Index) write(data []byte) error {
 		return x.fail("open the window of", err)
 	}
 	_, err = tail.Write(data)
+	if err == nil {
+		err = x.logs.sync(tail) // before the state counts it
+	}
 	information, statErr := tail.Stat()
 	if err = errors.Join(err, statErr, tail.Close()); err != nil {
 		return x.fail("write the window of", err)
@@ -200,11 +225,7 @@ func (x *Index) compact() error {
 	if err != nil {
 		return err
 	}
-	aside := x.path(indexTailName + ".new")
-	if err := os.WriteFile(aside, window, 0o640); err != nil { //nolint:gosec // G306: a log, as its file
-		return x.fail("compact the window of", err)
-	}
-	if err := os.Rename(aside, x.path(indexTailName)); err != nil {
+	if err := x.replace(indexTailName, window); err != nil {
 		return x.fail("compact the window of", err)
 	}
 	return nil
@@ -236,20 +257,44 @@ func (x *Index) appendLog(data []byte) error {
 	return nil
 }
 
-// save writes the state aside and renames it over index.json.
+// save writes the state, after the log's bytes it counts are synced.
 func (x *Index) save() error {
 	raw, err := json.Marshal(x.state)
+	if err == nil {
+		err = x.logs.sync(x.file)
+	}
+	if err == nil {
+		err = x.replace(indexStateName, raw)
+	}
 	if err != nil {
 		return x.fail("write the state of", err)
 	}
-	aside := x.path(indexStateName + ".new")
-	if err := os.WriteFile(aside, raw, 0o640); err != nil { //nolint:gosec // G306: beside the log, as its file
-		return x.fail("write the state of", err)
-	}
-	if err := os.Rename(aside, x.path(indexStateName)); err != nil {
-		return x.fail("write the state of", err)
-	}
 	return nil
+}
+
+// replace writes data into a synced file beside the log and renames it over name, then syncs the
+// directory: name holds the old or the new data whatever crashes.
+func (x *Index) replace(name string, data []byte) error {
+	aside := x.path(name + ".new")
+	file, err := os.OpenFile(aside, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640) //nolint:gosec // G304: the path is builder's own
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err == nil {
+		err = x.logs.sync(file)
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(aside, x.path(name)); err != nil {
+		return err
+	}
+	directory, err := os.Open(x.logs.Directory(x.run))
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 // release closes the file and ends this writer, waking the followers.

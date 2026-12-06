@@ -1,9 +1,11 @@
 package runlog_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -137,6 +139,57 @@ func TestAFollowerSeesTheIndexGrow(t *testing.T) {
 	require.NoError(t, index.Finalize())
 	logs.End(run)
 	require.Equal(t, want, readAll(t, follower, 0), "complete once the run ended")
+}
+
+// A Finalize cut off after it appended the window and before it noted the index finalized (a
+// crash) completes on the next Finalize without writing the window again: the log holds the cut line
+// and the window once, within B71's bound.
+func TestAFinalizeCutOffAfterItsWindowWritesItOnce(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 4, 3)
+	run := uuid.New()
+	index, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, index.AppendEntry([]byte("headtail-bytes"), "a/1"))
+	crash := errors.New("the leader crashed")
+	runlog.CrashAfterWindow(index, crash)
+	require.ErrorIs(t, index.Finalize(), crash)
+	require.NoError(t, index.Close()) // the process ends
+
+	again, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, again.Finalize())
+	log, err := os.ReadFile(logs.Path(run))
+	require.NoError(t, err)
+	require.Equal(t, "head\n[builder] 7 bytes of the log were cut here; it keeps the first and the last bytes (design B71)\ntes", string(log))
+}
+
+// The bytes a state counts are synced before the state is written, the state by a synced file
+// renamed into place: a machine's crash never leaves a state that counts bytes the log lost.
+func TestAnIndexSyncsTheBytesItsStateCounts(t *testing.T) {
+	t.Parallel()
+	var mutex sync.Mutex
+	var synced []string
+	logs, err := runlog.New(&runlog.Options{DataDirectory: t.TempDir(), Head: 4, Tail: 3, Sync: func(file *os.File) error {
+		mutex.Lock()
+		defer mutex.Unlock()
+		synced = append(synced, filepath.Base(file.Name()))
+		return file.Sync()
+	}})
+	require.NoError(t, err)
+	index, err := logs.Index(uuid.New())
+	require.NoError(t, err)
+	require.NoError(t, index.AppendBuild(0, []byte("ab")))
+	require.NoError(t, index.AppendEntry([]byte("cdefg"), "a/1"))
+	require.NoError(t, index.Finalize())
+	mutex.Lock()
+	defer mutex.Unlock()
+	require.Equal(t, []string{
+		"log", "index.json.new", // the build's part, then its state
+		"log.tail", "log", "index.json.new", // the entry, past the head into the window, then its state
+		"log", "index.json.new", // where the window begins
+		"log", "index.json.new", // finalized
+	}, synced)
 }
 
 func itoa(value int) string {
