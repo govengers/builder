@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/telemetry"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
@@ -104,18 +105,28 @@ func startHostWithRelay(
 	t *testing.T, application *testapplication.Application, key string, runs loggingRuns, through func(*socket.Socket) relay.Sender,
 ) (stop func(), ended <-chan error) {
 	t.Helper()
+	stop, ended, _ = startHostRecorded(t, application, key, runs, through)
+	return stop, ended
+}
+
+// startHostRecorded is startHostWithRelay, with the host's and the relay's wide events kept.
+func startHostRecorded(
+	t *testing.T, application *testapplication.Application, key string, runs loggingRuns, through func(*socket.Socket) relay.Sender,
+) (stop func(), ended <-chan error, recorded *events) {
+	t.Helper()
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(t.TempDir(), "agent")})
 	require.NoError(t, err)
 	built := &atomic.Pointer[relay.Relay]{}
+	recorded = newEvents()
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
-		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(loggingRuns{logs: logs, output: runs.output, executed: runs.executed, untilCancelled: runs.untilCancelled, relay: built}, nil),
 		Store:  newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 		Relay: func(sender *socket.Socket) agent.Relay {
-			copying, err := relay.New(relay.Options{Logs: logs, Sender: through(sender)})
+			copying, err := relay.New(relay.Options{Logs: logs, Sender: through(sender), Emitter: recorded.emitter()})
 			require.NoError(t, err)
 			built.Store(copying)
 			return copying
@@ -125,7 +136,7 @@ func startHostWithRelay(
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	result := make(chan error, 1)
 	go func() { result <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
-	return cancel, result
+	return cancel, result, recorded
 }
 
 // patterned is output whose every byte says where it is.
@@ -211,7 +222,7 @@ func TestAStopMidCopyDeliversTheLog(t *testing.T) {
 	output := patterned(300 << 10)
 	gate := make(chan struct{})
 	executed := make(chan uuid.UUID, 1)
-	stop, ended := startHostWithRelay(t, application, key, loggingRuns{output: output, executed: executed, untilCancelled: true},
+	stop, ended, recorded := startHostRecorded(t, application, key, loggingRuns{output: output, executed: executed, untilCancelled: true},
 		func(sender *socket.Socket) relay.Sender { return gatedSocket{Socket: sender, gate: gate} })
 	run := requestRef(t, application, commit)
 	awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateRunning })
@@ -221,8 +232,14 @@ func TestAStopMidCopyDeliversTheLog(t *testing.T) {
 	stop()
 	time.AfterFunc(time.Second, func() { close(gate) }) // the server takes frames again, after the stop's Flush began
 	require.NoError(t, <-ended)
-	require.Eventually(t, func() bool {
+	if !assert.Eventually(t, func() bool {
 		copied, err := os.ReadFile(application.Execution.Logs.Path(run))
 		return err == nil && bytes.Equal(output, copied)
-	}, 10*time.Second, 10*time.Millisecond, "the stop flushed the cancelled run's tail")
+	}, liveness, 10*time.Millisecond, "the stop flushed the cancelled run's tail") {
+		recorded.mutex.Lock()
+		defer recorded.mutex.Unlock()
+		for _, fields := range recorded.fields { // what the agent and its relay said, for the diagnosis
+			t.Log(fields)
+		}
+	}
 }
