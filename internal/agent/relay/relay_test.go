@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -114,14 +115,16 @@ func (f *fixture) connect(generation int64, offsets map[uuid.UUID]int64) {
 }
 
 // write writes a whole log for run as the executor does, and ends it.
-func (f *fixture) write(t *testing.T, run uuid.UUID, data []byte) {
+func (f *fixture) write(t *testing.T, pair runs.Pair, data []byte) {
 	t.Helper()
-	writer, err := f.logs.Create(run)
+	writer, err := f.logs.Create(pair.Run)
 	require.NoError(t, err)
 	_, err = writer.Write(data)
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
-	f.logs.End(run)
+	f.relay.Opened(pair.Run, pair.Fence)
+	f.logs.End(pair.Run)
+	f.relay.Ended(pair.Run, pair.Fence, writer.Size())
 }
 
 func (f *fixture) awaitCopy(t *testing.T, from int64, want []byte, ends int) {
@@ -148,7 +151,7 @@ func TestALogIsCopiedInOrderAndEnded(t *testing.T) {
 	pair := runs.Pair{Run: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
 	data := pattern(150 << 10)
-	fixture.write(t, pair.Run, data)
+	fixture.write(t, pair, data)
 	time.Sleep(20 * time.Millisecond)
 	held, ends := fixture.sender.copied(0)
 	require.Empty(t, held, "no connection delivers yet")
@@ -195,6 +198,7 @@ func TestResendAndReconnectResumeAtTheLeadersOffset(t *testing.T) {
 	fixture.connect(1, nil)
 	writer, err := fixture.logs.Create(pair.Run)
 	require.NoError(t, err)
+	fixture.relay.Opened(pair.Run, pair.Fence)
 	_, err = writer.Write([]byte("first "))
 	require.NoError(t, err)
 	fixture.awaitCopy(t, 0, []byte("first "), 0)
@@ -202,6 +206,7 @@ func TestResendAndReconnectResumeAtTheLeadersOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
 	fixture.logs.End(pair.Run)
+	fixture.relay.Ended(pair.Run, pair.Fence, writer.Size())
 	fixture.awaitCopy(t, 0, []byte("first second"), 1)
 
 	resend, err := json.Marshal(protocol.Resend{Type: protocol.TypeResend, Run: pair.Run, Offset: 6})
@@ -247,7 +252,7 @@ func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 	fixture := newFixture(t, 100*time.Millisecond)
 	pair := runs.Pair{Run: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
-	fixture.write(t, pair.Run, []byte("never copied"))
+	fixture.write(t, pair, []byte("never copied"))
 	fixture.relay.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1})
 	fixture.relay.Deliver() // the sender delivers generation 0: every send fails
 	time.Sleep(50 * time.Millisecond)
@@ -286,7 +291,7 @@ func TestASettledRemovalLeavesANewerFencesLog(t *testing.T) {
 	fixture := newFixture(t, 50*time.Millisecond)
 	older := runs.Pair{Run: uuid.New(), Fence: 1}
 	fixture.relay.Follow(older, false)
-	fixture.write(t, older.Run, []byte("of the older fence"))
+	fixture.write(t, older, []byte("of the older fence"))
 	fixture.connect(1, nil)
 	fixture.awaitCopy(t, 0, []byte("of the older fence"), 0)
 	fixture.sender.deliver(0) // the logEnd fails: the copy waits out the settled bound
@@ -325,12 +330,18 @@ func TestFlushWaitsForTheCopiesWithinItsBound(t *testing.T) {
 	copying, err := relay.New(relay.Options{Logs: logs, Sender: slow})
 	require.NoError(t, err)
 	t.Cleanup(copying.Close)
+	opened := false
+	t.Cleanup(func() { // before Close, whatever the test's end: the held send returns
+		if !opened {
+			close(slow.gate)
+		}
+	})
 	require.NoError(t, copying.Flush(t.Context()), "nothing to flush without a connection")
 	fixture := &fixture{logs: logs, sender: slow.sender, relay: copying}
 	pair := runs.Pair{Run: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
 	data := pattern(200 << 10)
-	fixture.write(t, pair.Run, data)
+	fixture.write(t, pair, data)
 	fixture.connect(1, nil)
 
 	bounded, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -340,6 +351,7 @@ func TestFlushWaitsForTheCopiesWithinItsBound(t *testing.T) {
 	require.Less(t, len(held), len(data), "the rest is still owed")
 
 	close(slow.gate)
+	opened = true
 	require.NoError(t, copying.Flush(t.Context()))
 	held, ends := slow.copied(0)
 	require.Equal(t, data, held, "flushed: the whole log")
@@ -359,7 +371,7 @@ func TestCloseEndsCopiesBetweenFrames(t *testing.T) {
 	fixture := &fixture{logs: logs, sender: slow.sender, relay: copying}
 	pair := runs.Pair{Run: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
-	fixture.write(t, pair.Run, pattern(300<<10))
+	fixture.write(t, pair, pattern(300<<10))
 	fixture.connect(1, nil)
 	closed := make(chan struct{})
 	go func() {
@@ -387,7 +399,7 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 	fixture := &fixture{logs: logs, sender: stuck.sender, relay: copying}
 	pair := runs.Pair{Run: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
-	fixture.write(t, pair.Run, pattern(100<<10))
+	fixture.write(t, pair, pattern(100<<10))
 	fixture.connect(1, nil)
 	time.Sleep(20 * time.Millisecond) // the copy is in its send, held at the gate
 	began := time.Now()
@@ -397,4 +409,94 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 	require.True(t, os.IsNotExist(err))
 	close(stuck.gate)
 	copying.Close()
+}
+
+// An earlier pair's log at the run's path is never read for the next pair: its copy reads only once
+// the executor opened the pair's fresh log, and sends only that (B89).
+func TestANewPairNeverSendsAnEarlierLogAtThePath(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 2}
+	require.NoError(t, os.MkdirAll(fixture.logs.Directory(pair.Run), 0o750))
+	require.NoError(t, os.WriteFile(fixture.logs.Path(pair.Run), []byte("the earlier fence's"), 0o600))
+	fixture.relay.Follow(pair, false)
+	fixture.connect(1, nil)
+	time.Sleep(50 * time.Millisecond) // the copy would read now if it read before the executor opened
+	held, ends := fixture.sender.copied(0)
+	require.Empty(t, held)
+	require.Empty(t, ends)
+	require.NoError(t, os.Remove(fixture.logs.Path(pair.Run))) // the executor replaces what is at the path
+	fixture.write(t, pair, []byte("this pair's"))
+	fixture.awaitCopy(t, 0, []byte("this pair's"), 1)
+}
+
+// A Follow that comes after its execution ended still sends the log and its logEnd: the executor's
+// word waits for it (B89).
+func TestAFollowAfterTheEndStillSendsLogEnd(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.write(t, pair, []byte("ended before its Follow"))
+	fixture.relay.Follow(pair, false)
+	fixture.connect(1, nil)
+	fixture.awaitCopy(t, 0, []byte("ended before its Follow"), 1)
+	_, ends := fixture.sender.copied(0)
+	require.Equal(t, int64(len("ended before its Follow")), ends[0].Bytes)
+}
+
+// After a reconnect whose welcome names no offset for a run the agent holds, its copy goes on from
+// where it was: the log is not sent again (B89); its logEnd goes again on the new connection.
+func TestAReconnectWithoutAnOffsetKeepsTheCopysOwn(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(pair, false)
+	data := pattern(100 << 10)
+	fixture.write(t, pair, data)
+	fixture.connect(1, nil)
+	fixture.awaitCopy(t, 0, data, 1)
+	fixture.sender.mutex.Lock()
+	fixture.sender.logs, fixture.sender.ends = nil, nil
+	fixture.sender.mutex.Unlock()
+	fixture.connect(2, nil)
+	require.Eventually(t, func() bool {
+		_, ends := fixture.sender.copied(0)
+		return len(ends) == 1
+	}, 5*time.Second, time.Millisecond)
+	held, _ := fixture.sender.copied(0)
+	require.Empty(t, held, "nothing sent again")
+}
+
+// panickingSender panics on a binary frame: a bug in a copy's path.
+type panickingSender struct{ *sender }
+
+func (panickingSender) SendBinary(int64, []byte) error { panic("a bug in the copy's path") }
+
+// A copy that panics ends alone, says so on a wide event, and leaves Flush nothing to wait for
+// (CON-001).
+func TestAPanickingCopyIsReportedAndNotAwaited(t *testing.T) {
+	t.Parallel()
+	agentDirectory := filepath.Join(t.TempDir(), "agent")
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory})
+	require.NoError(t, err)
+	events := make(chan map[string]any, 8)
+	emitter := wideevent.EmitterFunc(func(event *wideevent.Event) { events <- event.FieldsMap() })
+	fake := panickingSender{sender: &sender{}}
+	copying, err := relay.New(relay.Options{Logs: logs, Sender: fake, Emitter: emitter})
+	require.NoError(t, err)
+	t.Cleanup(copying.Close)
+	fixture := &fixture{logs: logs, sender: fake.sender, relay: copying}
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	copying.Follow(pair, false)
+	fixture.write(t, pair, []byte("a log"))
+	fixture.connect(1, nil)
+	select {
+	case fields := <-events:
+		require.Contains(t, fields["error"], "panicked", "the panic is on the copy's event: %v", fields)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event of the panicked copy")
+	}
+	bounded, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, copying.Flush(bounded), "a dead copy is not waited for")
 }

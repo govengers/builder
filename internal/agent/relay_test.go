@@ -34,6 +34,8 @@ type loggingRuns struct {
 	// untilCancelled holds each execution until the leader settles its run (a cancel), then writes
 	// the output: a cancelled run's tail, owed after its settled (B89).
 	untilCancelled bool
+	// relay is the host's relay once built, told of each pair's log as the executor tells it.
+	relay *atomic.Pointer[relay.Relay]
 }
 
 func (l loggingRuns) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
@@ -45,6 +47,7 @@ func (l loggingRuns) Execute(ctx context.Context, assign protocol.Assign, starte
 	if err != nil {
 		panic(err)
 	}
+	l.relay.Load().Opened(assign.Run, assign.Fence)
 	for written := 0; written < len(l.output); written += 32 << 10 { // the runner's output in frames
 		_, _ = writer.Write(l.output[written:min(written+32<<10, len(l.output))])
 	}
@@ -52,6 +55,7 @@ func (l loggingRuns) Execute(ctx context.Context, assign protocol.Assign, starte
 		panic(err)
 	}
 	l.logs.End(assign.Run)
+	l.relay.Load().Ended(assign.Run, assign.Fence, writer.Size())
 	if l.executed != nil {
 		l.executed <- assign.Run
 	}
@@ -102,17 +106,19 @@ func startHostWithRelay(
 	t.Helper()
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(t.TempDir(), "agent")})
 	require.NoError(t, err)
+	built := &atomic.Pointer[relay.Relay]{}
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(loggingRuns{logs: logs, output: runs.output, executed: runs.executed, untilCancelled: runs.untilCancelled}, nil),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(loggingRuns{logs: logs, output: runs.output, executed: runs.executed, untilCancelled: runs.untilCancelled, relay: built}, nil),
 		Store:  newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 		Relay: func(sender *socket.Socket) agent.Relay {
-			built, err := relay.New(relay.Options{Logs: logs, Sender: through(sender)})
+			copying, err := relay.New(relay.Options{Logs: logs, Sender: through(sender)})
 			require.NoError(t, err)
-			return built
+			built.Store(copying)
+			return copying
 		},
 	})
 	require.NoError(t, err)
