@@ -217,7 +217,7 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 		require.Equal(t, agent.key, key)
 		return []model.Run{run}, nil
 	}
-	dispatch.giveUpOn = func(_ context.Context, id, key uuid.UUID, fence int64, summary string) (*model.Run, error) {
+	dispatch.giveUpOn = func(_ context.Context, id, key uuid.UUID, fence int64, summary string, _ model.Stages) (*model.Run, error) {
 		require.Equal(t, []any{run.ID, agent.key, run.Fence()}, []any{id, key, fence})
 		ended <- summary
 		return &run, nil

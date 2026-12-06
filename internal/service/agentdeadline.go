@@ -275,7 +275,7 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 		defer release()
 		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 		defer cancel()
-		_, err := d.giveUpOn(attempt, run, key, fence, summary)
+		_, err := d.giveUpOn(attempt, run, key, fence, summary, model.Stages{Delivered: d.delivered(run)})
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	we.Int("run.give_up_attempts", attempts)

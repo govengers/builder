@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
@@ -47,6 +48,17 @@ func TestAnAgentsRunRecordsItsStagesAndItsLaunch(t *testing.T) {
 	require.NotNil(t, finished.Stages.SlotGranted, "the queue ends when its agent is taken")
 	require.Equal(t, delivered, finished.Stages.Delivered.UTC())
 	require.NotNil(t, finished.Stages.Reported)
+	require.Equal(t, "ready", finished.Assignment.SandboxKind, "the sandbox's kind its accepted said, with the verdict")
+	require.Equal(t, delivered, finished.Assignment.Delivered.UTC(), "the agent's accepted is the assignment's delivery")
+	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: assign.Assignment, Fence: assign.Fence, Sandbox: "sandbox-1"})
+	released := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.Assignment.SandboxID != "" })
+	require.Equal(t, "sandbox-1", released.Assignment.SandboxID, "its released's sandbox")
+	// a second released of it, and one under another fence, change nothing
+	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: assign.Assignment, Fence: assign.Fence, Sandbox: "sandbox-2"})
+	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: assign.Assignment, Fence: assign.Fence + 1, Sandbox: "sandbox-3"})
+	agent.Send(protocol.Released{Type: protocol.TypeReleased, Assignment: uuid.New(), Fence: 1, Sandbox: "sandbox-4"}) // another assignment's: nothing
+	time.Sleep(200 * time.Millisecond)                                                                                 //nolint:forbidigo // nothing changes is what the test shows
+	require.Equal(t, "sandbox-1", awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).Assignment.SandboxID)
 	var stages []model.Stage
 	for _, stage := range finished.StageDurations() {
 		stages = append(stages, stage.Stage)

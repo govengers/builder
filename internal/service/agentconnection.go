@@ -281,6 +281,12 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.report(key, generation, finished)
+	case protocol.TypeReleased:
+		var released protocol.Released
+		if err := protocol.Decode(frame, &released); err != nil {
+			return err
+		}
+		d.released(key, released)
 	case protocol.TypeAccepted, protocol.TypeStarted:
 		var event protocol.AssignmentEvent
 		if err := protocol.Decode(frame, &event); err != nil {
@@ -295,6 +301,27 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 		d.endLog(key, end)
 	}
 	return nil
+}
+
+// released records the sandbox an agent's released names for its assignment (B90), once, guarded
+// by agent and fence, off the socket's reader: a fact of the assignment, best effort, so a write
+// that fails is said on a wide event and not tried again.
+func (d *AgentDispatch) released(key uuid.UUID, released protocol.Released) {
+	d.mutex.Lock()
+	ctx := d.ctx
+	d.mutex.Unlock()
+	if ctx == nil || released.Sandbox == "" {
+		return
+	}
+	go func() {
+		attempt, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+		defer cancel()
+		if _, err := d.recordSandbox(attempt, released.Assignment, key, released.Fence, released.Sandbox); err != nil {
+			we := wideevent.Begin(d.emitter, "agent.released")
+			we.UUID("assignment.id", released.Assignment).Int64("assignment.fence", released.Fence).Bool("degraded", true).Failure(err)
+			we.Emit()
+		}
+	}()
 }
 
 // counted takes an agent's count of its slots (B84) and assigns what it frees.

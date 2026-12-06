@@ -27,7 +27,8 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
-		AgentStages: agentStagesOf(next.AgentStages), ExpectedFence: expectedFence, ExpectedState: expectedState,
+		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind),
+		ExpectedFence: expectedFence, ExpectedState: expectedState,
 	}
 	if next.Outcome.ExitCode != nil {
 		parameters.ExitCode = new(int32(*next.Outcome.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -82,6 +83,12 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	}
 	if row.ImageDigest != nil {
 		assignment.ImageDigest = *row.ImageDigest
+	}
+	if row.SandboxKind != nil {
+		assignment.SandboxKind = *row.SandboxKind
+	}
+	if row.SandboxID != nil {
+		assignment.SandboxID = *row.SandboxID
 	}
 	return assignment
 }

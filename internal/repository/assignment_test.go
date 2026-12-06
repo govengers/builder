@@ -160,8 +160,9 @@ func TestARunEndedByTheLeaderGivesItsAssignmentUp(t *testing.T) {
 	lost := assigned(t, repositories, agent, uuid.New())
 	cancelled := assigned(t, repositories, agent, uuid.New())
 
+	seen := time.Now().UTC().Truncate(time.Microsecond)
 	givenUp, err := repositories.Runs.Move(t.Context(), lost.ID, "giveUp", func(current model.Run) (model.Run, error) {
-		return current.GivenUpOn(agent, 1, model.SummaryLostAgent)
+		return current.GivenUpOn(agent, 1, model.SummaryLostAgent, model.Stages{Delivered: &seen})
 	})
 	require.NoError(t, err)
 	admin := asAdmin(t, repositories.Keys)
@@ -175,6 +176,8 @@ func TestARunEndedByTheLeaderGivesItsAssignmentUp(t *testing.T) {
 	require.Equal(t, model.AssignmentStateGivenUp, givenUp.Assignment.State)
 	require.Equal(t, model.Outcome{Verdict: model.VerdictErrored, Summary: model.SummaryLostAgent}, givenUp.Assignment.Outcome)
 	require.NotNil(t, givenUp.Assignment.EndedAt)
+	require.Equal(t, seen, givenUp.Assignment.Delivered.UTC(), "what the leader saw of it stays")
+	require.Equal(t, seen, givenUp.Stages.Delivered.UTC(), "the run is its copy")
 	require.Equal(t, model.RunStateCancelled, stopped.State)
 	require.Equal(t, model.AssignmentStateGivenUp, stopped.Assignment.State)
 	require.NotNil(t, stopped.Assignment.EndedAt)
@@ -425,4 +428,25 @@ func TestTheEndedAgentRunsCarryTheirAssignments(t *testing.T) {
 	require.Len(t, ended, 1)
 	require.Equal(t, int64(1), ended[0].Fence())
 	require.True(t, ended[0].TakenBy(session))
+}
+
+// A run has one build, and each attempt of a unit one assignment (B123): a second row of either
+// is refused.
+func TestARunHasOneBuildAndOneAssignmentPerUnitAttempt(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run := queuedOf(t, repositories)
+	insert := func(kind string, unit any, attempt any) error {
+		_, err := pool.Exec(t.Context(), `INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at)
+			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, gen_random_uuid(), 1, 'assigned', now())`, run.ID, kind, unit, attempt, agent)
+		return err
+	}
+	require.NoError(t, insert("build", nil, nil))
+	require.NoError(t, insert("unit", "example.com/shop/cart", 1))
+	require.NoError(t, insert("unit", "example.com/shop/cart", 2), "the unit's next attempt")
+	require.NoError(t, insert("unit", "example.com/shop/pay", 1), "another unit")
+
+	require.ErrorContains(t, insert("build", nil, nil), "assignments_one_per_attempt", "a second build")
+	require.ErrorContains(t, insert("unit", "example.com/shop/cart", 1), "assignments_one_per_attempt", "an attempt again")
 }

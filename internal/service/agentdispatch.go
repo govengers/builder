@@ -75,7 +75,9 @@ type AgentDispatch struct {
 	endedSince func(ctx context.Context, since time.Time) ([]model.Run, error)
 	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
 	reconciled func(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
-	giveUpOn   func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error)
+	giveUpOn   func(ctx context.Context, id, agent uuid.UUID, fence int64, summary string, seen model.Stages) (*model.Run, error)
+	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
+	recordSandbox func(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error)
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them and the settlements' retry.
 	// revoking are the agents whose revocation a check found before Run: their runs end once
@@ -148,7 +150,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
-		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent,
+		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		endedSince: options.RunService.EndedOnAgentsSince,
 		reconciled: options.AgentHub.Reconciled,
 		graces:     map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
