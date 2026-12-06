@@ -4,14 +4,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/jobs"
 )
 
 // maximumRetentionDays bounds RUN_RETENTION_DAYS: ten years of runs.
 const maximumRetentionDays = 3650
-
-// maximumCacheProjectGibibytes bounds CACHE_PROJECT_MAXIMUM_GIBIBYTES: 10 TiB.
-const maximumCacheProjectGibibytes = 10240
 
 // housekeepingConfiguration is what housekeeping reads (design B75, docs/deployment.md).
 type housekeepingConfiguration struct {
@@ -28,8 +26,8 @@ func (c *housekeepingConfiguration) validate() error {
 	if c.retentionDays < 1 || c.retentionDays > maximumRetentionDays {
 		return fmt.Errorf("RUN_RETENTION_DAYS must be 1 to %d", maximumRetentionDays)
 	}
-	if c.cacheProjectMaximumGibibytes < 1 || c.cacheProjectMaximumGibibytes > maximumCacheProjectGibibytes {
-		return fmt.Errorf("CACHE_PROJECT_MAXIMUM_GIBIBYTES must be 1 to %d", maximumCacheProjectGibibytes)
+	if _, err := imagecache.ProjectMaximumBytes(c.cacheProjectMaximumGibibytes); err != nil {
+		return err
 	}
 	daily, err := time.Parse("15:04", c.at)
 	if err != nil {

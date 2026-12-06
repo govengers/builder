@@ -28,11 +28,18 @@ var cachedDigests = map[string]string{
 
 func newCachedAgent(t *testing.T) cachedAgent {
 	t.Helper()
+	return newBoundedAgent(t, 0)
+}
+
+// newBoundedAgent is a cachedAgent whose image caches are bounded to bound bytes per project (the
+// default when 0).
+func newBoundedAgent(t *testing.T, bound int64) cachedAgent {
+	t.Helper()
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript, digests: cachedDigests}
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
-		Logs: logsOf(t, data), Checkout: runtime.checkout, Shutdown: t.Context(),
+		Logs: logsOf(t, data), Checkout: runtime.checkout, Shutdown: t.Context(), CacheProjectMaximumBytes: bound,
 	})
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
