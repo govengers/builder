@@ -41,6 +41,16 @@ func (runtimeNever) CreateContainer(context.Context, engine.ContainerSpec) (stri
 func (runtimeNever) StartContainer(context.Context, string) error  { return errNever }
 func (runtimeNever) KillContainer(context.Context, string) error   { return errNever }
 func (runtimeNever) RemoveContainer(context.Context, string) error { return errNever }
+func (runtimeNever) CreateOverlayVolume(context.Context, string, map[string]string, engine.Overlay) error {
+	return errNever
+}
+func (runtimeNever) RemoveVolume(context.Context, string) error { return errNever }
+func (runtimeNever) ListOwnVolumes(context.Context) ([]engine.VolumeSummary, error) {
+	return nil, errNever
+}
+
+func (runtimeNever) RunOneShot(context.Context, engine.OneShot) (int64, error) { return 0, errNever }
+
 func (runtimeNever) InspectContainer(context.Context, string) (engine.ContainerState, error) {
 	return engine.ContainerState{}, errNever
 }

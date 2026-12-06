@@ -211,8 +211,10 @@ its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with it
 8192, `SANDBOX_PROCESSES` 4096, a tmpfs at `/tmp` of `SANDBOX_TMPFS_MEBIBYTES` 4096, at most half of the memory) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
 `v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
 start on a level its processor lacks, naming both, B130), copies at most `UNIT_OUTPUTS_MAXIMUM_GIBIBYTES` (default 4) of a unit run's build's outputs (B123; past it the build ends errored), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
-(default `/var/run/docker.sock`). Before it offers a slot it removes what an earlier process left,
-bounds each project's image caches to `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, B70) every 15 minutes, proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
+(default `/var/run/docker.sock`). Its sandboxes' caches are overlay volumes, each sandbox writing its own
+upper layer, which goes with the sandbox (B94). Before it offers a slot it removes what an earlier process left
+(its sandboxes' `work/` into `<data>/agent/trash`, which a one-shot container of its own image empties, B101),
+proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
 are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves
 `/metrics`, `/api/health` and `/api/ready`: ready once its socket is up, its runtime answers and

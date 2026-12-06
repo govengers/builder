@@ -5,12 +5,11 @@ package docker
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,7 +87,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 					return err
 				}
 			}
-			if err := writableCaches(filepath.Join(side.data, "cache")); err != nil {
+			if err := writableUppers(filepath.Dir(workspace)); err != nil {
 				return err
 			}
 			for name, content := range side.tree {
@@ -101,10 +100,13 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 			}
 			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
 		},
-		Logs: logs,
+		Logs: logs, AgentImage: agentImage(t, binaries.builder),
 	})
 	require.NoError(t, err)
 	side.executor = executor
+	// the work directories the releases moved there hold the kernel's root-owned work/work (B101):
+	// the trash's one-shot container empties it before the data directory goes
+	t.Cleanup(func() { require.NoError(t, executor.EmptyTrash(context.Background())) })
 	ctx, cancel := context.WithCancel(context.Background())
 	watched := make(chan error, 1)
 	go func() { watched <- side.engine.Watch(ctx) }()
@@ -125,36 +127,28 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	return side
 }
 
-// writableCaches makes the agent's cache directories writable by the sandbox's uid 1000 whatever
-// user runs the suite, as the agent's own uid 1000 does in production.
-// The directories a sandbox made below them are its own already.
-func writableCaches(caches string) error {
-	return filepath.WalkDir(caches, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
+// writableUppers makes the sandbox's upper directories of its overlay caches writable by the
+// sandbox's uid 1000 whatever user runs the suite, as the agent's own uid 1000 does in production
+// (B94): an overlay's root takes its upper's owner and mode.
+func writableUppers(sandbox string) error {
+	for _, cache := range model.SandboxCaches {
+		if err := os.Chmod(filepath.Join(sandbox, "upper", cache.Name), 0o777); err != nil { //nolint:gosec // G302: see above
 			return err
 		}
-		information, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if owner, ok := information.Sys().(*syscall.Stat_t); ok && int(owner.Uid) != os.Getuid() {
-			return filepath.SkipDir // the sandbox's own
-		}
-		return os.Chmod(path, 0o777) //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
-	})
+	}
+	return nil
 }
 
-// removableBySuite gives what the sandbox's user 1000 wrote below directory back to everyone at
-// the test's end, so the suite's own user can remove it whatever user that is.
-func removableBySuite(t *testing.T, directory string) {
+// giveBackToSuite makes what uid 1000 made below directory removable by whatever user runs the
+// suite, now: a sandbox's overlay uppers (B94) before its release removes them, as the agent's own
+// uid 1000 does in production.
+func giveBackToSuite(t *testing.T, directory string) {
 	t.Helper()
-	t.Cleanup(func() {
-		command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
-			"--volume", directory+":/directory", image, "find", "/directory", "-user", "1000", "-exec", "chmod", "a+rwX", "{}", "+")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Logf("give %s back: %v: %s", directory, err, output)
-		}
-	})
+	command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
+		"--volume", directory+":/directory", image, "find", "/directory", "-user", "1000", "-exec", "chmod", "a+rwX", "{}", "+")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Logf("give %s back: %v: %s", directory, err, output)
+	}
 }
 
 // readsThen is the host's cgroups, with the side's afterReads run after the oom_kill read, the
@@ -218,12 +212,15 @@ func (s *agentSide) requireNothingLeft(t *testing.T) {
 	require.NoError(t, err)
 	networks, err := exec.CommandContext(ctx, "docker", "network", "ls", "--quiet", "--filter", filter).Output()
 	require.NoError(t, err)
-	left := strings.Fields(string(containers) + " " + string(networks))
+	volumes, err := exec.CommandContext(ctx, "docker", "volume", "ls", "--quiet", "--filter", filter).Output()
+	require.NoError(t, err)
+	left := strings.Fields(string(containers) + " " + string(networks) + " " + string(volumes))
 	for _, id := range left {
 		_ = exec.CommandContext(ctx, "docker", "rm", "--force", id).Run()
 		_ = exec.CommandContext(ctx, "docker", "network", "rm", id).Run()
+		_ = exec.CommandContext(ctx, "docker", "volume", "rm", id).Run()
 	}
-	require.Empty(t, left, "the release removes the sandbox's container and network")
+	require.Empty(t, left, "the release removes the sandbox's container, volumes and network")
 }
 
 // The start check of B88 on this daemon: the systemd driver on cgroup v2, and a probe's cgroup at
@@ -389,4 +386,50 @@ func TestAJobRunsInItsDirectoryOnTheRuntime(t *testing.T) {
 	refused, _ := side.executeIn(t, "../etc", "pwd")
 	require.Equal(t, model.VerdictErrored, refused.Outcome.Verdict)
 	require.Contains(t, refused.Outcome.Summary, "the job's directory")
+}
+
+// agentImages are the agent's images the suite built, by its builder binary: one per process.
+var agentImages sync.Map
+
+// agentImage is an image that carries the builder binary as /builder, as the agent's own image does:
+// the trash's one-shot container runs it (B101).
+func agentImage(t *testing.T, builder string) string {
+	t.Helper()
+	if built, found := agentImages.Load(builder); found {
+		return built.(string)
+	}
+	context := sharedDirectory(t)
+	content, err := os.ReadFile(builder) //nolint:gosec // G304: the suite's own build
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(context, "builder"), content, 0o755)) //nolint:gosec // G306: the image runs it
+	require.NoError(t, os.WriteFile(filepath.Join(context, "Dockerfile"), []byte("FROM "+image+"\nCOPY builder /builder\n"), 0o644)) //nolint:gosec // G306: docker reads it
+	tag := "builder-agent-suite:" + uuid.NewString()
+	dockerCommand(t, "build", "--quiet", "--tag", tag, context)
+	actual, _ := agentImages.LoadOrStore(builder, tag)
+	return actual.(string)
+}
+
+// Every cache is an overlay over the empty lower (B94): a run writes into /cache and reads it back,
+// the next run of the project starts with it empty (nothing is promoted yet), and the release moves
+// the work directories, with the kernel's work/work as root and mode 000, into the trash, which the
+// one-shot container of the agent's image empties with CAP_DAC_OVERRIDE alone (B101, proof 18).
+func TestTheCachesAreOverlaysAndTheTrashIsEmptiedByTheOneShot(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	written, output := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c",
+		"echo kept > /cache/go-mod/entry && rm -f /cache/go-mod/absent; cat /cache/go-mod/entry; ls -A /cache/go-build | wc -l")
+	require.Equal(t, model.VerdictGreen, written.Outcome.Verdict, written.Outcome.Summary+output)
+	require.Equal(t, "kept\n0\n", output)
+	again, output := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "test ! -e /cache/go-mod/entry && echo empty")
+	require.Equal(t, model.VerdictGreen, again.Outcome.Verdict, again.Outcome.Summary+output)
+	require.Equal(t, "empty\n", output, "an upper goes with its sandbox: nothing is promoted")
+
+	trash := filepath.Join(side.data, "agent", "trash")
+	entries, err := os.ReadDir(trash)
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "both sandboxes' work directories")
+	require.NoError(t, side.executor.EmptyTrash(t.Context()))
+	entries, err = os.ReadDir(trash)
+	require.NoError(t, err)
+	require.Empty(t, entries, "emptied as uid 0 with CAP_DAC_OVERRIDE alone")
 }

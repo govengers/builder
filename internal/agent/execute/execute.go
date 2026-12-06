@@ -20,7 +20,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/engine"
-	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -129,9 +128,9 @@ type Options struct {
 	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
 	// Emitter, optional, says each failed kill of a stopped execution on a wide event.
 	Emitter wideevent.Emitter
-	// CacheProjectMaximumBytes bounds each project's image caches (BoundCaches, B70);
-	// imagecache.DefaultProjectMaximumBytes when 0.
-	CacheProjectMaximumBytes int64
+	// AgentImage is the agent's own image, the one-shot container that empties the trash runs it
+	// (B101); empty for none, so the trash is never emptied (a test's executor).
+	AgentImage string
 	// Logged, optional, learns each execution's log: opened (fresh at the run's path) and then ended
 	// with the length its outcome names; the log relay copies a pair's log by it (B89).
 	Logged LogEvents
@@ -153,12 +152,8 @@ type Executor struct {
 	writers map[uuid.UUID]logFile // by run: the logs being written
 	boxes   map[string]*sandbox   // by container id: where the agent's one event stream routes
 	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
-
-	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
-	// cacheBound is each project's bound of its image caches, cacheSizes what BoundCaches measured
-	// last.
-	cacheBound int64
-	cacheSizes imagecache.Sizes
+	// emptying is a trash's emptying under way (EmptyTrashSoon): one at a time.
+	emptying bool
 }
 
 // New checks the options.
@@ -179,7 +174,6 @@ func New(options Options) (*Executor, error) {
 	}
 	return &Executor{
 		options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{},
-		cacheUses: imagecache.New(), cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
 	}, nil
 }
 
@@ -286,7 +280,8 @@ func (e *Executor) Resync(ctx context.Context) {
 // before any execution starts: it advertises capacity 0 until a call answered nil. As a second
 // safeguard only, a sandbox is held from the start of its prepare, before it creates anything,
 // and the held set is read after the listings. Each leftover sandbox
-// goes in the release's order, its container, then its network, then its directory, and a step
+// goes in the release's order, its container, then its volumes, then its network, then its
+// directory (its work/ moved into the trash first, which the start then empties, B101), and a step
 // that fails keeps the ones after it for the next call. Orphaned logs go with RemoveOrphanLogs.
 func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	containers, err := e.options.Runtime.ListOwnContainers(ctx)
@@ -296,6 +291,10 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	networks, err := e.options.Runtime.ListOwnNetworks(ctx)
 	if err != nil {
 		return fmt.Errorf("list the leftover networks: %w", err)
+	}
+	volumes, err := e.options.Runtime.ListOwnVolumes(ctx)
+	if err != nil {
+		return fmt.Errorf("list the leftover volumes: %w", err)
 	}
 	directory := filepath.Join(e.options.DataDirectory, "agent", "sandboxes")
 	entries, err := os.ReadDir(directory)
@@ -315,6 +314,9 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	for _, network := range networks {
 		leftoverOf(network.Labels["builder.sandbox"]).networks = append(leftoverOf(network.Labels["builder.sandbox"]).networks, network.Name)
 	}
+	for _, volume := range volumes {
+		leftoverOf(volume.Labels["builder.sandbox"]).volumes = append(leftoverOf(volume.Labels["builder.sandbox"]).volumes, volume.Name)
+	}
 	for _, entry := range entries {
 		leftoverOf(entry.Name()).directory = filepath.Join(directory, entry.Name())
 	}
@@ -327,7 +329,11 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	for _, left := range leftovers {
 		errs = append(errs, e.removeLeftover(ctx, left))
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	e.EmptyTrashSoon() // at the start: the work directories an earlier process moved there (B101)
+	return nil
 }
 
 // RemoveOrphanLogs removes every run's log, and an assignment's results (B123), that no kept outcome names, no execution writes and
@@ -370,6 +376,7 @@ func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 // leftover is what a sandbox of an earlier agent left.
 type leftover struct {
 	containers []string
+	volumes    []string
 	networks   []string
 	directory  string
 }
@@ -380,12 +387,20 @@ func (e *Executor) removeLeftover(ctx context.Context, left *leftover) error {
 			return fmt.Errorf("remove the leftover container %s: %w", container, err)
 		}
 	}
+	for _, volume := range left.volumes {
+		if err := e.options.Runtime.RemoveVolume(ctx, volume); err != nil {
+			return fmt.Errorf("remove the leftover volume %s: %w", volume, err)
+		}
+	}
 	for _, network := range left.networks {
 		if err := e.options.Runtime.RemoveNetwork(ctx, network); err != nil {
 			return fmt.Errorf("remove the leftover network %s: %w", network, err)
 		}
 	}
 	if left.directory != "" {
+		if err := e.trashWork(left.directory); err != nil {
+			return err
+		}
 		if err := removeTree(left.directory); err != nil {
 			return fmt.Errorf("remove the leftover sandbox directory: %w", err)
 		}
@@ -558,10 +573,12 @@ type sandbox struct {
 	network       string
 	containerName string
 	container     string
-	image         string // the image's id the container was created from
-	laidOut       bool   // its directories exist: Result.Outputs names one
-	session       *Session
-	claimed       time.Time
+	// volumes are the sandbox's overlay volumes not removed yet, each named before its create (B94).
+	volumes []string
+	image   string // the image's id the container was created from
+	laidOut bool   // its directories exist: Result.Outputs names one
+	session *Session
+	claimed time.Time
 
 	releasing                                          sync.Mutex
 	containerRemoved, networkRemoved, directoryRemoved bool
@@ -606,16 +623,14 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	if assignment.Digest != "" && imageID != assignment.Digest {
 		return box, &SummaryError{Summary: "the image moved: " + assignment.Image + " is " + imageID + ", not " + assignment.Digest, Err: errStale}
 	}
-	// The sandbox uses its image's caches from here until its container is gone: the sweep leaves
-	// them alone, and one it is removing is waited for and made afresh (B70).
-	if err := e.cacheUses.Acquire(ctx, assignment.Sandbox, imagecache.Key(assignment.Project, model.ImageCacheName(imageID))); err != nil {
-		return box, fmt.Errorf("wait for the removal of the image's caches: %w", err)
-	}
 	if err := e.layOut(box, assignment); err != nil {
 		return box, err
 	}
 	box.laidOut = true
 	labels := e.labels(assignment)
+	if err := e.createVolumes(ctx, box, labels); err != nil {
+		return box, err
+	}
 	box.network = sandboxName(assignment.Sandbox)
 	stage := time.Now()
 	if err := e.options.Runtime.CreateNetwork(ctx, box.network, labels); err != nil {
@@ -661,17 +676,7 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 		return err
 	}
 	box.session = session
-	for _, cache := range model.SandboxCaches { // the sandbox's user writes them, as M1's (B70)
-		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, box.image, cache), 0o750); err != nil {
-			return fmt.Errorf("the cache %s: %w", cache.Name, err)
-		}
-	}
-	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
-	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
-		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
-			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err)
-	}
-	return nil
+	return e.layOutCaches(box)
 }
 
 // startContainer creates the sandbox's container under its name, registers it for its events
@@ -726,26 +731,14 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		{Source: filepath.Join(box.directory, inputsDirectory), Target: "/opt/builder/inputs", ReadOnly: true}, // B123, every sandbox
 		{Source: filepath.Join(box.directory, outputsDirectory), Target: "/opt/builder/outputs"},
 	}
-	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
-		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
-	}
-	environment := model.SandboxEnvironment() // the agent's runs' policy names it (model.AgentSandboxPolicy, B74)
+	mounts = append(mounts, cacheMounts(box)...) // the overlay caches (B94)
+	environment := model.SandboxEnvironment()    // the agent's runs' policy names it (model.AgentSandboxPolicy, B74)
 	return engine.ContainerSpec{
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: model.AgentSandboxUser,
 		Entrypoint: model.AgentSandboxEntrypoint(), Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
 		Tmpfs: assignment.Limits.Tmpfs,
 	}
-}
-
-// cachesDirectory holds the projects' caches below the data directory.
-func (e *Executor) cachesDirectory() string { return filepath.Join(e.options.DataDirectory, "cache") }
-
-// cacheDirectory is a project's directory of one cache for a sandbox of the image digest, laid out
-// as the server's executor lays out its own (B70, B90): the caches of what the image's tools made
-// are the image's, the downloads the project's.
-func (e *Executor) cacheDirectory(project uuid.UUID, digest string, cache model.Cache) string {
-	return model.CacheDirectory(e.cachesDirectory(), project, digest, cache)
 }
 
 // release lets the runner go, ends its session and removes the sandbox, retried (Result.Release).
@@ -793,7 +786,9 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) error {
 		e.mutex.Unlock()
 		box.containerRemoved = true
 	}
-	e.cacheUses.Release(box.sandbox) // no container mounts its image's caches any more
+	if err := e.removeVolumes(ctx, box); err != nil {
+		return err
+	}
 	if box.network != "" && !box.networkRemoved {
 		if err := e.options.Runtime.RemoveNetwork(ctx, box.network); err != nil {
 			return fmt.Errorf("remove the sandbox's network: %w", err)
@@ -801,6 +796,9 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) error {
 		box.networkRemoved = true
 	}
 	if !box.directoryRemoved {
+		if err := e.trashWork(box.directory); err != nil {
+			return err
+		}
 		if err := removeTree(box.directory); err != nil {
 			return fmt.Errorf("remove the sandbox's directory: %w", err)
 		}

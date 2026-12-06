@@ -74,6 +74,12 @@ type fakeRuntime struct {
 	leftovers    []engine.ContainerSummary
 	leftNetworks []engine.NetworkSummary
 	removedNets  []string
+	volumes      map[string]engine.Overlay // the volumes made and not removed, by name
+	madeVolumes  []string                  // every volume made, in order
+	leftVolumes  []engine.VolumeSummary
+	removedVols  []string
+	shots        []engine.OneShot // the one-shot containers run
+	shotErr      error            // what a one-shot answers
 }
 
 func (r *fakeRuntime) Digest(_ context.Context, image string) (string, error) {
@@ -119,6 +125,38 @@ func (r *fakeRuntime) ListOwnNetworks(context.Context) ([]engine.NetworkSummary,
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	return r.leftNetworks, nil
+}
+
+func (r *fakeRuntime) CreateOverlayVolume(_ context.Context, name string, _ map[string]string, overlay engine.Overlay) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.volumes == nil {
+		r.volumes = map[string]engine.Overlay{}
+	}
+	r.volumes[name] = overlay
+	r.madeVolumes = append(r.madeVolumes, name)
+	return nil
+}
+
+func (r *fakeRuntime) RemoveVolume(_ context.Context, name string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	delete(r.volumes, name)
+	r.removedVols = append(r.removedVols, name)
+	return nil
+}
+
+func (r *fakeRuntime) ListOwnVolumes(context.Context) ([]engine.VolumeSummary, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.leftVolumes, nil
+}
+
+func (r *fakeRuntime) RunOneShot(_ context.Context, shot engine.OneShot) (int64, error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.shots = append(r.shots, shot)
+	return 0, r.shotErr
 }
 
 func (r *fakeRuntime) CgroupDriver(context.Context) (driver, version string, err error) {
@@ -636,18 +674,29 @@ func TestLeftoversAreRemoved(t *testing.T) {
 		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")},
 		leftovers:    []engine.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
 		leftNetworks: []engine.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftVolumes:  []engine.VolumeSummary{{Name: "builder-sandbox-s1-bun", Labels: map[string]string{"builder.sandbox": "s1"}}},
 	}
 	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
 	require.NoError(t, os.MkdirAll(left, 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "agent", "sandboxes", "s1", "work", "bun"), 0o750))
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
-		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil }, AgentImage: "example.com/agent:1",
 	})
 	require.NoError(t, err)
 	require.NoError(t, executor.RemoveLeftovers(t.Context()))
 	require.Equal(t, []string{"old"}, runtime.removed)
+	require.Equal(t, []string{"builder-sandbox-s1-bun"}, runtime.removedVols, "the overlay volumes (B94)")
 	require.Equal(t, []string{"builder-sandbox-s1"}, runtime.removedNets)
 	require.NoDirExists(t, filepath.Join(data, "agent", "sandboxes", "s1"))
+	entries, err := os.ReadDir(filepath.Join(data, "agent", "trash"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "its work directory went to the trash")
+	require.Eventually(t, func() bool {
+		runtime.mutex.Lock()
+		defer runtime.mutex.Unlock()
+		return len(runtime.shots) == 1
+	}, 5*time.Second, 10*time.Millisecond, "and the start empties the trash (B101)")
 }
 
 // A cancelled context ends the execution at once, "the agent stopped", its container killed before
@@ -1224,68 +1273,6 @@ func TestTheJobsDirectoryAndEnvironmentAreTheJobFramesAlone(t *testing.T) {
 	require.Equal(t, "internal/service", runtime.job.Directory)
 	for _, variable := range runtime.specs[0].Env {
 		require.NotRegexp(t, `^GO(ENV|TOOLCHAIN|FLAGS|WORK)=`, variable, "the container's environment is B90's fixed one")
-	}
-}
-
-// A sandbox's caches of what its image's tools made are the image's (B70, B90): an image switch on
-// the agent starts with fresh ones, the same image keeps its own across runs, and the downloads
-// stay the project's whatever the image.
-func TestTheCachesOfAnImageAreItsOwn(t *testing.T) {
-	t.Parallel()
-	data := shortDirectory(t)
-	runtime := &fakeRuntime{
-		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript,
-		digests: map[string]string{"golang:old": "sha256:" + strings.Repeat("a", 64), "golang:new": "sha256:" + strings.Repeat("b", 64)},
-	}
-	executor, err := execute.New(execute.Options{
-		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
-		Logs: logsOf(t, data), Checkout: runtime.checkout, Shutdown: t.Context(),
-	})
-	require.NoError(t, err)
-	runtime.executor = func() *execute.Executor { return executor }
-	project := uuid.New()
-	mounts := func(image string) map[string]string {
-		result := executor.Execute(t.Context(), execute.Assignment{
-			ID: uuid.New(), Fence: 1, Project: project, Sandbox: uuid.New(), Image: image, Command: []string{"true"},
-			Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
-		})
-		require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
-		require.NoError(t, result.Release(t.Context()))
-		runtime.mutex.Lock()
-		defer runtime.mutex.Unlock()
-		sources := map[string]string{}
-		for _, mount := range runtime.specs[len(runtime.specs)-1].Mounts {
-			if strings.HasPrefix(mount.Target, "/cache/") {
-				sources[mount.Target] = mount.Source
-			}
-		}
-		return sources
-	}
-
-	old := mounts("golang:old")
-	require.Equal(t, model.CacheDirectory(filepath.Join(data, "cache"), project, "sha256:"+strings.Repeat("a", 64), model.SandboxCaches[0]),
-		old["/cache/go-build"], "the server's layout")
-	require.NoError(t, os.WriteFile(filepath.Join(old["/cache/go-build"], "result"), []byte("of the old tools"), 0o600))
-	imageCaches, longAgo := filepath.Dir(old["/cache/go-build"]), time.Now().Add(-72*time.Hour)
-	require.NoError(t, os.Chtimes(imageCaches, longAgo, longAgo))
-	again := mounts("golang:old")
-	used, err := os.Stat(imageCaches)
-	require.NoError(t, err)
-	require.WithinDuration(t, time.Now(), used.ModTime(), time.Minute, "each use marks the image's caches, as the server's sweep reads them")
-	require.Equal(t, old, again, "the same image keeps its caches")
-	require.FileExists(t, filepath.Join(again["/cache/go-build"], "result"))
-
-	switched := mounts("golang:new")
-	for _, cache := range model.SandboxCaches {
-		target := "/cache/" + cache.Name
-		if cache.PerImage {
-			require.NotEqual(t, old[target], switched[target], "%s is the image's", cache.Name)
-			entries, err := os.ReadDir(switched[target])
-			require.NoError(t, err)
-			require.Empty(t, entries, "%s starts fresh for another image", cache.Name)
-		} else {
-			require.Equal(t, old[target], switched[target], "%s stays the project's", cache.Name)
-		}
 	}
 }
 

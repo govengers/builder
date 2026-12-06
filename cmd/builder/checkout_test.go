@@ -51,6 +51,20 @@ func (runtimeBeforeTheContainer) CreateNetwork(context.Context, string, map[stri
 
 func (runtimeBeforeTheContainer) RemoveNetwork(context.Context, string) error { return nil }
 
+func (runtimeBeforeTheContainer) CreateOverlayVolume(context.Context, string, map[string]string, engine.Overlay) error {
+	return nil
+}
+
+func (runtimeBeforeTheContainer) RemoveVolume(context.Context, string) error { return nil }
+
+func (runtimeBeforeTheContainer) ListOwnVolumes(context.Context) ([]engine.VolumeSummary, error) {
+	return nil, nil
+}
+
+func (runtimeBeforeTheContainer) RunOneShot(context.Context, engine.OneShot) (int64, error) {
+	return 0, nil
+}
+
 func (runtimeBeforeTheContainer) CreateContainer(context.Context, engine.ContainerSpec) (string, error) {
 	panic("no container before a checkout")
 }

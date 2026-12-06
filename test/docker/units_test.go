@@ -42,7 +42,6 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	t.Parallel()
 	side := newAgentSide(t, false)
 	side.tree = unitsModule
-	removableBySuite(t, filepath.Join(side.data, "cache")) // the go caches the sandboxes filled
 	dockerCommand(t, "pull", "--quiet", goImage)
 	architecture := protocol.Architecture{GoArch: runtime.GOARCH}
 	environment := model.GoEnvironment{GoArch: runtime.GOARCH}
@@ -77,6 +76,7 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	require.Equal(t, units.StateFailed, checked[1].Entry.State, checked[1].Notice)
 	require.Len(t, results.Logs, 1)
 	require.Contains(t, string(results.Logs[0].Text), "cannot use")
+	giveBackToSuite(t, filepath.Join(side.data, "agent", "sandboxes")) // the go caches the build filled in its uppers (B94)
 	_, err = built.Release(ctx)
 	require.NoError(t, err)
 
@@ -101,6 +101,7 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(log), "--- PASS: TestAnswer", "the unit's log is Go's plain test text")
 	require.NotContains(t, string(log), "\x16", "without test2json's markers")
+	giveBackToSuite(t, filepath.Join(side.data, "agent", "sandboxes"))
 	_, err = ran.Release(ctx)
 	require.NoError(t, err)
 

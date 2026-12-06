@@ -41,7 +41,7 @@ func shaOf(content string) string {
 // the job wrote it, sends its compile logs cut to their bounds and drops every other file (B120).
 func TestTheAgentKeepsABuildsBinariesAndAnswersItsResults(t *testing.T) {
 	t.Parallel()
-	agent := newCachedAgent(t)
+	agent := newTestAgent(t)
 	build := uuid.New()
 	long := append(append(bytes.Repeat([]byte("h"), units.CompileLogPart), bytes.Repeat([]byte("m"), 64)...), bytes.Repeat([]byte("t"), units.CompileLogPart)...)
 	report := `[{"directory":".","importPath":"example.com/m","state":"compiled","tests":true,"binary":0}]`
@@ -83,7 +83,7 @@ func TestTheAgentKeepsABuildsBinariesAndAnswersItsResults(t *testing.T) {
 // A report that is not JSON is no report; the logs past their total travel as their notice (B120).
 func TestABrokenReportIsNoneAndLogsPastTheirTotalAreNoticed(t *testing.T) {
 	t.Parallel()
-	agent := newCachedAgent(t)
+	agent := newTestAgent(t)
 	logs := map[string][]byte{}
 	cut := 2*units.CompileLogPart + 64
 	count := units.CompileLogsBytes/(2*units.CompileLogPart) + 2
@@ -106,7 +106,7 @@ func TestABrokenReportIsNoneAndLogsPastTheirTotalAreNoticed(t *testing.T) {
 // A build's outputs past their bytes stop the copy with its error (B123).
 func TestABuildsOutputsPastTheirBoundAreRefused(t *testing.T) {
 	t.Parallel()
-	agent := newCachedAgent(t)
+	agent := newTestAgent(t)
 	_, err := agent.executor.KeepBuild(t.Context(), uuid.New(), buildOutputs(t, "[]", nil), 8)
 	require.ErrorIs(t, err, execute.ErrOutputsTooLarge)
 }
@@ -139,7 +139,7 @@ func TestAUnitsInputLogIsReadWithinItsBound(t *testing.T) {
 // one's (B120).
 func TestTheStartRemovesTheBinariesOfBuildsNoLongerHeld(t *testing.T) {
 	t.Parallel()
-	agent := newCachedAgent(t)
+	agent := newTestAgent(t)
 	held, gone := uuid.New(), uuid.New()
 	for _, build := range []uuid.UUID{held, gone} {
 		_, err := agent.executor.KeepBuild(t.Context(), build, buildOutputs(t, "[]", nil), 1<<20)
@@ -173,7 +173,7 @@ func TestAPlacedInputIsCheckedByItsHash(t *testing.T) {
 // its summary naming the input (B123).
 func TestAChangedInputIsErroredByName(t *testing.T) {
 	t.Parallel()
-	agent := newCachedAgent(t)
+	agent := newTestAgent(t)
 	binary := filepath.Join(agent.data, "build", "3.test")
 	require.NoError(t, os.MkdirAll(filepath.Dir(binary), 0o750))
 	require.NoError(t, os.WriteFile(binary, []byte("a test binary"), 0o555)) //nolint:gosec // G306: executable

@@ -27,6 +27,12 @@ type Runtime interface {
 	ListOwnNetworks(ctx context.Context) ([]engine.NetworkSummary, error)
 	// CgroupDriver answers the runtime's cgroup driver and cgroup version (B88's start check).
 	CgroupDriver(ctx context.Context) (driver, version string, err error)
+	// CreateOverlayVolume, RemoveVolume and ListOwnVolumes are the overlay caches' volumes (B94),
+	// listed among the leftovers (B86); RunOneShot runs the trash's one-shot container (B101).
+	CreateOverlayVolume(ctx context.Context, name string, labels map[string]string, overlay engine.Overlay) error
+	RemoveVolume(ctx context.Context, name string) error
+	ListOwnVolumes(ctx context.Context) ([]engine.VolumeSummary, error)
+	RunOneShot(ctx context.Context, shot engine.OneShot) (int64, error)
 }
 
 var _ Runtime = (*engine.Engine)(nil)

@@ -105,7 +105,7 @@ jobs:
       - name: Up with a throw-away bootstrap key
         working-directory: deploy/compose
         run: |
-          sudo mkdir -p /var/lib/builder/agent /var/lib/builder/cache && sudo chown -R 1000:1000 /var/lib/builder
+          sudo mkdir -p /var/lib/builder/agent && sudo chown -R 1000:1000 /var/lib/builder
           key="$(openssl rand -base64 32)"
           echo "::add-mask::$key"
           umask 077

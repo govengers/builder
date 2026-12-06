@@ -165,8 +165,6 @@ services:
       SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
       SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}
       SANDBOX_TMPFS_MEBIBYTES: ${SANDBOX_TMPFS_MEBIBYTES:-4096}
-      # The bound of a project's image caches, which the agent owns with the agents (B70, B101).
-      CACHE_PROJECT_MAXIMUM_GIBIBYTES: ${CACHE_PROJECT_MAXIMUM_GIBIBYTES:-10}
       # The unit binaries' level per architecture (B130).
       UNIT_GOAMD64: ${UNIT_GOAMD64:-v1}
       UNIT_GOARM64: ${UNIT_GOARM64:-v8.0}
@@ -175,14 +173,11 @@ services:
       GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
-      # directory and the caches read-write, the server's repositories read-only (B92, B117). Both writable
-      # directories exist before the agent starts (docs/deployment.md, "Switching to agents").
+      # directory read-write (the sandboxes, the overlay caches' layers, B94), the server's repositories
+      # read-only (B92, B117). Its directory exists before the agent starts (docs/deployment.md, "Switching to agents").
       - type: bind
         source: ${DATA_DIRECTORY:-/var/lib/builder}/agent
         target: ${DATA_DIRECTORY:-/var/lib/builder}/agent
-      - type: bind
-        source: ${DATA_DIRECTORY:-/var/lib/builder}/cache
-        target: ${DATA_DIRECTORY:-/var/lib/builder}/cache
       - type: bind
         source: ${DATA_DIRECTORY:-/var/lib/builder}/git
         target: ${DATA_DIRECTORY:-/var/lib/builder}/git
