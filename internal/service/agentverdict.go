@@ -168,10 +168,14 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	defer release()
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
+	agentStages, err := model.ParseAgentStages(finished.Stages)
+	if err != nil { // the verdict is recorded all the same, without the agent's times
+		wideevent.FromContext(ctx).Err("run.agent_stages_error", err).Bool("degraded", true)
+	}
 	written, err := d.runs.FinishOnAgent(attempt, finished.Assignment, model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
 		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
-		Stages:  model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported)},
+		Stages:  model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
 	})
 	if err == nil {
 		d.stages.ObserveStages(wideevent.FromContext(ctx), written) // B99: with the stages the leader saw

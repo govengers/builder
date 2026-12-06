@@ -697,7 +697,7 @@ func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	require.NoError(t, err)
 	taken, err := application.Execution.Intake.Reconcile(t.Context(), *run)
 	require.NoError(t, err)
-	require.True(t, taken, "the push is taken again, its ref kept")
+	require.True(t, taken.Decided(), "the push is taken again, its ref kept")
 }
 
 // A mutation of the API whose commit runs into its bound pauses the server too (B81).
