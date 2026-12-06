@@ -511,12 +511,17 @@ func (c *copier) wait(current state, next int) {
 	<-ctx.Done()
 }
 
-// remove removes the pair's log and forgets the copy. It runs after the leader's settled, apart
-// from the machine's worker: a log at the run's path that is not the file the copy read belongs to
-// a newer pair of the run and stays, and the run's directory goes only when empty (B89).
+// remove removes the pair's log. It runs after the leader's settled, apart from the machine's
+// worker: only the file the copy opened goes. A log at the run's path that is not that file belongs
+// to a newer pair of the run, maybe with its writer open, and stays; a copy that never opened its log
+// removes nothing and leaves the path to the next start's orphan sweep; the run's directory goes
+// only when empty (B89).
 func (c *copier) remove() {
+	if c.identity == nil {
+		return
+	}
 	current, err := os.Stat(c.relay.options.Logs.Path(c.pair.Run))
-	if err == nil && (c.identity == nil || os.SameFile(c.identity, current)) {
+	if err == nil && os.SameFile(c.identity, current) {
 		// A removal that fails leaves the file to the start's orphan sweep or the run's next execution.
 		_ = execute.RemoveLog(c.relay.options.Logs.Directory(c.pair.Run))
 	}

@@ -500,3 +500,46 @@ func TestAPanickingCopyIsReportedAndNotAwaited(t *testing.T) {
 	defer cancel()
 	require.NoError(t, copying.Flush(bounded), "a dead copy is not waited for")
 }
+
+// A log whose durable close failed names a shorter length than the file holds: the copy sends no
+// byte beyond it, and its logEnd names it (B89: an outcome names only a durable prefix).
+func TestTheCopyStopsAtTheLengthTheExecutorNamed(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(pair, false)
+	writer, err := fixture.logs.Create(pair.Run)
+	require.NoError(t, err)
+	fixture.relay.Opened(pair.Run, pair.Fence)
+	_, err = writer.Write([]byte("durable, then not"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	fixture.logs.End(pair.Run)
+	fixture.relay.Ended(pair.Run, pair.Fence, int64(len("durable"))) // the sync failed past it
+	fixture.connect(1, nil)
+	fixture.awaitCopy(t, 0, []byte("durable"), 1)
+	held, ends := fixture.sender.copied(0)
+	require.Equal(t, "durable", string(held), "nothing beyond the named length")
+	require.Equal(t, int64(len("durable")), ends[0].Bytes)
+}
+
+// An older pair's copy that never opened its log removes nothing at its settled bound: the run's
+// path may hold the newer pair's log, its writer open; the next start's orphan sweep takes what is
+// left (B89).
+func TestACopyThatNeverOpenedItsLogRemovesNothing(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, 50*time.Millisecond)
+	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(older, false) // never Opened: it ended before its log
+	fixture.connect(1, nil)
+	writer, err := fixture.logs.Create(older.Run) // the newer pair's log, its writer open
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("of the newer pair"))
+	require.NoError(t, err)
+	fixture.relay.Settled(older, runs.EndSettled)
+	time.Sleep(200 * time.Millisecond) // past the older copy's bound
+	require.NoError(t, writer.Close())
+	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	require.NoError(t, err)
+	require.Equal(t, "of the newer pair", string(kept))
+}
