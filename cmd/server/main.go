@@ -467,7 +467,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	if err != nil {
 		return nil, err
 	}
-	origins, err := newOrigins(options, businessServices, reached, feedErrors)
+	origins, webhooks, err := newOrigins(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +485,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Public: executing.git.Register, Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Engine: engine, Public: func(router gin.IRouter) { executing.git.Register(router); webhooks.Register(router) }, Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
 		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
