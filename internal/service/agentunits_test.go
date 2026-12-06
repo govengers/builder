@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -22,14 +23,16 @@ type decisions struct {
 	mutex   sync.Mutex
 	ended   []model.Assignment
 	results []json.RawMessage
-	refuse  bool
+	refuse  error // the decision's answer while set: the end is rolled back
+	calls   int   // every decision asked for, refused or not
 }
 
 func (d *decisions) Decided(_ context.Context, ended model.Assignment, results json.RawMessage) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.refuse {
-		return context.DeadlineExceeded // a decision that fails: the end is tried again
+	d.calls++
+	if d.refuse != nil {
+		return d.refuse
 	}
 	d.ended, d.results = append(d.ended, ended), append(d.results, results)
 	return nil
@@ -151,28 +154,84 @@ func TestALostAgentsUnitIsGivenUpAlone(t *testing.T) {
 	require.Equal(t, model.RunStateRunning, awaitRun(t, setup.application, setup.run, func(model.Run) bool { return true }).State, "the run runs on")
 }
 
-// A decision that fails rolls the unit's end back; the verdict is written again, decided then
-// (PR 4's decision and the end commit together).
+// refuseWith makes the decision answer err until it is set to nil.
+func (d *decisions) refuseWith(err error) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.refuse = err
+}
+
+// awaitRefusals waits until the decision was asked for and refused twice: the end was tried again.
+func (d *decisions) awaitRefusals(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		d.mutex.Lock()
+		defer d.mutex.Unlock()
+		return d.calls >= 2
+	}, 20*time.Second, 10*time.Millisecond, "the refused end is tried again")
+}
+
+// decisionErrors are the decision's errors of every class: whatever it answers, the end rolls back,
+// nothing is settled, and the end is tried again, never read as the end's own conflict or absence.
+var decisionErrors = map[string]error{
+	"a timeout": context.DeadlineExceeded,
+	"conflict":  fmt.Errorf("the run's first failure moved: %w", model.ErrConflict),
+	"not found": fmt.Errorf("the run: %w", model.ErrNotFound),
+	"invalid":   fmt.Errorf("the plan: %w", model.ErrInvalid),
+}
+
+// A decision that fails rolls the unit's verdict back, whatever its error: the unit stays held,
+// nothing is settled, and the verdict is written again, decided then once (PR 4's decision and the
+// end commit together).
 func TestAUnitsEndThatItsDecisionRefusesIsTriedAgain(t *testing.T) {
 	t.Parallel()
-	setup := newUnitsSetup(t, nil)
-	setup.decided.mutex.Lock()
-	setup.decided.refuse = true
-	setup.decided.mutex.Unlock()
-	exit := 0
+	for name, refusal := range decisionErrors {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			setup := newUnitsSetup(t, nil)
+			setup.decided.refuseWith(refusal)
+			exit := 0
 
-	setup.agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: setup.unit, Fence: 1, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // the first attempts are refused
-	require.Equal(t, model.AssignmentStateAssigned, assignmentOf(t, setup.application, setup.unit).State, "refused: nothing written")
-	setup.decided.mutex.Lock()
-	setup.decided.refuse = false
-	setup.decided.mutex.Unlock()
+			setup.agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: setup.unit, Fence: 1, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+			setup.decided.awaitRefusals(t)
+			require.Equal(t, model.AssignmentStateAssigned, assignmentOf(t, setup.application, setup.unit).State, "refused: nothing written")
+			setup.decided.refuseWith(nil)
 
-	require.Eventually(t, func() bool {
-		return assignmentOf(t, setup.application, setup.unit).State == model.AssignmentStateFinished
-	}, 20*time.Second, 20*time.Millisecond)
-	ended, _ := setup.decided.seen()
-	require.Len(t, ended, 1)
+			var settled protocol.Settled
+			setup.agent.Read(protocol.TypeSettled, &settled) // the first settled is the decided end's
+			require.Equal(t, setup.unit, settled.Assignment)
+			require.Equal(t, model.AssignmentStateFinished, assignmentOf(t, setup.application, setup.unit).State)
+			ended, _ := setup.decided.seen()
+			require.Len(t, ended, 1, "decided once, on the retry")
+		})
+	}
+}
+
+// A give-up whose decision fails, whatever its error, is rolled back and tried again while it is
+// valid: the unit stays held until a give-up is decided, once.
+func TestAUnitsGiveUpThatItsDecisionRefusesIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	for name, refusal := range decisionErrors {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			afterFunc, armed := deadlines()
+			setup := newUnitsSetup(t, afterFunc)
+			setup.decided.refuseWith(refusal)
+
+			require.NoError(t, setup.agent.Connection.Close())
+			grace := awaitTimer(t, armed, isGrace)
+			go grace.work() // the give-up is tried until its decision is taken
+			setup.decided.awaitRefusals(t)
+			require.Equal(t, model.AssignmentStateAssigned, assignmentOf(t, setup.application, setup.unit).State, "refused: nothing written")
+			setup.decided.refuseWith(nil)
+
+			require.Eventually(t, func() bool {
+				return assignmentOf(t, setup.application, setup.unit).State == model.AssignmentStateGivenUp
+			}, 20*time.Second, 20*time.Millisecond)
+			ended, _ := setup.decided.seen()
+			require.Len(t, ended, 1, "decided once, on the retry")
+		})
+	}
 }
 
 // A unit held by an agent whose process restarted (another session's hello, not holding it) is

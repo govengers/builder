@@ -15,7 +15,8 @@ import (
 // the transaction that writes the assignment's end, after its guarded write, with the ended
 // assignment and the payload of the unitResults its finished named (nil for a give-up, and for a
 // build or unit that never exited). ctx carries that transaction, so the decider's writes join it;
-// an error rolls the end back, and the verdict is tried again with the dispatch's backoff. An M3
+// an error, of whatever class, rolls the end back (model.DecisionError): nothing is settled, the
+// assignment stays held with its backstop, and the end is tried again with the dispatch's backoff. An M3
 // command's end is its run's move and decides nothing here.
 type AssignmentDecider interface {
 	Decided(ctx context.Context, ended model.Assignment, results json.RawMessage) error

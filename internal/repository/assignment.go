@@ -102,7 +102,8 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 // MoveAssignment reads an assignment, asks move for its next state and writes it guarded by the
 // fence and state move saw (B83), in a transaction of its own unless ctx carries the engine's; then
 // decided, when set, runs in the same transaction with the written assignment, and its error rolls
-// the move back. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
+// the move back as a *model.DecisionError, which matches no condition of the model whatever its
+// cause. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
 // build or unit assignment does not move: its verdict is its planning's (W11).
 func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operation string, move func(current model.Assignment) (model.Assignment, error),
 	decided func(ctx context.Context, ended model.Assignment) error,
@@ -131,8 +132,11 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 			return err
 		}
 		moved = toAssignment(row)
-		if decided != nil {
-			return decided(ctx, *moved)
+		if decided == nil {
+			return nil
+		}
+		if err := decided(ctx, *moved); err != nil {
+			return &model.DecisionError{Cause: err}
 		}
 		return nil
 	})
