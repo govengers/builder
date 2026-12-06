@@ -276,13 +276,13 @@ func auditRequest(audited map[string]string, created CreatedRun) {
 // run entered the state. A move to the state the run is in writes nothing and answers the run.
 // operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.move(ctx, id, operation, nil, move, nil)
+	return r.move(ctx, id, operation, move, moveOptions{})
 }
 
 // MoveThen is Move with after, which runs in the move's transaction once it wrote, with the run as
 // it is then; its error rolls the move back. A move that wrote nothing runs no after.
 func (r *RunRepository) MoveThen(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), after func(ctx context.Context, moved model.Run) error) (*model.Run, error) {
-	return r.move(ctx, id, operation, nil, move, after)
+	return r.move(ctx, id, operation, move, moveOptions{after: after})
 }
 
 // MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
@@ -290,16 +290,21 @@ func (r *RunRepository) MoveThen(ctx context.Context, id uuid.UUID, operation st
 // was armed for: a window that moved it meanwhile wins, and the move is decided again on the run
 // as it is then (B66, B117).
 func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operation string, maintenanceUntil *time.Time, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move, nil)
+	return r.move(ctx, id, operation, move, moveOptions{guard: &maintenanceGuard{until: maintenanceUntil}})
 }
 
 // maintenanceGuard is the end of a collection's window a move expects the run to hold.
 type maintenanceGuard struct{ until *time.Time }
 
-// move is Move, guarded besides on the run's maintenance end when guard is set.
-func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error),
-	after func(ctx context.Context, moved model.Run) error,
-) (*model.Run, error) {
+// moveOptions are a move's additions: guard, the run's maintenance end it expects (nil: none), and
+// after, run in its transaction once it wrote (nil: none).
+type moveOptions struct {
+	guard *maintenanceGuard
+	after func(ctx context.Context, moved model.Run) error
+}
+
+// move is Move with options.
+func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), options moveOptions) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
@@ -319,25 +324,11 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 		}
 		parameters := toMoveRunParameters(next, *current)
 		parameters.Judged = judgesItsKey(*current, next)
-		if guard != nil {
-			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, guard.until
+		if options.guard != nil {
+			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, options.guard.until
 		}
-		written, err := writeMove(ctx, queries, next, *current, parameters)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			moved, err = retryLostMove(ctx, queries, id, move)
-			if err != nil {
-				return err
-			}
-			return errNoChange
-		}
-		moved, err = getRun(ctx, queries, id)
-		if err != nil || after == nil {
-			return err
-		}
-		return after(ctx, *moved)
+		moved, err = writeDecidedMove(ctx, queries, decidedMove{id: id, next: next, current: *current, parameters: parameters, move: move, after: options.after})
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
@@ -365,6 +356,36 @@ func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// decidedMove is a move decided on the run as it was read: what writeDecidedMove writes.
+type decidedMove struct {
+	id            uuid.UUID
+	next, current model.Run
+	parameters    sqlc.MoveRunParams
+	move          func(current model.Run) (model.Run, error)
+	after         func(ctx context.Context, moved model.Run) error
+}
+
+// writeDecidedMove writes a decided move and runs its after with the run as written; a move that
+// lost its guard is decided again (retryLostMove) and writes nothing (errNoChange).
+func writeDecidedMove(ctx context.Context, queries *sqlc.Queries, decided decidedMove) (*model.Run, error) {
+	written, err := writeMove(ctx, queries, decided.next, decided.current, decided.parameters)
+	if err != nil {
+		return nil, err
+	}
+	if written == 0 {
+		moved, err := retryLostMove(ctx, queries, decided.id, decided.move)
+		if err != nil {
+			return nil, err
+		}
+		return moved, errNoChange
+	}
+	moved, err := getRun(ctx, queries, decided.id)
+	if err != nil || decided.after == nil {
+		return moved, err
+	}
+	return moved, decided.after(ctx, *moved)
 }
 
 // writeMove writes a decided move: its assignment first (B83), then the run with one guarded

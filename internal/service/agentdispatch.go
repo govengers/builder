@@ -299,18 +299,11 @@ func (*AgentDispatch) Ready() error { return nil }
 // Reconcile implements Agents: the running runs of agents are the dispatch's to settle; it learns
 // them from the record (B85, B86), each with its assignment.
 func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
-	running, err := d.runningWithAssignments(ctx)
+	record, err := d.readRecord(ctx)
 	if err != nil {
 		return []error{err}
 	}
-	units, err := d.heldUnits(ctx)
-	if err != nil {
-		return []error{err}
-	}
-	pinned, err := d.pinnedAgents(ctx)
-	if err != nil {
-		return []error{err}
-	}
+	running, units, pinned := record.running, record.units, record.pinned
 	d.mutex.Lock()
 	for _, run := range running {
 		switch {
@@ -328,6 +321,32 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	d.mutex.Unlock()
 	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
 	return d.recoverCopies(ctx)
+}
+
+// dispatchRecord is what a leading period starts from (B85, B86): the running runs, each with its
+// first assignment, the builds' and units' assignments agents hold, and the agents that have
+// queued units pinned to them.
+type dispatchRecord struct {
+	running []model.Run
+	units   []model.Assignment
+	pinned  []uuid.UUID
+}
+
+// readRecord reads the dispatch's record.
+func (d *AgentDispatch) readRecord(ctx context.Context) (dispatchRecord, error) {
+	running, err := d.runningWithAssignments(ctx)
+	if err != nil {
+		return dispatchRecord{}, err
+	}
+	units, err := d.heldUnits(ctx)
+	if err != nil {
+		return dispatchRecord{}, err
+	}
+	pinned, err := d.pinnedAgents(ctx)
+	if err != nil {
+		return dispatchRecord{}, err
+	}
+	return dispatchRecord{running: running, units: units, pinned: pinned}, nil
 }
 
 // runningWithAssignments reads the running runs at the start of a leading period, after giving
@@ -378,18 +397,11 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 // its write is still in flight, which delivers it itself; the verdicts not written yet are tried
 // at once.
 func (d *AgentDispatch) Resumed(ctx context.Context) []error {
-	running, err := d.runningWithAssignments(ctx)
+	record, err := d.readRecord(ctx)
 	if err != nil {
 		return []error{err}
 	}
-	units, err := d.heldUnits(ctx)
-	if err != nil {
-		return []error{err}
-	}
-	pinned, err := d.pinnedAgents(ctx)
-	if err != nil {
-		return []error{err}
-	}
+	running, units, pinned := record.running, record.units, record.pinned
 	type delivery struct {
 		agent *dispatchedAgent
 		run   model.Run

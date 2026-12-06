@@ -323,3 +323,37 @@ func (d *AgentDispatch) keepsBuild(ctx context.Context, key uuid.UUID, held mode
 	d.mutex.Unlock()
 	return true, nil
 }
+
+// redeliverUnits takes the agent's builds and units as its own, as redeliver does its runs, and
+// answers the ones its welcome delivers again as they were assigned (B86): those of its session it
+// does not hold, none a hello decision ends, none the record ended meanwhile; the caller holds the
+// mutex.
+func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.AgentConnection, running []model.Run, units []model.Assignment, actions helloActions) []protocol.Assign {
+	runs := map[uuid.UUID]model.Run{}
+	for _, run := range running {
+		if run.IsUnits() && !d.endedMeanwhile[run.ID] {
+			runs[run.ID] = run
+			d.unitRuns[run.ID] = run
+		}
+	}
+	assignments := []protocol.Assign{}
+	for _, unit := range units {
+		if d.endedMeanwhile[unit.ID] || d.endedMeanwhile[unit.Run] {
+			continue
+		}
+		d.units[unit.ID] = unit
+		d.running[unit.ID] = dispatched{agent: agent.key, fence: unit.Fence}
+		if actions.excluded[unit.ID] {
+			agent.delivered[unit.ID] = true
+		}
+		run, known := runs[unit.Run]
+		if !known || unit.Session != hello.Session || agent.delivered[unit.ID] {
+			continue
+		}
+		if frame, err := unitFrame(run, unit, 0, d.copySizeLocked(unit.ID)); err == nil {
+			assignments = append(assignments, frame)
+		}
+		agent.delivered[unit.ID] = true
+	}
+	return assignments
+}
