@@ -14,6 +14,8 @@ test('a waiting run streams its empty log live, and its requester cancels it: th
   const log = page.getByRole('region', { name: 'Log' })
   await expect(log.getByRole('status')).toHaveText('live')
   await expect(log.getByText('No output yet: the log follows the run live.')).toBeVisible()
+  // no trust before the queued move looked it up (B114)
+  await expect(page.locator('[data-trust]')).toHaveCount(0)
 
   await page.getByRole('button', { name: 'Cancel run' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel run' }).click()
@@ -107,6 +109,9 @@ test('a run the CLI pushed prints coloured output live, resumes by offset after 
   await expect(page.getByText('Green', { exact: true }).first()).toBeVisible()
   // the end frame's own verdict, as the server sent it
   await expect(log.getByText(/end of log at byte \d+ · finished, verdict green, exit code 0/)).toBeVisible()
+  // the project mirrors no origin, so no protected branch holds the pushed tree: a snapshot (B114)
+  await expect(page.locator('.summary [data-trust]')).toHaveText('trust snapshot')
+  await expect(page.getByText('snapshot: on no protected branch when queued')).toBeVisible()
   // the stages the server measured (W7, B8), with the command's own and the total
   const stages = page.getByRole('region', { name: 'Stages' })
   await expect(stages.getByText('Command', { exact: true })).toBeVisible()

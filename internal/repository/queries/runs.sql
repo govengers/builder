@@ -76,6 +76,11 @@ UPDATE runs SET
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     agent_id = @agent_id,
+    -- the run's trust, recorded with its queued move and never changed after (design B114): a
+    -- recorded trust keeps its commit and branch whatever a later move carries
+    trust = COALESCE(trust, sqlc.narg(trust)::text),
+    trust_commit = CASE WHEN trust IS NULL THEN sqlc.narg(trust_commit)::text ELSE trust_commit END,
+    trust_branch = CASE WHEN trust IS NULL THEN sqlc.narg(trust_branch)::text ELSE trust_branch END,
     queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
     -- an agent's run assigned again keeps its start (B83)
     started_at = CASE WHEN @state::text = 'running' AND @expected_state::text <> 'running' THEN clock_timestamp() ELSE started_at END,

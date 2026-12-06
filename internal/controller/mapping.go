@@ -65,6 +65,7 @@ func toRunItem(run model.Run) api.RunItem {
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
 		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil, AgentID: run.AgentID,
+		Trust: api.Trust(run.TrustOf()), TrustCommit: optionalText(run.TrustCommit), TrustBranch: optionalText(run.TrustBranch),
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))

@@ -384,6 +384,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 		RunService: businessServices.runs, Failures: executions, ProjectRepository: businessServices.projectRecords,
 		Consolidations: businessServices.housekeepingRecords, Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
 		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second, Leadership: options.Leader,
+		Trust: businessServices.trust, // a run's trust at its queued move (B114)
 	})
 	if err != nil {
 		return nil, err

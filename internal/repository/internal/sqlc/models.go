@@ -160,6 +160,9 @@ type Run struct {
 	Units              []byte
 	AgentStages        []byte
 	RequestID          *uuid.UUID
+	Trust              *string
+	TrustCommit        *string
+	TrustBranch        *string
 }
 
 type RunFact struct {

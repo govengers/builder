@@ -814,3 +814,27 @@ func TestADropKeepsTheWithdrawals(t *testing.T) {
 	fixture.never(t, "a3", "the rebuild after a drop keeps the withdrawal")
 	fixture.never(t, "a1", "the rebuild after a drop keeps the withdrawal")
 }
+
+// Judge is the intake's lookup at a run's queued move (B114): the index's current generation,
+// snapshot while it is incomplete, for another project, or when the project's lock is not had.
+func TestJudgeAnswersTheCurrentIndexAndNeverWaits(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2"))
+	require.Equal(t, model.RunTrust{Trust: model.TrustSnapshot}, fixture.trust.Judge(t.Context(), fixture.project, "ta2"), "no index before the period")
+
+	fixture.run(t)
+	fixture.awaitTrust(t, "a2", model.TrustClean)
+
+	require.Equal(t, model.RunTrust{Trust: model.TrustClean, Commit: "a1", Branch: "main"}, fixture.trust.Judge(t.Context(), fixture.project, "ta1"))
+	require.Equal(t, model.RunTrust{Trust: model.TrustSnapshot}, fixture.trust.Judge(t.Context(), fixture.project, "tother"))
+	require.Equal(t, model.RunTrust{Trust: model.TrustSnapshot}, fixture.trust.Judge(t.Context(), uuid.New(), "ta1"), "another project")
+	unlock, err := fixture.locks.Lock(t.Context(), fixture.project)
+	require.NoError(t, err)
+	held, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.Equal(t, model.RunTrust{Trust: model.TrustSnapshot}, fixture.trust.Judge(held, fixture.project, "ta1"), "the lock not had in time")
+	unlock()
+	fixture.withdraw(t, "main")
+	require.Equal(t, model.RunTrust{Trust: model.TrustSnapshot}, fixture.trust.Judge(t.Context(), fixture.project, "ta1"), "withdrawn: incomplete")
+}

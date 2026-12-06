@@ -385,6 +385,8 @@ type ExecutionOptions struct {
 	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when
 	// zero (B117).
 	PushHoldTimeout time.Duration
+	// Trust judges a run's tree at its queued move (B114); nil records no trust.
+	Trust service.TrustJudge
 }
 
 // trees are the trees the run service counts in: the options' replacement, or the remote.
@@ -493,7 +495,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
-		PushHoldTimeout: options.PushHoldTimeout,
+		PushHoldTimeout: options.PushHoldTimeout, Trust: options.Trust,
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{

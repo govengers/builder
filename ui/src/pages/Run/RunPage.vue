@@ -17,6 +17,7 @@ import { agentLabel } from '@/runs/agent'
 import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
+import { trustOf } from '@/runs/trust'
 import { identity, isAdmin } from '@/session'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
@@ -52,6 +53,7 @@ async function cancel(): Promise<void> {
   }
 }
 
+const trust = computed(() => (run.value === undefined ? undefined : trustOf(run.value)))
 const facts = computed(() => {
   const current = run.value
   if (current === undefined) return []
@@ -65,6 +67,7 @@ const facts = computed(() => {
     ['Image', current.image],
     ['Image digest', current.imageDigest ?? 'recorded when the sandbox starts'],
     ['Exit code', current.exitCode === null ? '-' : String(current.exitCode)],
+    ...(trust.value === undefined ? [] : [['Trust', trust.value.fact] as const]),
     ...(current.replayed
       ? [['Answered from', `run ${current.sourceRun ? shortID(current.sourceRun) : '-'}, green for this tree${current.savedSeconds === null ? '' : `, saved ${formatClock(current.savedSeconds * 1000)}`}`] as const]
       : []),
@@ -110,6 +113,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
         <span class="summary__clock num">{{ formatClock(elapsed(run, now)) }} <small>{{ isOpen(run) ? 'elapsed' : 'total' }}</small></span>
         <span v-if="run.verdict" class="summary__verdict">verdict <b>{{ run.verdict }}</b></span>
         <span v-if="run.exitCode !== null" class="summary__verdict">exit code <b class="num">{{ run.exitCode }}</b></span>
+        <span v-if="trust" class="summary__verdict" data-trust :data-value="trust.label" :title="trust.title">trust <b>{{ trust.label }}</b></span>
         <p v-if="run.replayed" class="summary__text">
           Answered from the record without a sandbox:
           <RouterLink v-if="run.sourceRun" :to="{ name: 'run', params: { id: run.sourceRun } }">run {{ shortID(run.sourceRun) }}</RouterLink>

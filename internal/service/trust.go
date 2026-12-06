@@ -112,6 +112,18 @@ func (s *TrustService) Lookup(ctx context.Context, project uuid.UUID, generation
 	return s.index.lookup(project, generation, tree), nil
 }
 
+// Judge answers the trust a run of the tree in the project is queued with (B114): one map read
+// under the project's lock, never a wait for a walk; snapshot when the lock is not had in time.
+func (s *TrustService) Judge(ctx context.Context, project uuid.UUID, tree string) model.RunTrust {
+	unlock, err := s.locks.Lock(ctx, project)
+	if err != nil {
+		return model.RunTrust{Trust: model.TrustSnapshot}
+	}
+	defer unlock()
+	answer := s.index.lookupCurrent(project, tree)
+	return model.RunTrust{Trust: answer.Trust, Commit: answer.Commit, Branch: answer.Branch}
+}
+
 // Withdraw drops protected branches' marks before the publication that moves them otherwise than
 // forward or deletes them (TrustWithdrawal, B114); the fetch's end builds them again from their new
 // heads. The caller holds the project's lock.

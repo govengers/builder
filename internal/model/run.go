@@ -138,6 +138,20 @@ type Run struct {
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.
 	JudgedOrder *int64
+	// Trust is the run's trust, recorded with its queued move and never changed after (B114):
+	// clean with the commit and the protected branch that justify it, or snapshot; empty for a run
+	// queued before W5b, which counts as snapshot (TrustOf).
+	Trust       Trust
+	TrustCommit string
+	TrustBranch string
+}
+
+// TrustOf is the run's trust as it counts: snapshot for a run that has none recorded.
+func (r Run) TrustOf() Trust {
+	if r.Trust == "" {
+		return TrustSnapshot
+	}
+	return r.Trust
 }
 
 // Fence is the fence of the run's assignment, 0 for a run no agent took (B83).
@@ -302,10 +316,20 @@ func SummaryMaintenance(until time.Time) string {
 // RefName is the ref a run's snapshot is pushed to (B10).
 func (r Run) RefName() string { return "refs/runs/" + r.ID.String() }
 
-// Snapshot is the tree a run judges: the pushed commit and its tree.
+// Snapshot is the tree a run judges: the pushed commit and its tree, and the tree's trust the
+// intake looked up for it (B114), recorded with the queued move.
 type Snapshot struct {
 	Commit string
 	Tree   string
+	Trust  RunTrust
+}
+
+// RunTrust is a run's trust (B114): clean with the commit and the protected branch that justify it,
+// or snapshot; the zero value records none.
+type RunTrust struct {
+	Trust  Trust
+	Commit string
+	Branch string
 }
 
 // Outcome is what a finished run reports: its verdict, the recipe's exit code when it exited,
@@ -335,6 +359,7 @@ func (r Run) Queued(snapshot Snapshot) (Run, error) {
 	}
 	moved, err := r.moved(RunStateQueued)
 	moved.Commit, moved.Tree = snapshot.Commit, snapshot.Tree
+	moved.Trust, moved.TrustCommit, moved.TrustBranch = snapshot.Trust.Trust, snapshot.Trust.Commit, snapshot.Trust.Branch
 	return moved, err
 }
 

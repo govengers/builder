@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // One run as the Live and Fleet pages list it (docs/mockups/live.html .run): its status, project and recipe, the
-// kind and who requested it, the clock that ticks from its request, and its stage bar.
+// kind and who requested it, its trust (B114), the clock that ticks from its request, and its stage bar.
 import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import type { RunItem } from '@/api/types'
@@ -8,9 +8,11 @@ import StageBar from '@/charts/StageBar.vue'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import { isOpen, shortID, statusOf } from '@/runs/status'
 import { elapsed, formatClock } from '@/runs/time'
+import { trustOf } from '@/runs/trust'
 
 const props = defineProps<{ run: RunItem; now: number; compact?: boolean | undefined }>()
 const open = computed(() => isOpen(props.run))
+const trust = computed(() => trustOf(props.run))
 </script>
 
 <template>
@@ -20,6 +22,7 @@ const open = computed(() => isOpen(props.run))
       <RouterLink class="run__what" :to="{ name: 'run', params: { id: run.id } }">{{ run.project }} <span>· {{ run.recipe }}</span></RouterLink>
       <span class="chip" title="Kind of the recipe">{{ run.kind }}</span>
       <span class="chip" title="The key that requested the run">{{ run.requestedByName }}</span>
+      <span v-if="trust" class="chip" data-trust :data-value="trust.label" :title="trust.title">{{ trust.label }}</span>
       <span v-if="run.replayed" class="chip" :title="`Answered from run ${run.sourceRun ? shortID(run.sourceRun) : ''} without a sandbox`">replayed</span>
       <span class="run__id mono">{{ shortID(run.id) }}</span>
       <span class="run__elapsed num"><span class="run__clock">{{ formatClock(elapsed(run, now)) }}</span><small>{{ open ? 'elapsed' : 'total' }}</small></span>

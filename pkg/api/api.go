@@ -64,6 +64,19 @@ const (
 // Verdicts are every verdict, in the order the generated clients list them.
 func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictErrored} }
 
+// Trust is what a run's tree was when the run was queued (design B114): clean when the tree was on
+// a protected branch's first-parent history, snapshot for every other tree.
+type Trust string
+
+// The trusts of a run.
+const (
+	TrustClean    Trust = "clean"
+	TrustSnapshot Trust = "snapshot"
+)
+
+// Trusts are every trust, in the order the generated clients list them.
+func Trusts() []Trust { return []Trust{TrustClean, TrustSnapshot} }
+
 // Recipe is what the server runs to judge a tree: a command, an argument list, never a shell
 // line, or units the run is cut into (design B119), exactly one of the two. A recipe with units
 // has command null; timeoutSeconds bounds the run, units.timeoutSeconds one unit.
@@ -247,6 +260,13 @@ type RunItem struct {
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`
+	// Trust is the run's trust, recorded when it was queued and never changed after (design
+	// B114); a run not yet queued, and one queued before trust was recorded, is snapshot. For a
+	// clean run trustCommit is the protected branch's commit whose tree it is and trustBranch
+	// that branch; both are null for a snapshot.
+	Trust       Trust   `json:"trust"`
+	TrustCommit *string `json:"trustCommit"`
+	TrustBranch *string `json:"trustBranch"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.

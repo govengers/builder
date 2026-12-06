@@ -97,6 +97,17 @@ func (i *trustIndex) lookup(project uuid.UUID, generation int64, tree string) Tr
 	return TrustAnswer{Trust: model.TrustClean, Commit: marking[branch].commit, Branch: branch}
 }
 
+// lookupCurrent answers a tree's trust at the generation the project's index was built for: every
+// change of the generation drops the index in its own step (B114), so a complete index is the
+// project's current one. The caller holds the project's lock.
+func (i *trustIndex) lookupCurrent(project uuid.UUID, tree string) TrustAnswer {
+	trust := i.project(project)
+	if trust == nil || trust.generation < 0 {
+		return snapshotAnswer
+	}
+	return i.lookup(project, trust.generation, tree)
+}
+
 // begin starts the project's index afresh for an origin generation and its protected branches, the
 // default branch among them: incomplete until each is built. It drops what the index held.
 func (i *trustIndex) begin(project uuid.UUID, generation int64, defaultBranch string, branches []string) uint64 {

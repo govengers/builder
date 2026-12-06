@@ -6,6 +6,7 @@ import { retryAfterMilliseconds } from '@/session'
 import { daySeries } from './figures'
 import { measuredSizes, measuredStages } from './stages'
 import { isOpen, shortID, statusLooks, statusOf } from './status'
+import { trustOf } from './trust'
 import { between, elapsed, formatClock, median, stageSpans, startOfDay, startOfNextDay, timeline, timeToVerdict } from './time'
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 11, 3, 10, 0, seconds)).toISOString()
@@ -16,7 +17,7 @@ function run(change: Partial<RunItem>): RunItem {
     id: '0192f0aa-0000-7000-8000-00000000abcd', project: 'shop', recipe: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check',
     image: 'example.com/go:1', imageDigest: null, state: 'waiting', verdict: null, commit: null, tree: null, exitCode: null, summary: '',
     requestedBy: 'k', requestedByName: 'ci', cancelledBy: null, fresh: false, replayed: false, sourceRun: null, savedSeconds: null, filesPrunedAt: null, createdAt: at(0), queuedAt: null, startedAt: null, finishedAt: null, cancelledAt: null,
-    serverVersion: null, stageDurations: null, maintenanceUntil: null, agentId: null,
+    serverVersion: null, stageDurations: null, maintenanceUntil: null, agentId: null, trust: 'snapshot', trustCommit: null, trustBranch: null,
     stages: {
       pushBeganAt: null, pushReceivedAt: null, packBytes: null, packObjects: null, slotGrantedAt: null, checkoutBeganAt: null, checkoutEndedAt: null,
       checkoutFiles: null, checkoutBytes: null, sandboxPreparedAt: null, imageReadyAt: null, networkCreatedAt: null, containerCreatedAt: null,
@@ -225,5 +226,23 @@ describe('a paused server', () => {
   test('a 503 reads as the pause, any other error as itself', () => {
     expect(describeError(new ApiError(503, { code: 'internal', message: 'internal error' }))).toBe(pausedSentence)
     expect(describeError(new ApiError(500, { code: 'internal', message: 'internal error' }))).toBe('internal error')
+  })
+})
+
+describe('trust', () => {
+  test('a run before its queued move shows none', () => {
+    expect(trustOf(run({ trust: 'snapshot' }))).toBeUndefined()
+  })
+
+  test('a clean run names its branch and the commit, short as the CLI prints it', () => {
+    const look = trustOf(run({ queuedAt: at(1), trust: 'clean', trustCommit: '0123456789abcdef0123456789abcdef01234567', trustBranch: 'main' }))
+    expect(look?.label).toBe('clean')
+    expect(look?.fact).toBe('clean: main at 0123456789ab')
+    expect(look?.title).toContain('main')
+  })
+
+  test('a snapshot, and a clean run that lacks its commit, read snapshot', () => {
+    expect(trustOf(run({ queuedAt: at(1), trust: 'snapshot' }))?.label).toBe('snapshot')
+    expect(trustOf(run({ queuedAt: at(1), trust: 'clean', trustCommit: null, trustBranch: 'main' }))?.label).toBe('snapshot')
   })
 })

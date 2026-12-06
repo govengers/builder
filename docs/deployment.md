@@ -109,6 +109,7 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
+| `runs_trust_total` | `trust` | runs queued, by the trust their queued move recorded (design B114): `clean`, `snapshot` |
 | `trust_index_commits` | | marks the trust index holds over all projects (design B114), at most `TRUST_MAXIMUM_COMMITS` per project |
 | `trust_withdrawals_total` | | protected branches whose marks a publication (a move that is not forward, a deletion) or a forced delivery withdrew |
 | `origin_stale_seconds` | `project`, `step` | since when a project's mirror of a step is stale, computed at each scrape: after the retry ladder ran out (B112); no series while it is not, and none for a project whose origin is no longer mirrored |

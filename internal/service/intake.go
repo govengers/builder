@@ -96,6 +96,8 @@ type IntakeService struct {
 	consolidations  Consolidations
 	pushes          *prometheus.CounterVec
 	packs           prometheus.Histogram
+	trust           TrustJudge
+	trusts          *prometheus.CounterVec
 	failures        FailureCounter
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
@@ -163,6 +165,13 @@ type IntakeServiceOptions struct {
 	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
 	// leader before it writes (B81).
 	Leadership Leadership
+	// Trust judges a run's tree at its queued move (B114); nil records no trust.
+	Trust TrustJudge
+}
+
+// TrustJudge answers a tree's trust in a project (TrustService, B114).
+type TrustJudge interface {
+	Judge(ctx context.Context, project uuid.UUID, tree string) model.RunTrust
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
@@ -180,7 +189,14 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		Help:    "The bytes of an accepted push's request, its pack and commands (design B68: in proportion to the change).",
 		Buckets: prometheus.ExponentialBuckets(1024, 4, 11), // 1 KiB to 1 GiB, beyond the 500 MiB bound of a pack
 	})
-	for _, collector := range []prometheus.Collector{pushes, packs} {
+	trusts := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: options.Namespace, Subsystem: "runs", Name: "trust_total",
+		Help: "Runs queued, by the trust their queued move recorded: clean or snapshot (design B114).",
+	}, []string{"trust"})
+	for _, trust := range []model.Trust{model.TrustClean, model.TrustSnapshot} {
+		trusts.WithLabelValues(string(trust))
+	}
+	for _, collector := range []prometheus.Collector{pushes, packs, trusts} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("intake service: register metrics: %w", err)
 		}
@@ -193,6 +209,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
 		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
+		trust: options.Trust, trusts: trusts,
 	}, nil
 }
 
@@ -820,7 +837,7 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	}
 	writes, release := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
 	defer release()
-	decided, err := s.decide(writes, push.Run, snapshot, counted, push.stages)
+	decided, err := s.decide(writes, push.Run, s.judged(writes, push.Project, snapshot), counted, push.stages)
 	if errors.Is(err, model.ErrConflict) {
 		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
 	}
@@ -888,7 +905,7 @@ func (s *IntakeService) takePinned(ctx context.Context, run model.Run) (*model.R
 	if err != nil {
 		return nil, err
 	}
-	return s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
+	return s.decide(ctx, run.ID, s.judged(ctx, run.ProjectID, model.Snapshot{Commit: run.Commit, Tree: tree}), counted, model.Stages{})
 }
 
 // refuseRef ends a run with ref whose commit the repository lacks errored (B69).
@@ -911,11 +928,25 @@ func (s *IntakeService) unpinCancelled(ctx context.Context, run model.Run) error
 	return s.remote.Unpin(ctx, run.ProjectID, run.ID)
 }
 
-// decide queues a run with its snapshot, its tree's totals and the stages of its push (B8), or,
-// for a refused tree, queues and finishes it errored in one transaction.
+// judged is snapshot with its tree's trust in project (B114): the one lookup of a run, made right
+// before its queued move records it. Without a trust index the snapshot records none.
+func (s *IntakeService) judged(ctx context.Context, project uuid.UUID, snapshot model.Snapshot) model.Snapshot {
+	if s.trust != nil {
+		snapshot.Trust = s.trust.Judge(ctx, project, snapshot.Tree)
+	}
+	return snapshot
+}
+
+// decide queues a run with its snapshot and the trust judged for it, its tree's totals and the
+// stages of its push (B8), or, for a refused tree, queues and finishes it errored in one
+// transaction.
 func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
 	if counted.Refusal == nil {
-		return s.runs.Queue(ctx, run, snapshot, *counted.Totals, stages)
+		queued, err := s.runs.Queue(ctx, run, snapshot, *counted.Totals, stages)
+		if err == nil && s.trust != nil {
+			s.trusts.WithLabelValues(string(queued.TrustOf())).Inc()
+		}
+		return queued, err
 	}
 	wideevent.FromContext(ctx).String("tree.refused", counted.Refusal.Error())
 	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, stages)

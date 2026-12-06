@@ -33,6 +33,7 @@ func Options(root string) *generate.Options {
 		Enums: []generate.Enum{
 			generate.EnumOf(api.Roles()...), generate.EnumOf(api.RecipeKinds()...), generate.EnumOf(api.UnitKinds()...), generate.EnumOf(api.UnitFlags()...),
 			generate.EnumOf(api.RunStates()...), generate.EnumOf(api.Verdicts()...), generate.EnumOf(api.Stages()...),
+			generate.EnumOf(api.Trusts()...),
 		},
 	}
 }

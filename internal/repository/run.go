@@ -660,6 +660,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 		AgentID: run.AgentID,
+		Trust:   optionalText(string(run.Trust)), TrustCommit: optionalText(run.TrustCommit), TrustBranch: optionalText(run.TrustBranch),
 	}
 	if run.SavedSeconds != nil {
 		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
@@ -724,6 +725,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
 		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
 		MaintenanceUntil: row.MaintenanceUntil,
+		Trust:            model.Trust(textOf(row.Trust)), TrustCommit: textOf(row.TrustCommit), TrustBranch: textOf(row.TrustBranch),
 		Stages: model.Stages{
 			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,
 			SlotGranted: row.SlotGrantedAt, CheckoutBegan: row.CheckoutBeganAt, CheckoutEnded: row.CheckoutEndedAt,
@@ -766,6 +768,14 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		run.TreeTotals = &model.TreeTotals{Files: *row.TreeFiles, Bytes: *row.TreeBytes, Submodules: *row.TreeSubmodules}
 	}
 	return run
+}
+
+// textOf is a nullable column's text, empty for NULL.
+func textOf(text *string) string {
+	if text == nil {
+		return ""
+	}
+	return *text
 }
 
 func optionalText(text string) *string {

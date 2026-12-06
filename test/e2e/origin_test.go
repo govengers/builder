@@ -89,6 +89,7 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 
 	project, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
 		Name: "mirrored", Image: "sandbox:1", OriginURL: new(origin.URL + "/.git"), DefaultBranch: new("main"),
+		Recipes: []api.Recipe{recipe("check", 60, "sh", "-c", "echo ok")},
 	}, nil)
 	require.NoError(t, err)
 
@@ -107,8 +108,7 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	// it requests whatever its commit's outcome brings the mirror back from the URL the row still
 	// names, and the rolled-back generations refuse none of that fetch's publications. Nothing else
 	// asks for a fetch here: a rolled-back change sends no notification.
-	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "second")
-	next := runCommand(t, work, "git", "rev-parse", "HEAD")
+	next := commitFile(t, work, "second")
 	moving, err := apiclient.BatchUpdateProject(apiclient.UpdateProjectParameters{Name: "mirrored"}, api.UpdateProjectRequest{
 		OriginURL: new(origin.URL + "/elsewhere.git"), DefaultBranch: new("main"),
 	})
@@ -128,8 +128,7 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 
 	// A signed push delivery is the one thing that moves the mirror to the origin's third commit.
-	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "third")
-	third := runCommand(t, work, "git", "rev-parse", "HEAD")
+	third := commitFile(t, work, "third")
 	rotated, err := admin.RotateOriginWebhookSecret(t.Context(), apiclient.RotateOriginWebhookSecretParameters{Name: "mirrored"}, nil)
 	require.NoError(t, err)
 	delivery := `{"ref":"refs/heads/main","before":"` + next + `","after":"` + third + `","forced":false}`
@@ -143,12 +142,18 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	require.Eventually(t, func() bool { // every fetch's end reaches the trust index (B114)
 		return strings.Contains(server.metrics(t), "builder_trust_index_commits 3")
 	}, time.Minute, 100*time.Millisecond, "the index covers main's three commits")
+	before := queuedRun(t, admin, third)
+	require.Equal(t, api.TrustClean, before.Trust, "the protected branch's head is clean (B114)")
+	require.Equal(t, third, *before.TrustCommit)
+	require.Equal(t, "main", *before.TrustBranch)
+	older := queuedRun(t, admin, head)
+	require.Equal(t, api.TrustClean, older.Trust, "an older commit of its first-parent history too")
+	require.Equal(t, head, *older.TrustCommit)
 
 	// A force push removes the second and third commits: the publication withdraws main's marks
 	// before its refs move, and the fetch's end builds main again from the new head.
 	runCommand(t, work, "git", "reset", "--quiet", "--hard", head)
-	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "rewritten")
-	rewritten := runCommand(t, work, "git", "rev-parse", "HEAD")
+	rewritten := commitFile(t, work, "rewritten")
 	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
@@ -158,6 +163,75 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 		metrics := server.metrics(t)
 		return strings.Contains(metrics, "builder_trust_withdrawals_total 1") && strings.Contains(metrics, "builder_trust_index_commits 2")
 	}, time.Minute, 100*time.Millisecond, "main withdrawn by the publication and built from the new head: the first and the rewritten commit")
+	removed := queuedRun(t, admin, third)
+	require.Equal(t, api.TrustSnapshot, removed.Trust, "a tree the force push removed from main is a snapshot")
+	require.Nil(t, removed.TrustCommit)
+	require.Nil(t, removed.TrustBranch)
+	after := queuedRun(t, admin, rewritten)
+	require.Equal(t, api.TrustClean, after.Trust)
+	require.Equal(t, rewritten, *after.TrustCommit)
+	kept, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: before.ID})
+	require.NoError(t, err)
+	require.Equal(t, api.TrustClean, kept.Trust, "a run's trust is the one of its queued move, never changed after")
+	require.Equal(t, third, *kept.TrustCommit)
+
+	// A pull request of two commits merged with a merge commit: main's first-parent chain holds the
+	// merge, not the branch's intermediate commit. Another branch holds a commit of its own whose
+	// tree is a protected commit's.
+	runCommand(t, work, "git", "checkout", "--quiet", "-b", "feature")
+	intermediate := commitFile(t, work, "intermediate")
+	last := commitFile(t, work, "last")
+	runCommand(t, work, "git", "checkout", "--quiet", "main")
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "merge", "--quiet", "--no-ff", "-m", "merge", "feature")
+	merge := runCommand(t, work, "git", "rev-parse", "HEAD")
+	copied := runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit-tree", "-m", "copy", rewritten+"^{tree}")
+	runCommand(t, work, "git", "branch", "copy", copied)
+	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return revParse(repository, "refs/origin/heads/main") == merge && revParse(repository, "refs/origin/heads/copy") == copied
+	}, time.Minute, 100*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return strings.Contains(server.metrics(t), "builder_trust_index_commits 3")
+	}, time.Minute, 100*time.Millisecond, "main's chain: the first, the rewritten and the merge commit")
+	require.Equal(t, api.TrustSnapshot, queuedRun(t, admin, intermediate).Trust, "a pull request's intermediate commit, on an unprotected branch")
+	merged := queuedRun(t, admin, last)
+	require.Equal(t, api.TrustClean, merged.Trust, "the branch's last commit has the merge's tree")
+	require.Equal(t, merge, *merged.TrustCommit)
+	twin := queuedRun(t, admin, copied)
+	require.Equal(t, api.TrustClean, twin.Trust, "a tree is judged, not a commit: the copy has a protected commit's tree")
+	require.Equal(t, rewritten, *twin.TrustCommit)
+	require.Equal(t, "main", *twin.TrustBranch)
+
+	metrics := server.metrics(t)
+	require.Contains(t, metrics, `builder_runs_trust_total{trust="clean"} 5`)
+	require.Contains(t, metrics, `builder_runs_trust_total{trust="snapshot"} 2`)
+}
+
+// commitFile commits a file named and holding name in the work tree, so each commit has a tree of
+// its own, and answers the commit.
+func commitFile(t *testing.T, work, name string) string {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(work, name), []byte(name+"\n"), 0o600))
+	runCommand(t, work, "git", "add", name)
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "-m", name)
+	return runCommand(t, work, "git", "rev-parse", "HEAD")
+}
+
+// queuedRun requests a check of the mirrored project at commit and answers the run once its
+// intake queued it: its trust is recorded then (B114).
+func queuedRun(t *testing.T, admin *apiclient.Client, commit string) api.RunItem {
+	t.Helper()
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "mirrored", Recipe: "check", Ref: &commit}, nil)
+	require.NoError(t, err)
+	// the condition reads without require: a look still running when the wait ends must not fail the test
+	require.Eventually(t, func() bool {
+		read, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+		return err == nil && read.QueuedAt != nil
+	}, time.Minute, 50*time.Millisecond)
+	run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	return *run
 }
 
 // deliver posts a push delivery signed as GitHub signs it and answers the status.

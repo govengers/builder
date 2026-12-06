@@ -226,6 +226,9 @@ export interface RunItem {
   filesPrunedAt: string | null
   maintenanceUntil: string | null
   agentId: string | null
+  trust: Trust
+  trustCommit: string | null
+  trustBranch: string | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */
@@ -270,6 +273,9 @@ export interface StageTotal {
   milliseconds: number
   runs: number
 }
+
+/** github.com/govengers/builder/pkg/api.Trust */
+export type Trust = 'clean' | 'snapshot'
 
 /** github.com/govengers/builder/pkg/api.UnitFlag */
 export type UnitFlag = '-race' | '-shuffle=on' | '-short'
