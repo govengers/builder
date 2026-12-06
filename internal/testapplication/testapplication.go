@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/auth/seal"
 	"github.com/govengers/jobs"
 	jobsauth "github.com/govengers/jobs/authadapter"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
@@ -152,6 +153,19 @@ type foundation struct {
 	events *Events
 }
 
+// SealKeys is the test server's SEAL_KEYS: one key, so the API seals and opens origin secrets as
+// a deployed server does (B110, B116).
+const SealKeys = "test:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+func newSecrets(t *testing.T) *service.OriginSecrets {
+	t.Helper()
+	keys, err := seal.ParseKeys(SealKeys)
+	require.NoError(t, err)
+	sealer, err := seal.New(&seal.Options{Keys: keys})
+	require.NoError(t, err)
+	return service.NewOriginSecrets(sealer)
+}
+
 // build wires and serves builder on the foundation; a leader leads it as the server's does.
 func build(t *testing.T, base foundation, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
@@ -161,7 +175,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	var err error
 	application.Keys, err = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
-	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
+	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Secrets: newSecrets(t)})
 	require.NoError(t, err)
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{

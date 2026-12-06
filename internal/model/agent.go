@@ -62,4 +62,7 @@ type HeldRun struct {
 	Run     uuid.UUID
 	Fence   int64
 	Verdict *AgentVerdict
+	// ResultsFollow says the verdict names unit results (B123): it is recorded from the finished
+	// the agent sends again with them, never from the hello.
+	ResultsFollow bool
 }

@@ -2,6 +2,7 @@ package execute_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1085,19 +1086,25 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
 }
 
-// The start removes every run's log that no kept outcome names and the state machine does not
-// hold: an agent that ended between a pair's end and its relay's removal left it (B89). A kept
-// outcome's log, a held run's log and an orphan's release file stay (B84).
+// The start removes every run's log, and an assignment's results, that no kept outcome names and the
+// state machine does not hold: an agent that ended between a pair's end and its relay's removal, or
+// between its results' and its outcome's writes, left them (B89, B123). A kept outcome's log and
+// results, a held run's log and an orphan's release file stay (B84).
 func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
-	kept, held, orphan := uuid.New(), uuid.New(), uuid.New()
+	kept, held, orphan, unsettled := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	for _, run := range []uuid.UUID{kept, held, orphan} {
 		directory := execute.RunDirectory(filepath.Join(data, "agent"), run)
 		require.NoError(t, os.MkdirAll(directory, 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(directory, "log"), []byte("output\n"), 0o600))
 	}
 	require.NoError(t, execute.WriteOutcome(execute.RunDirectory(filepath.Join(data, "agent"), kept), agentprotocol.Held{Assignment: kept, Fence: 1}))
+	for _, run := range []uuid.UUID{kept, unsettled} { // the kept outcome's results, and results whose outcome was never written
+		results, _, err := agentprotocol.NewUnitResults(run, 1, json.RawMessage(`{"units":1}`))
+		require.NoError(t, err)
+		require.NoError(t, execute.WriteUnitResults(execute.RunDirectory(filepath.Join(data, "agent"), run), results))
+	}
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
@@ -1111,6 +1118,8 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), held), "log"), "a held run's log stays")
 	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
 	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
+	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), kept), "units.json"), "a kept outcome's results stay")
+	require.NoDirExists(t, execute.RunDirectory(filepath.Join(data, "agent"), unsettled), "results without an outcome go, and their directory with them")
 }
 
 // A preparation past the assignment's PrepareBy is errored: the agent's fetch and preparation share

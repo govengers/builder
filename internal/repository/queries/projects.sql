@@ -7,6 +7,10 @@ RETURNING *;
 UPDATE projects SET image = @image, origin_url = @origin_url, default_branch = @default_branch,
     protected_branches = @protected_branches, warm_recipes = @warm_recipes,
     origin_generation = @origin_generation, origin_url_generation = @origin_url_generation,
+    origin_credential = @origin_credential, origin_credential_set_at = @origin_credential_set_at,
+    origin_credential_cleared_at = @origin_credential_cleared_at, origin_credential_cleared_reason = @origin_credential_cleared_reason,
+    origin_webhook_secret = @origin_webhook_secret, origin_webhook_secret_rotated_at = @origin_webhook_secret_rotated_at,
+    origin_webhook_secret_former = @origin_webhook_secret_former, origin_webhook_secret_former_until = @origin_webhook_secret_former_until,
     updated_by = @actor, updated_at = now()
 WHERE id = @id
 RETURNING *;
@@ -52,3 +56,21 @@ SELECT id FROM projects
 WHERE origin_url ILIKE 'https://%' AND default_branch IS NOT NULL AND id > @after
 ORDER BY id
 LIMIT @page_size;
+
+-- name: ListSealedOriginSecrets :many
+-- One sealed origin secret per key ID in use (B116), a former webhook secret only while it is
+-- valid, and a current value before a former one of the same key: the start opens each, so a
+-- SEAL_KEYS that lost a key a current value needs, or holds another key under its ID, refuses the
+-- start; a key only former secrets name is degraded, not needed.
+SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boolean AS webhook, former::boolean AS former, value::text AS value FROM (
+    SELECT split_part(origin_credential, '.', 2) AS key_id, id, origin_url, false AS webhook, false AS former, origin_credential AS value
+    FROM projects WHERE origin_credential IS NOT NULL
+    UNION ALL
+    SELECT split_part(origin_webhook_secret, '.', 2), id, origin_url, true, false, origin_webhook_secret
+    FROM projects WHERE origin_webhook_secret IS NOT NULL
+    UNION ALL
+    SELECT split_part(origin_webhook_secret_former, '.', 2), id, origin_url, true, true, origin_webhook_secret_former
+    FROM projects WHERE origin_webhook_secret_former IS NOT NULL AND origin_webhook_secret_former_until > now()
+) AS sealed
+ORDER BY key_id, former, id
+LIMIT @row_limit; -- one row per key ID: a ring holds a handful of keys

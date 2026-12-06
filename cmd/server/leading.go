@@ -142,7 +142,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	front.mutex.Lock()
 	front.pool = pool
 	front.mutex.Unlock()
-	running, err := newApplication(&applicationOptions{
+	running, err := newApplication(ctx, &applicationOptions{
 		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
 		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Figures: values.figures, Housekeeping: values.housekeeping,
 		Origin:                values.origin,
@@ -150,7 +150,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 		AgentGrace:            time.Duration(values.agentGraceSeconds) * time.Second,
 	})
 	if err != nil {
-		return nil, err
+		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start
 	}
 	return running, nil
 }
