@@ -182,27 +182,7 @@ func (r *RunRepository) Request(ctx context.Context, projectName string, repeat 
 		if err != nil {
 			return err
 		}
-		recipe := parameters.Recipe
-		if parameters.ID == uuid.Nil {
-			if parameters.ID, err = uuid.NewV7(); err != nil {
-				return fmt.Errorf("make a run id: %w", err)
-			}
-		}
-		stored, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe),
-			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
-			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
-			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
-			RequestID: parameters.RequestID,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrOtherRequest // the request id's run exists and asks something else
-		}
-		if err != nil {
-			return err
-		}
-		created.Repeated, created.TokenTaken = stored.ID != parameters.ID, tookToken(stored.PushTokenHash, parameters.PushTokenHash)
-		created.Run, err = getRun(ctx, queries, stored.ID)
+		created, err = insertRun(ctx, queries, project.ID, parameters)
 		auditRequest(audited, created)
 		return err
 	})
@@ -210,6 +190,37 @@ func (r *RunRepository) Request(ctx context.Context, projectName string, repeat 
 		return CreatedRun{}, fmt.Errorf("create a run of project %q: %w", projectName, mapError(err))
 	}
 	return created, nil
+}
+
+// insertRun stores the run of a project, or, when two first requests under one request id raced,
+// answers the run the other stored (B131).
+func insertRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, parameters NewRunParameters) (CreatedRun, error) {
+	recipe := parameters.Recipe
+	if parameters.ID == uuid.Nil {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return CreatedRun{}, fmt.Errorf("make a run id: %w", err)
+		}
+		parameters.ID = id
+	}
+	stored, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
+		ID: parameters.ID, ProjectID: projectID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe),
+		TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+		Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
+		CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
+		RequestID: parameters.RequestID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CreatedRun{}, ErrOtherRequest // the request id's run exists and asks something else
+	}
+	if err != nil {
+		return CreatedRun{}, err
+	}
+	run, err := getRun(ctx, queries, stored.ID)
+	if err != nil {
+		return CreatedRun{}, err
+	}
+	return CreatedRun{Run: run, Repeated: stored.ID != parameters.ID, TokenTaken: tookToken(stored.PushTokenHash, parameters.PushTokenHash)}, nil
 }
 
 // errFirstRequest is a request id no earlier request of the caller used for the project.

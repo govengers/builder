@@ -228,7 +228,7 @@ type pauseWriter struct {
 
 func (w *pauseWriter) WriteHeader(status int) {
 	err := context.Cause(w.request.Context())
-	if status < http.StatusInternalServerError || w.replaced || w.ResponseWriter.Written() || !errors.Is(err, leadership.ErrNotLeading) {
+	if status < http.StatusInternalServerError || w.replaced || w.Written() || !errors.Is(err, leadership.ErrNotLeading) {
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}

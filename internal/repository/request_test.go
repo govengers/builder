@@ -41,13 +41,12 @@ func refOf(commit string) ask {
 // first requests at once meet (B131).
 type requester struct {
 	t        *testing.T
-	ctx      context.Context
 	runs     *repository.RunRepository
 	caller   uuid.UUID
 	lookedUp bool
 }
 
-func newRequester(t *testing.T, repositories *testapplication.Repositories, lookedUp bool) requester {
+func newRequester(t *testing.T, repositories *testapplication.Repositories, lookedUp bool) (requester, context.Context) {
 	t.Helper()
 	ctx := asAdmin(t, repositories.Keys)
 	caller, err := actor.Caller(ctx)
@@ -56,15 +55,15 @@ func newRequester(t *testing.T, repositories *testapplication.Repositories, look
 		Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe(), {Name: "lint", Command: []string{"just", "lint"}, Timeout: checkRecipe().Timeout, Kind: model.RecipeKindCheck}},
 	})
 	require.NoError(t, err)
-	return requester{t: t, ctx: ctx, runs: repositories.Runs, caller: caller.KeyID, lookedUp: lookedUp}
+	return requester{t: t, runs: repositories.Runs, caller: caller.KeyID, lookedUp: lookedUp}, ctx
 }
 
-func (r requester) request(requestID uuid.UUID, asked ask) (repository.CreatedRun, error) {
+func (r requester) request(ctx context.Context, requestID uuid.UUID, asked ask) (repository.CreatedRun, error) {
 	var repeat *repository.Repeat
 	if r.lookedUp {
 		repeat = &repository.Repeat{RequestedBy: r.caller, RequestID: requestID, Recipe: asked.recipe, Fresh: asked.fresh, Commit: asked.commit, PushTokenHash: asked.token}
 	}
-	return r.runs.Request(r.ctx, "builder", repeat, func(project model.Project) (repository.NewRunParameters, error) {
+	return r.runs.Request(ctx, "builder", repeat, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(asked.recipe)
 		require.True(r.t, found)
 		return repository.NewRunParameters{
@@ -99,13 +98,13 @@ func TestARepeatThatAsksSomethingElseIsAConflict(t *testing.T) {
 		t.Run(path.name, func(t *testing.T) {
 			t.Parallel()
 			repositories, _ := testapplication.NewRepositories(t, postgres)
-			requests := newRequester(t, repositories, path.lookedUp)
+			requests, ctx := newRequester(t, repositories, path.lookedUp)
 			for _, testCase := range testCases {
 				requestID := uuid.New()
-				first, err := requests.request(requestID, testCase.first)
+				first, err := requests.request(ctx, requestID, testCase.first)
 				require.NoError(t, err, testCase.name)
 
-				_, err = requests.request(requestID, testCase.second)
+				_, err = requests.request(ctx, requestID, testCase.second)
 
 				require.ErrorIs(t, err, repository.ErrOtherRequest, testCase.name)
 				hash, err := repositories.Runs.PushTokenHash(t.Context(), first.Run.ID)
@@ -125,14 +124,14 @@ func TestARepeatAnswersItsRunAndReplacesOnlyAWaitingToken(t *testing.T) {
 		t.Run(path.name, func(t *testing.T) {
 			t.Parallel()
 			repositories, pool := testapplication.NewRepositories(t, postgres)
-			requests := newRequester(t, repositories, path.lookedUp)
+			requests, ctx := newRequester(t, repositories, path.lookedUp)
 			requestID := uuid.New()
-			first, err := requests.request(requestID, pushOf("check"))
+			first, err := requests.request(ctx, requestID, pushOf("check"))
 			require.NoError(t, err)
 			require.False(t, first.Repeated)
 
 			replacing := pushOf("check")
-			again, err := requests.request(requestID, replacing)
+			again, err := requests.request(ctx, requestID, replacing)
 			require.NoError(t, err)
 			require.Equal(t, first.Run.ID, again.Run.ID)
 			require.True(t, again.Repeated)
@@ -143,7 +142,7 @@ func TestARepeatAnswersItsRunAndReplacesOnlyAWaitingToken(t *testing.T) {
 				return current.Queued(model.Snapshot{Commit: commitHash, Tree: commitHash})
 			})
 			require.NoError(t, err)
-			afterPush, err := requests.request(requestID, pushOf("check"))
+			afterPush, err := requests.request(ctx, requestID, pushOf("check"))
 			require.NoError(t, err)
 			require.Equal(t, first.Run.ID, afterPush.Run.ID)
 			require.True(t, afterPush.Repeated)
@@ -151,9 +150,9 @@ func TestARepeatAnswersItsRunAndReplacesOnlyAWaitingToken(t *testing.T) {
 			requireHash(t, repositories, first.Run.ID, replacing.token)
 
 			byRef := uuid.New()
-			ref, err := requests.request(byRef, refOf(commitHash))
+			ref, err := requests.request(ctx, byRef, refOf(commitHash))
 			require.NoError(t, err)
-			repeatedRef, err := requests.request(byRef, refOf(commitHash))
+			repeatedRef, err := requests.request(ctx, byRef, refOf(commitHash))
 			require.NoError(t, err)
 			require.Equal(t, ref.Run.ID, repeatedRef.Run.ID)
 			require.True(t, repeatedRef.Repeated)
@@ -175,12 +174,12 @@ func TestARepeatAnswersItsRunAndReplacesOnlyAWaitingToken(t *testing.T) {
 func TestARepeatIsLookedUpBeforeTheProjectIsAsked(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
-	requests := newRequester(t, repositories, true)
+	requests, ctx := newRequester(t, repositories, true)
 	requestID := uuid.New()
-	first, err := requests.request(requestID, pushOf("check"))
+	first, err := requests.request(ctx, requestID, pushOf("check"))
 	require.NoError(t, err)
 
-	again, err := requests.runs.Request(requests.ctx, "builder", &repository.Repeat{
+	again, err := requests.runs.Request(ctx, "builder", &repository.Repeat{
 		RequestedBy: requests.caller, RequestID: requestID, Recipe: "check", PushTokenHash: secret.Hash("again"),
 	}, func(model.Project) (repository.NewRunParameters, error) {
 		t.Error("a repeat never asks the project")
