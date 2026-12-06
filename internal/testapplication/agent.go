@@ -94,6 +94,8 @@ type FakeAgent struct {
 	ended   chan struct{} // wakes a read and the test's end: the reader ended
 	// waiting, when set, runs when a read found nothing and is about to wait (a test of Next).
 	waiting func()
+	// closeHeard is closed when the server's close frame came to an agent that withholds its answer.
+	closeHeard chan struct{}
 }
 
 // AgentDial are a fake agent's dial: its key, and the subprotocols it offers (the version's when
@@ -106,6 +108,9 @@ type AgentDial struct {
 	WriteBufferSize int
 	// Silent agents answer no ping: the server hears nothing from them after their last frame.
 	Silent bool
+	// WithholdClose agents do not answer the server's close by themselves: the test answers it with
+	// AnswerClose, and may send frames before it.
+	WithholdClose bool
 }
 
 // ErrNoFrame is a read that found no frame within its bound.
@@ -127,15 +132,18 @@ func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
 	connection, response, err := dialer.DialContext(t.Context(), url, header)
 	require.NoError(t, err)
 	_ = response.Body.Close()
-	return newFakeAgent(t, connection, dial.Silent)
+	return newFakeAgent(t, connection, dial)
 }
 
 // newFakeAgent starts the reader of an agent's connection; the test's end closes it.
-func newFakeAgent(t *testing.T, connection *websocket.Conn, silent bool) *FakeAgent {
+func newFakeAgent(t *testing.T, connection *websocket.Conn, dial AgentDial) *FakeAgent {
 	t.Helper()
-	agent := &FakeAgent{t: t, Connection: connection, arrived: make(chan struct{}, 1), ended: make(chan struct{})}
-	if silent {
+	agent := &FakeAgent{t: t, Connection: connection, arrived: make(chan struct{}, 1), ended: make(chan struct{}), closeHeard: make(chan struct{})}
+	if dial.Silent {
 		connection.SetPingHandler(func(string) error { return nil })
+	}
+	if dial.WithholdClose {
+		connection.SetCloseHandler(func(int, string) error { close(agent.closeHeard); return nil })
 	}
 	go agent.read()
 	t.Cleanup(func() {
@@ -206,6 +214,22 @@ func NewHello() protocol.Hello {
 		Limits:   protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
 		Capacity: protocol.Capacity{Runs: 2}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
 	}
+}
+
+// CloseHeard waits until the server's close came to an agent that withholds its answer.
+func (f *FakeAgent) CloseHeard() {
+	f.t.Helper()
+	select {
+	case <-f.closeHeard:
+	case <-time.After(30 * time.Second):
+		f.t.Fatal("the server sent no close within 30 s")
+	}
+}
+
+// AnswerClose answers the server's close, as a real agent's socket does once it read it.
+func (f *FakeAgent) AnswerClose() {
+	f.t.Helper()
+	require.NoError(f.t, f.Connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(5*time.Second)))
 }
 
 // Send writes frame as a text frame.

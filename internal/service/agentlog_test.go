@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -8,11 +9,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -188,4 +191,47 @@ func TestALogOfARunEndedInAPauseCompletesAfterTheResume(t *testing.T) {
 			return
 		}
 	}
+}
+
+// The server's stop completes the close handshake with its agents (B86, B89): after its 1001 it
+// reads on, so the log frames an agent sends before it answers reach the copy, and only the answer
+// ends the connection. The agent here sends its frames after it heard the close, and answers last.
+func TestTheServersStopReadsAnAgentsFramesUntilItAnswersTheClose(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, commit := project(t, application)
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(2, 1, 0)
+	requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+
+	closing, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- application.AgentSockets.Close(closing) }()
+	agent.CloseHeard()
+
+	const frames, size = 8, 32 << 10
+	chunk := bytes.Repeat([]byte("x"), size)
+	for index := range frames {
+		if index == frames/2 { // a ping amid them: the server sends nothing after its close, a pong neither
+			require.NoError(t, agent.Connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)))
+		}
+		agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: int64(index * size), Data: chunk})
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("the stop ended before the agent answered its close: %v", err)
+	case <-time.After(200 * time.Millisecond): //nolint:forbidigo // the stop still waits is what the test shows
+	}
+	agent.AnswerClose()
+	require.NoError(t, <-closed)
+
+	data, err := os.ReadFile(application.Execution.Logs.Path(assign.Assignment))
+	require.NoError(t, err)
+	require.Len(t, data, frames*size, "every frame before the answer is in the leader's copy")
+	application.Events.AwaitFields(t, map[string]string{"agent.disconnect": service.DisconnectShutdown, "agent.close_answered": "true"})
 }

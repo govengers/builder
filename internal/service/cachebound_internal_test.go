@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/stretchr/testify/require"
 )
@@ -28,7 +29,7 @@ type boundedCaches struct {
 func newBoundedCaches(t *testing.T, blocks int64) boundedCaches {
 	t.Helper()
 	data := t.TempDir()
-	executions := &ExecutionService{caches: filepath.Join(data, cachesDirectory), cacheUse: newImageCacheUse()}
+	executions := &ExecutionService{caches: filepath.Join(data, cachesDirectory), cacheUse: imagecache.New()}
 	project := uuid.Must(uuid.NewV7())
 	now := time.Now().Truncate(time.Hour).Add(30 * time.Minute)
 	caches := boundedCaches{
@@ -37,7 +38,7 @@ func newBoundedCaches(t *testing.T, blocks int64) boundedCaches {
 	}
 	caches.block = caches.blockOf(t)
 	caches.housekeeping = &HousekeepingService{executions: executions, now: func() time.Time { return now }, cacheBound: blocks * caches.block}
-	executions.cacheUse.now = func() time.Time { return now } // a run noted now began at the housekeeping clock
+	executions.cacheUse.SetClock(func() time.Time { return now }) // a run noted now began at the housekeeping clock
 	return caches
 }
 
@@ -147,8 +148,8 @@ func TestAProjectARunUsesIsBoundedAllTheSame(t *testing.T) {
 	t.Parallel()
 	caches := newBoundedCaches(t, 2)
 	run := uuid.Must(uuid.NewV7())
-	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), run, imageCacheKey(caches.project, strings.Repeat("a", 64))))
-	t.Cleanup(func() { caches.executions.cacheUse.release(run) })
+	require.NoError(t, caches.executions.cacheUse.Acquire(t.Context(), run, imagecache.Key(caches.project, strings.Repeat("a", 64))))
+	t.Cleanup(func() { caches.executions.cacheUse.Release(run) })
 	entries := []string{
 		caches.entry(t, 'a', "go-build", "aa-d", 30*time.Hour),
 		caches.entry(t, 'a', "go-build", "bb-d", 20*time.Hour),
@@ -157,10 +158,7 @@ func TestAProjectARunUsesIsBoundedAllTheSame(t *testing.T) {
 	}
 	looked := entries[0]
 	caches.housekeeping.beforeEviction = func(name string) {
-		use := caches.executions.cacheUse
-		use.mutex.Lock()
-		_, claimed := use.removing[imageCacheKey(caches.project, strings.Repeat("a", 64))]
-		use.mutex.Unlock()
+		claimed := caches.executions.cacheUse.Claimed(imagecache.Key(caches.project, strings.Repeat("a", 64)))
 		require.True(t, claimed, "the entry's image is claimed while it is looked at and removed: a starting run waits")
 		if strings.HasSuffix(looked, filepath.FromSlash(name)) {
 			require.NoError(t, os.Chtimes(looked, caches.now, caches.now)) // the run's build looks it up: Go marks it
@@ -179,12 +177,12 @@ func TestAProjectARunUsesIsBoundedAllTheSame(t *testing.T) {
 // A run that starts while an entry of its image is evicted waits for that entry's claim.
 func TestARunWaitsForTheEvictionOfAnEntry(t *testing.T) {
 	t.Parallel()
-	use := newImageCacheUse()
-	key := imageCacheKey(uuid.Must(uuid.NewV7()), "x")
-	release, claimed := use.claimEviction(key)
+	use := imagecache.New()
+	key := imagecache.Key(uuid.Must(uuid.NewV7()), "x")
+	release, claimed := use.ClaimEviction(key)
 	require.True(t, claimed)
 	acquired := make(chan error, 1)
-	go func() { acquired <- use.acquire(context.WithoutCancel(t.Context()), uuid.Must(uuid.NewV7()), key) }()
+	go func() { acquired <- use.Acquire(context.WithoutCancel(t.Context()), uuid.Must(uuid.NewV7()), key) }()
 	select {
 	case err := <-acquired:
 		t.Fatalf("the run took its caches during the eviction of an entry (%v)", err)
@@ -201,9 +199,9 @@ func TestAnEntryARunMayReadUnmarkedStays(t *testing.T) {
 	t.Parallel()
 	caches := newBoundedCaches(t, 1)
 	run := uuid.Must(uuid.NewV7())
-	caches.executions.cacheUse.now = func() time.Time { return caches.now.Add(-2 * time.Hour) } // the run began two hours ago
-	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), run, imageCacheKey(caches.project, strings.Repeat("a", 64))))
-	t.Cleanup(func() { caches.executions.cacheUse.release(run) })
+	caches.executions.cacheUse.SetClock(func() time.Time { return caches.now.Add(-2 * time.Hour) }) // the run began two hours ago
+	require.NoError(t, caches.executions.cacheUse.Acquire(t.Context(), run, imagecache.Key(caches.project, strings.Repeat("a", 64))))
+	t.Cleanup(func() { caches.executions.cacheUse.Release(run) })
 	unmarked := caches.entry(t, 'a', "go-build", "aa-d", 150*time.Minute) // an hour old 30 min after the run began
 	marked := caches.entry(t, 'a', "go-build", "bb-d", 4*time.Hour)       // an hour old an hour before it began
 	other := caches.entry(t, 'b', "go-build", "cc-d", 150*time.Minute)    // another image: no run uses it
@@ -277,15 +275,15 @@ func TestWithinAnHourTheOldestEntriesGoFirst(t *testing.T) {
 func TestTheOldestOfTheRunsOfAnImageDecides(t *testing.T) {
 	t.Parallel()
 	caches := newBoundedCaches(t, 1)
-	key := imageCacheKey(caches.project, strings.Repeat("a", 64))
+	key := imagecache.Key(caches.project, strings.Repeat("a", 64))
 	for index, began := range []time.Duration{3 * time.Hour, 10 * time.Minute} {
 		run := uuid.Must(uuid.NewV7())
 		started := caches.now.Add(-began)
-		caches.executions.cacheUse.now = func() time.Time { return started }
-		require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), run, key), index)
-		t.Cleanup(func() { caches.executions.cacheUse.release(run) })
+		caches.executions.cacheUse.SetClock(func() time.Time { return started })
+		require.NoError(t, caches.executions.cacheUse.Acquire(t.Context(), run, key), index)
+		t.Cleanup(func() { caches.executions.cacheUse.Release(run) })
 	}
-	oldest, used := caches.executions.cacheUse.oldestUse(key)
+	oldest, used := caches.executions.cacheUse.OldestUse(key)
 	require.True(t, used)
 	require.Equal(t, caches.now.Add(-3*time.Hour), oldest, "the older run's start")
 	kept := caches.entry(t, 'a', "go-build", "aa-d", 150*time.Minute) // an hour old after the older run began

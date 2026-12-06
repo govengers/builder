@@ -144,3 +144,6 @@ var (
 	JobFault = jobFault
 	DiskFull = diskFull
 )
+
+// Discard is the sweep's removal of one cache directory.
+var Discard = discard

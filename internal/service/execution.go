@@ -19,6 +19,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -103,7 +104,7 @@ type ExecutionService struct {
 	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
 	syncOutcome func(directory string) error
 	// cacheUse is which image caches the sandboxes use, which housekeeping leaves alone (B70).
-	cacheUse *imageCacheUse
+	cacheUse *imagecache.Uses
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required but
@@ -190,7 +191,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, leader: options.Leadership, attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{}, unreadable: map[uuid.UUID]error{}, syncOutcome: syncOutcome,
-		readEnd: options.RunService.ByID, cacheUse: newImageCacheUse(),
+		readEnd: options.RunService.ByID, cacheUse: imagecache.New(),
 	}, nil
 }
 
@@ -371,12 +372,12 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	defer s.removeWorkspace(ctx, workspace)
 	// The run uses its image's caches until its sandbox is removed below, where it releases them;
 	// released again on every way out, a panic too (release is idempotent), so no use leaks.
-	defer s.cacheUse.release(run.ID)
+	defer s.cacheUse.Release(run.ID)
 	termination, started, err := s.sandbox(ctx, server, run, sandboxOutputs{workspace: workspace, log: log, stages: stages})
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
-	s.cacheUse.release(run.ID) // the sandbox that mounted its image's caches is gone
+	s.cacheUse.Release(run.ID) // the sandbox that mounted its image's caches is gone
 	stages.SandboxRemoved = now()
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled), errors.Is(context.Cause(ctx), errRunEndedElsewhere):
@@ -671,12 +672,12 @@ func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (strin
 // is the sandbox's (B70): a download cache at <cache>/<project>/<name>, a cache of what the
 // image's tools made at <cache>/<project>/images/<sha256 of the digest>/<name>, so another image
 // starts with a fresh one and the same image keeps its own. The run uses its image's caches from
-// here until its sandbox is removed (imageCacheUse: housekeeping leaves them alone; one it is
+// here until its sandbox is removed (imagecache.Uses: housekeeping leaves them alone; one it is
 // removing is waited for and made afresh), and their directory gets its modification time set at
 // every use.
 func (s *ExecutionService) ensureCaches(ctx context.Context, run *model.Run, digest string) ([]model.Cache, error) {
 	project := run.ProjectID
-	if err := s.cacheUse.acquire(ctx, run.ID, imageCacheKey(project, model.ImageCacheName(digest))); err != nil {
+	if err := s.cacheUse.Acquire(ctx, run.ID, imagecache.Key(project, model.ImageCacheName(digest))); err != nil {
 		return nil, fmt.Errorf("wait for the removal of the image's caches: %w", err)
 	}
 	namespace := model.ImageCaches(s.caches, project, digest)

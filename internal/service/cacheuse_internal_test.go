@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -29,7 +30,7 @@ type imageCaches struct {
 func newImageCaches(t *testing.T) imageCaches {
 	t.Helper()
 	data := t.TempDir()
-	executions := &ExecutionService{caches: filepath.Join(data, cachesDirectory), cacheUse: newImageCacheUse()}
+	executions := &ExecutionService{caches: filepath.Join(data, cachesDirectory), cacheUse: imagecache.New()}
 	caches := imageCaches{
 		data: data, executions: executions, housekeeping: &HousekeepingService{executions: executions, now: time.Now},
 		run: &model.Run{ID: uuid.Must(uuid.NewV7()), ProjectID: uuid.Must(uuid.NewV7())}, oldDigest: "sha256:" + strings.Repeat("0", 64),
@@ -63,11 +64,11 @@ func (c imageCaches) sweep(t *testing.T, beforeMove func(path string)) *passRepo
 func TestAnImageCacheInUseIsNeverRemoved(t *testing.T) {
 	t.Parallel()
 	caches := newImageCaches(t)
-	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), caches.run.ID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))))
+	require.NoError(t, caches.executions.cacheUse.Acquire(t.Context(), caches.run.ID, imagecache.Key(caches.run.ProjectID, filepath.Base(caches.old))))
 	caches.sweep(t, nil)
 	require.DirExists(t, caches.old, "in use")
 
-	caches.executions.cacheUse.release(caches.run.ID)
+	caches.executions.cacheUse.Release(caches.run.ID)
 	caches.sweep(t, nil)
 	require.NoDirExists(t, caches.old, "its sandbox gone, it goes")
 }
@@ -125,11 +126,10 @@ func TestAnImageCacheUsedSinceTheDecisionIsNoLongerUnused(t *testing.T) {
 	defer func() { _ = images.Close() }()
 	inspected, err := images.Lstat(filepath.Base(caches.old))
 	require.NoError(t, err)
-	expired := time.Now().Add(-imageCacheLife)
-	require.True(t, stillUnused(images, filepath.Base(caches.old), inspected, expired))
-	now := time.Now()
-	require.NoError(t, os.Chtimes(caches.old, now, now))
-	require.False(t, stillUnused(images, filepath.Base(caches.old), inspected, expired), "used since")
+	decided := time.Now()
+	require.True(t, imagecache.StillUnused(images, filepath.Base(caches.old), inspected, decided))
+	require.NoError(t, os.Chtimes(caches.old, decided, decided))
+	require.False(t, imagecache.StillUnused(images, filepath.Base(caches.old), inspected, decided), "used since")
 }
 
 // A run that uses an image's caches since the pass's decision keeps them: the claim looks again,
@@ -161,7 +161,7 @@ func TestARemovalThatPanicsEndsItsClaim(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, caches.executions.cacheUse.acquire(ctx, caches.run.ID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))),
+	require.NoError(t, caches.executions.cacheUse.Acquire(ctx, caches.run.ID, imagecache.Key(caches.run.ProjectID, filepath.Base(caches.old))),
 		"no claim left behind")
 }
 

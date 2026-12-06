@@ -25,6 +25,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // runsServer serves the project's repository over smart HTTP, the run of a push named by its
@@ -580,7 +581,7 @@ func orphanGit(t *testing.T) (string, string) {
 }
 
 // killOrphans kills every child orphanGit left whose git's arguments do not contain keep (none
-// when keep is empty), and waits until each is gone.
+// when keep is empty), and waits until each is gone or a zombie.
 func killOrphans(pids string, keep ...string) {
 	written, _ := os.ReadFile(pids) //nolint:gosec // G304: the test's own file
 	for line := range strings.Lines(string(written)) {
@@ -590,9 +591,9 @@ func killOrphans(pids string, keep ...string) {
 		}
 		if number, err := strconv.Atoi(pid); err == nil {
 			_ = syscall.Kill(number, syscall.SIGKILL)
-			// The kill is delivered on its own time: wait until the process is gone (reaped by
-			// init, its parent git having ended), so its descriptors are closed.
-			for deadline := time.Now().Add(5 * time.Second); syscall.Kill(number, 0) == nil && time.Now().Before(deadline); {
+			// The kill is delivered on its own time: wait until the process is gone or a zombie,
+			// so its descriptors are closed.
+			for deadline := time.Now().Add(5 * time.Second); !testprocess.Gone(number) && time.Now().Before(deadline); {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
