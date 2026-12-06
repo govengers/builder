@@ -110,23 +110,32 @@ const workspace = "/workspace"
 // /workspace, or a relative one behind the working directory, the resolved tree path the log's
 // `chdir` entries left (ResolveDirectory). Only empty and "." components go; every ".." stays for
 // the resolver, since a ".." behind a link climbs from where the link leads. False for an absolute
-// path outside /workspace, which the image digest keys (B121).
-func TreePath(logged, workingDirectory string) (string, bool) {
-	if strings.HasPrefix(logged, "/") {
-		inTree, inside := belowMount(logged)
-		return strings.Join(inTree, "/"), inside
+// path outside /workspace, which the image digest keys (B121); ErrUnkeyedPath for one through a
+// process's links (throughProcess), which may read the tree (/proc/self/cwd lies in it).
+func TreePath(logged, workingDirectory string) (string, bool, error) {
+	if !strings.HasPrefix(logged, "/") {
+		return strings.Join(splitPath(workingDirectory+"/"+logged), "/"), true, nil
 	}
-	return strings.Join(splitPath(workingDirectory+"/"+logged), "/"), true
+	inTree, inside := belowMount(logged)
+	if !inside && throughProcess(atRoot(splitPath(logged))) {
+		return "", false, fmt.Errorf("%w: %q", ErrUnkeyedPath, logged)
+	}
+	return strings.Join(inTree, "/"), inside, nil
+}
+
+// atRoot drops the ".." an absolute path's components start with: at "/" they stay there.
+func atRoot(components []string) []string {
+	for len(components) > 0 && components[0] == ".." {
+		components = components[1:]
+	}
+	return components
 }
 
 // belowMount answers an absolute path's components below the mount point /workspace, as the file
 // system reads the path: any number of slashes is one, and ".." at "/" stays at "/"; false for a
 // path outside the tree.
 func belowMount(absolute string) ([]string, bool) {
-	components := splitPath(absolute)
-	for len(components) > 0 && components[0] == ".." {
-		components = components[1:]
-	}
+	components := atRoot(splitPath(absolute))
 	if len(components) == 0 || components[0] != strings.TrimPrefix(workspace, "/") {
 		return nil, false
 	}
