@@ -30,8 +30,8 @@ SELECT * FROM projects WHERE id = ANY(@ids::uuid[]);
 DELETE FROM recipes WHERE project_id = @project_id;
 
 -- name: InsertRecipes :copyfrom
-INSERT INTO recipes (project_id, name, position, command, timeout_seconds, kind)
-VALUES (@project_id, @name, @position, @command, @timeout_seconds, @kind);
+INSERT INTO recipes (project_id, name, position, command, units, timeout_seconds, kind)
+VALUES (@project_id, @name, @position, @command, @units, @timeout_seconds, @kind);
 
 -- name: ListRecipesByProjectIDs :many
 SELECT * FROM recipes WHERE project_id = ANY(@project_ids::uuid[]) ORDER BY project_id, position;
