@@ -125,6 +125,20 @@ func (p *Pusher) Push(ctx context.Context, directory string, taken snapshot.Snap
 	return commit, nil
 }
 
+// ErrTokenRefused marks a push the server refused for its credentials: the run's push token is
+// no longer the one the server holds, because a repeat of the run's request replaced it (B131).
+// Authentication comes before any pack is read, so the server took nothing of that attempt.
+var ErrTokenRefused = errors.New("the server refused the push token")
+
+// tokenRefusal is what git writes for an answer 401: with prompts off it cannot ask for other
+// credentials, and with a credential helper it would give up on them.
+var tokenRefusal = regexp.MustCompile(`terminal prompts disabled|Authentication failed|returned error: 401|HTTP 401`)
+
+func refusedForItsToken(err error) bool {
+	var exitError *git.ExitError
+	return errors.As(err, &exitError) && tokenRefusal.MatchString(exitError.Stderr)
+}
+
 // pushSession is one push of a snapshot to a run's ref.
 type pushSession struct {
 	pusher       *Pusher
@@ -399,14 +413,19 @@ func basicCredential(target Target) string {
 	return base64.StdEncoding.EncodeToString([]byte(target.RunID + ":" + target.PushToken))
 }
 
-// redact cuts the push token, in clear and as the basic credential, from a git failure.
+// redact cuts the push token, in clear and as the basic credential, from a git failure, and
+// marks a failure that refused the token with ErrTokenRefused.
 func redact(err error, target Target) error {
 	var exitError *git.ExitError
 	if !errors.As(err, &exitError) {
 		return err
 	}
 	replacer := strings.NewReplacer(target.PushToken, redacted, basicCredential(target), redacted)
-	return fmt.Errorf("git push: exit status %d: %s", exitError.ExitCode, replacer.Replace(exitError.Stderr))
+	redactedError := fmt.Errorf("git push: exit status %d: %s", exitError.ExitCode, replacer.Replace(exitError.Stderr))
+	if refusedForItsToken(err) {
+		return fmt.Errorf("%w: %w", ErrTokenRefused, redactedError)
+	}
+	return redactedError
 }
 
 func shortCommit(commit string) string {
