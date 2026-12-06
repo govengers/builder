@@ -293,6 +293,12 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.event(key, event)
+	case protocol.TypeStale:
+		var stale protocol.Stale
+		if err := protocol.Decode(frame, &stale); err != nil {
+			return err
+		}
+		d.stale(key, generation, stale)
 	case protocol.TypeLogEnd:
 		var end protocol.LogEnd
 		if err := protocol.Decode(frame, &end); err != nil {

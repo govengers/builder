@@ -516,3 +516,9 @@ func validCommand(command []string) bool {
 func isSpace(character rune) bool {
 	return character == ' ' || character == '\t' || character == '\n' || character == '\r'
 }
+
+// ProjectImage is a project's image reference, a target of the agents' pool (B91).
+type ProjectImage struct {
+	Project uuid.UUID
+	Image   string
+}

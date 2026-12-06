@@ -960,16 +960,17 @@ UPDATE runs SET
     workspace_commit = $36, execution_policy = $37,
     agent_id = $38,
     queued_at = CASE WHEN $1::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
-    started_at = CASE WHEN $1::text = 'running' THEN clock_timestamp() ELSE started_at END,
+    -- an agent's run assigned again keeps its start (B83)
+    started_at = CASE WHEN $1::text = 'running' AND $39::text <> 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
     finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
     -- an executed run the recipe judged takes its place in the key's order while it holds the
     -- key's lock (design B74)
-    judged_order = CASE WHEN $39::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
+    judged_order = CASE WHEN $40::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
-WHERE id = $40 AND state = $41
+WHERE id = $41 AND state = $39
     AND (NOT $42::boolean OR maintenance_until IS NOT DISTINCT FROM $43::timestamptz)
 `
 
@@ -1012,9 +1013,9 @@ type MoveRunParams struct {
 	WorkspaceCommit          *string
 	ExecutionPolicy          *string
 	AgentID                  *uuid.UUID
+	ExpectedState            string
 	Judged                   bool
 	ID                       uuid.UUID
-	ExpectedState            string
 	GuardMaintenance         bool
 	ExpectedMaintenanceUntil *time.Time
 }
@@ -1067,9 +1068,9 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.WorkspaceCommit,
 		arg.ExecutionPolicy,
 		arg.AgentID,
+		arg.ExpectedState,
 		arg.Judged,
 		arg.ID,
-		arg.ExpectedState,
 		arg.GuardMaintenance,
 		arg.ExpectedMaintenanceUntil,
 	)

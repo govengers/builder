@@ -305,8 +305,8 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 				return err
 			}
 		}
-		if next.State == current.State {
-			moved = current // a repeated move, idempotent where the model allows it (B66)
+		if next.State == current.State && next.Fence() == current.Fence() {
+			moved = current // a repeated move, idempotent where the model allows it (B66); a raised fence is a move (B83)
 			return errNoChange
 		}
 		parameters := toMoveRunParameters(next, *current)
@@ -453,7 +453,7 @@ func retryLostMove(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, mov
 	if err != nil {
 		return nil, err
 	}
-	if again.State != latest.State {
+	if again.State != latest.State || again.Fence() != latest.Fence() {
 		return nil, fmt.Errorf("run %s became %s meanwhile: %w", id, latest.State, model.ErrConflict)
 	}
 	return latest, nil

@@ -207,6 +207,44 @@ func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredPr
 	return items, nil
 }
 
+const listProjectImages = `-- name: ListProjectImages :many
+SELECT id, image FROM projects
+WHERE id > $1
+ORDER BY id
+LIMIT $2
+`
+
+type ListProjectImagesParams struct {
+	After    uuid.UUID
+	PageSize int32
+}
+
+type ListProjectImagesRow struct {
+	ID    uuid.UUID
+	Image string
+}
+
+// One page of every project's image, the pool's targets (B91), after the id the former page ended at.
+func (q *Queries) ListProjectImages(ctx context.Context, arg ListProjectImagesParams) ([]ListProjectImagesRow, error) {
+	rows, err := q.db.Query(ctx, listProjectImages, arg.After, arg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListProjectImagesRow{}
+	for rows.Next() {
+		var i ListProjectImagesRow
+		if err := rows.Scan(&i.ID, &i.Image); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProjectsByIDs = `-- name: ListProjectsByIDs :many
 SELECT id, name, image, origin_url, created_by, created_at, updated_by, updated_at, default_branch, protected_branches, warm_recipes, origin_generation, origin_url_generation, origin_credential, origin_credential_set_at, origin_credential_cleared_at, origin_credential_cleared_reason, origin_webhook_secret, origin_webhook_secret_rotated_at, origin_webhook_secret_former, origin_webhook_secret_former_until FROM projects WHERE id = ANY($1::uuid[])
 `
