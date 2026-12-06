@@ -23,6 +23,7 @@ type Executions interface {
 	runs.Executor
 	LogBytes(pair runs.Pair) int64
 	RemoveLeftovers(ctx context.Context) error
+	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
 	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
@@ -77,6 +78,10 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 }
 
 func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Run) }
+
+func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
+	return e.executor.RemoveOrphanLogs(held)
+}
 
 func (e *executions) RemoveLeftovers(ctx context.Context) error {
 	return e.executor.RemoveLeftovers(ctx)
