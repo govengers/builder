@@ -35,6 +35,8 @@ type TrustService struct {
 	leadership leading
 	emitter    wideevent.Emitter
 	ladder     []time.Duration
+	// withdrawn counts the branches withdrawn (builder_trust_withdrawals_total); nil counts nothing.
+	withdrawn prometheus.Counter
 
 	mutex   sync.Mutex
 	queued  []trustBuild
@@ -83,8 +85,14 @@ func NewTrustService(options *TrustServiceOptions) (*TrustService, error) {
 			Namespace: options.Namespace, Subsystem: "trust", Name: "index_commits",
 			Help: "Marks the trust index holds over all projects (B114).",
 		}, func() float64 { return float64(created.index.commits()) })
-		if err := options.Registerer.Register(commits); err != nil {
-			return nil, fmt.Errorf("trust service: register metrics: %w", err)
+		created.withdrawn = prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: options.Namespace, Subsystem: "trust", Name: "withdrawals_total",
+			Help: "Protected branches whose marks a publication or a forced delivery withdrew (B114).",
+		})
+		for _, collector := range []prometheus.Collector{commits, created.withdrawn} {
+			if err := options.Registerer.Register(collector); err != nil {
+				return nil, fmt.Errorf("trust service: register metrics: %w", err)
+			}
 		}
 	}
 	return created, nil
@@ -107,6 +115,9 @@ func (s *TrustService) Lookup(ctx context.Context, project uuid.UUID, generation
 // heads. The caller holds the project's lock.
 func (s *TrustService) Withdraw(project uuid.UUID, heads map[string]string) {
 	s.index.withdraw(project, heads)
+	if s.withdrawn != nil {
+		s.withdrawn.Add(float64(len(heads)))
+	}
 }
 
 // Drop forgets the project's index in the step of a change of its origin generation, before the
@@ -122,7 +133,7 @@ func (s *TrustService) Rebuild(project uuid.UUID) {
 	leadingPeriod := s.leading
 	s.mutex.Unlock()
 	if leadingPeriod != nil {
-		go s.reconcile(leadingPeriod, project)
+		s.safely(project, func() { s.reconcile(leadingPeriod, project) })
 	}
 }
 
@@ -154,7 +165,7 @@ func (s *TrustService) Run(ctx context.Context) error {
 			s.mutex.Unlock()
 			s.index.clear()
 		}()
-		go s.beginPeriod(leadingPeriod)
+		s.safely(uuid.Nil, func() { s.beginPeriod(leadingPeriod) })
 		s.work(leadingPeriod)
 		return nil
 	})
@@ -182,23 +193,28 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 // origin generation, a protected head not yet tracked added, one no longer there forgotten, and a
 // walk queued for every branch whose installed head is not the mirror's.
 func (s *TrustService) reconcile(ctx context.Context, id uuid.UUID) {
+	if err := s.reconciled(ctx, id); err != nil {
+		s.later(ctx, trustRetry{event: "trust.reconcile", project: id}, err, func() error { return s.reconciled(ctx, id) })
+	}
+}
+
+// reconciled is one reconcile; its error is a failed read of the project or of the mirror's heads.
+func (s *TrustService) reconciled(ctx context.Context, id uuid.UUID) error {
 	project, err := s.projects.ByID(ctx, id)
 	if errors.Is(err, model.ErrNotFound) {
 		s.forgetProject(ctx, id)
-		return
+		return nil
 	}
 	if err != nil {
-		s.record("trust.reconcile", id, err)
-		return
+		return err
 	}
 	if !project.Mirrored() || project.DefaultBranch == nil {
 		s.forgetProject(ctx, id)
-		return
+		return nil
 	}
 	heads, err := s.walker.MirrorHeads(ctx, id)
 	if err != nil {
-		s.record("trust.reconcile", id, err)
-		return
+		return err
 	}
 	selection := MirrorSelection{DefaultBranch: *project.DefaultBranch, Patterns: project.Protected()}
 	protected := map[string]string{}
@@ -209,13 +225,14 @@ func (s *TrustService) reconcile(ctx context.Context, id uuid.UUID) {
 	}
 	unlock, err := s.locks.Lock(ctx, id)
 	if err != nil {
-		return
+		return nil //nolint:nilerr // the leading period ended: nothing to retry
 	}
 	stale := s.index.track(id, project.OriginGeneration, selection.DefaultBranch, protected)
 	unlock()
 	for _, branch := range stale {
 		s.enqueue(trustBuild{project: id, branch: branch, isDefault: branch == selection.DefaultBranch})
 	}
+	return nil
 }
 
 // forgetProject drops a project that is gone or no longer mirrored.
@@ -357,13 +374,56 @@ func withoutParents(marks []git.TrustMark) []git.TrustMark {
 // retry records a failed walk and queues it again after the ladder's next rung, while leading; the
 // project's index stays incomplete meanwhile (B114: a failed build reads snapshot until rebuilt).
 func (s *TrustService) retry(ctx context.Context, build trustBuild, err error) {
+	build.attempt++
+	s.later(ctx, trustRetry{event: "trust.walk", project: build.project, attempt: build.attempt - 1}, fmt.Errorf("%s: %w", build.branch, err), func() error {
+		s.enqueue(build)
+		return nil
+	})
+}
+
+// trustRetry is a failure tried again later: the event that records it, its project and the rung
+// of the ladder it waits on first.
+type trustRetry struct {
+	event   string
+	project uuid.UUID
+	attempt int
+}
+
+// later records a failure and tries again after the ladder's rung for the attempt, its last rung
+// repeating, until again succeeds or the leading period ends; each wait ends with the period.
+func (s *TrustService) later(ctx context.Context, retry trustRetry, err error, again func() error) {
 	if ctx.Err() != nil {
 		return
 	}
-	s.record("trust.walk", build.project, fmt.Errorf("%s: %w", build.branch, err))
-	build.attempt++
-	timer := time.AfterFunc(s.ladder[min(build.attempt-1, len(s.ladder)-1)], func() { s.enqueue(build) })
-	context.AfterFunc(ctx, func() { timer.Stop() })
+	s.record(retry.event, retry.project, err)
+	s.safely(retry.project, func() {
+		for attempt := retry.attempt; ; attempt++ {
+			wait := time.NewTimer(s.ladder[min(attempt, len(s.ladder)-1)])
+			select {
+			case <-ctx.Done():
+				wait.Stop()
+				return
+			case <-wait.C:
+			}
+			err := again()
+			if err == nil || ctx.Err() != nil {
+				return
+			}
+			s.record(retry.event, retry.project, err)
+		}
+	})
+}
+
+// safely runs work on a goroutine of its own whose panic is recorded, not the server's end (CON-001).
+func (s *TrustService) safely(project uuid.UUID, work func()) {
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				s.record("trust.panic", project, fmt.Errorf("%v", recovered))
+			}
+		}()
+		work()
+	}()
 }
 
 func (s *TrustService) record(name string, project uuid.UUID, err error) {

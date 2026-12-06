@@ -90,6 +90,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
+| `trust_index_commits` | | marks the trust index holds over all projects (design B114), at most `TRUST_MAXIMUM_COMMITS` per project |
+| `trust_withdrawals_total` | | protected branches whose marks a publication (a move that is not forward, a deletion) or a forced delivery withdrew |
 | `origin_stale_seconds` | `project`, `step` | since when a project's mirror of a step is stale, computed at each scrape: after the retry ladder ran out (B112); no series while it is not, and none for a project whose origin is no longer mirrored |
 
 ## Fact records

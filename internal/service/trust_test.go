@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ type mirrorGraph struct {
 	heads   map[string]string
 	parents map[string]string // commit -> first parent, "" for a root
 	walks   int
+	walked  []string      // the heads walked, in order
 	gate    chan struct{} // when set, every walk waits for it once started
 	started chan struct{}
 }
@@ -71,6 +73,7 @@ func (g *mirrorGraph) FirstParentMarks(ctx context.Context, _ uuid.UUID, walk gi
 	head, stop, limit := walk.Head, walk.Stop, walk.Limit
 	g.mutex.Lock()
 	g.walks++
+	g.walked = append(g.walked, walk.Head)
 	gate := g.gate
 	g.mutex.Unlock()
 	g.started <- struct{}{}
@@ -101,11 +104,16 @@ type trustProjects struct {
 	mutex      sync.Mutex
 	project    model.Project
 	unmirrored bool
+	failures   int // reads that fail before one succeeds
 }
 
 func (p *trustProjects) ByID(context.Context, uuid.UUID) (*model.Project, error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	if p.failures > 0 {
+		p.failures--
+		return nil, errors.New("the record is down")
+	}
 	project := p.project
 	if p.unmirrored {
 		project.OriginURL = nil
@@ -133,13 +141,21 @@ type trustFixture struct {
 
 func newTrustFixture(t *testing.T, perBranch, perProject int, protected ...string) *trustFixture {
 	t.Helper()
+	return newTrustFixtureLeading(t, &leadingOnce{}, perBranch, perProject, protected...)
+}
+
+func newTrustFixtureLeading(t *testing.T, leadership interface {
+	WhileLeading(ctx context.Context, work func(ctx context.Context) error) error
+}, perBranch, perProject int, protected ...string,
+) *trustFixture {
+	t.Helper()
 	fixture := &trustFixture{locks: service.NewProjectLocks(), graph: newMirrorGraph(), project: uuid.New()}
 	fixture.projects = &trustProjects{project: model.Project{
 		ID: fixture.project, Name: "mirrored", OriginURL: new("https://example.com/a.git"), OriginGeneration: 1,
 		OriginSettings: model.OriginSettings{DefaultBranch: new("main"), ProtectedBranches: protected},
 	}}
 	trust, err := service.NewTrustService(&service.TrustServiceOptions{
-		Locks: fixture.locks, Walker: fixture.graph, Projects: fixture.projects, Leadership: &leadingOnce{}, Emitter: &testapplication.Events{},
+		Locks: fixture.locks, Walker: fixture.graph, Projects: fixture.projects, Leadership: leadership, Emitter: &testapplication.Events{},
 		MaximumPerBranch: perBranch, MaximumPerProject: perProject, RetryLadder: []time.Duration{20 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -405,9 +421,13 @@ func TestTheIndexsGaugeCountsItsMarksWhileWalksInstall(t *testing.T) {
 
 	families, err := registry.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 1)
-	require.Equal(t, "builder_trust_index_commits", families[0].GetName())
-	require.InDelta(t, 4, families[0].GetMetric()[0].GetGauge().GetValue(), 0)
+	values := map[string]float64{}
+	for _, family := range families {
+		metric := family.GetMetric()[0]
+		values[family.GetName()] = metric.GetGauge().GetValue() + metric.GetCounter().GetValue()
+	}
+	require.InDelta(t, 4, values["builder_trust_index_commits"], 0)
+	require.InDelta(t, 0, values["builder_trust_withdrawals_total"], 0, "a fast-forward withdraws nothing")
 }
 
 func TestAPublicationThatFailedAfterItsWithdrawalKeepsTheBranchWithoutMarks(t *testing.T) {
@@ -431,4 +451,147 @@ func TestAPublicationThatFailedAfterItsWithdrawalKeepsTheBranchWithoutMarks(t *t
 	fixture.awaitTrust(t, "x2", model.TrustClean)
 	require.Equal(t, model.TrustClean, fixture.lookup(t, "v1"))
 	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "v2"))
+}
+
+func TestAWalkDiscardedByAWithdrawalIsNotRedoneFromTheHeadItWasWithdrawnFrom(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000, "main", "release")
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "y1", "y2"))
+	graph.move("release", graph.commit("", "z1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "y2", model.TrustClean)
+
+	graph.mutex.Lock()
+	graph.gate = make(chan struct{})
+	graph.mutex.Unlock()
+	graph.drainStarts()
+	graph.move("main", graph.commit("y2", "y3")) // a fast-forward whose walk is in flight
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "the fast-forward's walk")
+	graph.move("main", "y2") // a rewrite back: the publication withdraws main from y3, then fails
+	unlock, err := fixture.locks.Lock(t.Context(), fixture.project)
+	require.NoError(t, err)
+	fixture.trust.Withdraw(fixture.project, map[string]string{"main": "y2"})
+	unlock()
+	close(graph.gate) // the walk ends, is discarded by the withdrawal and queued again
+
+	fixture.trust.Ended(fixture.project, service.OriginFetch{}) // the failed fetch's end
+	fixture.awaitTrust(t, "z1", model.TrustClean)
+	require.Never(t, func() bool { return fixture.lookup(t, "y2") == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond,
+		"neither the requeued walk nor the fetch's end builds main from the head it was withdrawn from")
+}
+
+func TestASecondLeadingPeriodBuildsAfreshAndAnswersNothingMeanwhile(t *testing.T) {
+	periods := &leadingPeriods{}
+	fixture := newTrustFixtureLeading(t, periods, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "o1", "o2", "o3"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "o3", model.TrustClean)
+
+	graph.mutex.Lock()
+	graph.gate = make(chan struct{})
+	graph.mutex.Unlock()
+	graph.drainStarts()
+	graph.move("main", graph.commit("o1", "o4")) // rewritten by another leader meanwhile: no withdrawal here
+	periods.pauseOnce()
+	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "the second period's walk")
+
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "o3"), "the former period's index is gone")
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "o1"), "incomplete until the walk installs")
+	close(graph.gate)
+	fixture.awaitTrust(t, "o4", model.TrustClean)
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "o3"))
+}
+
+func TestAGenerationThatMovesWithoutADropBeginsTheIndexAfresh(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000, "main", "release")
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "j1"))
+	graph.move("release", graph.commit("", "i1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "i1", model.TrustClean)
+
+	fixture.projects.change(func(project *model.Project) { // committed by another process: no Drop here
+		project.OriginGeneration, project.ProtectedBranches = 2, []string{"main"}
+	})
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "j1", model.TrustClean) // at generation 2
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "i1"), "no longer protected at the new generation")
+}
+
+func TestAProjectNoLongerMirroredLeavesTheIndex(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "e1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "e1", model.TrustClean)
+
+	fixture.projects.mutex.Lock()
+	fixture.projects.unmirrored = true
+	fixture.projects.mutex.Unlock()
+	fixture.trust.Ended(fixture.project, service.OriginFetch{}) // a fetch's end reads the project without its origin
+
+	fixture.awaitTrust(t, "e1", model.TrustSnapshot)
+}
+
+func TestAFailedReconcileIsTriedAgainOnTheLadder(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	fixture.projects.failures = 2
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "k9"))
+
+	fixture.run(t)
+
+	fixture.awaitTrust(t, "k9", model.TrustClean)
+}
+
+// twoProjects answer two mirrored projects with the same settings.
+type twoProjects struct{ ids []uuid.UUID }
+
+func (p twoProjects) ByID(_ context.Context, id uuid.UUID) (*model.Project, error) {
+	return &model.Project{
+		ID: id, OriginURL: new("https://example.com/a.git"), OriginGeneration: 1,
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main"), ProtectedBranches: []string{"main", "release"}},
+	}, nil
+}
+
+func (p twoProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) { return p.ids, nil }
+
+func TestTheDefaultBranchesAreWalkedFirstOverAllProjects(t *testing.T) {
+	graph := newMirrorGraph()
+	graph.move("main", graph.commit("", "dm"))
+	graph.move("release", graph.commit("", "dr"))
+	graph.gate = make(chan struct{})
+	trust, err := service.NewTrustService(&service.TrustServiceOptions{
+		Locks: service.NewProjectLocks(), Walker: graph, Projects: twoProjects{ids: []uuid.UUID{uuid.New(), uuid.New()}},
+		Leadership: &leadingOnce{}, Emitter: &testapplication.Events{}, MaximumPerBranch: 100, MaximumPerProject: 1000,
+	})
+	require.NoError(t, err)
+	fixture := &trustFixture{trust: trust}
+	fixture.run(t)
+	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "the first walk") // the others queue behind it
+	time.Sleep(50 * time.Millisecond)                                                          // both projects reconciled meanwhile
+	close(graph.gate)
+
+	require.Eventually(t, func() bool {
+		graph.mutex.Lock()
+		defer graph.mutex.Unlock()
+		return len(graph.walked) == 4
+	}, 10*time.Second, 2*time.Millisecond)
+	graph.mutex.Lock()
+	defer graph.mutex.Unlock()
+	require.Equal(t, []string{"dm", "dm", "dr", "dr"}, graph.walked, "both projects' default branches before any other branch")
+}
+
+// drainStarts forgets the walks that started so far.
+func (g *mirrorGraph) drainStarts() {
+	for {
+		select {
+		case <-g.started:
+		default:
+			return
+		}
+	}
 }

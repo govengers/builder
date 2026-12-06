@@ -68,7 +68,8 @@ func TestAWalkFollowsTheFirstParentChainNewestFirstToItsLimit(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, more)
-	require.Equal(t, []string{merge, second}, []string{marks[0].Commit, marks[1].Commit}, "a fast-forward's additions: head ^stop")
+	require.Len(t, marks, 2, "a fast-forward's additions stop at the stop: head ^stop")
+	require.Equal(t, []string{merge, second}, []string{marks[0].Commit, marks[1].Commit})
 	require.Equal(t, first, marks[1].Parent, "the oldest addition joins the stop")
 }
 
