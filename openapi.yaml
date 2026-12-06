@@ -1808,6 +1808,9 @@
       },
       "KeyItem": {
         "properties": {
+          "cacheWriter": {
+            "type": "boolean"
+          },
           "createdAt": {
             "format": "date-time",
             "type": "string"
@@ -1839,7 +1842,8 @@
           "role",
           "createdBy",
           "createdAt",
-          "revokedAt"
+          "revokedAt",
+          "cacheWriter"
         ],
         "type": "object"
       },
@@ -4524,6 +4528,17 @@
           }
         ]
       },
+      "SetKeyCacheWriterRequest": {
+        "properties": {
+          "cacheWriter": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cacheWriter"
+        ],
+        "type": "object"
+      },
       "Stage": {
         "enum": [
           "request",
@@ -5379,6 +5394,81 @@
             "call"
           ],
           "target": "revokeKey"
+        }
+      }
+    },
+    "/api/v1/keys/{id}/cache-writer": {
+      "post": {
+        "description": "Sets whether an active key's green runs write the overlay caches' next generation (design B94): the agents promote such a run's cache writes for every later run of its project. Until W5b's clean writer replaces it, set it only on a key that runs trusted trees, the default branch's checks.",
+        "operationId": "setKeyCacheWriter",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetKeyCacheWriterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "setKeyCacheWriter"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "setKeyCacheWriter"
         }
       }
     },

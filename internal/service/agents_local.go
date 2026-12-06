@@ -24,8 +24,8 @@ type Agents interface {
 	// Offer takes a queued run: it starts when a slot is free, else it waits, oldest first.
 	// An earlier failed read of the run to execute it is forgotten: it is read anew.
 	Offer(run uuid.UUID, queuedAt time.Time)
-	// Withdraw drops a run that ended in the record (state) from the slots and stops it.
-	Withdraw(run uuid.UUID, state model.RunState)
+	// Withdraw drops a run that ended in the record from the slots and stops it.
+	Withdraw(run model.Run)
 	// Held says whether something of an earlier execution of the run still holds it back.
 	Held(run uuid.UUID) bool
 	// Executing answers the runs that execute now; Unreadable the runs whose read to execute
@@ -113,9 +113,9 @@ func (a *localAgents) Offer(run uuid.UUID, queuedAt time.Time) {
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
-func (a *localAgents) Withdraw(run uuid.UUID, state model.RunState) {
-	a.scheduler.Withdraw(run)
-	a.executions.Cancel(run, state) // drops a failed read of it too
+func (a *localAgents) Withdraw(run model.Run) {
+	a.scheduler.Withdraw(run.ID)
+	a.executions.Cancel(run.ID, run.State) // drops a failed read of it too
 }
 
 // Held implements Agents: a leftover sandbox of the run is still being removed.

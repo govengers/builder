@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -76,6 +77,32 @@ func (r *KeyRepository) Create(ctx context.Context, key model.NewAPIKey, keyHash
 		return nil, fmt.Errorf("create key %q: %w", key.Name, mapError(err))
 	}
 	return created, nil
+}
+
+// SetCacheWriter sets whether the key's green runs write the overlay caches (design B94), with an
+// audit row of its own (INT-001); a revoked or unknown key is model.ErrNotFound.
+func (r *KeyRepository) SetCacheWriter(ctx context.Context, id uuid.UUID, cacheWriter bool) (*model.APIKey, error) {
+	var changed *model.APIKey
+	change := Change{Operation: "setKeyCacheWriter", Parameters: map[string]string{"id": id.String(), "cacheWriter": strconv.FormatBool(cacheWriter)}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.SetAPIKeyCacheWriter(ctx, sqlc.SetAPIKeyCacheWriterParams{ID: id, CacheWriter: cacheWriter})
+		changed = toAPIKey(row)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("set key %s's cache writer: %w", id, mapError(err))
+	}
+	return changed, nil
+}
+
+// CacheWriter says whether the key's green runs write the overlay caches now (design B94): false
+// for a revoked or unknown key.
+func (r *KeyRepository) CacheWriter(ctx context.Context, id uuid.UUID) (bool, error) {
+	writer, err := sqlc.New(r.transactions.database(ctx)).GetAPIKeyCacheWriter(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("key %s's cache writer: %w", id, mapError(err))
+	}
+	return writer, nil
 }
 
 // ActiveByHash answers the active key of a presented key's hash, or model.ErrNotFound.
@@ -162,7 +189,10 @@ func callerKeyID(ctx context.Context) *uuid.UUID {
 }
 
 func toAPIKey(row sqlc.ApiKey) *model.APIKey {
-	return &model.APIKey{ID: row.ID, Name: row.Name, Role: model.Role(row.Role), CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, RevokedAt: row.RevokedAt}
+	return &model.APIKey{
+		ID: row.ID, Name: row.Name, Role: model.Role(row.Role), CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, RevokedAt: row.RevokedAt,
+		CacheWriter: row.CacheWriter,
+	}
 }
 
 // ByID answers a key, revoked or not, or model.ErrNotFound.

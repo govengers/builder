@@ -27,14 +27,15 @@ type Agent struct {
 }
 
 type ApiKey struct {
-	ID        uuid.UUID
-	Name      string
-	Role      string
-	KeyHash   []byte
-	CreatedBy *uuid.UUID
-	CreatedAt time.Time
-	RevokedBy *uuid.UUID
-	RevokedAt *time.Time
+	ID          uuid.UUID
+	Name        string
+	Role        string
+	KeyHash     []byte
+	CreatedBy   *uuid.UUID
+	CreatedAt   time.Time
+	RevokedBy   *uuid.UUID
+	RevokedAt   *time.Time
+	CacheWriter bool
 }
 
 type Assignment struct {

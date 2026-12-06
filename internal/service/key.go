@@ -101,6 +101,19 @@ func (s *KeyService) Revoke(ctx context.Context, id uuid.UUID) (*model.APIKey, e
 	return s.keys.Revoke(ctx, id, model.CheckRevocation)
 }
 
+// SetCacheWriter sets whether the key's green runs write the overlay caches' next generation (B94);
+// a revoked or unknown key is model.ErrNotFound.
+func (s *KeyService) SetCacheWriter(ctx context.Context, id uuid.UUID, cacheWriter bool) (*model.APIKey, error) {
+	wideevent.FromContext(ctx).UUID("key.id", id).Bool("key.cache_writer", cacheWriter)
+	return s.keys.SetCacheWriter(ctx, id, cacheWriter)
+}
+
+// CacheWriter says whether the key's green runs write the overlay caches now (B94): false for a
+// revoked or unknown key.
+func (s *KeyService) CacheWriter(ctx context.Context, id uuid.UUID) (bool, error) {
+	return s.keys.CacheWriter(ctx, id)
+}
+
 // List answers the newest keys, revoked ones included.
 func (s *KeyService) List(ctx context.Context) ([]model.APIKey, error) {
 	return s.keys.List(ctx)

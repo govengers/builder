@@ -59,8 +59,8 @@ func (a *dispatchedAgent) freeSlots() int {
 }
 
 // settle sends `settled` of the run, after the welcome (B83, B86).
-func (a *dispatchedAgent) settle(run uuid.UUID, fence int64, state model.RunState) {
-	a.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state)})
+func (a *dispatchedAgent) settle(run uuid.UUID, fence int64, state model.RunState, promote bool) {
+	a.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state), Promote: promote})
 }
 
 // send writes a frame to the agent in order with its assignments, or keeps it until the welcome
@@ -211,7 +211,9 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		case err != nil:
 			return nil, err
 		}
-		settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State)})
+		settled = append(settled, protocol.Settled{
+			Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State), Promote: d.promotes(ctx, *run, held.Fence),
+		})
 		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
 			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 		}
