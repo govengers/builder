@@ -1,0 +1,220 @@
+package units_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/units"
+)
+
+// inputLog is a log as testing.M.Run writes it: its header, then one line per read.
+func inputLog(lines ...string) string {
+	return "# test log\n" + strings.Join(lines, "\n") + "\n"
+}
+
+// readLog reads log for package a of the module fixture (closure a, b, c), working in a.
+func readLog(t *testing.T, layout *units.Layout, log string) (units.InputLog, error) {
+	t.Helper()
+	closure, err := layout.Closure(t.Context(), "a")
+	require.NoError(t, err)
+	return layout.ReadInputLog(t.Context(), strings.NewReader(log), closure.Directories, "a")
+}
+
+// A log names what the binary read outside its closure (B121): its environment by name, the
+// fixtures' coordinates left out; the tree's paths outside the closure, directories and absent
+// paths among them, relative ones behind the working directory its chdirs move; not the closure's
+// own files, and nothing outside /workspace.
+func TestTheInputLogNamesTheReadsOutsideTheClosure(t *testing.T) {
+	t.Parallel()
+	layout := read(t, module())
+
+	got, err := readLog(t, layout, inputLog(
+		"getenv HOME",
+		"getenv BUILDER_POSTGRES_URL",
+		"getenv HOME",
+		"open testdata/golden.txt", // the closure's own: a's testdata
+		"open /workspace/b/b.go",   // the closure's own: b imported
+		"stat ../docs/readme.md",   // outside: relative to a
+		"open /workspace/docs",     // a directory: its listing
+		"stat /workspace/missing",  // absent
+		"open /etc/hosts",          // outside the tree: the image digest's
+		"chdir /workspace/docs",
+		"open readme.md",
+		"open ../a/a.go", // a ".." stays for the resolver, so not the closure's own
+		"chdir /tmp",
+		"open somewhere", // relative outside the tree
+		"stat /workspace/nested/go.mod",
+	))
+
+	require.NoError(t, err)
+	require.Equal(t, units.InputLog{
+		Paths:       []string{"a/../docs/readme.md", "docs", "docs/../a/a.go", "docs/readme.md", "missing", "nested/go.mod"},
+		Environment: []string{"HOME"},
+	}, got)
+}
+
+// A chdir moves to where the tree resolves the directory, through its links; one into a directory
+// the tree does not hold (a test made it) moves to the path as logged.
+func TestAChdirMovesToTheResolvedDirectory(t *testing.T) {
+	t.Parallel()
+	tree := treeOf(module())
+	tree.files["link"] = file{content: "docs", mode: units.ModeSymlink}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+
+	got, err := readLog(t, layout, inputLog("chdir /workspace/link", "open readme.md", "chdir /workspace/made", "open file"))
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"docs/readme.md", "link", "made", "made/file"}, got.Paths)
+}
+
+// A log the framework did not write as a whole, or one over the bound, leaves its unit uncached
+// (B122, B123); a log of exactly the bound is read.
+func TestABrokenOrOverlongInputLogIsRefused(t *testing.T) {
+	t.Parallel()
+	layout := read(t, module())
+	for name, log := range map[string]string{
+		"empty":             "",
+		"no header":         "open a/a.go\n",
+		"unknown operation": inputLog("write a/a.go"),
+		"no name":           inputLog("open"),
+		"an empty name":     inputLog("open "),
+		"a cut line":        "# test log\nopen docs/readme.md",
+		"an empty line":     inputLog("open docs/readme.md", "", "stat docs"),
+	} {
+		_, err := readLog(t, layout, log)
+		require.ErrorIs(t, err, units.ErrInputLogMalformed, name)
+	}
+
+	got, err := readLog(t, layout, inputLog()[:len("# test log\n")])
+	require.NoError(t, err, "a binary that read nothing")
+	require.Equal(t, units.InputLog{}, got)
+
+	header := len("# test log\n")
+	line := "getenv " + strings.Repeat("X", 100) + "\n"
+	exact := "# test log\n" + strings.Repeat(line, (units.MaximumInputLogBytes-header)/len(line))
+	exact += "getenv " + strings.Repeat("Y", units.MaximumInputLogBytes-len(exact)-len("getenv \n")) + "\n"
+	require.Len(t, exact, units.MaximumInputLogBytes)
+	got, err = readLog(t, layout, exact)
+	require.NoError(t, err)
+	require.Len(t, got.Environment, 2)
+	_, err = readLog(t, layout, exact+"\n")
+	require.ErrorIs(t, err, units.ErrInputsOverBound)
+}
+
+// realInputLog runs a real test binary with -test.testlogfile and answers its log with the
+// scratch directory standing for /workspace, so the format is Go's own, not this test's idea of it.
+func realInputLog(tb testing.TB) string {
+	tb.Helper()
+	workspace := tb.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":           "module example.com/m\n\ngo 1.24\n",
+		"a/a_test.go":      probeTest,
+		"docs/readme.md":   "readme\n",
+		"a/testdata/g.txt": "g\n",
+	} {
+		require.NoError(tb, os.MkdirAll(filepath.Dir(filepath.Join(workspace, name)), 0o700))
+		require.NoError(tb, os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o600))
+	}
+	binary := filepath.Join(tb.TempDir(), "a.test")
+	build := exec.CommandContext(tb.Context(), "go", "test", "-c", "-o", binary, "./a")
+	build.Dir = workspace
+	build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=", "CGO_ENABLED=0")
+	output, err := build.CombinedOutput()
+	require.NoError(tb, err, string(output))
+	logFile := filepath.Join(tb.TempDir(), "inputs.log")
+	run := exec.CommandContext(tb.Context(), binary, "-test.testlogfile="+logFile)
+	run.Dir = filepath.Join(workspace, "a")
+	output, err = run.CombinedOutput()
+	require.NoError(tb, err, string(output))
+	log, err := os.ReadFile(logFile) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(tb, err)
+	// the scratch directory as the kernel names it (macOS's /var is /private/var)
+	real, err := filepath.EvalSymlinks(workspace)
+	require.NoError(tb, err)
+	return strings.ReplaceAll(strings.ReplaceAll(string(log), real, "/workspace"), workspace, "/workspace")
+}
+
+// probeTest reads as tests do: a variable, a golden file, a file outside its package by a
+// relative and an absolute path, a stat of something absent, and a chdir.
+const probeTest = `package a
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestProbe(t *testing.T) {
+	_ = os.Getenv("PROBE_SETTING")
+	_, _ = os.ReadFile("testdata/g.txt")
+	_, _ = os.ReadFile("../docs/readme.md")
+	_, _ = os.Stat("absent")
+	wd, _ := os.Getwd()
+	_, _ = os.ReadFile(filepath.Join(filepath.Dir(wd), "go.mod"))
+	if err := os.Chdir("../docs"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = os.ReadFile("readme.md")
+}
+`
+
+// A real binary's log is read as the format Go writes it.
+func TestARealTestBinarysInputLogIsRead(t *testing.T) {
+	t.Parallel()
+	log := realInputLog(t)
+	layout := read(t, map[string]string{
+		"go.mod": "module example.com/m\n", "a/a_test.go": probeTest, "docs/readme.md": "readme\n", "a/testdata/g.txt": "g\n",
+	})
+
+	got, err := layout.ReadInputLog(t.Context(), strings.NewReader(log), []string{"a"}, "a")
+
+	require.NoError(t, err, log)
+	require.Equal(t, []string{"a/../docs/readme.md", "a/absent", "docs", "docs/readme.md", "go.mod"}, got.Paths, log)
+	require.Contains(t, got.Environment, "PROBE_SETTING", log)
+}
+
+// The reader never panics on any log, and what it answers keeps its promises: sorted, each once,
+// tree paths only, none of the closure's own, no fixture coordinate; an error is one of its two (the fixture tree never fails a read).
+func FuzzReadInputLog(f *testing.F) {
+	for _, seed := range []string{
+		inputLog("getenv HOME", "open ../docs/readme.md", "chdir /workspace/docs", "stat x"),
+		inputLog("chdir /workspace/link", "open ../../x", "chdir /", "open y"),
+		inputLog("open /workspace/../workspace/a/a.go", "stat //workspace//docs/"),
+		"# test log\nopen", "", inputLog("getenv BUILDER_REDIS_URL"),
+	} {
+		f.Add(seed)
+	}
+	f.Add(realInputLog(f))
+	tree := treeOf(module())
+	tree.files["link"] = file{content: "docs", mode: units.ModeSymlink}
+	tree.files["loop"] = file{content: "loop", mode: units.ModeSymlink}
+	layout, err := units.Read(context.Background(), tree)
+	require.NoError(f, err)
+	closure, err := layout.Closure(context.Background(), "a")
+	require.NoError(f, err)
+
+	f.Fuzz(func(t *testing.T, log string) {
+		got, err := layout.ReadInputLog(t.Context(), strings.NewReader(log), closure.Directories, "a")
+		if err != nil {
+			require.True(t, errors.Is(err, units.ErrInputLogMalformed) || errors.Is(err, units.ErrInputsOverBound), "%v", err)
+			return
+		}
+		require.True(t, slices.IsSorted(got.Paths) && slices.IsSorted(got.Environment))
+		require.Len(t, slices.Compact(slices.Clone(got.Paths)), len(got.Paths))
+		require.Len(t, slices.Compact(slices.Clone(got.Environment)), len(got.Environment))
+		for _, treePath := range got.Paths {
+			require.False(t, strings.HasPrefix(treePath, "/"), treePath)
+			require.False(t, layout.InClosure(closure.Directories, treePath), treePath)
+		}
+		require.NotContains(t, got.Environment, "BUILDER_REDIS_URL")
+	})
+}
