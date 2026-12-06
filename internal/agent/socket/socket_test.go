@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
@@ -127,6 +128,9 @@ func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
 	require.NoError(t, side.socket.Send(welcome.Generation, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2, Occupied: nil}))
 	require.ErrorIs(t, side.socket.Send(welcome.Generation-1, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2}),
 		socket.ErrOtherGeneration, "a frame of an older generation never goes out")
+	logBytes := protocol.EncodeLog(protocol.LogBytes{Run: uuid.New(), Fence: 1, Data: []byte("x")})
+	require.ErrorIs(t, side.socket.SendBinary(welcome.Generation-1, logBytes), socket.ErrOtherGeneration,
+		"a binary frame of an older generation never goes out either")
 	time.Sleep(3 * quick.IdleTimeout) // pings keep it: neither side ends an answered connection
 	require.True(t, side.socket.Connected())
 	require.Len(t, side.welcomes, 0, "one connection all along")

@@ -64,3 +64,6 @@ func OnDiedTaken(options Options, taken func()) Options {
 	options.diedTaken = taken
 	return options
 }
+
+// DirectoryMade is the seam between a run's directory and its temporary file.
+var DirectoryMade = &directoryMade

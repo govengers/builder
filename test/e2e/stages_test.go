@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -64,7 +65,9 @@ func requireMonotonic(t *testing.T, admin *apiclient.Client, run string) api.Run
 
 func TestTheStagesOfEveryKindOfEndFollowEachOther(t *testing.T) {
 	t.Parallel()
-	server := start(t)
+	// The figures count today's verdicts: a day around noon, so the runs of the test never fall on
+	// two days.
+	server := start(t, "TIME_ZONE="+noonZone(time.Now()))
 	admin := server.client(t, adminKey)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -140,4 +143,14 @@ func awaitFigures(t *testing.T, pushes <-chan client.Push[api.RunFiguresItem], w
 			t.Fatal("the figures never showed what the test waited for")
 		}
 	}
+}
+
+// noonZone names the IANA zone of whole hours from UTC (Etc/GMT, its sign inverted) in whose day
+// now lies near noon.
+func noonZone(now time.Time) string {
+	offset := 12 - now.UTC().Hour() // -11 to +12 hours
+	if offset == 0 {
+		return "Etc/GMT"
+	}
+	return fmt.Sprintf("Etc/GMT%+d", -offset)
 }

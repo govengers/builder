@@ -308,6 +308,7 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 	require.NoError(t, err)
 	var mutex sync.Mutex
 	armed := false
+	var starting *pgx.Conn // the session that wrote the assignment's move, whose commit is held
 	held := make(chan *withholding, 1)
 	resumes := make(gate)
 	close(resumes)
@@ -316,9 +317,14 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 		BeforeStatement: func(connection *pgx.Conn, statement string) {
 			mutex.Lock()
 			defer mutex.Unlock()
-			if statement == "commit" && armed {
+			switch {
+			case armed && strings.HasPrefix(statement, "-- name: MoveRun "):
+				// The run's first move after its sandbox's creation is the assignment's; any other
+				// session's commit (a fact's, a figure's) goes through untouched.
+				armed, starting = false, connection
+			case statement == "commit" && connection == starting:
 				// The assignment's commit goes out; its answer is held back from the client.
-				armed = false
+				starting = nil
 				socket := connection.PgConn().Conn().(*withholding) //nolint:forcetypeassert // the test's dialer made every connection
 				socket.hold()
 				held <- socket
@@ -702,8 +708,12 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{Idle: true},
 	})
 	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
-	ctx, cancel := context.WithTimeout(adminContext(t, application), time.Second)
+	// The mutation's bound starts at its commit: a second from whenever the commit asks, so a loaded
+	// host's slow insert never ends the mutation before the commit it must run into (B81).
+	// Under a real bound of 30 s: a hang before the commit fails the call, not go test's alarm.
+	parent, cancel := context.WithTimeout(adminContext(t, application), 30*time.Second)
 	defer cancel()
+	ctx := boundAtCommit{Context: parent, bound: time.Second}
 
 	_, _, err := application.Engine.Call(ctx, createProject())
 	require.Error(t, err)
@@ -715,6 +725,23 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	var projects int
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM projects").Scan(&projects))
 	require.Zero(t, projects, "the drain ended the held commit before the server led again")
+}
+
+// boundAtCommit is a context whose deadline lies bound after whenever it is asked, never past its
+// parent's: the commit's bound (database.CommitContext reads the deadline at the commit) starts
+// with the commit, and the steps before it run under the parent's real bound only. A context
+// derived from it asks the deadline too, so a later bound it asks for is cut to the parent's.
+type boundAtCommit struct {
+	context.Context //nolint:containedctx // a context that answers its own deadline
+	bound           time.Duration
+}
+
+func (b boundAtCommit) Deadline() (time.Time, bool) {
+	deadline := time.Now().Add(b.bound)
+	if parent, bounded := b.Context.Deadline(); bounded && parent.Before(deadline) {
+		deadline = parent
+	}
+	return deadline, true
 }
 
 // A socket's unit runs on the socket's context, which its close ends; a mutation whose socket
