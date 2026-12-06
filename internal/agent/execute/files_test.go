@@ -24,7 +24,7 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 
 	status := 0
 	outcome := protocol.Held{
-		Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &status}, Digest: "sha256:abc",
+		Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &status}, Digest: "sha256:abc",
 		LogBytes: 11, Stages: json.RawMessage(`{}`),
 	}
 	require.NoError(t, execute.WriteOutcome(directory, outcome))
@@ -32,7 +32,7 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, outcome, read)
 
-	released := protocol.Released{Type: protocol.TypeReleased, Run: run, Fence: 2, Sandbox: uuid.NewString(), Facts: json.RawMessage(`{}`)}
+	released := protocol.Released{Type: protocol.TypeReleased, Assignment: run, Fence: 2, Sandbox: uuid.NewString(), Facts: json.RawMessage(`{}`)}
 	require.NoError(t, execute.WriteReleased(directory, released))
 	readReleased, err := execute.ReadReleased(directory)
 	require.NoError(t, err)
@@ -40,6 +40,67 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 	entries, err := os.ReadDir(directory)
 	require.NoError(t, err)
 	require.Len(t, entries, 2, "no temporary file left")
+}
+
+// A version-1 agent's kept files name the assignment "run"; a version-2 agent reads them unchanged,
+// as an M3 assignment's id is its run's (B130).
+func TestAVersion1AgentsKeptFilesReadUnchanged(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	directory := execute.RunDirectory(t.TempDir(), run)
+	require.NoError(t, os.MkdirAll(directory, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"),
+		[]byte(`{"run":"`+run.String()+`","fence":2,"outcome":{"verdict":"green","exitCode":0,"summary":""},"logBytes":11}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "released"),
+		[]byte(`{"type":"released","run":"`+run.String()+`","fence":2,"sandbox":"s"}`), 0o600))
+
+	outcome, err := execute.ReadOutcome(directory)
+	require.NoError(t, err)
+	require.Equal(t, run, outcome.Assignment)
+	require.Equal(t, int64(2), outcome.Fence)
+	require.Equal(t, "green", outcome.Outcome.Verdict)
+	released, err := execute.ReadReleased(directory)
+	require.NoError(t, err)
+	require.Equal(t, run, released.Assignment)
+	require.Equal(t, "s", released.Sandbox)
+}
+
+// A kept file that names no assignment is an error, never the nil id a hello would be refused for
+// (B86, B130).
+func TestAKeptFileWithoutAnIDIsAnError(t *testing.T) {
+	t.Parallel()
+	directory := execute.RunDirectory(t.TempDir(), uuid.New())
+	require.NoError(t, os.MkdirAll(directory, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), []byte(`{"fence":2}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "released"), []byte(`{"type":"released","fence":2}`), 0o600))
+	_, err := execute.ReadOutcome(directory)
+	require.ErrorContains(t, err, "names no assignment")
+	_, err = execute.ReadReleased(directory)
+	require.ErrorContains(t, err, "names no assignment")
+}
+
+// A version-2 agent's kept files of an M3 assignment name it "run" as well, so a version-1 agent
+// reads them after a downgrade (B130).
+func TestAVersion2AgentsKeptFilesReadAsVersion1(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	directory := execute.RunDirectory(t.TempDir(), run)
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Assignment: run, Fence: 3, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Type: protocol.TypeReleased, Assignment: run, Fence: 3, Sandbox: "s"}))
+	for _, name := range []string{"outcome.json", "released"} {
+		data, err := os.ReadFile(filepath.Join(directory, name)) //nolint:gosec // G304: the test's own directory
+		require.NoError(t, err)
+		var version1 struct { // the fields version 1 reads and checks
+			Run   uuid.UUID `json:"run"`
+			Fence int64     `json:"fence"`
+		}
+		require.NoError(t, json.Unmarshal(data, &version1), name)
+		require.Equal(t, run, version1.Run, name)
+		require.Equal(t, int64(3), version1.Fence, name)
+	}
+	outcome, err := execute.ReadOutcome(directory)
+	require.NoError(t, err)
+	require.Equal(t, run, outcome.Assignment, "and version 2 reads them as before")
 }
 
 // A run's file syncs its directory, then every ancestor up to the data directory, at every write;
@@ -65,13 +126,13 @@ func TestARunsWholePathIsSyncedAtEveryWrite(t *testing.T) { //nolint:paralleltes
 	path := []string{directory, filepath.Join(agentDirectory, "runs"), agentDirectory, data}
 
 	failOnce = agentDirectory
-	require.ErrorContains(t, execute.WriteOutcome(directory, protocol.Held{Run: run, Fence: 1}), "the disk failed")
+	require.ErrorContains(t, execute.WriteOutcome(directory, protocol.Held{Assignment: run, Fence: 1}), "the disk failed")
 	synced = nil
-	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Run: run, Fence: 1}), "the retry")
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Assignment: run, Fence: 1}), "the retry")
 	require.Equal(t, path, synced, "the retry syncs every ancestor again, not only the run's directory")
 
 	synced = nil
-	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Run: run, Fence: 1}))
+	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Assignment: run, Fence: 1}))
 	require.Equal(t, path, synced, "and so does every later write")
 }
 
@@ -88,7 +149,7 @@ func TestAKeptFileIsWrittenWhenItsDirectoryWentInBetween(t *testing.T) { //nolin
 		}
 	}
 	t.Cleanup(func() { *execute.DirectoryMade = nil })
-	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Run: uuid.New(), Fence: 2}))
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Assignment: uuid.New(), Fence: 2}))
 	require.Equal(t, 2, removals)
 	read, err := execute.ReadOutcome(directory)
 	require.NoError(t, err)

@@ -24,11 +24,13 @@ const (
 	RemovedOrphan RemovedKind = "orphan"
 	// RemovedCache is the cache directory of a project that no longer exists.
 	RemovedCache RemovedKind = "cache"
+	// RemovedCacheEntry is an entry of a living project's image cache, evicted over the bound (B70).
+	RemovedCacheEntry RemovedKind = "cache_entry"
 )
 
 // RemovedKinds are every kind, in the order the metrics list them.
 func RemovedKinds() []RemovedKind {
-	return []RemovedKind{RemovedLog, RemovedWorkspace, RemovedRef, RemovedOrphan, RemovedCache}
+	return []RemovedKind{RemovedLog, RemovedWorkspace, RemovedRef, RemovedOrphan, RemovedCache, RemovedCacheEntry}
 }
 
 // DataKind is a part of the data directory whose size housekeeping measures.
@@ -147,6 +149,14 @@ const (
 	HousekeepingPassKey      = "housekeeping.pass"
 	HousekeepingDailyPassKey = "housekeeping.pass.daily"
 )
+
+// CacheBoundKind bounds every project's image caches between the passes (B70): every
+// CacheBoundInterval, on the housekeeping queue; a failed one is left to the next.
+var CacheBoundKind = jobs.NewKind[struct{}]("housekeeping.cache_bound", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 1})
+
+// CacheBoundInterval is how often the image caches are bounded: a busy project grows by a few
+// gigabytes an hour at most, so its caches stay within a few gigabytes of their bound.
+const CacheBoundInterval = 15 * time.Minute
 
 // ConsolidationPayload names the project whose repository's packs a consolidation merges.
 type ConsolidationPayload struct {

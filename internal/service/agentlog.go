@@ -44,20 +44,20 @@ func (d *AgentDispatch) ReceivedLog(key uuid.UUID, _ int64, frame []byte) error 
 	if err != nil {
 		return err
 	}
-	copier := d.copierOf(key, log.Run, log.Fence)
+	copier := d.copierOf(key, log.Assignment, log.Fence)
 	if copier == nil {
 		return nil
 	}
 	size, err := copier.Append(log.Offset, log.Data)
 	switch {
 	case errors.Is(err, runlog.ErrGap):
-		d.askResend(key, log.Run, size)
+		d.askResend(key, log.Assignment, size)
 	case err != nil && !errors.Is(err, runlog.ErrClosed):
 		we := wideevent.Begin(d.emitter, "run.log_copy")
-		we.UUID("run.id", log.Run).UUID("agent.key", key).Failure(err)
+		we.UUID("run.id", log.Assignment).UUID("agent.key", key).Failure(err)
 		we.Emit()
 	}
-	d.copied(log.Run, size)
+	d.copied(log.Assignment, size)
 	return nil
 }
 
@@ -136,7 +136,7 @@ func (d *AgentDispatch) askResend(key, run uuid.UUID, offset int64) {
 	}
 	d.mutex.Unlock()
 	if agent != nil {
-		agent.send(protocol.Resend{Type: protocol.TypeResend, Run: run, Offset: offset})
+		agent.send(protocol.Resend{Type: protocol.TypeResend, Assignment: run, Offset: offset})
 	}
 }
 
@@ -145,7 +145,7 @@ func (d *AgentDispatch) askResend(key, run uuid.UUID, offset int64) {
 // that is no running assignment of the agent with that fence: the record refuses it anyway.
 func (d *AgentDispatch) logNeeded(key uuid.UUID, finished protocol.Finished) int64 {
 	d.mutex.Lock()
-	owner, owned := d.running[finished.Run]
+	owner, owned := d.running[finished.Assignment]
 	d.mutex.Unlock()
 	if !owned || owner.agent != key || owner.fence != finished.Fence {
 		return 0
@@ -157,11 +157,11 @@ func (d *AgentDispatch) logNeeded(key uuid.UUID, finished protocol.Finished) int
 // are asked for when it lacks them (B89).
 func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 	d.mutex.Lock()
-	current := d.copies[end.Run]
+	current := d.copies[end.Assignment]
 	if current == nil {
-		if owner, owned := d.running[end.Run]; owned && owner.agent == key && owner.fence == end.Fence {
+		if owner, owned := d.running[end.Assignment]; owned && owner.agent == key && owner.fence == end.Fence {
 			current = &runCopy{agent: key, fence: end.Fence, end: -1, asked: -1}
-			d.copies[end.Run] = current
+			d.copies[end.Assignment] = current
 		}
 	}
 	if current == nil || current.agent != key || current.fence != end.Fence {
@@ -170,11 +170,11 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 	}
 	current.end = end.Bytes
 	d.mutex.Unlock()
-	if size := d.copySize(end.Run); size < end.Bytes {
-		d.askResend(key, end.Run, size)
+	if size := d.copySize(end.Assignment); size < end.Bytes {
+		d.askResend(key, end.Assignment, size)
 		return
 	}
-	d.copied(end.Run, d.copySize(end.Run))
+	d.copied(end.Assignment, d.copySize(end.Assignment))
 }
 
 // endCopy starts the completion of an ended run's copy (B89): frames of its last fence are taken

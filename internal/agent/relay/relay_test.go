@@ -107,7 +107,7 @@ func newFixture(t *testing.T, settled time.Duration) *fixture {
 func (f *fixture) connect(generation int64, offsets map[uuid.UUID]int64) {
 	welcome := protocol.Welcome{Type: protocol.TypeWelcome, Generation: generation}
 	for run, offset := range offsets {
-		welcome.Assignments = append(welcome.Assignments, protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, LogBytes: offset})
+		welcome.Assignments = append(welcome.Assignments, protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: 1, LogBytes: offset})
 	}
 	f.relay.Welcomed(welcome)
 	f.sender.deliver(generation)
@@ -117,14 +117,14 @@ func (f *fixture) connect(generation int64, offsets map[uuid.UUID]int64) {
 // write writes a whole log for run as the executor does, and ends it.
 func (f *fixture) write(t *testing.T, pair runs.Pair, data []byte) {
 	t.Helper()
-	writer, err := f.logs.Create(pair.Run)
+	writer, err := f.logs.Create(pair.Assignment)
 	require.NoError(t, err)
 	_, err = writer.Write(data)
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
-	f.relay.Opened(pair.Run, pair.Fence)
-	f.logs.End(pair.Run)
-	f.relay.Ended(pair.Run, pair.Fence, writer.Size())
+	f.relay.Opened(pair.Assignment, pair.Fence)
+	f.logs.End(pair.Assignment)
+	f.relay.Ended(pair.Assignment, pair.Fence, writer.Size())
 }
 
 func (f *fixture) awaitCopy(t *testing.T, from int64, want []byte, ends int) {
@@ -148,7 +148,7 @@ func pattern(size int) []byte {
 func TestALogIsCopiedInOrderAndEnded(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
 	data := pattern(150 << 10)
 	fixture.write(t, pair, data)
@@ -160,7 +160,7 @@ func TestALogIsCopiedInOrderAndEnded(t *testing.T) {
 	fixture.connect(1, nil)
 	fixture.awaitCopy(t, 0, data, 1)
 	_, ends = fixture.sender.copied(0)
-	require.Equal(t, []protocol.LogEnd{{Type: protocol.TypeLogEnd, Run: pair.Run, Fence: 1, Bytes: int64(len(data))}}, ends)
+	require.Equal(t, []protocol.LogEnd{{Type: protocol.TypeLogEnd, Assignment: pair.Assignment, Fence: 1, Bytes: int64(len(data))}}, ends)
 	for _, frame := range fixture.sender.logs {
 		require.LessOrEqual(t, len(frame.Data), 64<<10)
 	}
@@ -193,23 +193,23 @@ func (c collectorOf) Collect(metrics chan<- prometheus.Metric) {
 func TestResendAndReconnectResumeAtTheLeadersOffset(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 3}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 3}
 	fixture.relay.Follow(pair, false)
 	fixture.connect(1, nil)
-	writer, err := fixture.logs.Create(pair.Run)
+	writer, err := fixture.logs.Create(pair.Assignment)
 	require.NoError(t, err)
-	fixture.relay.Opened(pair.Run, pair.Fence)
+	fixture.relay.Opened(pair.Assignment, pair.Fence)
 	_, err = writer.Write([]byte("first "))
 	require.NoError(t, err)
 	fixture.awaitCopy(t, 0, []byte("first "), 0)
 	_, err = writer.Write([]byte("second"))
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
-	fixture.logs.End(pair.Run)
-	fixture.relay.Ended(pair.Run, pair.Fence, writer.Size())
+	fixture.logs.End(pair.Assignment)
+	fixture.relay.Ended(pair.Assignment, pair.Fence, writer.Size())
 	fixture.awaitCopy(t, 0, []byte("first second"), 1)
 
-	resend, err := json.Marshal(protocol.Resend{Type: protocol.TypeResend, Run: pair.Run, Offset: 6})
+	resend, err := json.Marshal(protocol.Resend{Type: protocol.TypeResend, Assignment: pair.Assignment, Offset: 6})
 	require.NoError(t, err)
 	fixture.sender.mutex.Lock()
 	fixture.sender.logs, fixture.sender.ends = nil, nil
@@ -220,7 +220,7 @@ func TestResendAndReconnectResumeAtTheLeadersOffset(t *testing.T) {
 	fixture.sender.mutex.Lock()
 	fixture.sender.logs, fixture.sender.ends = nil, nil
 	fixture.sender.mutex.Unlock()
-	fixture.connect(2, map[uuid.UUID]int64{pair.Run: 3})
+	fixture.connect(2, map[uuid.UUID]int64{pair.Assignment: 3})
 	fixture.awaitCopy(t, 3, []byte("st second"), 1)
 }
 
@@ -229,8 +229,8 @@ func TestResendAndReconnectResumeAtTheLeadersOffset(t *testing.T) {
 func TestARestoredLogIsCopiedEndedAndRemovedOnceSettled(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
-	writer, err := fixture.logs.Create(pair.Run)
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
+	writer, err := fixture.logs.Create(pair.Assignment)
 	require.NoError(t, err)
 	_, err = writer.Write([]byte("from before the restart"))
 	require.NoError(t, err)
@@ -240,7 +240,7 @@ func TestARestoredLogIsCopiedEndedAndRemovedOnceSettled(t *testing.T) {
 	fixture.awaitCopy(t, 0, []byte("from before the restart"), 1)
 	fixture.relay.Settled(pair, runs.EndSettled)
 	require.Eventually(t, func() bool {
-		_, err := os.Stat(fixture.logs.Directory(pair.Run))
+		_, err := os.Stat(fixture.logs.Directory(pair.Assignment))
 		return os.IsNotExist(err)
 	}, 5*time.Second, time.Millisecond, "the log goes once settled and ended, and its empty directory with it")
 }
@@ -250,7 +250,7 @@ func TestARestoredLogIsCopiedEndedAndRemovedOnceSettled(t *testing.T) {
 func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, 100*time.Millisecond)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
 	fixture.write(t, pair, []byte("never copied"))
 	fixture.relay.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1})
@@ -258,7 +258,7 @@ func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	fixture.relay.Settled(pair, runs.EndSettled)
 	require.Eventually(t, func() bool {
-		_, err := os.Stat(fixture.logs.Path(pair.Run))
+		_, err := os.Stat(fixture.logs.Path(pair.Assignment))
 		return os.IsNotExist(err)
 	}, 5*time.Second, time.Millisecond)
 	held, ends := fixture.sender.copied(0)
@@ -271,18 +271,18 @@ func TestASettledLogGoesAfterTheBoundWithoutAConnection(t *testing.T) {
 func TestAFinalSettledRemovesTheLogBeforeItReturns(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
-	writer, err := fixture.logs.Create(pair.Run)
+	writer, err := fixture.logs.Create(pair.Assignment)
 	require.NoError(t, err)
-	fixture.relay.Opened(pair.Run, pair.Fence)
+	fixture.relay.Opened(pair.Assignment, pair.Fence)
 	_, err = writer.Write([]byte("of the retired fence"))
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
 	fixture.relay.Settled(pair, runs.EndRetired)
-	_, err = os.Stat(fixture.logs.Directory(pair.Run))
+	_, err = os.Stat(fixture.logs.Directory(pair.Assignment))
 	require.True(t, os.IsNotExist(err), "gone when Settled returned")
-	fixture.relay.Settled(runs.Pair{Run: uuid.New(), Fence: 1}, runs.EndAbandoned) // an unknown pair is ignored
+	fixture.relay.Settled(runs.Pair{Assignment: uuid.New(), Fence: 1}, runs.EndAbandoned) // an unknown pair is ignored
 }
 
 // The removal after a leader's settled, apart from the machine's worker, never takes a log a newer
@@ -290,21 +290,21 @@ func TestAFinalSettledRemovesTheLogBeforeItReturns(t *testing.T) {
 func TestASettledRemovalLeavesANewerFencesLog(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, 50*time.Millisecond)
-	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	older := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(older, false)
 	fixture.write(t, older, []byte("of the older fence"))
 	fixture.connect(1, nil)
 	fixture.awaitCopy(t, 0, []byte("of the older fence"), 0)
 	fixture.sender.deliver(0) // the logEnd fails: the copy waits out the settled bound
-	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
-	writer, err := fixture.logs.Create(older.Run) // the newer fence's log at the same path
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Assignment)))
+	writer, err := fixture.logs.Create(older.Assignment) // the newer fence's log at the same path
 	require.NoError(t, err)
 	_, err = writer.Write([]byte("of the newer fence"))
 	require.NoError(t, err)
 	fixture.relay.Settled(older, runs.EndSettled)
 	time.Sleep(200 * time.Millisecond) // past the bound: the older copy removed what it could
 	require.NoError(t, writer.Close())
-	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	kept, err := os.ReadFile(fixture.logs.Path(older.Assignment))
 	require.NoError(t, err)
 	require.Equal(t, "of the newer fence", string(kept))
 }
@@ -339,7 +339,7 @@ func TestFlushWaitsForTheCopiesWithinItsBound(t *testing.T) {
 	})
 	require.NoError(t, copying.Flush(t.Context()), "nothing to flush without a connection")
 	fixture := &fixture{logs: logs, sender: slow.sender, relay: copying}
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
 	data := pattern(200 << 10)
 	fixture.write(t, pair, data)
@@ -370,7 +370,7 @@ func TestCloseEndsCopiesBetweenFrames(t *testing.T) {
 	copying, err := relay.New(relay.Options{Logs: logs, Sender: slow})
 	require.NoError(t, err)
 	fixture := &fixture{logs: logs, sender: slow.sender, relay: copying}
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
 	fixture.write(t, pair, pattern(300<<10))
 	fixture.connect(1, nil)
@@ -398,7 +398,7 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 	copying, err := relay.New(relay.Options{Logs: logs, Sender: stuck})
 	require.NoError(t, err)
 	fixture := &fixture{logs: logs, sender: stuck.sender, relay: copying}
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
 	fixture.write(t, pair, pattern(100<<10))
 	fixture.connect(1, nil)
@@ -406,7 +406,7 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 	began := time.Now()
 	copying.Settled(pair, runs.EndRetired)
 	require.Less(t, time.Since(began), 10*time.Second, "the next pair does not wait for a stuck send, which waits until the gate opens below")
-	_, err = os.Stat(logs.Directory(pair.Run))
+	_, err = os.Stat(logs.Directory(pair.Assignment))
 	require.True(t, os.IsNotExist(err))
 	close(stuck.gate)
 	copying.Close()
@@ -417,16 +417,16 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 func TestANewPairNeverSendsAnEarlierLogAtThePath(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 2}
-	require.NoError(t, os.MkdirAll(fixture.logs.Directory(pair.Run), 0o750))
-	require.NoError(t, os.WriteFile(fixture.logs.Path(pair.Run), []byte("the earlier fence's"), 0o600))
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 2}
+	require.NoError(t, os.MkdirAll(fixture.logs.Directory(pair.Assignment), 0o750))
+	require.NoError(t, os.WriteFile(fixture.logs.Path(pair.Assignment), []byte("the earlier fence's"), 0o600))
 	fixture.relay.Follow(pair, false)
 	fixture.connect(1, nil)
 	time.Sleep(50 * time.Millisecond) // the copy would read now if it read before the executor opened
 	held, ends := fixture.sender.copied(0)
 	require.Empty(t, held)
 	require.Empty(t, ends)
-	require.NoError(t, os.Remove(fixture.logs.Path(pair.Run))) // the executor replaces what is at the path
+	require.NoError(t, os.Remove(fixture.logs.Path(pair.Assignment))) // the executor replaces what is at the path
 	fixture.write(t, pair, []byte("this pair's"))
 	fixture.awaitCopy(t, 0, []byte("this pair's"), 1)
 }
@@ -436,7 +436,7 @@ func TestANewPairNeverSendsAnEarlierLogAtThePath(t *testing.T) {
 func TestAFollowAfterTheEndStillSendsLogEnd(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.write(t, pair, []byte("ended before its Follow"))
 	fixture.relay.Follow(pair, false)
 	fixture.connect(1, nil)
@@ -450,7 +450,7 @@ func TestAFollowAfterTheEndStillSendsLogEnd(t *testing.T) {
 func TestAReconnectWithoutAnOffsetKeepsTheCopysOwn(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
 	data := pattern(100 << 10)
 	fixture.write(t, pair, data)
@@ -487,7 +487,7 @@ func TestAPanickingCopyIsReportedAndNotAwaited(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(copying.Close)
 	fixture := &fixture{logs: logs, sender: fake.sender, relay: copying}
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	copying.Follow(pair, false)
 	fixture.write(t, pair, []byte("a log"))
 	fixture.connect(1, nil)
@@ -507,16 +507,16 @@ func TestAPanickingCopyIsReportedAndNotAwaited(t *testing.T) {
 func TestTheCopyStopsAtTheLengthTheExecutorNamed(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
-	writer, err := fixture.logs.Create(pair.Run)
+	writer, err := fixture.logs.Create(pair.Assignment)
 	require.NoError(t, err)
-	fixture.relay.Opened(pair.Run, pair.Fence)
+	fixture.relay.Opened(pair.Assignment, pair.Fence)
 	_, err = writer.Write([]byte("durable, then not"))
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
-	fixture.logs.End(pair.Run)
-	fixture.relay.Ended(pair.Run, pair.Fence, int64(len("durable"))) // the sync failed past it
+	fixture.logs.End(pair.Assignment)
+	fixture.relay.Ended(pair.Assignment, pair.Fence, int64(len("durable"))) // the sync failed past it
 	fixture.connect(1, nil)
 	fixture.awaitCopy(t, 0, []byte("durable"), 1)
 	held, ends := fixture.sender.copied(0)
@@ -530,17 +530,17 @@ func TestTheCopyStopsAtTheLengthTheExecutorNamed(t *testing.T) {
 func TestACopyThatNeverOpenedItsLogRemovesNothing(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, 50*time.Millisecond)
-	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	older := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(older, false) // never Opened: it ended before its log
 	fixture.connect(1, nil)
-	writer, err := fixture.logs.Create(older.Run) // the newer pair's log, its writer open
+	writer, err := fixture.logs.Create(older.Assignment) // the newer pair's log, its writer open
 	require.NoError(t, err)
 	_, err = writer.Write([]byte("of the newer pair"))
 	require.NoError(t, err)
 	fixture.relay.Settled(older, runs.EndSettled)
 	time.Sleep(200 * time.Millisecond) // past the older copy's bound
 	require.NoError(t, writer.Close())
-	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	kept, err := os.ReadFile(fixture.logs.Path(older.Assignment))
 	require.NoError(t, err)
 	require.Equal(t, "of the newer pair", string(kept))
 }
@@ -550,11 +550,11 @@ func TestACopyThatNeverOpenedItsLogRemovesNothing(t *testing.T) {
 func TestAnOlderCopyNeverAdoptsTheNewerFile(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, 50*time.Millisecond)
-	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	older := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(older, false)
 	fixture.write(t, older, []byte("of the older pair")) // opened and ended, never sent: no connection yet
-	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
-	writer, err := fixture.logs.Create(older.Run) // the newer pair's log takes the path, its writer open
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Assignment)))
+	writer, err := fixture.logs.Create(older.Assignment) // the newer pair's log takes the path, its writer open
 	require.NoError(t, err)
 	_, err = writer.Write([]byte("of the newer pair, which is longer than the older one"))
 	require.NoError(t, err)
@@ -570,7 +570,7 @@ func TestAnOlderCopyNeverAdoptsTheNewerFile(t *testing.T) {
 	held, _ := fixture.sender.copied(0)
 	require.Equal(t, "of the older pair", string(held), "the older pair's own file goes, the newer pair's bytes never as its")
 	require.NoError(t, writer.Close())
-	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	kept, err := os.ReadFile(fixture.logs.Path(older.Assignment))
 	require.NoError(t, err)
 	require.Equal(t, "of the newer pair, which is longer than the older one", string(kept))
 }
@@ -590,32 +590,32 @@ func TestEveryHeldFileIsGivenBack(t *testing.T) { //nolint:paralleltest // count
 	before := openDescriptors(t)
 	fixture.connect(1, nil)
 	for index := range 20 {
-		settled := runs.Pair{Run: uuid.New(), Fence: 1} // copied to its logEnd, settled
+		settled := runs.Pair{Assignment: uuid.New(), Fence: 1} // copied to its logEnd, settled
 		fixture.relay.Follow(settled, false)
 		fixture.write(t, settled, []byte("settled"))
 		fixture.relay.Settled(settled, runs.EndSettled)
 
-		retired := runs.Pair{Run: uuid.New(), Fence: 1} // retired while its execution writes
+		retired := runs.Pair{Assignment: uuid.New(), Fence: 1} // retired while its execution writes
 		fixture.relay.Follow(retired, false)
-		writer, err := fixture.logs.Create(retired.Run)
+		writer, err := fixture.logs.Create(retired.Assignment)
 		require.NoError(t, err)
-		fixture.relay.Opened(retired.Run, retired.Fence)
+		fixture.relay.Opened(retired.Assignment, retired.Fence)
 		fixture.relay.Settled(retired, runs.EndRetired)
 		require.NoError(t, writer.Close())
-		fixture.relay.Ended(retired.Run, retired.Fence, writer.Size())
+		fixture.relay.Ended(retired.Assignment, retired.Fence, writer.Size())
 
-		early := runs.Pair{Run: uuid.New(), Fence: 1} // abandoned before its execution opened its log
+		early := runs.Pair{Assignment: uuid.New(), Fence: 1} // abandoned before its execution opened its log
 		fixture.relay.Follow(early, false)
 		fixture.relay.Settled(early, runs.EndAbandoned)
 		fixture.write(t, early, []byte("opened after its end"))
 
-		twice := runs.Pair{Run: uuid.New(), Fence: 1} // Opened twice, before its Follow
+		twice := runs.Pair{Assignment: uuid.New(), Fence: 1} // Opened twice, before its Follow
 		fixture.write(t, twice, []byte("twice"))
-		fixture.relay.Opened(twice.Run, twice.Fence)
+		fixture.relay.Opened(twice.Assignment, twice.Fence)
 		fixture.relay.Follow(twice, false)
 		fixture.relay.Settled(twice, runs.EndSettled)
 
-		unfollowed := runs.Pair{Run: uuid.New(), Fence: 1} // events, then a Settled without a Follow
+		unfollowed := runs.Pair{Assignment: uuid.New(), Fence: 1} // events, then a Settled without a Follow
 		fixture.write(t, unfollowed, []byte("never followed"))
 		fixture.relay.Settled(unfollowed, runs.EndSettled)
 		_ = index
@@ -623,12 +623,12 @@ func TestEveryHeldFileIsGivenBack(t *testing.T) { //nolint:paralleltest // count
 	require.Eventually(t, func() bool { return openDescriptors(t) <= before }, 10*time.Second, 10*time.Millisecond,
 		"every held file given back: %d open against %d before", openDescriptors(t), before)
 
-	restored := runs.Pair{Run: uuid.New(), Fence: 1} // restored, then the relay closes with it open
-	require.NoError(t, os.MkdirAll(fixture.logs.Directory(restored.Run), 0o750))
-	require.NoError(t, os.WriteFile(fixture.logs.Path(restored.Run), []byte("restored"), 0o600))
+	restored := runs.Pair{Assignment: uuid.New(), Fence: 1} // restored, then the relay closes with it open
+	require.NoError(t, os.MkdirAll(fixture.logs.Directory(restored.Assignment), 0o750))
+	require.NoError(t, os.WriteFile(fixture.logs.Path(restored.Assignment), []byte("restored"), 0o600))
 	fixture.sender.deliver(0) // nothing goes: the copy stays open until Close
 	fixture.relay.Follow(restored, true)
-	pending := runs.Pair{Run: uuid.New(), Fence: 1} // Opened, never followed, when the relay closes
+	pending := runs.Pair{Assignment: uuid.New(), Fence: 1} // Opened, never followed, when the relay closes
 	fixture.write(t, pending, []byte("pending"))
 	fixture.relay.Close()
 	require.LessOrEqual(t, openDescriptors(t), before, "Close gives back what copies and pending pairs held")
@@ -639,11 +639,11 @@ func TestEveryHeldFileIsGivenBack(t *testing.T) { //nolint:paralleltest // count
 func TestAPairWithoutItsFileIsNoFlushWait(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	pair := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(pair, false)
 	fixture.connect(1, nil)
-	fixture.relay.Opened(pair.Run, pair.Fence) // the path is gone already: nothing opens
-	fixture.relay.Ended(pair.Run, pair.Fence, 5000)
+	fixture.relay.Opened(pair.Assignment, pair.Fence) // the path is gone already: nothing opens
+	fixture.relay.Ended(pair.Assignment, pair.Fence, 5000)
 	bounded, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	require.NoError(t, fixture.relay.Flush(bounded))
@@ -656,13 +656,13 @@ func TestAPairWithoutItsFileIsNoFlushWait(t *testing.T) {
 func TestAFinalSettledRemovesOnlyThePairsFile(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, time.Minute)
-	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	older := runs.Pair{Assignment: uuid.New(), Fence: 1}
 	fixture.relay.Follow(older, false)
 	fixture.write(t, older, []byte("of the older pair"))
-	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
-	require.NoError(t, os.WriteFile(fixture.logs.Path(older.Run), []byte("of the newer pair"), 0o600))
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Assignment)))
+	require.NoError(t, os.WriteFile(fixture.logs.Path(older.Assignment), []byte("of the newer pair"), 0o600))
 	fixture.relay.Settled(older, runs.EndRetired)
-	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	kept, err := os.ReadFile(fixture.logs.Path(older.Assignment))
 	require.NoError(t, err)
 	require.Equal(t, "of the newer pair", string(kept))
 }

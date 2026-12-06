@@ -174,8 +174,11 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	if outcome != "" {
 		return uuid.Nil, 0, outcome
 	}
+	// The leader reads the architecture from its connection's event until W11's dispatch keeps it (B130).
+	wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64)
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs,
+		Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes},
 	}, socket)
 	if err != nil {
@@ -221,8 +224,8 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 // heldRuns are the runs a hello holds, with their fences and the outcomes the agent kept (B86).
 func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
 	held := make([]model.HeldRun, 0, len(hello.Holding))
-	for _, run := range hello.HeldRuns() {
-		entry := model.HeldRun{Run: run.Run, Fence: run.Fence}
+	for _, run := range hello.HeldAssignments() {
+		entry := model.HeldRun{Run: run.Assignment, Fence: run.Fence}
 		if run.Outcome != nil {
 			entry.Verdict = &model.AgentVerdict{
 				Agent: key, Fence: run.Fence, Digest: run.Digest, LogBytes: run.LogBytes, AgentStages: run.Stages,
@@ -238,7 +241,7 @@ func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
 func abandonedRuns(hello *protocol.Hello) []model.HeldRun {
 	abandoned := make([]model.HeldRun, 0, len(hello.Abandoned))
 	for _, run := range hello.Abandoned {
-		abandoned = append(abandoned, model.HeldRun{Run: run.Run, Fence: run.Fence})
+		abandoned = append(abandoned, model.HeldRun{Run: run.Assignment, Fence: run.Fence})
 	}
 	return abandoned
 }

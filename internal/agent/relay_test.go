@@ -45,28 +45,28 @@ func (l loggingRuns) Execute(ctx context.Context, assign protocol.Assign, starte
 	if l.untilCancelled {
 		<-ctx.Done()
 	}
-	writer, err := l.logs.Create(assign.Run)
+	writer, err := l.logs.Create(assign.Assignment)
 	if err != nil {
 		panic(err)
 	}
-	l.relay.Load().Opened(assign.Run, assign.Fence)
+	l.relay.Load().Opened(assign.Assignment, assign.Fence)
 	for written := 0; written < len(l.output); written += 32 << 10 { // the runner's output in frames
 		_, _ = writer.Write(l.output[written:min(written+32<<10, len(l.output))])
 	}
 	if err := writer.CloseDurably(); err != nil {
 		panic(err)
 	}
-	l.logs.End(assign.Run)
-	l.relay.Load().Ended(assign.Run, assign.Fence, writer.Size())
+	l.logs.End(assign.Assignment)
+	l.relay.Load().Ended(assign.Assignment, assign.Fence, writer.Size())
 	if l.executed != nil {
-		l.executed <- assign.Run
+		l.executed <- assign.Assignment
 	}
 	exit := 0
 	return runs.Execution{
 		Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}, Digest: "sha256:" + string(make64('a')), LogBytes: writer.Size(),
 		Stages: json.RawMessage(`{}`),
 		Release: func(context.Context) (runs.Release, error) {
-			return runs.Release{Sandbox: "sandbox-" + assign.Run.String()}, nil
+			return runs.Release{Sandbox: "sandbox-" + assign.Assignment.String()}, nil
 		},
 	}
 }
@@ -121,6 +121,7 @@ func startHostRecorded(
 	recorded = newEvents()
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
@@ -244,4 +245,13 @@ func TestAStopMidCopyDeliversTheLog(t *testing.T) {
 			t.Log(fields)
 		}
 	}
+	recorded.mutex.Lock()
+	defer recorded.mutex.Unlock()
+	var closes []any
+	for _, fields := range recorded.fields {
+		if fields["name"] == "agent.stop" {
+			closes = append(closes, fields["agent"].(map[string]any)["close"])
+		}
+	}
+	require.Equal(t, []any{socket.StopAnswered}, closes, "the leader answered the stop's close: it read the tail first (B89)")
 }
