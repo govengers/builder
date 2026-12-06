@@ -399,3 +399,28 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Equal(t, unit, dispatch.units[unit.ID])
 }
+
+// A start or a resume arms the grace of every agent that has queued units pinned to it and no
+// connection, so a lost one is told lost although it holds nothing (B85, PR 4); a connected one
+// gets none.
+func TestAPinnedAgentWithoutAConnectionGetsItsGrace(t *testing.T) {
+	t.Parallel()
+	dispatch, connected := newDispatchOf(t, &recordingConnection{})
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	dispatch.hub = &AgentHub{grace: 75 * time.Second}
+	lost := uuid.New()
+
+	dispatch.mutex.Lock()
+	dispatch.pinned([]uuid.UUID{lost, connected.key})
+	_, armed := dispatch.graces[lost]
+	_, armedConnected := dispatch.graces[connected.key]
+	dispatch.mutex.Unlock()
+
+	require.True(t, armed)
+	require.False(t, armedConnected)
+	require.Equal(t, []time.Duration{75 * time.Second}, delays)
+}
