@@ -150,9 +150,10 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 
 // NewDispatcher checks the options and builds its Scheduler.
 func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
-	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil || options.Sandboxes == nil ||
-		options.Logs == nil || options.ChangeFeed == nil || options.Emitter == nil || options.WaitingDeadline <= 0 || options.Registerer == nil {
-		return nil, errors.New("dispatcher: the services, Sandboxes, Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
+	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil ||
+		(options.Agents == nil && options.Sandboxes == nil) || options.Logs == nil || options.ChangeFeed == nil || options.Emitter == nil ||
+		options.WaitingDeadline <= 0 || options.Registerer == nil {
+		return nil, errors.New("dispatcher: the services, Sandboxes (without Agents), Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
 	}
 	dispatcher := &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,

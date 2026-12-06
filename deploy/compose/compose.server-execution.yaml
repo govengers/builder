@@ -1,0 +1,27 @@
+# A host that still runs M1's executor, the server's own (EXECUTION=server), until it switches to agents
+# (docs/deployment.md, "Switching to agents"); W8g-2 removes this file with M1. Its .env names both files, so
+# every plain command takes them:
+#
+#   COMPOSE_FILE=compose.yaml:compose.server-execution.yaml
+#
+# The server gets back the Docker socket and its group, which compose.yaml's server no longer has, and the agent's
+# profile stays off.
+services:
+  server:
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
+    environment:
+      EXECUTION: server
+      # M1's executor's settings, the same as compose.yaml's server passes today, named here so this file alone
+      # says what an unswitched host runs with (W8g-2 removes both with M1)
+      DOCKER_BINARY: docker
+      DOCKER_ENGINE_API: "true"
+      RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
+      SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
+      SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}
+      SANDBOX_TMPFS_MEBIBYTES: ${SANDBOX_TMPFS_MEBIBYTES:-4096}
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock

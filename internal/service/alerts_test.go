@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -63,16 +64,35 @@ var (
 )
 
 // TestTheAlertsUseOnlyRegisteredMetrics reads the alert rules and proves every series and label
-// they use is one the server registers: a renamed metric or label fails here, not silently in
-// Prometheus. Firing and recovery of the rules need promtool (TODO.md).
+// they use is one the server registers, with the agents or with M1's executor (EXECUTION, B80; a
+// rule may fit one of them, as the slots' gauges are M1's scheduler's): a renamed metric or label
+// fails here, not silently in Prometheus. Firing and recovery of the rules need promtool (TODO.md).
 func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 	t.Parallel()
 	registered := &describedMetrics{registry: prometheus.NewRegistry(), labels: map[string][]string{}}
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, Registerer: registered})
-	_, err := server.NewChangeFeedErrors(application.Events, registered)
-	require.NoError(t, err)
-	_, err = service.NewOriginMetrics(registered, server.Namespace) // main registers them with the origin service
-	require.NoError(t, err)
+	for _, onAgents := range []bool{false, true} {
+		modes := &describedMetrics{registry: prometheus.NewRegistry(), labels: registered.labels}
+		application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, OnAgents: onAgents, Registerer: modes})
+		_, err := server.NewChangeFeedErrors(application.Events, modes)
+		require.NoError(t, err)
+		_, err = service.NewOriginMetrics(modes, server.Namespace) // main registers them with the origin service
+		require.NoError(t, err)
+		require.NoError(t, server.RegisterExecution(modes, "agent")) // main registers it at the start
+		_, err = leadership.NewMetrics(modes, server.Namespace)      // main registers them with the leadership
+		require.NoError(t, err)
+		// the agents' hub registers on a registry of its own in the test application, as main's does
+		families, err := application.AgentMetrics.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			var labels []string
+			if metrics := family.GetMetric(); len(metrics) > 0 {
+				for _, pair := range metrics[0].GetLabel() {
+					labels = append(labels, pair.GetName())
+				}
+			}
+			registered.labels[family.GetName()] = labels
+		}
+	}
 
 	content, err := os.ReadFile("../../deploy/prometheus/alerts.yml")
 	require.NoError(t, err)
@@ -92,7 +112,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 8, alerts, "every rule read")
+	require.Equal(t, 10, alerts, "every rule read")
 }
 
 // requireRegistered fails the test when the expression of the alert uses a metric or a label the

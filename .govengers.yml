@@ -14,6 +14,12 @@ exceptions:
       an Int of gibibytes, RUN_RETENTION_DAYS an Int
       of days, HOUSEKEEPING_AT a String read as HH:MM in main: the released
       govengers/config (v2.0.0) has no Duration, size or time-of-day value yet (docs/dependencies.md).
+  - rule: DEP-006
+    reason: >-
+      docker/server.Dockerfile builds two executables into one image, the server and `builder` (design B101, W8g):
+      compose's `agent` service runs the same image as `/builder agent`, and the agent mounts that binary into its
+      sandboxes as their runner (B87), so the agent's and the server's versions always match. Goes when the agent
+      gets an image of its own (W16, agents on other hosts).
   - rule: DEP-003
     reason: >-
       The server runs git (receive-pack, the pre-receive hook in sh, the checkout of a run) and the container

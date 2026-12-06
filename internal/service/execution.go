@@ -112,8 +112,10 @@ type ExecutionService struct {
 // DataDirectory holds the caches at cache/<project id>/<name>; ExecutionPolicy is the fingerprint
 // of what the runs execute under (model.ExecutionPolicy), recorded on each (B74).
 type ExecutionServiceOptions struct {
-	RunService      *RunService
-	Remote          Remote
+	RunService *RunService
+	Remote     Remote
+	// Sandboxes are M1's executor's (EXECUTION=server); nil with the agents (B80, W8g), whose server
+	// executes nothing and keeps the service for its stages, its failures and its runs' ends.
 	Sandboxes       Sandboxes
 	Logs            *runlog.Logs
 	DataDirectory   string
@@ -177,9 +179,9 @@ func newExecutionMetrics(namespace string) executionMetrics {
 
 // NewExecutionService fails without a dependency or when its metrics are registered already.
 func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, error) {
-	if options == nil || options.RunService == nil || options.Remote == nil || options.Sandboxes == nil || options.Logs == nil ||
+	if options == nil || options.RunService == nil || options.Remote == nil || options.Logs == nil ||
 		!filepath.IsAbs(options.DataDirectory) || options.ExecutionPolicy == "" || options.Emitter == nil || options.Registerer == nil {
-		return nil, errors.New("execution service: RunService, Remote, Sandboxes, Logs, an absolute DataDirectory, ExecutionPolicy, Emitter and Registerer are required")
+		return nil, errors.New("execution service: RunService, Remote, Logs, an absolute DataDirectory, ExecutionPolicy, Emitter and Registerer are required")
 	}
 	metrics := newExecutionMetrics(options.Namespace)
 	for _, collector := range []prometheus.Collector{metrics.finished, metrics.duration, metrics.stages, metrics.logBytes, metrics.failures, metrics.readFailures} {

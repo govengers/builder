@@ -75,6 +75,8 @@ export default async function setup(): Promise<() => Promise<void>> {
       LISTEN_ADDRESS: '127.0.0.1:0', METRICS_ADDRESS: '127.0.0.1:0', READINESS_DELAY_SECONDS: '0',
       DATA_DIRECTORY: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-')), DOCKER_BINARY: resolve(import.meta.dirname, '..', fakeDocker),
       FAKEDOCKER_STATE: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-')),
+      // M1's executor over the fake runtime, which the server's default no longer is (W8g)
+      EXECUTION: 'server',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })

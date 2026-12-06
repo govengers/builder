@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/govengers/config/v2"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -74,7 +75,6 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 		"supported":           {runner: engineRunner{version: "29.6.1"}, reported: true},
 		"old":                 {runner: engineRunner{version: "28.0.4"}},
 		"malformed":           {runner: engineRunner{version: "29.6.1garbage"}},
-		"failed read":         {runner: engineRunner{fail: true}},
 		"a newer pre-release": {runner: engineRunner{version: "29.7.0-rc1"}, reported: true},
 	}
 	for name, testCase := range cases {
@@ -85,7 +85,7 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 			var events bytes.Buffer
 			registry := prometheus.NewRegistry()
 
-			require.NoError(t, reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), registry), "never fatal")
+			require.NoError(t, reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), registry), "an old engine is no failure")
 
 			var event map[string]any
 			require.NoError(t, json.Unmarshal(events.Bytes(), &event))
@@ -94,9 +94,6 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 			require.Equal(t, testCase.reported, engine["reports_every_memory_kill"])
 			require.Equal(t, docker.MinimumReliableEngine, engine["minimum_reliable"])
 			require.Equal(t, !testCase.reported, event["degraded"] == true)
-			if testCase.runner.fail {
-				require.NotEmpty(t, engine["error"])
-			}
 			expected := 0.0
 			if testCase.reported {
 				expected = 1
@@ -104,6 +101,19 @@ func TestTheStartSaysWhetherTheEngineReportsEveryMemoryKill(t *testing.T) {
 			require.InDelta(t, expected, gaugeValue(t, registry), 0)
 		})
 	}
+}
+
+// An engine the server cannot read at all fails a start that executes on it, and names the
+// override file a compose host lacks then (W8g).
+func TestAnUnreachableEngineFailsTheStart(t *testing.T) {
+	t.Parallel()
+	sandboxes, err := docker.New(&docker.Options{Runner: engineRunner{fail: true}, Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 20, Processes: 1})
+	require.NoError(t, err)
+	var events bytes.Buffer
+	err = reportEngine(sandboxes, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &events}), prometheus.NewRegistry())
+	require.ErrorContains(t, err, "compose.server-execution.yaml")
+	require.Contains(t, events.String(), `"startup.runtime"`)
+	require.Contains(t, events.String(), "Cannot connect to the Docker daemon")
 }
 
 // gaugeValue is the value of the registry's one gauge, builder_runtime_memory_kills_reported.
@@ -209,4 +219,60 @@ func TestAFailedReleaseOfTheDataLockIsTold(t *testing.T) {
 	release := told[0]["data_lock"].(map[string]any)
 	require.Contains(t, fmt.Sprint(release["unlock_error"]), "an injected failure")
 	require.Equal(t, "the lock goes with the process's end", release["fallback"])
+}
+
+// With the agents the server reaches no container runtime: it builds no client and asks no engine,
+// so its container needs no socket (B80, W8g). M1's executor still needs one.
+func TestTheServerReachesNoRuntimeWithTheAgents(t *testing.T) {
+	t.Parallel()
+	values := executionConfiguration{
+		executionMode: executionAgent, dataDirectory: t.TempDir(), dockerProgram: "/nowhere/podman", dockerEngineAPI: true,
+		runsAtOnce: 1, sandboxCPUs: 1, sandboxMemoryMebibytes: 64, sandboxProcesses: 1, packMaximumMebibytes: 1,
+	}
+	reached, err := newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	require.NoError(t, err, "no engine is asked for")
+	require.Nil(t, reached.sandboxes)
+	require.True(t, reached.serverSandboxes() == nil, "a nil interface, not a nil pointer in one")
+	require.True(t, reached.images() == nil, "a nil interface, not a nil pointer in one")
+	require.Nil(t, reached.sandboxPolicy())
+
+	values.executionMode, values.dataDirectory = executionServer, t.TempDir()
+	_, err = newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	require.ErrorIs(t, err, docker.ErrEngineUnreachable, "M1's executor needs its engine")
+}
+
+// EXECUTION defaults to the agents since W8g, and the server knows whether the default chose: an
+// unset EXECUTION switched a host with its upgrade, which its start says (docs/deployment.md).
+func TestTheExecutionDefaultsToTheAgentsAndSaysSo(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
+	t.Setenv("EXECUTION", "")
+	require.NoError(t, os.Unsetenv("EXECUTION")) // t.Setenv restores it after the test
+	values, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+	require.NoError(t, err)
+	require.Equal(t, executionAgent, values.execution.executionMode)
+	require.True(t, values.execution.executionDefaulted)
+
+	t.Setenv("EXECUTION", "server")
+	values, err = loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+	require.NoError(t, err)
+	require.Equal(t, executionServer, values.execution.executionMode)
+	require.False(t, values.execution.executionDefaulted)
+
+	var said map[string]any
+	registry := prometheus.NewRegistry()
+	require.NoError(t, reportExecution(wideevent.EmitterFunc(func(we *wideevent.Event) { said = we.FieldsMap() }), registry, values.execution))
+	require.Equal(t, map[string]any{"mode": "server", "defaulted": false}, said["execution"])
+	require.Nil(t, said["degraded"], "a chosen mode is no degraded start")
+	defaulted := values.execution
+	defaulted.executionMode, defaulted.executionDefaulted = executionAgent, true
+	require.NoError(t, reportExecution(wideevent.EmitterFunc(func(we *wideevent.Event) { said = we.FieldsMap() }), prometheus.NewRegistry(), defaulted))
+	require.Equal(t, true, said["degraded"], "the default's choice stands out")
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	modes := map[string]float64{}
+	for _, metric := range families[0].GetMetric() {
+		modes[metric.GetLabel()[0].GetValue()] = metric.GetGauge().GetValue()
+	}
+	require.Equal(t, "builder_execution", families[0].GetName())
+	require.Equal(t, map[string]float64{"agent": 0, "server": 1}, modes)
 }

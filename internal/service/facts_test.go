@@ -2,11 +2,14 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/auth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -151,6 +154,43 @@ func TestTheCatchUpWritesEveryMissingFactWithinTheRetention(t *testing.T) {
 	fixture.finished(t)
 	require.NoError(t, fixture.facts.Housekeep(t.Context()))
 	require.Equal(t, 3, fixture.factCount(t), "the daily housekeeping catches up as well")
+}
+
+// unitFactsOf answers the unit attempts of every run as one attempt of one unit, or fails.
+type unitFactsOf struct{ failing *atomic.Bool }
+
+func (u unitFactsOf) UnitFacts(_ context.Context, runs []uuid.UUID) (map[uuid.UUID][]model.UnitAttemptFact, error) {
+	if u.failing.Load() {
+		return nil, errors.New("the units are not readable")
+	}
+	units := map[uuid.UUID][]model.UnitAttemptFact{}
+	for _, run := range runs {
+		units[run] = []model.UnitAttemptFact{{Unit: "example.com/m/a", Directory: "a", Attempt: 1, Source: model.UnitReplayed, Outcome: model.VerdictGreen}}
+	}
+	return units, nil
+}
+
+// A run's fact is never written without its units' facts: while its units cannot be read, the run
+// has no fact, and the catch-up writes both once they can (B129).
+func TestARunsFactWaitsForItsUnitsFacts(t *testing.T) {
+	t.Parallel()
+	fixture := newFactFixture(t)
+	failing := &atomic.Bool{}
+	failing.Store(true)
+	facts, err := service.NewFactService(&service.FactServiceOptions{
+		FactRepository: fixture.repositories.Facts, Emitter: fixture.events, RetentionDays: 30, UnitFacts: unitFactsOf{failing: failing},
+	})
+	require.NoError(t, err)
+	fixture.finished(t)
+
+	require.Error(t, facts.CatchUp(t.Context()))
+	require.Zero(t, fixture.factCount(t), "no run fact without its units' facts")
+	require.Zero(t, fixture.count(t, "SELECT count(*) FROM unit_attempt_facts_all"))
+
+	failing.Store(false)
+	require.NoError(t, facts.CatchUp(t.Context()))
+	require.Equal(t, 1, fixture.factCount(t))
+	require.Equal(t, 1, fixture.count(t, "SELECT count(*) FROM unit_attempt_facts_all"), "written with it")
 }
 
 func TestAResyncAsksTheWriterForACatchUp(t *testing.T) {

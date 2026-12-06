@@ -43,6 +43,12 @@ func declaredSettings(t *testing.T) map[string]setting {
 	t.Helper()
 	files, err := filepath.Glob("*.go")
 	require.NoError(t, err)
+	return declaredIn(t, files)
+}
+
+// declaredIn is declaredSettings of the source files named.
+func declaredIn(t *testing.T, files []string) map[string]setting {
+	t.Helper()
 	declared := map[string]setting{}
 	fileSet := token.NewFileSet()
 	for _, name := range files {
@@ -276,6 +282,36 @@ func TestComposePassesEverySettingWithItsDefault(t *testing.T) {
 	}
 }
 
+// compose.yaml chooses no EXECUTION: an .env without it (one from before the agents) fails every
+// command, so an upgrade never switches a host by accident (W8g-1).
+func TestComposeRequiresExecution(t *testing.T) {
+	t.Parallel()
+	require.Regexp(t, `^\$\{EXECUTION:\?set EXECUTION in \.env`, composeEnvironment(t)["EXECUTION"], "required, no default")
+}
+
+// agentSource is the agent's settings' source (cmd/builder, loadAgentSettings).
+const agentSource = "../builder/agent.go"
+
+// The agent's service passes every setting of the agent and nothing else, each ${NAME:-default}
+// with the agent's own default: a value in .env reaches the agent (W8g).
+func TestComposePassesEveryAgentSettingWithItsDefault(t *testing.T) {
+	t.Parallel()
+	declared := declaredIn(t, []string{agentSource})
+	services, _ := readCompose(t)
+	environment := services["agent"].Environment
+	forwarded := slices.DeleteFunc(slices.Sorted(maps.Keys(environment)), func(name string) bool {
+		return slices.Contains(runtimeVariables, name)
+	})
+	require.Equal(t, slices.Sorted(maps.Keys(declared)), forwarded, "the agent's environment in compose.yaml: every setting, nothing else")
+	for name, value := range environment {
+		match := interpolation.FindStringSubmatch(value)
+		if match == nil || match[1] != name || match[2] == "" || match[0]+"}" != value {
+			continue // a value compose fixes or composes
+		}
+		require.Equal(t, declared[name].defaultValue, match[3], "compose.yaml's default of the agent's %s", name)
+	}
+}
+
 func TestTheEnvironmentExampleHoldsWhatComposeReadsWithItsDefaults(t *testing.T) {
 	t.Parallel()
 	variables := composeVariables(t)
@@ -312,4 +348,42 @@ func TestTheDataDirectoryIsMountedAtTheSamePath(t *testing.T) {
 func TestTheServersTmpfsDefaultIsTheAgents(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, strconv.Itoa(model.DefaultSandboxTmpfsMebibytes), declaredSettings(t)["SANDBOX_TMPFS_MEBIBYTES"].defaultValue)
+	require.Equal(t, strconv.Itoa(model.DefaultSandboxTmpfsMebibytes), declaredIn(t, []string{agentSource})["SANDBOX_TMPFS_MEBIBYTES"].defaultValue)
+}
+
+// serverExecutionFile is the override a host that still runs M1's executor adds (W8g-1).
+const serverExecutionFile = "../../deploy/compose/compose.server-execution.yaml"
+
+// compose.server-execution.yaml alone makes the merged server M1's (W8g-1): EXECUTION=server, the
+// Docker socket and its group, which compose.yaml's server no longer has, and M1's executor's
+// settings with compose.yaml's defaults, so the merge of both files is an unswitched host's server.
+func TestTheServerExecutionOverrideGivesTheServerBackWhatM1Needs(t *testing.T) {
+	t.Parallel()
+	content, err := os.ReadFile(serverExecutionFile)
+	require.NoError(t, err)
+	var override struct {
+		Services map[string]struct {
+			GroupAdd    []string          `yaml:"group_add"`
+			Environment map[string]string `yaml:"environment"`
+			Volumes     []composeVolume   `yaml:"volumes"`
+		} `yaml:"services"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &override))
+	require.Len(t, override.Services, 1, "the server only: the agent's profile stays off")
+	server := override.Services["server"]
+	require.Equal(t, "server", server.Environment["EXECUTION"])
+	require.Contains(t, server.Volumes, composeVolume{Type: "bind", Source: "/var/run/docker.sock", Target: "/var/run/docker.sock"})
+	require.Len(t, server.GroupAdd, 1)
+	require.Contains(t, server.GroupAdd[0], "${DOCKER_GID:?")
+
+	base := composeEnvironment(t)
+	for _, name := range []string{"DOCKER_BINARY", "DOCKER_ENGINE_API", "RUNS_AT_ONCE", "SANDBOX_CPUS", "SANDBOX_MEMORY_MEBIBYTES", "SANDBOX_PROCESSES", "SANDBOX_TMPFS_MEBIBYTES"} {
+		require.Equal(t, base[name], server.Environment[name], "M1's %s as compose.yaml passes it", name)
+	}
+	services, _ := readCompose(t)
+	for _, volume := range services["server"].Volumes {
+		var mount composeVolume
+		require.NoError(t, volume.Decode(&mount))
+		require.NotEqual(t, "/var/run/docker.sock", mount.Source, "compose.yaml's server has no socket (W8g-1)")
+	}
 }
