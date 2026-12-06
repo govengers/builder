@@ -60,10 +60,13 @@ type Options struct {
 	CPUs        int
 	MemoryBytes int64
 	Processes   int
-	Instance    string
-	Labels      map[string]string
-	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
-	ExitBound   time.Duration
+	// TmpfsBytes is the size of the tmpfs every sandbox mounts at /tmp, 0 for none (B70); it must fit
+	// half of MemoryBytes (model.CheckSandboxTmpfs).
+	TmpfsBytes int64
+	Instance   string
+	Labels     map[string]string
+	AfterFunc  func(delay time.Duration, work func()) (stop func() bool)
+	ExitBound  time.Duration
 	// Socket is the runtime's Engine API (a unix socket's path, EngineSocket): the image's digest
 	// of an answer (B74) is asked there in one round trip, and every command line runs pinned to
 	// it; empty asks the command line, as its environment and configuration say.
@@ -83,6 +86,9 @@ type Sandboxes struct {
 func New(options *Options) (*Sandboxes, error) {
 	if options == nil || options.Runner == nil || options.Program == "" || options.Instance == "" || options.CPUs < 1 || options.MemoryBytes < 1 || options.Processes < 1 {
 		return nil, errors.New("docker: Options needs the Runner, the Program, the Instance and positive CPUs, MemoryBytes and Processes")
+	}
+	if err := model.CheckSandboxTmpfs(options.TmpfsBytes, options.MemoryBytes); err != nil { // bytes as the caller set them
+		return nil, fmt.Errorf("docker: TmpfsBytes %d of MemoryBytes %d: %w", options.TmpfsBytes, options.MemoryBytes, err)
 	}
 	resolved := *options
 	if resolved.AfterFunc == nil {
@@ -245,6 +251,9 @@ func (s *Sandboxes) Policy() []string {
 		// command did not start or was killed for memory, never the sandbox's output.
 		"--user", user, "--workdir", workspace,
 		"--env", "HOME=" + home, "--env", "CI=true",
+	}
+	if s.options.TmpfsBytes > 0 {
+		arguments = append(arguments, "--tmpfs", model.SandboxTmpfsPath+":"+model.SandboxTmpfsOptions(s.options.TmpfsBytes))
 	}
 	for _, cache := range model.SandboxCaches {
 		arguments = append(arguments, "--env", cache.Variable+"=/cache/"+cache.Name)
