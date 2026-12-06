@@ -159,6 +159,7 @@ type Run struct {
 	ReportedAt         *time.Time
 	Units              []byte
 	AgentStages        []byte
+	RequestID          *uuid.UUID
 }
 
 type RunFact struct {

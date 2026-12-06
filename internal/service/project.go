@@ -36,9 +36,14 @@ type resetFence interface {
 	FenceContext(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
-// fetchRequests ask for a fetch of a project's origin (OriginService).
-type fetchRequests interface {
+// fetchRequester asks for a fetch of a project's origin (OriginService).
+type fetchRequester interface {
 	Request(project uuid.UUID)
+}
+
+// fetchRequests ask for a fetch and say whether the server can mirror at all (OriginService).
+type fetchRequests interface {
+	fetchRequester
 	// Mirrors is nil when the server can mirror an origin, the reason otherwise (B111).
 	Mirrors() error
 }

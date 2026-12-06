@@ -383,9 +383,9 @@ func TestExpiredRowsGoWhateverAnAttachDoes(t *testing.T) {
 // stageDay stages a day as the maintenance does before its attach, and drains it.
 func (f *factFixture) stageDay(t *testing.T, day string) {
 	t.Helper()
-	_, err := f.pool.Exec(t.Context(), "SELECT builder_run_facts_stage_day($1::date)", day)
+	_, err := f.pool.Exec(t.Context(), "SELECT builder_facts_stage_day('run_facts', $1::date)", day)
 	require.NoError(t, err)
-	_, err = f.pool.Exec(t.Context(), "SELECT builder_run_facts_drain_day($1::date, 100)", day)
+	_, err = f.pool.Exec(t.Context(), "SELECT builder_facts_drain_day('run_facts', $1::date, 100)", day)
 	require.NoError(t, err)
 }
 
@@ -455,15 +455,15 @@ func TestTheAttachOfAStagedDayScansNothing(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, connection.Close(context.WithoutCancel(t.Context()))) }()
 	for _, statement := range []string{
-		"SELECT builder_run_facts_stage_day($1::date)", "SELECT builder_run_facts_drain_day($1::date, 100)",
-		"SELECT builder_run_facts_seal_day($1::date, 1000)", "SELECT builder_run_facts_validate_day($1::date)",
+		"SELECT builder_facts_stage_day('run_facts', $1::date)", "SELECT builder_facts_drain_day('run_facts', $1::date, 100)",
+		"SELECT builder_facts_seal_day('run_facts', $1::date, 1000)", "SELECT builder_facts_validate_day('run_facts', $1::date)",
 	} {
 		_, err := connection.Exec(t.Context(), statement, day)
 		require.NoError(t, err, statement)
 	}
 	_, err = connection.Exec(t.Context(), "SET client_min_messages = debug1")
 	require.NoError(t, err)
-	_, err = connection.Exec(t.Context(), "SELECT builder_run_facts_attach_day($1::date)", day)
+	_, err = connection.Exec(t.Context(), "SELECT builder_facts_attach_day('run_facts', $1::date)", day)
 	require.NoError(t, err)
 	partition := "run_facts_" + strings.ReplaceAll(day, "-", "")
 	require.Contains(t, notices, `partition constraint for table "`+partition+`" is implied by existing constraints`, "%q", notices)
@@ -490,7 +490,7 @@ func TestAFactWrittenAgainWhileItsDayIsStagedIsReadOnce(t *testing.T) {
 	day := time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly)
 	run := "01a23dee-0000-7000-8000-000000000001"
 	fixture.insertFact(t, day, run)
-	_, err := fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_stage_day($1::date)", day)
+	_, err := fixture.pool.Exec(t.Context(), "SELECT builder_facts_stage_day('run_facts', $1::date)", day)
 	require.NoError(t, err)
 	fixture.insertFact(t, day, run) // the retry, before any drain
 	require.Equal(t, 1, fixture.inDefault(t), "the original waits for the drain")
@@ -585,7 +585,7 @@ func TestATemporaryViewNamedLikeADroppedStagedDayIsNeverRead(t *testing.T) {
 	require.NoError(t, fixture.as(t, reader, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(transaction pgx.Tx) error {
 		_, err := transaction.Exec(t.Context(), "SELECT 1") // the snapshot that keeps the mark
 		require.NoError(t, err)
-		_, err = fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_drop($1)", partition) // retention
+		_, err = fixture.pool.Exec(t.Context(), "SELECT builder_facts_drop('run_facts', $1)", partition) // retention
 		require.NoError(t, err)
 		_, err = transaction.Exec(t.Context(), fmt.Sprintf(`CREATE TEMPORARY VIEW %s AS SELECT (jsonb_populate_record(NULL::run_facts, jsonb_build_object(
 			'run_id', '01a23dee-0000-7000-8000-0000000000ff', 'finished_on', %s, 'project', current_user))).*`,
@@ -611,8 +611,8 @@ func TestAReadWhoseSnapshotPredatesTheAttachCountsTheDayOnce(t *testing.T) {
 		fixture.insertFact(t, day, fmt.Sprintf("01a23dee-0000-7000-8000-00000000001%d", index))
 	}
 	for _, statement := range []string{
-		"SELECT builder_run_facts_stage_day($1::date)", "SELECT builder_run_facts_drain_day($1::date, 100)",
-		"SELECT builder_run_facts_seal_day($1::date, 1000)", "SELECT builder_run_facts_validate_day($1::date)",
+		"SELECT builder_facts_stage_day('run_facts', $1::date)", "SELECT builder_facts_drain_day('run_facts', $1::date, 100)",
+		"SELECT builder_facts_seal_day('run_facts', $1::date, 1000)", "SELECT builder_facts_validate_day('run_facts', $1::date)",
 	} {
 		_, err := fixture.pool.Exec(t.Context(), statement, day)
 		require.NoError(t, err, statement)
@@ -623,7 +623,7 @@ func TestAReadWhoseSnapshotPredatesTheAttachCountsTheDayOnce(t *testing.T) {
 	_, err = reader.Exec(t.Context(), "SELECT 1") // the snapshot, no lock on the tables
 	require.NoError(t, err)
 
-	_, err = fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_attach_day($1::date)", day)
+	_, err = fixture.pool.Exec(t.Context(), "SELECT builder_facts_attach_day('run_facts', $1::date)", day)
 	require.NoError(t, err)
 	var read int
 	require.NoError(t, reader.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_all WHERE finished_on = $1::date", day).Scan(&read))

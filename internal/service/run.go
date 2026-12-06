@@ -158,7 +158,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	if err != nil {
 		return nil, fmt.Errorf("make a run id: %w", err)
 	}
-	created, err := s.runs.Create(ctx, run.Project, func(project model.Project) (repository.NewRunParameters, error) {
+	var repeat *repository.Repeat
+	if run.RequestID != nil {
+		repeat = &repository.Repeat{
+			RequestedBy: caller.KeyID, RequestID: *run.RequestID, Recipe: run.Recipe, Fresh: run.Fresh, Commit: run.Ref, PushTokenHash: token.Hash,
+		}
+	}
+	created, err := s.runs.Request(ctx, run.Project, repeat, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(run.Recipe)
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
@@ -172,7 +178,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
-			RequestedBy: caller.KeyID,
+			RequestedBy: caller.KeyID, RequestID: run.RequestID,
 		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
@@ -181,8 +187,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	if err != nil {
 		return nil, err
 	}
-	wideevent.FromContext(ctx).UUID("run.id", created.ID).String("run.state", string(created.State))
-	return &model.RequestedRun{Run: *created, PushToken: token.Text}, nil
+	wideevent.FromContext(ctx).UUID("run.id", created.Run.ID).String("run.state", string(created.Run.State)).Bool("run.repeated_request", created.Repeated)
+	requested := &model.RequestedRun{Run: *created.Run}
+	if created.TokenTaken {
+		// A repeat of a run that left waiting kept its token; only a token the run holds is given.
+		requested.PushToken = token.Text
+	}
+	return requested, nil
 }
 
 // OpenRunsAmong answers which of the project's runs ids are still open (B68, B117).

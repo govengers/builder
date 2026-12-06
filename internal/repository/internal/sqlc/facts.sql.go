@@ -13,78 +13,96 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const attachRunFactDay = `-- name: AttachRunFactDay :exec
-SELECT builder_run_facts_attach_day($1::date)
+const attachFactDay = `-- name: AttachFactDay :exec
+SELECT builder_facts_attach_day($1::text, $2::date)
 `
 
-func (q *Queries) AttachRunFactDay(ctx context.Context, day pgtype.Date) error {
-	_, err := q.db.Exec(ctx, attachRunFactDay, day)
+type AttachFactDayParams struct {
+	Parent string
+	Day    pgtype.Date
+}
+
+func (q *Queries) AttachFactDay(ctx context.Context, arg AttachFactDayParams) error {
+	_, err := q.db.Exec(ctx, attachFactDay, arg.Parent, arg.Day)
 	return err
 }
 
-const countDefaultRunFactDay = `-- name: CountDefaultRunFactDay :one
-SELECT count(*)::integer FROM run_facts_default WHERE finished_on = $1::date
+const countDefaultFactDay = `-- name: CountDefaultFactDay :one
+SELECT builder_facts_count_default($1::text, $2::date)::integer
 `
 
-func (q *Queries) CountDefaultRunFactDay(ctx context.Context, day pgtype.Date) (int32, error) {
-	row := q.db.QueryRow(ctx, countDefaultRunFactDay, day)
+type CountDefaultFactDayParams struct {
+	Parent string
+	Day    pgtype.Date
+}
+
+func (q *Queries) CountDefaultFactDay(ctx context.Context, arg CountDefaultFactDayParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countDefaultFactDay, arg.Parent, arg.Day)
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
-const deleteExpiredDefaultRunFacts = `-- name: DeleteExpiredDefaultRunFacts :one
-SELECT builder_run_facts_delete_expired($1::date, $2::integer)::integer
+const deleteExpiredDefaultFacts = `-- name: DeleteExpiredDefaultFacts :one
+SELECT builder_facts_delete_expired($1::text, $2::date, $3::integer)::integer
 `
 
-type DeleteExpiredDefaultRunFactsParams struct {
+type DeleteExpiredDefaultFactsParams struct {
+	Parent    string
 	FirstDay  pgtype.Date
 	BatchSize int32
 }
 
-func (q *Queries) DeleteExpiredDefaultRunFacts(ctx context.Context, arg DeleteExpiredDefaultRunFactsParams) (int32, error) {
-	row := q.db.QueryRow(ctx, deleteExpiredDefaultRunFacts, arg.FirstDay, arg.BatchSize)
+func (q *Queries) DeleteExpiredDefaultFacts(ctx context.Context, arg DeleteExpiredDefaultFactsParams) (int32, error) {
+	row := q.db.QueryRow(ctx, deleteExpiredDefaultFacts, arg.Parent, arg.FirstDay, arg.BatchSize)
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
-const drainRunFactDay = `-- name: DrainRunFactDay :one
-SELECT builder_run_facts_drain_day($1::date, $2::integer)::integer
+const drainFactDay = `-- name: DrainFactDay :one
+SELECT builder_facts_drain_day($1::text, $2::date, $3::integer)::integer
 `
 
-type DrainRunFactDayParams struct {
+type DrainFactDayParams struct {
+	Parent    string
 	Day       pgtype.Date
 	BatchSize int32
 }
 
-func (q *Queries) DrainRunFactDay(ctx context.Context, arg DrainRunFactDayParams) (int32, error) {
-	row := q.db.QueryRow(ctx, drainRunFactDay, arg.Day, arg.BatchSize)
+func (q *Queries) DrainFactDay(ctx context.Context, arg DrainFactDayParams) (int32, error) {
+	row := q.db.QueryRow(ctx, drainFactDay, arg.Parent, arg.Day, arg.BatchSize)
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
-const dropRunFactPartition = `-- name: DropRunFactPartition :exec
-SELECT builder_run_facts_drop($1::text)
+const dropFactPartition = `-- name: DropFactPartition :exec
+SELECT builder_facts_drop($1::text, $2::text)
 `
 
-func (q *Queries) DropRunFactPartition(ctx context.Context, partition string) error {
-	_, err := q.db.Exec(ctx, dropRunFactPartition, partition)
+type DropFactPartitionParams struct {
+	Parent    string
+	Partition string
+}
+
+func (q *Queries) DropFactPartition(ctx context.Context, arg DropFactPartitionParams) error {
+	_, err := q.db.Exec(ctx, dropFactPartition, arg.Parent, arg.Partition)
 	return err
 }
 
-const expiredRunFactPartitions = `-- name: ExpiredRunFactPartitions :many
-SELECT name::text FROM builder_run_facts_expired($1::date, $2::integer) AS name LIMIT 100
+const expiredFactPartitions = `-- name: ExpiredFactPartitions :many
+SELECT name::text FROM builder_facts_expired($1::text, $2::date, $3::integer) AS name LIMIT 100
 `
 
-type ExpiredRunFactPartitionsParams struct {
+type ExpiredFactPartitionsParams struct {
+	Parent       string
 	FirstDay     pgtype.Date
 	MaximumDrops int32
 }
 
-func (q *Queries) ExpiredRunFactPartitions(ctx context.Context, arg ExpiredRunFactPartitionsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, expiredRunFactPartitions, arg.FirstDay, arg.MaximumDrops)
+func (q *Queries) ExpiredFactPartitions(ctx context.Context, arg ExpiredFactPartitionsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, expiredFactPartitions, arg.Parent, arg.FirstDay, arg.MaximumDrops)
 	if err != nil {
 		return nil, err
 	}
@@ -103,8 +121,41 @@ func (q *Queries) ExpiredRunFactPartitions(ctx context.Context, arg ExpiredRunFa
 	return items, nil
 }
 
+const factDaysDue = `-- name: FactDaysDue :many
+
+SELECT day::date FROM builder_facts_days_due($1::text, $2::integer, $3::date) AS day LIMIT 4000
+`
+
+type FactDaysDueParams struct {
+	Parent    string
+	DaysAhead int32
+	FirstDay  pgtype.Date
+}
+
+// The day partitions' maintenance (00012, 00040) of one fact table, its parent: run_facts, and
+// the fact tables of B129 alike.
+func (q *Queries) FactDaysDue(ctx context.Context, arg FactDaysDueParams) ([]pgtype.Date, error) {
+	rows, err := q.db.Query(ctx, factDaysDue, arg.Parent, arg.DaysAhead, arg.FirstDay)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.Date{}
+	for rows.Next() {
+		var day pgtype.Date
+		if err := rows.Scan(&day); err != nil {
+			return nil, err
+		}
+		items = append(items, day)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunsWithoutFacts = `-- name: ListRunsWithoutFacts :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.state = 'finished' AND runs.finished_at >= $1::timestamptz
   AND (runs.finished_at, runs.id) > ($2::timestamptz, $3::uuid)
@@ -207,6 +258,7 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 			&i.Run.ReportedAt,
 			&i.Run.Units,
 			&i.Run.AgentStages,
+			&i.Run.RequestID,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -219,65 +271,47 @@ func (q *Queries) ListRunsWithoutFacts(ctx context.Context, arg ListRunsWithoutF
 	return items, nil
 }
 
-const runFactDaysDue = `-- name: RunFactDaysDue :many
-SELECT day::date FROM builder_run_facts_days_due($1::integer, $2::date) AS day LIMIT 4000
+const sealFactDay = `-- name: SealFactDay :one
+SELECT builder_facts_seal_day($1::text, $2::date, $3::integer)::boolean
 `
 
-type RunFactDaysDueParams struct {
-	DaysAhead int32
-	FirstDay  pgtype.Date
-}
-
-func (q *Queries) RunFactDaysDue(ctx context.Context, arg RunFactDaysDueParams) ([]pgtype.Date, error) {
-	rows, err := q.db.Query(ctx, runFactDaysDue, arg.DaysAhead, arg.FirstDay)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []pgtype.Date{}
-	for rows.Next() {
-		var day pgtype.Date
-		if err := rows.Scan(&day); err != nil {
-			return nil, err
-		}
-		items = append(items, day)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const sealRunFactDay = `-- name: SealRunFactDay :one
-SELECT builder_run_facts_seal_day($1::date, $2::integer)::boolean
-`
-
-type SealRunFactDayParams struct {
+type SealFactDayParams struct {
+	Parent   string
 	Day      pgtype.Date
 	SealRows int32
 }
 
-func (q *Queries) SealRunFactDay(ctx context.Context, arg SealRunFactDayParams) (bool, error) {
-	row := q.db.QueryRow(ctx, sealRunFactDay, arg.Day, arg.SealRows)
+func (q *Queries) SealFactDay(ctx context.Context, arg SealFactDayParams) (bool, error) {
+	row := q.db.QueryRow(ctx, sealFactDay, arg.Parent, arg.Day, arg.SealRows)
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
-const stageRunFactDay = `-- name: StageRunFactDay :exec
-SELECT builder_run_facts_stage_day($1::date)
+const stageFactDay = `-- name: StageFactDay :exec
+SELECT builder_facts_stage_day($1::text, $2::date)
 `
 
-func (q *Queries) StageRunFactDay(ctx context.Context, day pgtype.Date) error {
-	_, err := q.db.Exec(ctx, stageRunFactDay, day)
+type StageFactDayParams struct {
+	Parent string
+	Day    pgtype.Date
+}
+
+func (q *Queries) StageFactDay(ctx context.Context, arg StageFactDayParams) error {
+	_, err := q.db.Exec(ctx, stageFactDay, arg.Parent, arg.Day)
 	return err
 }
 
-const validateRunFactDay = `-- name: ValidateRunFactDay :exec
-SELECT builder_run_facts_validate_day($1::date)
+const validateFactDay = `-- name: ValidateFactDay :exec
+SELECT builder_facts_validate_day($1::text, $2::date)
 `
 
-func (q *Queries) ValidateRunFactDay(ctx context.Context, day pgtype.Date) error {
-	_, err := q.db.Exec(ctx, validateRunFactDay, day)
+type ValidateFactDayParams struct {
+	Parent string
+	Day    pgtype.Date
+}
+
+func (q *Queries) ValidateFactDay(ctx context.Context, arg ValidateFactDayParams) error {
+	_, err := q.db.Exec(ctx, validateFactDay, arg.Parent, arg.Day)
 	return err
 }

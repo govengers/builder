@@ -20,6 +20,9 @@ type reporter interface {
 	pushed(requested RequestedRun, commit string, duration time.Duration)
 	// maintenance is a push the server's object collection refused, tried again at until.
 	maintenance(until time.Time)
+	// retrying is the request of a run sent again: its attempt-th attempt after wait, because of
+	// failure. It goes to standard error in both forms, so a server that is away is no silence.
+	retrying(attempt int, wait time.Duration, failure error)
 	// following is a connection to the log stream of run that opened: at offset, the attempt-th
 	// connection of this follow.
 	following(runID string, offset int64, attempt int)
@@ -73,6 +76,10 @@ func (h *humanReporter) pushed(requested RequestedRun, commit string, duration t
 
 func (h *humanReporter) maintenance(until time.Time) {
 	h.line("the project's repository is under maintenance until %s at the latest; pushing again then", until.Local().Format(time.RFC3339))
+}
+
+func (h *humanReporter) retrying(attempt int, wait time.Duration, failure error) {
+	h.line("the request of the run failed: %v; sending it again in %s (attempt %d of %d)", failure, wait, attempt, maximumRequestAttempts)
 }
 
 func (h *humanReporter) following(runID string, offset int64, attempt int) {
@@ -220,6 +227,10 @@ func (j *jsonReporter) requested(requested RequestedRun) {
 
 func (j *jsonReporter) pushed(requested RequestedRun, commit string, duration time.Duration) {
 	j.emit(map[string]any{"event": "pushed", "run": requested.Run.ID, "ref": requested.RefName, "commit": commit, "durationMs": duration.Milliseconds()})
+}
+
+func (j *jsonReporter) retrying(attempt int, wait time.Duration, failure error) {
+	j.stderr.retrying(attempt, wait, failure)
 }
 
 func (j *jsonReporter) maintenance(until time.Time) {

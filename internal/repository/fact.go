@@ -93,6 +93,14 @@ func (r *FactRepository) Missing(ctx context.Context, since time.Time, after mod
 	return runs, nil
 }
 
+// FactTable is a fact table of B41, a parent partitioned by UTC day whose partitions Maintain keeps
+// (00012, 00040): its default partition <table>_default, its staged days <table>_staged, a day's
+// table <table>_YYYYMMDD.
+type FactTable string
+
+// RunFacts is the fact table of finished runs.
+const RunFacts FactTable = "run_facts"
+
 // The bounds of one maintenance step: its statement and its waits for a lock, so a step never
 // queues every fact write behind a long reader of run_facts.
 const (
@@ -108,32 +116,47 @@ type MaintenancePolicy struct {
 	FirstDay                           time.Time
 }
 
-// Maintain deletes the default partition's expired rows, attaches the partitions of today, the
+// Maintain keeps table's partitions: it deletes the default partition's expired rows, attaches the partitions of today, the
 // days ahead and every day whose rows the default partition caught (moved into the day's table
 // first), and drops at most MaximumDrops days past the retention. Every step is a transaction of
 // its own of at most BatchSize rows, each committed, so a maintenance cut off at any point resumes
 // where it stopped; a day that fails keeps the others going, and the answer joins the failures.
 // One maintenance runs at a time (a session's advisory lock): it answers false at once when
 // another holds it.
-func (r *FactRepository) Maintain(ctx context.Context, policy MaintenancePolicy) (bool, error) {
+func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy MaintenancePolicy) (bool, error) {
+	if !factTables[table] {
+		return false, fmt.Errorf("maintain %q: not a fact table", table)
+	}
 	connection, err := r.pool.Acquire(ctx)
 	if err != nil {
-		return false, fmt.Errorf("maintain the run facts: %w", err)
+		return false, fmt.Errorf("maintain %s: %w", table, err)
 	}
 	defer connection.Release()
 	var locked bool
-	if err := connection.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext('builder_run_facts_maintain'))").Scan(&locked); err != nil {
-		return false, fmt.Errorf("maintain the run facts: %w", err)
+	if err := connection.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext('"+table.maintenanceLock()+"'))").Scan(&locked); err != nil {
+		return false, fmt.Errorf("maintain %s: %w", table, err)
 	}
 	if !locked {
 		return false, nil
 	}
-	defer unlockMaintenance(ctx, connection)
-	if err := maintainSteps(ctx, connection.Conn(), policy); err != nil {
-		return false, fmt.Errorf("maintain the run facts: %w", err)
+	defer unlockMaintenance(ctx, connection, table)
+	if err := maintainSteps(ctx, connection.Conn(), table, policy); err != nil {
+		return false, fmt.Errorf("maintain %s: %w", table, err)
 	}
 	return true, nil
 }
+
+// factTables are the fact tables Maintain keeps; any other FactTable is refused before its name goes
+// into SQL.
+var factTables = map[FactTable]bool{RunFacts: true}
+
+// maintenanceLock names the session lock of one table's maintenance: builder_run_facts_maintain
+// for run_facts, as before 00040. Lock and unlock write it into their SQL as a literal, as they did
+// before (the table is one of factTables): a query without arguments goes out as one simple query,
+// which the database runs on receipt even when its answer stalls; with an argument pgx prepares it
+// first, and a stalled prepare never runs the unlock, which leaves the lock to the session's
+// asynchronous close, after Maintain returned.
+func (t FactTable) maintenanceLock() string { return "builder_" + string(t) + "_maintain" }
 
 // unlockTimeout bounds the maintenance's unlock and, when that fails, the close of its session:
 // neither waits for the caller's cancel, and neither may hold up the start or the stop (B81,
@@ -144,10 +167,10 @@ var unlockTimeout = 5 * time.Second
 // fails or runs out of time closes the session instead, which ends the lock with it; Maintain's
 // release then hands the closed connection back, and the pool destroys it, with its BeforeClose
 // (the leadership forgets the session).
-func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn) {
+func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn, table FactTable) {
 	unlocking, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 	defer cancel()
-	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext('builder_run_facts_maintain'))"); err == nil {
+	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext('"+table.maintenanceLock()+"'))"); err == nil {
 		return
 	}
 	closing, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
@@ -155,32 +178,34 @@ func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn) {
 	_ = connection.Conn().Close(closing) // the lock ends with the session
 }
 
-func maintainSteps(ctx context.Context, connection *pgx.Conn, policy MaintenancePolicy) error {
-	retention, batch := dateOf(policy.FirstDay), int32(policy.BatchSize) //nolint:gosec // G115: the batch is a constant
+func maintainSteps(ctx context.Context, connection *pgx.Conn, table FactTable, policy MaintenancePolicy) error {
+	parent, retention, batch := string(table), dateOf(policy.FirstDay), int32(policy.BatchSize) //nolint:gosec // G115: the batch is a constant
 	// Expired rows never arrive anew (none is written for a day past the retention), so it ends.
 	if err := inBatches(ctx, connection, batch, unboundedBatches, func(queries *sqlc.Queries) (int32, error) {
-		return queries.DeleteExpiredDefaultRunFacts(ctx, sqlc.DeleteExpiredDefaultRunFactsParams{FirstDay: retention, BatchSize: batch})
+		return queries.DeleteExpiredDefaultFacts(ctx, sqlc.DeleteExpiredDefaultFactsParams{Parent: parent, FirstDay: retention, BatchSize: batch})
 	}); err != nil {
 		return fmt.Errorf("delete the expired rows of the default partition: %w", err)
 	}
-	days, err := sqlc.New(connection).RunFactDaysDue(ctx, sqlc.RunFactDaysDueParams{DaysAhead: int32(policy.DaysAhead), FirstDay: retention}) //nolint:gosec // G115: a week
+	days, err := sqlc.New(connection).FactDaysDue(ctx, sqlc.FactDaysDueParams{Parent: parent, DaysAhead: int32(policy.DaysAhead), FirstDay: retention}) //nolint:gosec // G115: a week
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, day := range days {
-		if err := attachDay(ctx, connection, day, batch); err != nil {
+		if err := attachDay(ctx, connection, table, day, batch); err != nil {
 			failures = append(failures, fmt.Errorf("the day %s: %w", day.Time.Format(time.DateOnly), err))
 		}
 	}
-	expired, err := sqlc.New(connection).ExpiredRunFactPartitions(ctx, sqlc.ExpiredRunFactPartitionsParams{
-		FirstDay: retention, MaximumDrops: int32(policy.MaximumDrops), //nolint:gosec // G115: a week
+	expired, err := sqlc.New(connection).ExpiredFactPartitions(ctx, sqlc.ExpiredFactPartitionsParams{
+		Parent: parent, FirstDay: retention, MaximumDrops: int32(policy.MaximumDrops), //nolint:gosec // G115: a week
 	})
 	if err != nil {
 		return errors.Join(append(failures, err)...)
 	}
 	for _, partition := range expired {
-		if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.DropRunFactPartition(ctx, partition) }); err != nil {
+		if err := step(ctx, connection, func(queries *sqlc.Queries) error {
+			return queries.DropFactPartition(ctx, sqlc.DropFactPartitionParams{Parent: parent, Partition: partition})
+		}); err != nil {
 			failures = append(failures, fmt.Errorf("drop %s: %w", partition, err))
 		}
 	}
@@ -198,24 +223,27 @@ const (
 // attachDay stages the day, drains its rows out of the default partition in batches, seals and
 // validates it, then attaches it: each step a transaction of its own (the migration's comment
 // says what each holds).
-func attachDay(ctx context.Context, connection *pgx.Conn, day pgtype.Date, batch int32) error {
-	if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.StageRunFactDay(ctx, day) }); err != nil {
+func attachDay(ctx context.Context, connection *pgx.Conn, table FactTable, day pgtype.Date, batch int32) error {
+	parent := string(table)
+	if err := step(ctx, connection, func(queries *sqlc.Queries) error {
+		return queries.StageFactDay(ctx, sqlc.StageFactDayParams{Parent: parent, Day: day})
+	}); err != nil {
 		return err
 	}
 	sealed := false
 	for range sealAttempts {
-		held, err := sqlc.New(connection).CountDefaultRunFactDay(ctx, day)
+		held, err := sqlc.New(connection).CountDefaultFactDay(ctx, sqlc.CountDefaultFactDayParams{Parent: parent, Day: day})
 		if err != nil {
 			return err
 		}
 		if err := inBatches(ctx, connection, batch, held/batch+1, func(queries *sqlc.Queries) (int32, error) {
-			return queries.DrainRunFactDay(ctx, sqlc.DrainRunFactDayParams{Day: day, BatchSize: batch})
+			return queries.DrainFactDay(ctx, sqlc.DrainFactDayParams{Parent: parent, Day: day, BatchSize: batch})
 		}); err != nil {
 			return err
 		}
 		if err := step(ctx, connection, func(queries *sqlc.Queries) error {
 			var err error
-			sealed, err = queries.SealRunFactDay(ctx, sqlc.SealRunFactDayParams{Day: day, SealRows: sealRows})
+			sealed, err = queries.SealFactDay(ctx, sqlc.SealFactDayParams{Parent: parent, Day: day, SealRows: sealRows})
 			return err
 		}); err != nil {
 			return err
@@ -227,12 +255,17 @@ func attachDay(ctx context.Context, connection *pgx.Conn, day pgtype.Date, batch
 	if !sealed {
 		return fmt.Errorf("the default partition still holds over %d rows of the day; the next maintenance goes on", sealRows)
 	}
-	if err := step(ctx, connection, func(queries *sqlc.Queries) error { return queries.ValidateRunFactDay(ctx, day) }); err != nil {
+	if err := step(ctx, connection, func(queries *sqlc.Queries) error {
+		return queries.ValidateFactDay(ctx, sqlc.ValidateFactDayParams{Parent: parent, Day: day})
+	}); err != nil {
 		return err
 	}
 	return step(ctx, connection, func(queries *sqlc.Queries) error {
-		if err := queries.AttachRunFactDay(ctx, day); err != nil {
+		if err := queries.AttachFactDay(ctx, sqlc.AttachFactDayParams{Parent: parent, Day: day}); err != nil {
 			return err
+		}
+		if table != RunFacts {
+			return nil
 		}
 		// the day's rows were invisible while staged: its Insights rollups are due again (B118)
 		return queries.MarkRollupDaysDirty(ctx, []pgtype.Date{day})

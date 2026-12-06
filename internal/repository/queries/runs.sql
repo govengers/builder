@@ -1,8 +1,38 @@
 -- name: InsertRun :one
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
-VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
+-- A run as requested (design B10). A request that names a request id the key already used for the
+-- project is that request again (B131): it creates nothing, and answers the run the first one
+-- created, provided it asks the same (recipe, fresh, a push or the same ref; else no row, a
+-- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
+-- first answer, and its token, may never have reached the client. The run's id and its token's
+-- hash say which happened.
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id),
         CASE WHEN @state::text = 'queued' THEN now() END)
-RETURNING id;
+ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
+    push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
+WHERE runs.recipe = EXCLUDED.recipe AND runs.fresh = EXCLUDED.fresh
+  AND (runs.push_token_hash IS NULL) = (EXCLUDED.push_token_hash IS NULL)
+  AND (EXCLUDED.push_token_hash IS NOT NULL OR runs.commit_hash = EXCLUDED.commit_hash)
+RETURNING id, push_token_hash;
+
+-- name: GetRunIDByRequest :one
+-- The run a request with this request id created (B131), held against a change until the
+-- transaction ends.
+SELECT id FROM runs
+WHERE requested_by = @requested_by AND project_id = @project_id AND request_id = @request_id
+FOR UPDATE;
+
+-- name: RepeatRun :one
+-- A request repeated under its request id, against the run the first one created (B131): it
+-- answers that run when the repeat asks the same as InsertRun's conflict compares it (recipe,
+-- fresh, a push or the same ref; else no row, a conflict), and gives a run that still waits for
+-- its push the new push token's hash.
+UPDATE runs SET
+    push_token_hash = CASE WHEN state = 'waiting' AND push_token_hash IS NOT NULL THEN sqlc.narg(push_token_hash) ELSE push_token_hash END
+WHERE id = @id AND recipe = @recipe AND fresh = @fresh
+  AND (push_token_hash IS NULL) = (sqlc.narg(push_token_hash)::bytea IS NULL)
+  AND (sqlc.narg(push_token_hash)::bytea IS NOT NULL OR commit_hash = sqlc.narg(commit_hash))
+RETURNING push_token_hash;
 
 -- name: ListRunsByIDs :many
 SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
