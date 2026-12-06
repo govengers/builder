@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // G505: git names its objects by SHA-1
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -556,7 +558,20 @@ func TestRepeatedSubtreesCountEveryName(t *testing.T) {
 // goroutine of it gone (review of W8c: the batch reader deadlocked on cancellation).
 func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests not running
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
-	repositories := newRepositories(t)
+	scratch := t.TempDir()
+	groups, waiting, program := filepath.Join(scratch, "groups"), filepath.Join(scratch, "waiting"), filepath.Join(scratch, "git")
+	// a git that records each cat-file's process group and answers no more than 100 requests: at
+	// the 101st it waits on a sleep of its group, recorded once the sleep runs, so only a kill of
+	// the whole group ends the count, which never finishes
+	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) echo $$ >> " + groups + ";; esac\nasked=0\n" +
+		"while IFS= read -r request; do\n    asked=$((asked + 1))\n" +
+		"    [ \"$asked\" -le 100 ] || { sleep 1000 & echo $! >> " + waiting + "; wait; }\n" +
+		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
+	writeExecutable(t, program, script)
+	t.Cleanup(func() { killGroups(t, groups) }) // a failed check leaves no sleep behind
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	repository := repositories.Path(project)
@@ -590,12 +605,23 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 			return err
 		},
 	} {
-		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
-		began := time.Now()
-		err := count(ctx)
+		require.NoError(t, os.WriteFile(waiting, nil, 0o600))
+		ctx, cancel := context.WithCancel(t.Context())
+		ended := make(chan error, 1)
+		go func() { ended <- count(ctx) }()
+		// The context ends once the count waits for git, not after a fixed time: a timer measured a
+		// stalled host, and the whole count took about as long as the timer's bound.
+		require.Eventually(t, func() bool { return linesOf(t, waiting) > 0 }, time.Minute, 5*time.Millisecond, "%s waits for git", name)
 		cancel()
-		require.ErrorIs(t, err, context.DeadlineExceeded, name)
-		require.Less(t, time.Since(began), 2*time.Second, "%s ends with its context", name)
+		select {
+		case err := <-ended:
+			require.Error(t, err, name)
+		case <-time.After(time.Minute):
+			require.FailNow(t, "the count did not end", name)
+		}
+		// os/exec's WaitDelay kills git's leader alone: only the count's kill of the whole group
+		// ends the waiting sleep
+		require.Eventually(t, func() bool { return groupsGone(t, groups) }, 10*time.Second, 10*time.Millisecond, "%s leaves no process of its git", name)
 	}
 
 	// a tree entry that names a blob leaves that blob's answer unread: closing the reader
@@ -603,6 +629,50 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 	misnamed := rawTree(t, caller, repository, func(add func(mode, name, id string)) { add("40000", "a", ids[1]) })
 	_, err = repositories.Difference(t.Context(), project, small, misnamed, unbounded)
 	require.ErrorContains(t, err, "is a blob where a tree is named")
+}
+
+// linesOf counts the lines the git of the test wrote to path so far.
+func linesOf(t *testing.T, path string) int {
+	t.Helper()
+	written, err := os.ReadFile(path) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(t, err)
+	return strings.Count(string(written), "\n")
+}
+
+// groupsOf are the process groups the git of the test wrote to path.
+func groupsOf(t *testing.T, path string) []int {
+	t.Helper()
+	written, err := os.ReadFile(path) //nolint:gosec // G304: the test's own temporary file
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	var groups []int
+	for _, field := range strings.Fields(string(written)) {
+		group, err := strconv.Atoi(field)
+		require.NoError(t, err)
+		groups = append(groups, group)
+	}
+	return groups
+}
+
+// groupsGone tells whether every process group the git of the test wrote to path has ended.
+func groupsGone(t *testing.T, path string) bool {
+	t.Helper()
+	for _, group := range groupsOf(t, path) {
+		if syscall.Kill(-group, 0) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// killGroups kills every process group the git of the test wrote to path (ESRCH: it ended).
+func killGroups(t *testing.T, path string) {
+	t.Helper()
+	for _, group := range groupsOf(t, path) {
+		_ = syscall.Kill(-group, syscall.SIGKILL)
+	}
 }
 
 // A tree object larger than the bounds allow is refused from its size, before git is ever asked
