@@ -97,7 +97,9 @@ type HousekeepingService struct {
 	reconciled func(ctx context.Context) error
 	data       string
 	retention  time.Duration
-	now        func() time.Time
+	// serverExecutes: the caches of living projects are the server's own executor's (B70).
+	serverExecutes bool
+	now            func() time.Time
 	// settleLockTimeout bounds a settlement's wait for a mark still committing.
 	settleLockTimeout time.Duration
 	remover           remover
@@ -122,10 +124,14 @@ type HousekeepingServiceOptions struct {
 	Reconciled       func(ctx context.Context) error
 	DataDirectory    string
 	Retention        time.Duration
-	Registerer       prometheus.Registerer
-	Namespace        string
-	Now              func() time.Time
-	BeforeOpen       func(name string)
+	// ServerExecutes says the server's own executor runs the sandboxes (EXECUTION=server): only
+	// then are a living project's caches the server's to sweep (B70); with agents, they are the
+	// agents' (B90, B95).
+	ServerExecutes bool
+	Registerer     prometheus.Registerer
+	Namespace      string
+	Now            func() time.Time
+	BeforeOpen     func(name string)
 	// SettleLockTimeout bounds a settlement's wait for a mark still committing, 5 s when zero.
 	SettleLockTimeout time.Duration
 	// Room admits a collection's window (B117): the data volume's one ledger, built once in main,
@@ -142,7 +148,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 	}
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
-		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now,
+		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now, serverExecutes: options.ServerExecutes,
 		remover: remover{beforeOpen: options.BeforeOpen}, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
@@ -580,21 +586,33 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover,
 			return err
 		}
 		for _, id := range batch {
-			if existing[id] {
-				if err := s.sweepImageCaches(ctx, removing, caches, id, report); err != nil {
-					report.failures = append(report.failures, fmt.Errorf("the image caches of project %s: %w", id, err))
-				}
-				continue
+			if !existing[id] {
+				s.removeProjectCaches(ctx, removing, caches, id, report)
+			} else if s.serverExecutes {
+				// A living project's caches are the server's own executor's; with agents they are
+				// the agents' (B90): their executor mounts them, the server sees none of its sandboxes.
+				s.sweepLivingCaches(ctx, removing, caches, id, report)
 			}
-			inspected, err := caches.Lstat(id.String())
-			if err != nil {
-				report.failures = append(report.failures, err)
-				continue
-			}
-			report.discard(ctx, removing, cachesDirectory+"/"+id.String(), inspected, model.RemovedCache)
 		}
 	}
 	return nil
+}
+
+// sweepLivingCaches sweeps a living project's image caches, a failure kept for the pass.
+func (s *HousekeepingService) sweepLivingCaches(ctx context.Context, removing remover, caches *os.Root, project uuid.UUID, report *passReport) {
+	if err := s.sweepImageCaches(ctx, removing, caches, project, report); err != nil {
+		report.failures = append(report.failures, fmt.Errorf("the image caches of project %s: %w", project, err))
+	}
+}
+
+// removeProjectCaches removes the caches of a project the record does not hold.
+func (s *HousekeepingService) removeProjectCaches(ctx context.Context, removing remover, caches *os.Root, project uuid.UUID, report *passReport) {
+	inspected, err := caches.Lstat(project.String())
+	if err != nil {
+		report.failures = append(report.failures, err)
+		return
+	}
+	report.discard(ctx, removing, cachesDirectory+"/"+project.String(), inspected, model.RemovedCache)
 }
 
 // imageCacheLife is how long the caches of an image the project left stay after their last use
@@ -644,10 +662,9 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 		if !claimed {
 			continue
 		}
-		report.discardCache(ctx, removing, projectCache{
+		s.discardClaimed(ctx, removing, report, removed, projectCache{
 			project: project, name: imageCachesDirectory + "/" + name, information: information, unused: s.now().Sub(information.ModTime()),
 		})
-		removed()
 	}
 	return nil
 }
@@ -689,10 +706,27 @@ type projectCache struct {
 	unused      time.Duration
 }
 
+// discardClaimed removes a claimed image cache and ends its claim once the directory is in the
+// trash (a run waiting for it makes a fresh one while the trash is emptied), on every way out, a
+// panic too.
+func (s *HousekeepingService) discardClaimed(ctx context.Context, removing remover, report *passReport, removed func(), cache projectCache) {
+	var release sync.Once
+	end := func() { release.Do(removed) }
+	defer end()
+	report.discardCacheThen(ctx, removing, cache, end)
+}
+
 // discardCache removes the project's cache directory and notes it for the pass's event: the
 // project, the directory and how long it was unused.
 func (r *passReport) discardCache(ctx context.Context, removing remover, cache projectCache) {
-	r.discard(ctx, removing, cachesDirectory+"/"+cache.project.String()+"/"+cache.name, cache.information, model.RemovedCache)
+	r.discardCacheThen(ctx, removing, cache, func() {})
+}
+
+// discardCacheThen is discardCache, calling moved once the directory is in the trash.
+func (r *passReport) discardCacheThen(ctx context.Context, removing remover, cache projectCache, moved func()) {
+	path := cachesDirectory + "/" + cache.project.String() + "/" + cache.name
+	removed, err := removing.discardThen(ctx, path, cache.information, moved)
+	r.count(model.RemovedCache, removed, err, path)
 	r.cacheRemovals = append(r.cacheRemovals, map[string]any{
 		"project": cache.project.String(), "cache": cache.name, "unused_seconds": int64(cache.unused.Seconds()),
 	})

@@ -327,6 +327,32 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	require.NotContains(t, events[0], "degraded", "a removal alone is no degradation")
 }
 
+// With agents executing (EXECUTION=agent) the living projects' caches are the agents': their
+// executor mounts cache/<project>/<name>, and the server sees none of their sandboxes, so the
+// pass touches none of them (B70, B90).
+func TestAPassLeavesTheAgentsCachesAlone(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{AgentExecution: true})
+	project := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String())
+	var directories []string
+	for _, name := range []string{"go-build", "golangci-lint", "go-mod", "bun", "images/" + strings.Repeat("a", 64)} {
+		directory := filepath.Join(project, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(directory, 0o750))
+		old := clock.now().Add(-30 * 24 * time.Hour)
+		require.NoError(t, os.Chtimes(directory, old, old))
+		directories = append(directories, directory)
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(project, "images", strings.Repeat("b", 64)), 0o750))
+
+	fields := pass(t, application)
+
+	for _, directory := range directories {
+		require.DirExists(t, directory, "the agents' cache stays")
+	}
+	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_removals"])
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}

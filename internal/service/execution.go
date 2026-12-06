@@ -371,6 +371,9 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
+	// The run uses its image's caches until its sandbox is removed below, where it releases them;
+	// released again on every way out, a panic too (release is idempotent), so no use leaks.
+	defer s.cacheUse.release(run.ID)
 	termination, started, err := s.sandbox(ctx, server, run, sandboxOutputs{workspace: workspace, log: log, stages: stages})
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).

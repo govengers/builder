@@ -90,14 +90,20 @@ func TestARunThatStartsDuringItsCachesRemovalGetsFreshOnes(t *testing.T) {
 				started <- ensured{made, err}
 			}()
 			select {
-			case <-started:
+			case early := <-started:
 				t.Error("the run took the caches while the pass removed them")
+				started <- early // the test's end still reads it
 			case <-time.After(200 * time.Millisecond):
 			}
 		}
 	})
 	require.Len(t, report.cacheRemovals, 1, "the pass removed what it had claimed")
-	run := <-started
+	var run ensured
+	select {
+	case run = <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run never got its caches after the removal")
+	}
 	require.NoError(t, run.err)
 	for _, cache := range run.caches {
 		require.DirExists(t, cache.Path, "the mount source of %s exists", cache.Name)
@@ -124,4 +130,59 @@ func TestAnImageCacheUsedSinceTheDecisionIsNoLongerUnused(t *testing.T) {
 	now := time.Now()
 	require.NoError(t, os.Chtimes(caches.old, now, now))
 	require.False(t, stillUnused(images, filepath.Base(caches.old), inspected, expired), "used since")
+}
+
+// A run that uses an image's caches since the pass's decision keeps them: the claim looks again,
+// under the lock, and finds them used (B70).
+func TestAnImageCacheUsedSinceThePassDecidedStays(t *testing.T) {
+	t.Parallel()
+	caches := newImageCaches(t)
+	decided := false
+	caches.housekeeping.now = func() time.Time {
+		if !decided { // the pass decided on its listing; a run uses the cache and is done again
+			decided = true
+			now := time.Now()
+			require.NoError(t, os.Chtimes(caches.old, now, now))
+		}
+		return time.Now()
+	}
+	report := caches.sweep(t, nil)
+	require.DirExists(t, caches.old, "used since the decision")
+	require.Empty(t, report.cacheRemovals)
+}
+
+// A removal that panics ends its claim all the same: a run of that image is not kept waiting.
+func TestARemovalThatPanicsEndsItsClaim(t *testing.T) {
+	t.Parallel()
+	caches := newImageCaches(t)
+	func() {
+		defer func() { require.NotNil(t, recover(), "the removal panicked") }()
+		caches.sweep(t, func(string) { panic("the trash broke") })
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, caches.executions.cacheUse.acquire(ctx, caches.run.ID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))),
+		"no claim left behind")
+}
+
+// The claim ends once the cache is in the trash, before the trash is emptied of it.
+func TestARemovalCallsMovedOnceTheEntryIsInTheTrash(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	entry := filepath.Join(data, "cache", "entry")
+	require.NoError(t, os.MkdirAll(filepath.Join(entry, "go-build"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(entry, "go-build", "file"), []byte("x"), 0o600))
+	inspected, err := os.Lstat(entry)
+	require.NoError(t, err)
+	removing := passRemover(t, data, nil)
+	moved := false
+	_, err = removing.discardThen(t.Context(), "cache/entry", inspected, func() {
+		moved = true
+		require.NoDirExists(t, entry, "moved away")
+		pending, err := filepath.Glob(filepath.Join(data, trashDirectory, "pending-*"))
+		require.NoError(t, err)
+		require.Len(t, pending, 1, "still in the trash, not emptied yet")
+	})
+	require.NoError(t, err)
+	require.True(t, moved)
 }

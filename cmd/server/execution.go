@@ -342,7 +342,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Logs: logs, Reconciled: dispatcher.AwaitReconciled,
 		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), Room: reached.room,
-		Registerer: options.Metrics, Namespace: server.Namespace,
+		Registerer: options.Metrics, Namespace: server.Namespace, ServerExecutes: values.executionMode == executionServer,
 	})
 	if err != nil {
 		return nil, err
