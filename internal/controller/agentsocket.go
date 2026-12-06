@@ -335,7 +335,11 @@ func (c *AgentSocketController) follow(socket *agentSocket, key uuid.UUID, gener
 		if socket.closing.Load() { // after the server's close no frame goes out: the read goes on for the answer
 			return nil
 		}
-		return socket.connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(agentWriteTimeout))
+		err := socket.connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(agentWriteTimeout))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil // a close went out meanwhile: the read goes on, as gorilla's own ping handler does
+		}
+		return err
 	})
 	stopPinging := socket.ping(c.rhythm.PingInterval)
 	defer stopPinging()
@@ -447,15 +451,18 @@ func (s *agentSocket) Close(code int, reason string) {
 			s.closeBy = time.Now().Add(s.closeTimeout)
 		}
 		s.mutex.Unlock()
+		if handshake {
+			// before the close goes out: a ping read meanwhile gets no pong, whose write would fail
+			// with ErrCloseSent and end the read (B89)
+			s.closing.Store(true)
+			_ = s.connection.SetReadDeadline(s.closeBy)
+		}
 		if code != websocket.CloseAbnormalClosure {
 			_ = s.connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(agentWriteTimeout))
 		}
 		if !handshake {
 			s.end()
-			return
 		}
-		s.closing.Store(true)
-		_ = s.connection.SetReadDeadline(s.closeBy)
 	})
 }
 
@@ -510,9 +517,6 @@ func (s *agentSocket) ping(interval time.Duration) func() {
 			case <-done:
 				return
 			case <-ticker.C:
-				if s.closing.Load() { // the stop's close went out: no frame follows it
-					return
-				}
 				if s.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(agentWriteTimeout)) != nil {
 					return
 				}
@@ -526,7 +530,8 @@ func (s *agentSocket) ping(interval time.Duration) func() {
 // agent or the network.
 func (s *agentSocket) endReason(err error) string {
 	var closed *websocket.CloseError
-	if s.closing.Load() && errors.As(err, &closed) {
+	// gorilla's 1006 is a TCP end without a close frame: no answer
+	if s.closing.Load() && errors.As(err, &closed) && closed.Code != websocket.CloseAbnormalClosure {
 		s.mutex.Lock()
 		s.answered = true
 		s.mutex.Unlock()
