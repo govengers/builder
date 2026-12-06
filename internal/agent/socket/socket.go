@@ -420,7 +420,15 @@ func (s *Socket) listen(current *connection) {
 		if err := s.alive(current); err != nil {
 			return err
 		}
-		return conn.WriteControl(websocket.PongMessage, []byte(data), current.controlDeadline())
+		// The stop's close can go out between the check above and this write (closeAtStop runs on
+		// another goroutine): gorilla then answers ErrCloseSent, which is the same "nothing more is
+		// written" and must not end the read before the leader's close. Gorilla's own default ping
+		// handler never lets a pong's write error end the read either; keep this case.
+		err := conn.WriteControl(websocket.PongMessage, []byte(data), current.controlDeadline())
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
 	})
 }
 
@@ -546,7 +554,11 @@ func (s *Socket) ping(ctx context.Context, current *connection, done <-chan stru
 			if current.closing.Load() {
 				continue // after the stop's close nothing is written; the close's own deadline bounds the wait
 			}
-			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+			err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout))
+			if errors.Is(err, websocket.ErrCloseSent) {
+				continue // Stop's close went out after the check above: its own deadline bounds the wait
+			}
+			if err != nil {
 				_ = conn.Close() // a write that fails ends the connection
 				return
 			}
