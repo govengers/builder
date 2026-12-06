@@ -3,7 +3,6 @@ package controller
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -238,7 +237,7 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, admitted service.AgentWelcome) {
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
+		Assignments: admitted.Assignments, PoolTargets: []protocol.PoolTarget{},
 		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {

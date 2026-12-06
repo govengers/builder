@@ -53,6 +53,11 @@ const (
 	TypeLogEnd   = "logEnd"
 	// TypeUnitResults carries a unit run's assignment's results (B123), just before its finished.
 	TypeUnitResults = "unitResults"
+	// TypePoolTargets, TypePool and TypeStale are the pool's (B83, B91): the leader's targets, the
+	// agent's report of their digests, and an assignment refused for a digest that moved.
+	TypePoolTargets = "poolTargets"
+	TypePool        = "pool"
+	TypeStale       = "stale"
 )
 
 // ErrMalformed is a text frame that is not a JSON object with a type, or a known frame whose
@@ -222,18 +227,120 @@ func (h *Hello) validate() error {
 // Welcome is the leader's answer to a hello (B82): its epoch, the connection's generation, the
 // grace of B85 and the agent's running runs to deliver again (B83, B86).
 type Welcome struct {
-	Type         string            `json:"type"`
-	Epoch        int64             `json:"epoch"`
-	Generation   int64             `json:"generation"`
-	GraceSeconds int               `json:"graceSeconds"`
-	Assignments  []Assign          `json:"assignments"`
-	PoolTargets  []json.RawMessage `json:"poolTargets"`
+	Type         string   `json:"type"`
+	Epoch        int64    `json:"epoch"`
+	Generation   int64    `json:"generation"`
+	GraceSeconds int      `json:"graceSeconds"`
+	Assignments  []Assign `json:"assignments"`
+	// PoolTargets are the leader's targets of the pool at the connection's start, of the generation
+	// PoolGeneration (B91); a later change comes as a poolTargets frame.
+	PoolTargets    []PoolTarget `json:"poolTargets"`
+	PoolGeneration int64        `json:"poolGeneration"`
 	// WorkspaceBounds are the leader's configured bounds of a workspace (B71, B82): the agent's
 	// writer refuses a tree past them (B92), and checks out nothing before a welcome named them.
 	// Nil is a leader older than the bounds: its welcome is taken, its runs refused at their
 	// checkout. Version 2 of the protocol makes them required.
 	WorkspaceBounds *WorkspaceBounds `json:"workspaceBounds,omitempty"`
 }
+
+// PoolTarget is one project of the pool (B91): its image, how many ready sandboxes the agent keeps
+// (0 until W9b: the agent reports the image's digest only), its fixtures and its base, none yet.
+type PoolTarget struct {
+	Project        uuid.UUID         `json:"project"`
+	Image          string            `json:"image"`
+	ReadySandboxes int               `json:"readySandboxes"`
+	Fixtures       []json.RawMessage `json:"fixtures"`
+	Base           *PoolBase         `json:"base"`
+}
+
+// PoolBase is a target's base: the commit and tree the ready sandboxes are prepared at (B91).
+type PoolBase struct {
+	Commit string `json:"commit"`
+	Tree   string `json:"tree"`
+}
+
+// PoolTargets is the leader's frame of the pool's targets on every change (B91): a project's
+// update, a new base; Generation grows with each.
+type PoolTargets struct {
+	Type       string       `json:"type"`
+	Generation int64        `json:"generation"`
+	Targets    []PoolTarget `json:"targets"`
+}
+
+func (p *PoolTargets) validate() error {
+	if p.Type != TypePoolTargets || p.Generation <= 0 {
+		return errors.New("poolTargets: a generation")
+	}
+	return checkTargets(p.Targets)
+}
+
+// checkTargets refuses a target without its project or image, or with a negative count.
+func checkTargets(targets []PoolTarget) error {
+	for _, target := range targets {
+		if target.Project == uuid.Nil || target.Image == "" || target.ReadySandboxes < 0 {
+			return errors.New("poolTargets: each target names its project and image")
+		}
+	}
+	return nil
+}
+
+// Pool is the agent's report of its pool on every change (B91): the newest generation of targets
+// it applied and, per project, the digest it read for each image reference, its ready sandboxes
+// and those preparing (none until W9b).
+type Pool struct {
+	Type       string        `json:"type"`
+	Generation int64         `json:"generation"`
+	Projects   []PoolProject `json:"projects"`
+}
+
+// PoolProject is a project of a pool report.
+type PoolProject struct {
+	Project   uuid.UUID         `json:"project"`
+	Digests   map[string]string `json:"digests"`
+	Ready     int               `json:"ready"`
+	Preparing int               `json:"preparing"`
+}
+
+func (p *Pool) validate() error {
+	if p.Type != TypePool || p.Generation < 0 {
+		return errors.New("pool: a generation")
+	}
+	for _, project := range p.Projects {
+		if project.Project == uuid.Nil || project.Ready < 0 || project.Preparing < 0 {
+			return errors.New("pool: each project names itself, its counts not negative")
+		}
+		for reference, digest := range project.Digests {
+			if reference == "" || !imageDigest.MatchString(digest) {
+				return fmt.Errorf("pool: the digest of %q is no image id (sha256:<64 hex>)", reference)
+			}
+		}
+	}
+	return nil
+}
+
+// Stale is an agent's refusal of an assignment whose manifest names a digest the agent's runtime
+// no longer holds for its reference (B83): it ran nothing, and Digests are the ones it read.
+type Stale struct {
+	Type       string            `json:"type"`
+	Assignment uuid.UUID         `json:"assignment"`
+	Fence      int64             `json:"fence"`
+	Digests    map[string]string `json:"digests"`
+}
+
+func (s *Stale) validate() error {
+	if s.Type != TypeStale || s.Assignment == uuid.Nil || s.Fence <= 0 || len(s.Digests) == 0 {
+		return errors.New("stale: an assignment, its fence and the digests it read")
+	}
+	for reference, digest := range s.Digests {
+		if reference == "" || !imageDigest.MatchString(digest) {
+			return fmt.Errorf("stale: the digest of %q is no image id (sha256:<64 hex>)", reference)
+		}
+	}
+	return nil
+}
+
+// imageDigest is an image's id as the runtime reads it.
+var imageDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // WorkspaceBounds are B71's bounds of a workspace: its files and its bytes.
 type WorkspaceBounds struct {
@@ -249,8 +356,10 @@ func (w *Welcome) validate() error {
 		return errors.New("generation 0")
 	case w.WorkspaceBounds != nil && (w.WorkspaceBounds.MaximumFiles <= 0 || w.WorkspaceBounds.MaximumBytes <= 0):
 		return errors.New("workspace bounds that are not positive")
+	case w.PoolGeneration < 0:
+		return errors.New("a pool generation below 0")
 	}
-	return nil
+	return checkTargets(w.PoolTargets)
 }
 
 // CapacityReport is an agent's slots (B84): Free of Runs free when it counted, SeenSeq the
