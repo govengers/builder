@@ -34,15 +34,15 @@ func newImageCaches(t *testing.T) imageCaches {
 		data: data, executions: executions, housekeeping: &HousekeepingService{executions: executions, now: time.Now},
 		run: &model.Run{ID: uuid.Must(uuid.NewV7()), ProjectID: uuid.Must(uuid.NewV7())}, oldDigest: "sha256:" + strings.Repeat("0", 64),
 	}
-	images := filepath.Join(data, cachesDirectory, caches.run.ProjectID.String(), imageCachesDirectory)
+	images := filepath.Join(data, cachesDirectory, caches.run.ProjectID.String(), model.ImageCachesDirectory)
 	for digest, age := range map[string]time.Duration{caches.oldDigest: 10 * 24 * time.Hour, "sha256:" + strings.Repeat("1", 64): time.Hour} {
-		directory := filepath.Join(images, imageCacheName(digest))
+		directory := filepath.Join(images, model.ImageCacheName(digest))
 		require.NoError(t, os.MkdirAll(filepath.Join(directory, "go-build"), 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(directory, "go-build", "entry"), []byte("x"), 0o600))
 		used := time.Now().Add(-age)
 		require.NoError(t, os.Chtimes(directory, used, used))
 	}
-	caches.old = filepath.Join(images, imageCacheName(caches.oldDigest))
+	caches.old = filepath.Join(images, model.ImageCacheName(caches.oldDigest))
 	return caches
 }
 
@@ -203,7 +203,7 @@ func TestAClaimedCachesClaimEndsAtItsMove(t *testing.T) {
 		pending, err := filepath.Glob(filepath.Join(caches.data, trashDirectory, "pending-*"))
 		require.NoError(t, err)
 		require.Len(t, pending, 1, "still in the trash: the claim ends before the trash is emptied")
-	}, projectCache{project: caches.run.ProjectID, name: imageCachesDirectory + "/" + filepath.Base(caches.old), information: information})
+	}, projectCache{project: caches.run.ProjectID, name: model.ImageCachesDirectory + "/" + filepath.Base(caches.old), information: information})
 	require.Equal(t, 1, ended, "the claim ends once")
 	require.Len(t, report.cacheRemovals, 1)
 }

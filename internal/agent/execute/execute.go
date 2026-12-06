@@ -596,9 +596,13 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	}
 	box.session = session
 	for _, cache := range model.SandboxCaches { // the sandbox's user writes them, as M1's (B70)
-		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, cache), 0o750); err != nil {
+		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, box.image, cache), 0o750); err != nil {
 			return fmt.Errorf("the cache %s: %w", cache.Name, err)
 		}
+	}
+	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
+	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
+		return fmt.Errorf("mark the use of the image's caches: %w", err)
 	}
 	return nil
 }
@@ -655,7 +659,7 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 	}
 	environment := []string{"HOME=/home/builder", "TZ=UTC", "CI=true"}
 	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
-		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, cache), Target: "/cache/" + cache.Name})
+		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
 		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
 	return engine.ContainerSpec{
@@ -665,9 +669,14 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 	}
 }
 
-// cacheDirectory is a project's directory of one cache below the data directory.
-func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
-	return filepath.Join(e.options.DataDirectory, "cache", project.String(), cache.Name)
+// cachesDirectory holds the projects' caches below the data directory.
+func (e *Executor) cachesDirectory() string { return filepath.Join(e.options.DataDirectory, "cache") }
+
+// cacheDirectory is a project's directory of one cache for a sandbox of the image digest, laid out
+// as the server's executor lays out its own (B70, B90): the caches of what the image's tools made
+// are the image's, the downloads the project's.
+func (e *Executor) cacheDirectory(project uuid.UUID, digest string, cache model.Cache) string {
+	return model.CacheDirectory(e.cachesDirectory(), project, digest, cache)
 }
 
 // release lets the runner go, ends its session and removes the sandbox, retried (Result.Release).
