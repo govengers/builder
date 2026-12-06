@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -353,13 +354,7 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		}
 	}
 	counted := &packMeter{reader: input}
-	stopInterrupt := func() bool { return false }
-	if push.InterruptInput != nil {
-		// The receive ends with its context, a silent client's body read too.
-		stopInterrupt = context.AfterFunc(held, push.InterruptInput)
-	}
-	receiveError := s.remote.Receive(held, push.Project, push.Run, counted, output)
-	stopInterrupt()
+	receiveError := s.receive(held, push, counted, output)
 	release()
 	if receiveError == nil && counted.count <= int64(len(flushPacket)) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
@@ -383,6 +378,39 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// receive-pack has ended, so the client hears nothing until the request ends, and the whole
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
 	return s.answer(recovering, push, queued, err, receiveError)
+}
+
+// receive runs receive-pack on the push's body through a pipe the intake owns: os/exec then never
+// waits for a read of the body, which a silent client holds. The read that copies the body into
+// the pipe is interrupted (Push.InterruptInput) when the receive's context ends and when
+// receive-pack ended without reading the body to its end (it exited by itself, or was ended);
+// the receive returns once that copy has stopped, so nothing reads the body after it.
+func (s *IntakeService) receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
+	interrupt := push.InterruptInput
+	if interrupt == nil {
+		interrupt = func() {}
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("a pipe for receive-pack: %w", err)
+	}
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(writer, input) // its end is receive-pack's: an error ends the copy, the pack's checks say the rest
+		_ = writer.Close()
+	}()
+	stop := context.AfterFunc(ctx, interrupt)
+	defer stop()
+	receiveError := s.remote.Receive(ctx, push.Project, push.Run, reader, output)
+	_ = reader.Close() // a copy still writing gets EPIPE
+	select {
+	case <-copied:
+	default:
+		interrupt() // receive-pack is gone, the client silent: its body's read ends now
+		<-copied
+	}
+	return receiveError
 }
 
 // HeaderReader is a push's body with a header of its own, a gzip stream's: Receive reads it once

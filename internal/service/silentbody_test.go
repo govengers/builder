@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
@@ -55,4 +57,48 @@ func TestAReceiveEndsWithItsContextThoughItsBodyStaysSilent(t *testing.T) {
 	default:
 		t.Fatal("the body's read was not interrupted")
 	}
+}
+
+// A push over HTTP whose client stalls mid-body ends when the server pauses (B81: a pause ends
+// every request's fenced context), long before the push's budget: the read of its body is
+// interrupted, and the push's event says so.
+func TestAPushWithAStalledBodyEndsWhenTheServerPauses(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{URL: url, Events: &testapplication.Events{}, Wait: resumes.wait})
+	project(t, application)
+	requested := requestPushed(t, application)
+	body, client := io.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	request, err := http.NewRequestWithContext(context.WithoutCancel(t.Context()), http.MethodPost, application.Server.URL+"/git/builder.git/git-receive-pack", body)
+	require.NoError(t, err)
+	request.SetBasicAuth(requested.ID.String(), *requested.PushToken)
+	request.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	answered := make(chan error, 1)
+	go func() {
+		response, err := application.Server.Client().Do(request)
+		if err == nil {
+			_, err = io.Copy(io.Discard, response.Body)
+			err = errors.Join(err, response.Body.Close())
+		}
+		answered <- err
+	}()
+	_, err = io.WriteString(client, "00a4") // a command's length, and then silence
+	require.NoError(t, err)
+	time.Sleep(time.Second) // receive-pack waits for the rest of the command
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	select {
+	case err := <-answered:
+		_ = err // the push's answer or a cut connection: either way it ended
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stalled push outlived the pause")
+	}
+	event := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "git.input_interrupted": "true"})
+	require.Equal(t, "/git/builder.git/git-receive-pack", event["request"].(map[string]any)["path"])
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 }
