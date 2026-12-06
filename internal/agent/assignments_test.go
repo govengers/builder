@@ -38,6 +38,7 @@ type fakeExecutions struct {
 	removeLeftovers func(ctx context.Context) error
 	proof           error
 	sweep           func(held func(uuid.UUID) bool) // the orphan logs' sweep, if set
+	unpinStale      func(held func(uuid.UUID) bool) // the stale pins' removal, if set
 }
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
@@ -50,6 +51,13 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 }
 
 func (f fakeExecutions) ProveCgroups(context.Context) error { return f.proof }
+
+func (f fakeExecutions) UnpinStale(_ context.Context, held func(uuid.UUID) bool) error {
+	if f.unpinStale != nil {
+		f.unpinStale(held)
+	}
+	return nil
+}
 
 func (f fakeExecutions) RemoveOrphanLogs(held func(uuid.UUID) bool) error {
 	if f.sweep != nil {
@@ -921,15 +929,16 @@ func TestTheRelayIsFlushedAfterTheStopsLastFrames(t *testing.T) {
 	require.True(t, <-sawFinished, "at the relay's flush the leader had the finished and the last capacity")
 }
 
-// The start's sweep of orphaned logs keeps every run the machine holds a pair of, also a restored
-// one whose outcome the leader settled and the store removed before the sweep (B89).
+// The start's sweep of orphaned logs and stale pins keeps every run the machine holds a pair of,
+// also a restored one whose outcome the leader settled and the store removed before the sweep, and
+// takes every other run's (B89, B92).
 func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 	t.Parallel()
 	kept := newMemoryStore()
 	restored := uuid.New()
 	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: restored, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
 	leader := newLeaderFake(t, restored, true) // it settles the restored outcome's finished
-	sweptHeld := make(chan bool, 1)
+	sweptHeld, unpinHeld := make(chan bool, 1), make(chan bool, 1)
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
@@ -942,7 +951,8 @@ func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 					assert.Eventually(t, kept.empty, liveness, 10*time.Millisecond, "the settled outcome is removed before the sweep")
 					return nil
 				},
-				sweep: func(held func(uuid.UUID) bool) { sweptHeld <- held(restored) },
+				sweep:      func(held func(uuid.UUID) bool) { sweptHeld <- held(restored) },
+				unpinStale: func(held func(uuid.UUID) bool) { unpinHeld <- held(restored) && !held(uuid.New()) },
 			}, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -952,6 +962,7 @@ func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 	ended := make(chan error, 1)
 	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
 	require.True(t, <-sweptHeld, "the sweep keeps the restored run's log")
+	require.True(t, <-unpinHeld, "the start's unpin keeps the restored run's pin and takes a run the machine does not hold")
 	cancel()
 	require.NoError(t, <-ended)
 }

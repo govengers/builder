@@ -26,6 +26,7 @@ type Executions interface {
 	LogBytes(pair runs.Pair) int64
 	RemoveLeftovers(ctx context.Context) error
 	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
+	UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error
 	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
@@ -65,31 +66,27 @@ func (e *executions) ProveCgroups(ctx context.Context) error {
 	return e.executor.ProveCgroups(ctx, id)
 }
 
-// The fetch's retries of a commit the server's repository lacks for now (B117: a collection's
-// window), bounded as a whole.
+// The fetch's bound and its retries (B117 (6)): an agent's fetch waits for the server's hold and
+// runs at most fetchBound as a whole, its attempts again with backoff while the server's
+// repository lacks the commit or an attempt ran into its own timeout. It fits B85's backstop with
+// a cold preparation: started plus 15 minutes, 5 more beyond the command.
 const (
 	fetchBackoffFirst = 500 * time.Millisecond
 	fetchBackoffCap   = 10 * time.Second
-	fetchBound        = 2 * time.Minute
+	fetchBound        = 10 * time.Minute
 )
-
-// fetchFailed is the summary prefix of a run whose objects could not be fetched.
-const fetchFailed = "the run's objects could not be fetched: "
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := assign.Run.String()
-	defer func() { // the checkout unpins once it prepared; a run that ended before leaves no pin either
-		unpinning, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchBound)
-		defer cancel()
-		_ = e.objects.Unpin(unpinning, assign.Project, pin) // a pin left is pruned with W9b's unpinned objects
-	}()
+	unpin := func(ctx context.Context) error { return e.objects.Unpin(ctx, assign.Project, pin) }
 	began := time.Now()
 	err := e.fetch(ctx, assign.Project, pin, assign.Commit)
 	fetched := time.Since(began)
 	if err != nil {
 		return runs.Execution{
-			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: model.SummaryLine(fetchFailed + err.Error())},
+			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
 			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
+			Release: func(ctx context.Context) (runs.Release, error) { return runs.Release{}, unpin(ctx) }, // a partial fetch's pin
 		}
 	}
 	sandbox := uuid.New()
@@ -103,7 +100,9 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		Outcome: protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary},
 		Digest:  result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(),
 		Release: func(ctx context.Context) (runs.Release, error) {
-			if err := result.Release(ctx); err != nil {
+			// the pin of a run that ended before its checkout unpinned it; on the release's
+			// context, never on the verdict's path, its slot held meanwhile
+			if err := errors.Join(unpin(ctx), result.Release(ctx)); err != nil {
 				return runs.Release{}, err
 			}
 			return runs.Release{Sandbox: sandbox.String()}, nil
@@ -111,15 +110,16 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	}
 }
 
-// fetch copies the commit's objects into the store under pin, again with backoff while the
-// server's repository lacks it, within fetchBound; any other failure ends it.
+// fetch copies the commit's objects into the store under pin within fetchBound, again with backoff
+// while the server's repository lacks the commit or an attempt ran into its timeout; any other
+// failure ends it.
 func (e *executions) fetch(ctx context.Context, project uuid.UUID, pin, commit string) error {
 	bounded, cancel := context.WithTimeout(ctx, fetchBound)
 	defer cancel()
 	wait := fetchBackoffFirst
 	for {
 		_, err := e.objects.Fetch(bounded, project, pin, commit)
-		if !errors.Is(err, hostshare.ErrCommitMissing) {
+		if !errors.Is(err, hostshare.ErrCommitMissing) && !errors.Is(err, hostshare.ErrTimedOut) {
 			return err
 		}
 		timer := time.NewTimer(wait)
@@ -133,7 +133,45 @@ func (e *executions) fetch(ctx context.Context, project uuid.UUID, pin, commit s
 	}
 }
 
+// fetchSummary is the verdict of a run whose objects could not be fetched: its cause named, never a
+// path of the agent's host.
+func fetchSummary(err error) string {
+	switch {
+	case errors.Is(err, hostshare.ErrHeld):
+		return "the run's objects could not be fetched: the project's repository was under maintenance"
+	case errors.Is(err, hostshare.ErrCommitMissing):
+		return "the run's objects could not be fetched: the project's repository lacks the commit"
+	case errors.Is(err, hostshare.ErrNoRepository):
+		return "the run's objects could not be fetched: the server has no repository of the project"
+	case errors.Is(err, hostshare.ErrTimedOut):
+		return "the run's objects could not be fetched: the fetch ran into its timeout"
+	case errors.Is(err, context.Canceled):
+		return "the run's objects could not be fetched: the run was stopped"
+	default:
+		return "the run's objects could not be fetched"
+	}
+}
+
+// UnpinningCheckout is checkout followed, once it succeeded, by the unpin of the run's objects:
+// the workspace holds the tree then (B92). A failed unpin is left to the release.
+func UnpinningCheckout(objects hostshare.Objects, checkout execute.Checkout) execute.Checkout {
+	return func(ctx context.Context, assignment execute.Assignment, workspace string) error {
+		if err := checkout(ctx, assignment, workspace); err != nil {
+			return err
+		}
+		_ = objects.Unpin(ctx, assignment.Project, assignment.Run.String()) // the release unpins what is left
+		return nil
+	}
+}
+
 func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Run) }
+
+func (e *executions) UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error {
+	return e.objects.UnpinAllBut(ctx, func(pin string) bool {
+		run, err := uuid.Parse(pin)
+		return err != nil || held(run) // a pin that names no run is none of the runs path's
+	})
+}
 
 func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 	return e.executor.RemoveOrphanLogs(held)

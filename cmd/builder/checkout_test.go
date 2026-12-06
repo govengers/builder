@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +33,8 @@ func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (strin
 }
 
 func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
+
+func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }
 
 // runtimeBeforeTheContainer is a runtime whose image and network exist: a run gets as far as its
 // workspace's checkout and no further.
@@ -162,10 +165,10 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	var stages map[string]int64
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
 	require.Contains(t, stages, "fetch")
-	require.Empty(t, git(t, objects.GitDirectory(project), "", "for-each-ref", "refs/pins/"+run.String()+"/"), "the pin went with the run")
-	require.Equal(t, "the tree's file", git(t, objects.GitDirectory(project), "", "cat-file", "blob", blob), "the objects stay until a prune")
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
+	require.Empty(t, git(t, objects.GitDirectory(project), "", "for-each-ref", "refs/pins/"+run.String()+"/"), "the release unpinned a run whose checkout failed")
+	require.Equal(t, "the tree's file", git(t, objects.GitDirectory(project), "", "cat-file", "blob", blob), "the objects stay until a prune")
 }
 
 // removalsThatWait is a runtime whose network removals wait for their context, and record the
@@ -232,4 +235,80 @@ func TestARemovalEndsWithTheShutdownAlone(t *testing.T) {
 		require.Less(t, time.Since(began), 2*time.Second, "the release kept the shutdown's bound")
 		require.Empty(t, runtime.removed)
 	})
+}
+
+// objectsWithASlowUnpin fetch at once and unpin only when their context ends, as an unpin behind
+// another fetch of the project waiting out a collection does.
+type objectsWithASlowUnpin struct{ objectsAtHand }
+
+func (objectsWithASlowUnpin) Unpin(ctx context.Context, _ uuid.UUID, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A run's verdict never waits for its unpin: it is the release's, which holds the slot (B92).
+func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
+	t.Parallel()
+	data, err := os.MkdirTemp("/tmp", "builder-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	objects := objectsWithASlowUnpin{}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
+		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs,
+		Checkout: agent.UnpinningCheckout(objects, noWorkspaceCheckoutYet),
+	})
+	require.NoError(t, err)
+	began := time.Now()
+	execution := agent.ExecutionsOf(executor, runtimeBeforeTheContainer{}, objects, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, "example.com/agent:1").Execute(
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
+		func(time.Time) {})
+	require.Less(t, time.Since(began), 2*time.Second, "the verdict came without the unpin")
+	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary)
+	bounded, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err = execution.Release(bounded)
+	require.Error(t, err, "the release waits for the unpin, its slot held")
+}
+
+// A run assigned while a collection holds the project's repository waits for the window and runs;
+// a fetch cut while it waits names the maintenance, never a path of the agent's host (B117).
+func TestAFetchWaitsOutACollectionsWindow(t *testing.T) {
+	t.Parallel()
+	data, err := os.MkdirTemp("/tmp", "builder-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	project := uuid.New()
+	repository := filepath.Join(data, "git", project.String()+".git")
+	git(t, "", "", "init", "--quiet", "--bare", repository)
+	for _, name := range []string{"builder-collection.gate", "builder-collection.lock"} {
+		require.NoError(t, os.WriteFile(filepath.Join(repository, name), nil, 0o644)) //nolint:gosec // G306: the agent reads them
+	}
+	blob := git(t, repository, "x\n", "hash-object", "-w", "--stdin")
+	tree := git(t, repository, "100644 blob "+blob+"\tx.txt\n", "mktree")
+	commit := git(t, repository, "", "commit-tree", tree, "-m", "c")
+	gate, err := os.OpenFile(filepath.Join(repository, "builder-collection.gate"), os.O_RDWR, 0) //nolint:gosec // G304: the test's own lock file
+	require.NoError(t, err)
+	require.NoError(t, syscall.Flock(int(gate.Fd()), syscall.LOCK_EX)) // a collection's window
+	go func() {
+		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the window's length
+		_ = gate.Close()
+	}()
+	objects, err := objectStore(filepath.Join(data, "agent"), data, prometheus.NewRegistry())
+	require.NoError(t, err)
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
+		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet,
+	})
+	require.NoError(t, err)
+	execution := agent.ExecutionsOf(executor, runtimeBeforeTheContainer{}, objects, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, "example.com/agent:1").Execute(
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1", Timeout: 60},
+		func(time.Time) {})
+	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary, "fetched after the window, on to the checkout")
+	_, err = execution.Release(t.Context())
+	require.NoError(t, err)
 }

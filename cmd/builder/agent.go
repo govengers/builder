@@ -130,7 +130,7 @@ func serveAgent() error {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: values.limits(),
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, logs, objects, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values, logs, objects, agent.UnpinningCheckout(objects, noWorkspaceCheckoutYet), emitter), Store: agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err

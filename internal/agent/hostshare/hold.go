@@ -24,8 +24,9 @@ const (
 	lockWaitCap   = 2 * time.Second
 )
 
-// errLockHeld marks a wait for a lock that ended while a collection held it.
-var errLockHeld = errors.New("the lock was held")
+// ErrHeld marks a fetch whose wait for the server's hold ended while a collection held it: the
+// project's repository was under maintenance (B117).
+var ErrHeld = errors.New("hostshare: the server's repository was under maintenance")
 
 // takeHold takes the server's hold for an agent's fetch (B117 (6)): the gate shared, then the lock
 // shared, then the gate let go, so a collection that closed the gate is not starved by fetches that
@@ -80,7 +81,7 @@ func waitForLock(ctx context.Context, file *os.File, how int) error {
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return err
 		}
-		held = func(err error) error { return fmt.Errorf("%w: %w", errLockHeld, err) }
+		held = func(err error) error { return fmt.Errorf("%w: %w", ErrHeld, err) }
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

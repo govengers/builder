@@ -385,6 +385,9 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 		if err == nil { // and the logs no kept outcome names, but never one of a run the machine holds (B89)
 			err = executions.RemoveOrphanLogs(machine.Holds)
 		}
+		if err == nil { // and the pins of runs the machine does not hold (B92)
+			err = executions.UnpinStale(ctx, machine.Holds)
+		}
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
 		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
 		if err == nil {

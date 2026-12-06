@@ -92,6 +92,8 @@ func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (strin
 }
 func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
 
+func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }
+
 // eventsSeen are the Executions the Host builds, with the die and oom events the Host routed to
 // them recorded.
 type eventsSeen struct {
