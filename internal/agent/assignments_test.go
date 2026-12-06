@@ -39,6 +39,7 @@ type fakeExecutions struct {
 	proof           error
 	sweep           func(held func(uuid.UUID) bool) // the orphan logs' sweep, if set
 	unpinStale      func(held func(uuid.UUID) bool) // the stale pins' removal, if set
+	unpinStaleError error                           // what it answers
 }
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
@@ -56,7 +57,7 @@ func (f fakeExecutions) UnpinStale(_ context.Context, held func(uuid.UUID) bool)
 	if f.unpinStale != nil {
 		f.unpinStale(held)
 	}
-	return nil
+	return f.unpinStaleError
 }
 
 func (f fakeExecutions) RemoveOrphanLogs(held func(uuid.UUID) bool) error {
@@ -65,6 +66,8 @@ func (f fakeExecutions) RemoveOrphanLogs(held func(uuid.UUID) bool) error {
 	}
 	return nil
 }
+
+func (fakeExecutions) Background(context.Context) error { return nil }
 
 func (fakeExecutions) ContainerDied(string) {}
 
@@ -1000,4 +1003,34 @@ func TestTheRelayClosesAfterItsLastHook(t *testing.T) {
 	order := orderOfAStop(t, 2*time.Second, time.Second) // the flush gives up while Settled runs
 	require.Equal(t, "close", order[len(order)-1])
 	require.Less(t, slices.Index(order, "settled"), slices.Index(order, "close"))
+}
+
+// A sweep of stale pins that fails stops nothing: it is said degraded and the agent offers its
+// slots all the same (B92).
+func TestAFailedPinSweepStopsNothing(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	commit := project(t, application)
+	events := newEvents()
+	runtimeSocket, _ := runtimeAnswering(t)
+	host, err := agent.NewHost(&agent.HostOptions{
+		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: events.emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
+		Executions: func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+			return fakeExecutions{Executor: greenRuns{}, unpinStaleError: errors.New("the store cannot be read")}, nil
+		},
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+	run := requestRef(t, application, commit)
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "the agent took runs despite the failed sweep")
+	require.Equal(t, true, events.await(t, "agent.unpin_stale")["degraded"])
+	cancel()
+	require.NoError(t, <-ended)
 }

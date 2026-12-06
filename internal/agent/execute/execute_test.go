@@ -1014,3 +1014,25 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
 	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
 }
+
+// A preparation past the assignment's PrepareBy is errored: the agent's fetch and preparation share
+// one budget before the command (B85, B92).
+func TestAPreparationPastItsBudgetIsErrored(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(ctx context.Context, _ execute.Assignment, _ string) error { return ctx.Err() }, // the checkout keeps the deadline
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, PrepareBy: time.Now(),
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
+	require.NoError(t, result.Release(t.Context()))
+}

@@ -159,7 +159,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 			if err != nil {
 				return nil, err
 			}
-			seen.Executions = agent.ExecutionsOf(executor, runtime, objectsAtHand{}, limits, image) // the probe of B88 on this daemon
+			seen.Executions = agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: limits, ProbeImage: image}) // the probe of B88 on this daemon
 			return seen, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: 2 * time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},

@@ -130,7 +130,7 @@ func serveAgent() error {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: values.limits(),
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, logs, objects, agent.UnpinningCheckout(objects, noWorkspaceCheckoutYet), emitter), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values, logs, objects, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err
@@ -167,6 +167,8 @@ func objectStore(agentDirectory, dataDirectory string, registry prometheus.Regis
 func executionsOf(
 	values *agentSettings, logs *runlog.Logs, objects hostshare.Objects, checkout execute.Checkout, emitter wideevent.Emitter,
 ) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	unpins := agent.NewUnpinner(objects, emitter)
+	checkout = agent.UnpinningCheckout(unpins, checkout) // the checkout's unpin, in the background (B92)
 	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
 		if err != nil {
@@ -179,7 +181,9 @@ func executionsOf(
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, runtime, objects, values.limits(), values.agentImage), nil
+		return agent.ExecutionsOf(agent.ExecutionsOptions{
+			Executor: executor, Runtime: runtime, Objects: objects, Unpins: unpins, Limits: values.limits(), ProbeImage: values.agentImage,
+		}), nil
 	}
 }
 
