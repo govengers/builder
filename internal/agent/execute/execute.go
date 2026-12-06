@@ -70,6 +70,9 @@ type Assignment struct {
 	Commit  string
 	Tree    string
 	Image   string
+	// Digest is the image's id the run's manifest binds it to (B83), empty for whatever the
+	// runtime reads for Image: a runtime that reads another refuses the run, Result.Stale.
+	Digest string
 	// Inputs are files the agent places into the sandbox's /opt/builder/inputs before the job, read
 	// only there (B123): a unit's test binary, the build's plan.
 	Inputs  []Input
@@ -209,6 +212,9 @@ type SummaryError struct {
 
 func (e *SummaryError) Error() string { return e.Summary + ": " + e.Err.Error() }
 func (e *SummaryError) Unwrap() error { return e.Err }
+
+// errStale is a run whose image the runtime reads as another id than its manifest's (B83).
+var errStale = errors.New("the image's id is not the manifest's")
 
 // LogBytes is how much of a run's log the agent has written while it executes, 0 for a run it does
 // not execute: the hello's `logBytes` of an executing run (B86). It does no I/O.
@@ -392,7 +398,10 @@ type Result struct {
 	Digest   string
 	LogBytes int64
 	Stages   Stages
-	release  func(ctx context.Context) error
+	// Stale is set when the image's id the runtime read is not the one Assignment.Digest names
+	// (B83): the sandbox ran nothing, Digest is the id read, and Outcome says so.
+	Stale   bool
+	release func(ctx context.Context) error
 }
 
 // Release lets the runner go and removes the sandbox (B88): after the verdict was saved and
@@ -441,6 +450,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	var logErr error
 	if err != nil {
 		result.Outcome = prepareFailed(err)
+		result.Stale = errors.Is(err, errStale)
 	} else {
 		evidence, follow := e.supervise(ctx, box, assignment, writer)
 		if evidence.Stopped {
@@ -584,6 +594,9 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, fmt.Errorf("look the image up: %w", err)
 	}
 	box.image = imageID
+	if assignment.Digest != "" && imageID != assignment.Digest {
+		return box, &SummaryError{Summary: "the image moved: " + assignment.Image + " is " + imageID + ", not " + assignment.Digest, Err: errStale}
+	}
 	// The sandbox uses its image's caches from here until its container is gone: the sweep leaves
 	// them alone, and one it is removing is waited for and made afresh (B70).
 	if err := e.cacheUses.Acquire(ctx, assignment.Sandbox, imagecache.Key(assignment.Project, model.ImageCacheName(imageID))); err != nil {

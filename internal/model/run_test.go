@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -248,6 +249,39 @@ func TestAnExecutionPolicyFingerprintChangesWithEveryValue(t *testing.T) {
 	}
 }
 
+// A command recipe's policy has no Go environment and keeps its fingerprint byte for byte from
+// before units (its stored greens still answer, B74); a unit run's fingerprint holds the whole Go
+// environment, each of its values (B120, B130).
+func TestAUnitRunsFingerprintHoldsItsGoEnvironment(t *testing.T) {
+	t.Parallel()
+	command := model.ExecutionPolicy{Sandbox: []string{"--memory", "1"}, WorkspaceBytes: 1, WorkspaceFiles: 1, LogHead: 1, LogTail: 1, Caches: model.SandboxCaches}
+	require.Equal(t, "sha256:3b5a108d213543599a9c3c56cbe04eaa47733f589bad46760898d26dfd3e3ca2", command.Fingerprint(), "the fingerprint before units")
+
+	units := command
+	units.Go = &model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"}
+	require.NotEqual(t, command.Fingerprint(), units.Fingerprint())
+	require.Equal(t, []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT=", "GOARCH=amd64", "GOAMD64=v1"}, units.Go.Variables(),
+		"CGO_ENABLED unset: the toolchain decides per image")
+	encoded, err := json.Marshal(units)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"go":["GOENV=off","GOTOOLCHAIN=local","GOFLAGS=","GOWORK=off","GOEXPERIMENT=","GOARCH=amd64","GOAMD64=v1"]`,
+		"the fingerprint's encoding holds the frozen settings, so changing them changes every unit run's fingerprint")
+	for name, environment := range map[string]model.GoEnvironment{
+		"architecture": {GoArch: "arm64", GoARM64: "v8.0"},
+		"level":        {GoArch: "amd64", GoAMD64: "v3"},
+		"cgo":          {GoArch: "amd64", GoAMD64: "v1", CGOEnabled: "0"},
+	} {
+		changed := command
+		changed.Go = &environment
+		require.NotEqual(t, units.Fingerprint(), changed.Fingerprint(), name)
+	}
+	arm := command
+	arm.Go = &model.GoEnvironment{GoArch: "arm64", GoARM64: "v8.0"}
+	higher := command
+	higher.Go = &model.GoEnvironment{GoArch: "arm64", GoARM64: "v9.0"}
+	require.NotEqual(t, arm.Fingerprint(), higher.Fingerprint(), "the arm64 level alone")
+}
+
 func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
 	t.Parallel()
 	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -301,4 +335,39 @@ func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
 	full.Recipe.Kind = model.RecipeKindFull
 	require.False(t, full.Answerable())
 	require.True(t, queued.Answerable())
+}
+
+// An agent's assignment records its manifest's digest; a stale of its running assignment assigns it
+// again with the digest read and the fence raised, at most MaximumReassignments times, then ends it
+// errored "the images kept moving"; a stale of another agent or fence is a conflict (B83).
+func TestARunWhoseImageMovedIsAssignedAgainAtMostThreeTimes(t *testing.T) {
+	t.Parallel()
+	agent, session := uuid.New(), uuid.New()
+	queued := model.Run{ID: uuid.New(), State: model.RunStateQueued}
+	_, err := queued.Assigned(agent, session, time.Now(), "latest")
+	require.ErrorIs(t, err, model.ErrInvalid, "a digest that is no image's id")
+	running, err := queued.Assigned(agent, session, time.Now(), imageDigest)
+	require.NoError(t, err)
+	require.Equal(t, imageDigest, running.ImageDigest)
+	require.Equal(t, int64(1), running.Fence())
+
+	_, err = running.ImageMoved(uuid.New(), 1, imageDigest)
+	require.ErrorIs(t, err, model.ErrConflict, "another agent")
+	_, err = running.ImageMoved(agent, 2, imageDigest)
+	require.ErrorIs(t, err, model.ErrConflict, "another fence")
+	_, err = running.ImageMoved(agent, 1, "")
+	require.ErrorIs(t, err, model.ErrInvalid, "a stale without the run's image")
+	moved := strings.Replace(imageDigest, "0", "f", 1)
+	for fence := int64(1); fence <= model.MaximumReassignments; fence++ {
+		running, err = running.ImageMoved(agent, fence, moved)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateRunning, running.State)
+		require.Equal(t, fence+1, running.Fence())
+		require.Equal(t, moved, running.ImageDigest)
+	}
+	ended, err := running.ImageMoved(agent, model.MaximumReassignments+1, moved)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, ended.State)
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	require.Equal(t, model.SummaryImagesMoved, ended.Summary)
 }

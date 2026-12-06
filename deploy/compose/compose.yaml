@@ -1,8 +1,15 @@
-# builder on one Docker host: the server and its PostgreSQL 18. README.md beside this file explains the
-# variables (.env.example) and the commands; docs/deployment.md the server's configuration.
+# builder on one Docker host: the server, its PostgreSQL 18 and the agent that executes the runs (design B80,
+# W8g). README.md beside this file explains the variables (.env.example) and the commands; docs/deployment.md the
+# configuration and, in "Switching to agents", the order of an upgrade.
 #
 #   cp .env.example .env && chmod 600 .env    # then fill it in
-#   docker compose -p builder up -d
+#   docker compose -p builder up -d           # postgres and the server
+#   # issue the agent's key (README.md), put it into .env as BUILDER_AGENT_KEY, add COMPOSE_PROFILES=agent, then:
+#   docker compose -p builder up -d           # and the agent, in every later command too
+#
+# A host that still runs M1's executor (EXECUTION=server) sets COMPOSE_FILE=compose.yaml:compose.server-execution.yaml
+# in .env, which gives the server back the Docker socket; this file's server has none. EXECUTION is required: an
+# .env from before the agents fails every command until it says which one runs.
 name: builder
 
 services:
@@ -39,10 +46,8 @@ services:
       postgres:
         condition: service_healthy
     # The server owns the host's data (design "Layout of a host's data") as the user the sandboxes run as,
-    # 1000:1000 fixed by B70, and starts them through the Docker socket, so it joins the socket's group.
+    # 1000:1000 fixed by B70. It reaches no container runtime: the agent does (B80).
     user: "1000:1000"
-    group_add:
-      - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
     # govengers/config looks for a .env in the working directory; the server starts in /, where none is.
     working_dir: /
     # Nothing in the server writes outside /var/lib/builder and /tmp (git's and the Docker client's own files,
@@ -68,10 +73,12 @@ services:
       DEVELOPMENT_LOGS: "false"
       READINESS_DELAY_SECONDS: ${READINESS_DELAY_SECONDS:-5}
       DATA_DIRECTORY: ${DATA_DIRECTORY:-/var/lib/builder}
+      # Used only with EXECUTION=server (M1's executor, compose.server-execution.yaml): DOCKER_*, RUNS_AT_ONCE and
+      # SANDBOX_*; with the agents the agent reads its own (the service agent below). They go with M1 (W8g-2).
       DOCKER_BINARY: docker
       DOCKER_ENGINE_API: "true"
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
-      EXECUTION: ${EXECUTION:-server}
+      EXECUTION: ${EXECUTION:?set EXECUTION in .env - agent, or server with compose.server-execution.yaml (docs/deployment.md, Changes an upgrade needs)}
       SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
       SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
       SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}
@@ -110,9 +117,6 @@ services:
       - type: bind
         source: ${DATA_DIRECTORY:-/var/lib/builder}
         target: ${DATA_DIRECTORY:-/var/lib/builder}
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
     mem_limit: ${BUILDER_MEMORY:-1g}
     healthcheck:
       # `server probe` asks /api/ready from inside the container; it needs no shell or curl in the image.
@@ -122,6 +126,82 @@ services:
       retries: 3
       start_period: 30s
     # The server drains for up to 25 s after SIGTERM (docs/deployment.md, "Shutdown").
+    stop_grace_period: 30s
+    logging: *logging
+
+  # The agent of this host (design B80, B101): the server's image as `builder agent`, under tini, never as PID 1
+  # (the fetch supervisor refuses PID 1, B117 (6)). It runs the sandboxes through the Docker socket and reaches
+  # the server over the compose network. In the profile `agent`, since its key exists only once the server is up.
+  agent:
+    profiles: [agent]
+    image: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
+    entrypoint: ["/sbin/tini", "--", "/builder", "agent"]
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    # The sandboxes' user (B90), in the socket's group; no capability: an overlay's leftovers are emptied by a
+    # one-shot container of this image (B101).
+    user: "1000:1000"
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
+    working_dir: /
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # The agent's settings (docs/cli.md, "builder agent"); the sandboxes' limits are the agent's (B101).
+    environment:
+      DATA_DIRECTORY: ${DATA_DIRECTORY:-/var/lib/builder}
+      METRICS_ADDRESS: ":9091"
+      BUILDER_URL: http://server:8080
+      BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:-}
+      DOCKER_SOCKET: /var/run/docker.sock
+      AGENT_IMAGE: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
+      CGROUP_ROOT: /sys/fs/cgroup
+      RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
+      SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
+      SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}
+      SANDBOX_TMPFS_MEBIBYTES: ${SANDBOX_TMPFS_MEBIBYTES:-4096}
+      # The bound of a project's image caches, which the agent owns with the agents (B70, B101).
+      CACHE_PROJECT_MAXIMUM_GIBIBYTES: ${CACHE_PROJECT_MAXIMUM_GIBIBYTES:-10}
+      # The unit binaries' level per architecture (B130).
+      UNIT_GOAMD64: ${UNIT_GOAMD64:-v1}
+      UNIT_GOARM64: ${UNIT_GOARM64:-v8.0}
+      GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
+    volumes:
+      # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
+      # directory and the caches read-write, the server's repositories read-only (B92, B117). Both writable
+      # directories exist before the agent starts (docs/deployment.md, "Switching to agents").
+      - type: bind
+        source: ${DATA_DIRECTORY:-/var/lib/builder}/agent
+        target: ${DATA_DIRECTORY:-/var/lib/builder}/agent
+      - type: bind
+        source: ${DATA_DIRECTORY:-/var/lib/builder}/cache
+        target: ${DATA_DIRECTORY:-/var/lib/builder}/cache
+      - type: bind
+        source: ${DATA_DIRECTORY:-/var/lib/builder}/git
+        target: ${DATA_DIRECTORY:-/var/lib/builder}/git
+        read_only: true
+      - type: bind
+        source: /sys/fs/cgroup
+        target: /sys/fs/cgroup
+        read_only: true
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+    mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
+    healthcheck:
+      test: ["CMD", "/builder", "agent", "probe"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # The agent's stop ends within 25 s (B86).
     stop_grace_period: 30s
     logging: *logging
 

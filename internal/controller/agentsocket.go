@@ -3,7 +3,6 @@ package controller
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -50,6 +49,7 @@ type AgentSocketController struct {
 	keys     *service.KeyService
 	rhythm   AgentRhythm
 	bounds   model.TreeBounds
+	executes bool
 	upgrader websocket.Upgrader
 	mutex    sync.Mutex
 	closed   bool
@@ -70,6 +70,9 @@ type AgentSocketControllerOptions struct {
 	Rhythm     AgentRhythm
 	// WorkspaceBounds are the configured bounds of a workspace, named in every welcome (B82).
 	WorkspaceBounds model.TreeBounds
+	// ServerExecutes is a server that executes the runs itself (EXECUTION=server): it refuses every
+	// agent's hello with 4410, so an agent started beside it says why it gets no run (W8g).
+	ServerExecutes bool
 }
 
 // AgentRhythm is an agent socket's timing (B82, RT-005): a ping every PingInterval (5 s), the end
@@ -84,7 +87,7 @@ func NewAgentSocketController(options *AgentSocketControllerOptions) (*AgentSock
 	if options == nil || options.AgentHub == nil || options.KeyService == nil || options.WorkspaceBounds.MaximumFiles <= 0 || options.WorkspaceBounds.MaximumBytes <= 0 {
 		return nil, errors.New("controller: AgentSocketControllerOptions needs the AgentHub, the KeyService and the WorkspaceBounds")
 	}
-	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, bounds: options.WorkspaceBounds, rhythm: AgentRhythm{
+	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, bounds: options.WorkspaceBounds, executes: options.ServerExecutes, rhythm: AgentRhythm{
 		PingInterval: cmp.Or(options.Rhythm.PingInterval, agentPingInterval),
 		IdleTimeout:  cmp.Or(options.Rhythm.IdleTimeout, agentIdleTimeout),
 		HelloTimeout: cmp.Or(options.Rhythm.HelloTimeout, agentHelloTimeout),
@@ -208,6 +211,10 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	if outcome != "" {
 		return uuid.Nil, 0, outcome
 	}
+	if c.executes {
+		socket.Close(protocol.CloseServerExecutes, "the server executes the runs itself (EXECUTION=server)")
+		return uuid.Nil, 0, service.ConnectionExecutes
+	}
 	// The leader reads the architecture from its connection's event until W11's dispatch keeps it (B130).
 	wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64)
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
@@ -229,16 +236,17 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
 		return uuid.Nil, 0, ""
 	}
-	c.welcome(socket, generation, admitted)
+	c.welcome(socket, key.ID, generation, admitted)
 	return key.ID, generation, service.ConnectionAccepted
 }
 
 // welcome sends the welcome and the settled frames that follow it (B82, B86); then the frames
 // the hub kept for the connection go.
-func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, admitted service.AgentWelcome) {
+func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, generation int64, admitted service.AgentWelcome) {
+	targets, poolGeneration := c.hub.PoolTargets() // the pool's targets as they stand (B91); a change follows as its own frame
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
+		Assignments: admitted.Assignments, PoolTargets: targets, PoolGeneration: poolGeneration,
 		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {
@@ -250,6 +258,7 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 			break
 		}
 	}
+	c.hub.PoolWelcomed(key, generation, poolGeneration)
 	if admitted.Sent != nil {
 		admitted.Sent()
 	}

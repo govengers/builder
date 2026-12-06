@@ -261,16 +261,16 @@ func (d *AgentDispatch) Pause(paused bool) {
 func (*AgentDispatch) Ready() error { return nil }
 
 // Reconcile implements Agents: the running runs of agents are the dispatch's to settle; it learns
-// them from the record (B85, B86).
+// them from the record (B85, B86), each with its assignment.
 func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
-	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
 		return []error{err}
 	}
 	d.mutex.Lock()
 	for _, run := range running {
 		if run.AgentID != nil {
-			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.Fence()}
 			d.track(run)
 		}
 	}
@@ -279,6 +279,16 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	d.mutex.Unlock()
 	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
 	return d.recoverCopies(ctx)
+}
+
+// runningWithAssignments reads the running runs at the start of a leading period, after giving
+// every running agent run its assignment: one a server before 00041 took after the migration (a
+// rollback and its roll forward) has none, so no verdict or deadline of it could ever end it.
+func (d *AgentDispatch) runningWithAssignments(ctx context.Context) ([]model.Run, error) {
+	if _, err := d.runs.AdoptRunningAssignments(ctx); err != nil {
+		return nil, err
+	}
+	return d.runs.InStates(ctx, model.RunStateRunning)
 }
 
 // recoverCopies takes up, at the start, the copies of the agents' runs that ended less than
@@ -305,7 +315,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 			continue // the copy has the log its verdict reported: complete
 		}
 		if remaining := endedAt.Add(logCompletion).Sub(now); remaining > 0 {
-			d.endCopyIn(run.ID, assignment{agent: *run.AgentID, fence: run.AssignmentFence}, remaining)
+			d.endCopyIn(run.ID, assignment{agent: *run.AgentID, fence: run.Fence()}, remaining)
 			d.logs.End(run.ID)
 		}
 	}
@@ -319,7 +329,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 // its write is still in flight, which delivers it itself; the verdicts not written yet are tried
 // at once.
 func (d *AgentDispatch) Resumed(ctx context.Context) []error {
-	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
 		return []error{err}
 	}
@@ -338,12 +348,12 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 			continue
 		}
 		delete(d.settling, run.ID)
-		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.Fence()}
 		d.track(run)
 		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
 		agent := d.agents[*run.AgentID]
 		_, written := d.writing[run.ID]
-		if !written && agent != nil && !agent.delivered[run.ID] && run.AgentSession != nil && *run.AgentSession == agent.session {
+		if !written && agent != nil && !agent.delivered[run.ID] && run.TakenBy(agent.session) {
 			deliveries = append(deliveries, delivery{agent: agent, run: run})
 		}
 	}
@@ -506,11 +516,7 @@ func (d *AgentDispatch) written(agent *dispatchedAgent, run uuid.UUID) (ended bo
 	ended = d.ended[run]
 	delete(d.ended, run)
 	delete(d.writing, run)
-	if d.inflight[agent.key]--; d.inflight[agent.key] <= 0 {
-		delete(d.inflight, agent.key)
-	}
-	close(d.drained)
-	d.drained = make(chan struct{})
+	d.drain(agent.key)
 	return ended
 }
 
@@ -528,7 +534,7 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	assigned, err := d.runs.Assign(bounded, waiting.run, agent.key, agent.session, taken)
+	assigned, err := d.runs.Assign(bounded, waiting.run, AgentTake{Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key)})
 	if errors.Is(err, model.ErrConflict) {
 		// A commit whose answer was lost (a pause, a cut connection) shows as a conflict on the
 		// next try: the record says whether the run is this agent's.
@@ -545,7 +551,7 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		we.Failure(err)
 		return
 	case assignSent:
-		we.Int64("run.fence", assigned.AssignmentFence).Int64("assign.seq", seq)
+		we.Int64("run.fence", assigned.Fence()).Int64("assign.seq", seq)
 	}
 	we.String("assign.outcome", outcome).Success()
 	d.assign()
@@ -578,7 +584,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		d.mutex.Unlock()
 		return assignEnded, 0
 	}
-	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.AssignmentFence}
+	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.Fence()}
 	d.track(*assigned)
 	d.armBackstop(*assigned)
 	if d.agents[agent.key] != agent || agent.delivered[assigned.ID] {
@@ -598,7 +604,7 @@ func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent 
 	case err != nil:
 		return nil, err
 	case run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == agent.key &&
-		run.AgentSession != nil && *run.AgentSession == agent.session:
+		run.TakenBy(agent.session):
 		return run, nil
 	}
 	return nil, model.ErrConflict
@@ -644,12 +650,25 @@ func (d *AgentDispatch) retryLater() {
 	})
 }
 
+// reportedDigest is the agent's DigestOf at an assignment: the digest it last reported for the
+// image (B91), which the record keeps as the run's manifest; none without a report.
+func (d *AgentDispatch) reportedDigest(agent uuid.UUID) DigestOf {
+	return func(project uuid.UUID, reference string) string {
+		if d.hub == nil { // a dispatch of a test without its hub: no reports
+			return ""
+		}
+		return d.hub.PoolDigest(agent, project, reference)
+	}
+}
+
 // assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
-// seq 0 for welcome's.
+// seq 0 for welcome's. Its manifest is the record's (the run's image digest, set at its
+// assignment), which binds the execution to it; none: the agent's current digest.
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
+		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
-		Manifest: []protocol.ManifestImage{{Reference: run.Image}}, Fixtures: []json.RawMessage{}, LogBytes: logBytes,
+		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: run.ImageDigest}},
+		Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}
 }

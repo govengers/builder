@@ -507,6 +507,12 @@ func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]
 	return s.runs.InStates(ctx, states...)
 }
 
+// AdoptRunningAssignments gives each running agent run without an assignment its one (B83): the
+// runs a server of the release before 00041 took, after a rollback and its roll forward.
+func (s *RunService) AdoptRunningAssignments(ctx context.Context) (int64, error) {
+	return s.runs.AdoptRunningAssignments(ctx)
+}
+
 // InStatesEachPageWithin answers the runs in the states, oldest first, each page of the read
 // within perPage.
 func (s *RunService) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
@@ -590,13 +596,36 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 	})
 }
 
-// Assign moves a queued run to running on the agent of key and session, with its fence raised
-// (B83): one guarded move.
-func (s *RunService) Assign(ctx context.Context, id, agent, session uuid.UUID, taken time.Time) (*model.Run, error) {
+// Assign moves a queued run to running on the agent take names, with its fence raised and its
+// manifest recorded (B83): one guarded move.
+func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
-		assigned, err := current.Assigned(agent, session, taken)
+		assigned, err := current.Assigned(take.Agent, take.Session, take.Taken, take.Digest(current.ProjectID, current.Image))
 		assigned.ServerVersion = s.version
 		return assigned, err
+	})
+}
+
+// AgentTake is a queued run's assignment to an agent (B83): the agent's key and the session of its
+// current connection, when its slot was taken, and the digest the run's manifest binds its image to.
+type AgentTake struct {
+	Agent, Session uuid.UUID
+	Taken          time.Time
+	Digest         DigestOf
+}
+
+// DigestOf answers the digest a run's manifest binds a project's image reference to (B83, B91),
+// empty for the agent's current one.
+type DigestOf func(project uuid.UUID, reference string) string
+
+// ImageMovedOnAgent takes an agent's stale for its assignment of fence (B83), digests the ones it
+// read by reference: the run is assigned to it again with its image's, or ends errored "the images
+// kept moving", in one write guarded by state, agent and fence.
+func (s *RunService) ImageMovedOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, digests map[string]string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "imageMoved", func(current model.Run) (model.Run, error) {
+		moved, err := current.ImageMoved(agent, fence, digests[current.Image])
+		moved.ServerVersion = cmp.Or(current.ServerVersion, s.version)
+		return moved, err
 	})
 }
 

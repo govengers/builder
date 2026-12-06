@@ -75,7 +75,8 @@ var (
 )
 
 // Run is one request to judge a tree with a project's recipe. Recipe and Image are copies taken
-// when it was requested (B61); ImageDigest is what the executor started. The times say when it
+// when it was requested (B61); ImageDigest is what the executor started (an agent's run: its
+// manifest's digest from its assignment on, B83). The times say when it
 // entered each state, CreatedAt when it was requested; Verdict is empty unless it finished.
 type Run struct {
 	ID          uuid.UUID
@@ -128,19 +129,41 @@ type Run struct {
 	// run while it waited, its waiting deadline moved past it (B66, B117); nil for a run no window
 	// refused.
 	MaintenanceUntil *time.Time
-	// AgentID is the key of the agent the run is assigned to, AgentSession the session of the
-	// agent's process that took it, both nil for a run no agent took (B83); AssignmentFence counts
-	// the run's assignments, and every frame of an agent about the run carries it.
-	AgentID         *uuid.UUID
-	AgentSession    *uuid.UUID
-	AssignmentFence int64
+	// AgentID is the key of the agent the run is assigned to, nil for a run no agent took (B83):
+	// every assignment of a run goes to one agent. Assignment is an M3 run's one assignment (its
+	// id the run's), whose copy the run is (B123, B130); nil for a run no agent took, and in the
+	// API's reads, which do not need it.
+	AgentID    *uuid.UUID
+	Assignment *Assignment
+}
+
+// Fence is the fence of the run's assignment, 0 for a run no agent took (B83).
+func (r Run) Fence() int64 {
+	if r.Assignment == nil {
+		return 0
+	}
+	return r.Assignment.Fence
+}
+
+// TakenBy says whether the run's assignment was taken by the agent's process of session (B86).
+func (r Run) TakenBy(session uuid.UUID) bool {
+	return r.Assignment != nil && r.Assignment.Session == session
+}
+
+// heldBy says whether the run is running on agent's assignment of fence (B83).
+func (r Run) heldBy(agent uuid.UUID, fence int64) bool {
+	return r.State == RunStateRunning && r.Assignment != nil && r.Assignment.IsOf(agent, fence)
 }
 
 // Assigned answers the queued run running on the agent of key and session (B83): one guarded move
-// with the fence raised.
-func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
+// with the fence raised. Digest is its manifest's digest of the image, the one the agent last
+// reported for it (B91), recorded as the run's: empty for none, the agent's current digest then.
+func (r Run) Assigned(agent, session uuid.UUID, taken time.Time, digest string) (Run, error) {
 	if agent == uuid.Nil || session == uuid.Nil {
 		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
+	}
+	if digest != "" && !imageDigestPattern.MatchString(digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
 	}
 	if r.State != RunStateQueued {
 		return Run{}, fmt.Errorf("assign run %s, which is %s: %w", r.ID, r.State, ErrConflict)
@@ -149,8 +172,40 @@ func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
 	if err != nil {
 		return Run{}, err
 	}
-	moved.AgentID, moved.AgentSession, moved.AssignmentFence = &agent, &session, r.AssignmentFence+1
+	moved.AgentID = &agent
+	moved.Assignment = &Assignment{
+		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
+	}
+	moved.ImageDigest = digest
 	moved.Stages.SlotGranted = &taken // B99: the queue ends when the run's agent is taken
+	return moved, nil
+}
+
+// MaximumReassignments bounds how often a run whose image moved is assigned again (B83): its fence
+// counts its assignments, and a run leaves queued once.
+const MaximumReassignments = 3
+
+// SummaryImagesMoved ends a run whose image moved at every assignment (B83).
+const SummaryImagesMoved = "the images kept moving"
+
+// ImageMoved answers the run of agent's assignment of fence, whose image the agent read as digest,
+// not the manifest's (B83): assigned again to the same agent with that digest and its fence raised,
+// or, assigned MaximumReassignments times again already, finished errored "the images kept moving".
+// A run that is not running under that agent and fence any more is model.ErrConflict.
+func (r Run) ImageMoved(agent uuid.UUID, fence int64, digest string) (Run, error) {
+	if !r.heldBy(agent, fence) {
+		return Run{}, fmt.Errorf("assign run %s of fence %d for agent %s again: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.Fence(), ErrConflict)
+	}
+	if !imageDigestPattern.MatchString(digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
+	}
+	if r.Fence() > MaximumReassignments {
+		return r.Finished(Outcome{Verdict: VerdictErrored, Summary: SummaryImagesMoved})
+	}
+	moved := r
+	next := *r.Assignment // a new fence of the same assignment, assigned now (B83)
+	next.Fence = r.Fence() + 1
+	moved.Assignment, moved.ImageDigest = &next, digest
 	return moved, nil
 }
 
@@ -160,9 +215,9 @@ func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
 // outcome under that fence (B86). The digest is the image the agent ran (B91): an empty one
 // leaves the run's digest unknown, so the record answers nothing from it (B74).
 func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
-	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != verdict.Agent || r.AssignmentFence != verdict.Fence {
+	if !r.heldBy(verdict.Agent, verdict.Fence) {
 		return Run{}, fmt.Errorf("finish run %s of fence %d for agent %s: it is %s with fence %d: %w",
-			r.ID, verdict.Fence, verdict.Agent, r.State, r.AssignmentFence, ErrConflict)
+			r.ID, verdict.Fence, verdict.Agent, r.State, r.Fence(), ErrConflict)
 	}
 	if verdict.Digest != "" && !imageDigestPattern.MatchString(verdict.Digest) {
 		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
@@ -174,6 +229,10 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 	moved.ImageDigest = verdict.Digest
 	moved.Stages = moved.Stages.With(verdict.Stages)
 	moved.Stages.LogBytes = new(verdict.LogBytes) // the agent's log's length (B89)
+	ended := *moved.Assignment
+	ended.State, ended.ImageDigest, ended.LogBytes = AssignmentStateFinished, verdict.Digest, moved.Stages.LogBytes
+	ended.Delivered, ended.Reported, ended.AgentStages = moved.Stages.Delivered, moved.Stages.Reported, moved.Stages.Agent
+	moved.Assignment = &ended
 	return moved, nil
 }
 
@@ -181,8 +240,8 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 // leader ends it without its agent's verdict (B85, B86): a run that is not running under that agent
 // and fence any more is model.ErrConflict, so the end is never written twice (B83).
 func (r Run) GivenUpOn(agent uuid.UUID, fence int64, summary string) (Run, error) {
-	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != agent || r.AssignmentFence != fence {
-		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.AssignmentFence, ErrConflict)
+	if !r.heldBy(agent, fence) {
+		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.Fence(), ErrConflict)
 	}
 	return r.Finished(Outcome{Verdict: VerdictErrored, Summary: summary})
 }
@@ -315,6 +374,9 @@ func (r Run) Finished(outcome Outcome) (Run, error) {
 	}
 	moved, err := r.moved(RunStateFinished)
 	moved.Verdict, moved.ExitCode, moved.Summary = outcome.Verdict, outcome.ExitCode, outcome.Summary
+	if err == nil && moved.Assignment != nil && moved.Assignment != r.Assignment {
+		moved.Assignment.Outcome = outcome // the assignment this move ended
+	}
 	return moved, err
 }
 
@@ -360,6 +422,13 @@ func (r Run) moved(next RunState) (Run, error) {
 	}
 	moved := r
 	moved.State = next
+	if next.Ended() && r.Assignment != nil && r.Assignment.Held() {
+		// a run that ends without its agent's verdict ends its assignment with it: given up by the
+		// leader (B85, B86, a cancel); FinishedOn marks the agent's verdict finished instead
+		ended := *r.Assignment
+		ended.State = AssignmentStateGivenUp
+		moved.Assignment = &ended
+	}
 	return moved, nil
 }
 

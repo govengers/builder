@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/units"
 )
 
@@ -34,11 +35,6 @@ type Options struct {
 	Go          string
 	Environment []string
 }
-
-// frozen is B120's frozen environment, set over the job's for the listing and every compile:
-// no user go env file, no other toolchain, no flags, no workspace file, the toolchain's own
-// experiments.
-var frozen = []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT="}
 
 // unset are the settings the build removes from the job's environment, an image's ENV among it, so
 // the toolchain takes its own default (B120): the target system and architecture, which the agent's
@@ -95,6 +91,7 @@ type job struct {
 // UNIT_GOARM64 names them, else the toolchain decides (whether the image has a C compiler, its
 // default level).
 func Environment(job []string) []string {
+	frozen := model.FrozenGoSettings()
 	named := map[string]string{}
 	environment := make([]string, 0, len(job)+len(frozen)+len(overrides))
 	for _, variable := range job {

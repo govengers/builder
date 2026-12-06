@@ -1,6 +1,7 @@
 package units
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -80,11 +81,24 @@ func FullKey(static string, tree []KeyEntry, environment map[string]string) stri
 // its package, B119's dialect (a path.Match pattern relative to the root, optionally ending in
 // "/..." for the subtree), and the paths outside the closure its static key's stored input set
 // names. Extra holds tree paths as TreePath answers them: relative to the root, ".." kept for the
-// resolver, which alone knows where it leads; TreePart refuses an absolute one.
+// resolver, which alone knows where it leads; TreePart refuses an absolute one, except
+// SkeletonMark, which asks for the tree's skeleton.
 type Inputs struct {
 	Declared []string
 	Extra    []string
 }
+
+// SkeletonMark is the path an input set holds when its binary changed directory (B121): Go logs
+// the directory a chdir reached, not the way there, and that way depends on which names of the
+// tree are directories and which are links, so TreePart keys the tree's skeleton for it. It is
+// absolute, so no tree path is ever the mark.
+const SkeletonMark = "/skeleton"
+
+// The modes of a skeleton's entries: a directory by its path alone, a link by its path and text.
+const (
+	skeletonDirectory = "skeleton-directory"
+	skeletonLink      = "skeleton-link"
+)
 
 // The errors of TreePart.
 var (
@@ -93,6 +107,10 @@ var (
 	// ErrTooManyLinks is a tree part that would follow more than maximumLinksFollowed symbolic
 	// links: the unit is not cached and says so.
 	ErrTooManyLinks = errors.New("units: the key follows too many symbolic links")
+	// ErrUnkeyedPath is a path that leaves the tree, through a link or a "..", and then goes where
+	// the image decides, the tree among the places: on with a "..", or through a process's links
+	// (/proc/<pid>/root and the like). Its read cannot be keyed, so the unit is not cached.
+	ErrUnkeyedPath = errors.New("not cached: a path leaves the tree by a way the key cannot follow")
 )
 
 // maximumLinksFollowed bounds the symbolic links one tree part resolves, those inside the
@@ -106,23 +124,32 @@ const workspace = "/workspace"
 // /workspace, or a relative one behind the working directory, the resolved tree path the log's
 // `chdir` entries left (ResolveDirectory). Only empty and "." components go; every ".." stays for
 // the resolver, since a ".." behind a link climbs from where the link leads. False for an absolute
-// path outside /workspace, which the image digest keys (B121).
-func TreePath(logged, workingDirectory string) (string, bool) {
-	if strings.HasPrefix(logged, "/") {
-		inTree, inside := belowMount(logged)
-		return strings.Join(inTree, "/"), inside
+// path outside /workspace, which the image digest keys (B121); ErrUnkeyedPath for one through a
+// process's links (throughProcess), which may read the tree (/proc/self/cwd lies in it).
+func TreePath(logged, workingDirectory string) (string, bool, error) {
+	if !strings.HasPrefix(logged, "/") {
+		return strings.Join(splitPath(workingDirectory+"/"+logged), "/"), true, nil
 	}
-	return strings.Join(splitPath(workingDirectory+"/"+logged), "/"), true
+	inTree, inside := belowMount(logged)
+	if !inside && throughProcess(atRoot(splitPath(logged))) {
+		return "", false, fmt.Errorf("%w: %q", ErrUnkeyedPath, logged)
+	}
+	return strings.Join(inTree, "/"), inside, nil
+}
+
+// atRoot drops the ".." an absolute path's components start with: at "/" they stay there.
+func atRoot(components []string) []string {
+	for len(components) > 0 && components[0] == ".." {
+		components = components[1:]
+	}
+	return components
 }
 
 // belowMount answers an absolute path's components below the mount point /workspace, as the file
 // system reads the path: any number of slashes is one, and ".." at "/" stays at "/"; false for a
 // path outside the tree.
 func belowMount(absolute string) ([]string, bool) {
-	components := splitPath(absolute)
-	for len(components) > 0 && components[0] == ".." {
-		components = components[1:]
-	}
+	components := atRoot(splitPath(absolute))
 	if len(components) == 0 || components[0] != strings.TrimPrefix(workspace, "/") {
 		return nil, false
 	}
@@ -131,9 +158,8 @@ func belowMount(absolute string) ([]string, bool) {
 
 // ResolveDirectory answers where a tree path that names a directory leads, every link on the way
 // followed: the working directory a `chdir` into it leaves; false when it is no directory of the
-// tree. It keys nothing, and the input log cannot make up for it: Go logs the directory a chdir
-// reached, not the path it was given, so a link a chdir crosses outside the closure is a read the
-// log does not record, which B121 wants declared in `inputs` or its package `uncached`.
+// tree. It keys nothing: Go logs the directory a chdir reached, not the path it was given, so the
+// input log's reader keys the links that lead there instead (ReadInputLog).
 func (l *Layout) ResolveDirectory(ctx context.Context, treePath string) (string, bool, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -209,8 +235,8 @@ func (k *keyer) absent(treePath string) {
 // component as the file system would (resolve): a link at any component is followed and keyed by
 // its own entry, its text; a directory is keyed by its own entry, whose tree id changes with
 // anything below it, and by what every link below it resolves to; a path the tree does not hold
-// is keyed as absent at its first missing component. Past maximumLinksFollowed it answers
-// ErrTooManyLinks.
+// is keyed as absent at its first missing component; with the SkeletonMark among the extra paths,
+// the tree's skeleton too. Past maximumLinksFollowed it answers ErrTooManyLinks.
 func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) ([]KeyEntry, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -230,13 +256,9 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 			return nil, err
 		}
 	}
-	for _, extra := range inputs.Extra {
-		if strings.HasPrefix(extra, "/") || extra != strings.Join(splitPath(extra), "/") {
-			return nil, fmt.Errorf("%w: %q", errExtraPath, extra)
-		}
-		if err := gathered.keyPath(ctx, extra); err != nil {
-			return nil, err
-		}
+	skeleton, err := gathered.keyExtra(ctx, inputs.Extra)
+	if err != nil {
+		return nil, err
 	}
 	if err := gathered.keyLinkTargets(ctx); err != nil {
 		return nil, err
@@ -244,7 +266,58 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 	if err := gathered.overLinks(); err != nil {
 		return nil, err
 	}
-	return sortedEntries(slices.Collect(maps.Values(gathered.keyed))), nil
+	entries := slices.Collect(maps.Values(gathered.keyed))
+	if skeleton {
+		bones, err := l.skeleton()
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, bones...)
+	}
+	return sortedEntries(entries), nil
+}
+
+// keyExtra keys the extra paths of an input set and says whether it holds the SkeletonMark.
+func (k *keyer) keyExtra(ctx context.Context, extra []string) (bool, error) {
+	skeleton := false
+	for _, treePath := range extra {
+		if treePath == SkeletonMark {
+			skeleton = true
+			continue
+		}
+		if strings.HasPrefix(treePath, "/") || treePath != strings.Join(splitPath(treePath), "/") {
+			return false, fmt.Errorf("%w: %q", errExtraPath, treePath)
+		}
+		if err := k.keyPath(ctx, treePath); err != nil {
+			return false, err
+		}
+	}
+	return skeleton, nil
+}
+
+// skeleton answers the tree's skeleton: every directory by its path, every symbolic link by its
+// path and text, no file. Whether a name is a directory, a link or absent decides where a chdir
+// through it and back with ".." lands; the files' contents do not, so a unit keyed by it still
+// replays across ordinary changes of content. ErrTooManyLinks past maximumLinksFollowed links.
+func (l *Layout) skeleton() ([]KeyEntry, error) {
+	var bones []KeyEntry
+	links := 0
+	for index := range l.dirs {
+		directoryPath := l.pathOf(int32(index))
+		if index > 0 {
+			bones = append(bones, KeyEntry{Path: directoryPath, Mode: skeletonDirectory})
+		}
+		for name, found := range l.dirs[index].children {
+			if found.mode != ModeSymlink {
+				continue
+			}
+			if links++; links > maximumLinksFollowed {
+				return nil, ErrTooManyLinks
+			}
+			bones = append(bones, KeyEntry{Path: join(directoryPath, name), Mode: skeletonLink, ID: found.hex()})
+		}
+	}
+	return bones, nil
 }
 
 // addDirectory keys every file and symbolic link of a directory, and recursively of its
@@ -456,7 +529,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		case "..":
 			var inside bool
 			if current, components, inside = l.climb(current, components); !inside {
-				return reached{outside: true, directory: -1}, nil
+				return reached{outside: true, directory: -1}, leftByAnUnkeyedWay(treePath, components)
 			}
 			continue
 		}
@@ -475,7 +548,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 			}
 			var err error
 			if current, components, err = l.followLink(ctx, entry, current, components); err != nil || current < 0 {
-				return reached{outside: true, directory: -1}, err
+				return reached{outside: true, directory: -1}, errors.Join(err, leftByAnUnkeyedWay(treePath, components))
 			}
 		case found.dir >= 0:
 			current = found.dir
@@ -488,7 +561,8 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 
 // followLink replaces a link by its text: a relative text goes on from the link's directory
 // (current), an absolute one below the mount point from the root; the directory -1 when the text
-// leaves the tree.
+// leaves the tree, with the components the walk would go on with outside. An absolute text is
+// judged with the components after it: a link to "/" followed by "workspace" leads into the tree.
 func (l *Layout) followLink(ctx context.Context, link Entry, current int32, components []string) (int32, []string, error) {
 	text, err := l.linkText(ctx, link)
 	if err != nil {
@@ -497,11 +571,13 @@ func (l *Layout) followLink(ctx context.Context, link Entry, current int32, comp
 	if !strings.HasPrefix(text, "/") {
 		return current, append(splitPath(text), components...), nil
 	}
-	inTree, inside := belowMount(text)
+	// judged with what follows it, as the kernel walks it: "/" then "workspace" is the tree's root
+	outside := append(splitPath(text), components...)
+	inTree, inside := belowMount("/" + strings.Join(outside, "/"))
 	if !inside {
-		return -1, nil, nil
+		return -1, outside, nil
 	}
-	return 0, append(inTree, components...), nil
+	return 0, inTree, nil
 }
 
 // climb applies a ".." to the directory reached: its parent, or at the root "/", where further
@@ -518,6 +594,44 @@ func (l *Layout) climb(current int32, components []string) (int32, []string, boo
 		return 0, components[1:], true
 	}
 	return 0, components, false
+}
+
+// leftByAnUnkeyedWay answers ErrUnkeyedPath for a walk that left the tree and goes on outside by
+// a way that may lead back into it: a ".." still ahead, which the image's links decide, or a
+// process's links.
+func leftByAnUnkeyedWay(treePath string, outside []string) error {
+	if slices.Contains(outside, "..") || throughProcess(outside) {
+		return fmt.Errorf("%w: %q", ErrUnkeyedPath, treePath)
+	}
+	return nil
+}
+
+// throughProcess says whether a path goes through a process's links to its directories and files:
+// /proc/<self, thread-self or a pid>, or one of its tasks /task/<tid>, then cwd or root, or past
+// its fd directory (a descriptor); and past /dev/fd. The fd directories' own listings lead
+// nowhere.
+func throughProcess(components []string) bool {
+	if len(components) > 2 && components[0] == "dev" && components[1] == "fd" {
+		return true
+	}
+	if len(components) < 3 || components[0] != "proc" || !processID(components[1]) {
+		return false
+	}
+	below := components[2:]
+	if below[0] == "task" && len(below) > 2 && numeric(below[1]) {
+		below = below[2:]
+	}
+	return below[0] == "cwd" || below[0] == "root" || below[0] == "fd" && len(below) > 1
+}
+
+// processID says whether a component of /proc names a process: self, thread-self or a pid.
+func processID(component string) bool {
+	return component == "self" || component == "thread-self" || numeric(component)
+}
+
+// numeric says whether a component is a number.
+func numeric(component string) bool {
+	return component != "" && strings.Trim(component, "0123456789") == ""
 }
 
 // linkText reads a symbolic link's text once.
@@ -549,10 +663,16 @@ func splitPath(treePath string) []string {
 	return components
 }
 
+// sortedEntries answers the entries in a total order, path then mode then id, each once: the key
+// hashes them in this order (B24), whatever order the maps they were gathered in gave. One path may
+// stay twice with different modes, a directory keyed by its tree id beside its skeleton entry:
+// they say different things, and keeping both keeps the order total without choosing between them.
 func sortedEntries(entries []KeyEntry) []KeyEntry {
 	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(a, b KeyEntry) int { return strings.Compare(a.Path, b.Path) })
-	return slices.CompactFunc(sorted, func(a, b KeyEntry) bool { return a == b })
+	slices.SortFunc(sorted, func(a, b KeyEntry) int {
+		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Mode, b.Mode), strings.Compare(a.ID, b.ID))
+	})
+	return slices.Compact(sorted)
 }
 
 // digest hashes lines, each prefixed by its length, so no path (git allows any byte but NUL in
