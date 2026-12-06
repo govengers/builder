@@ -247,11 +247,27 @@ func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation
 // writeMove writes a decided move: its assignment first (B83), then the run with one guarded
 // statement (B62). It answers 0 when either guard lost to another move, nothing written.
 func writeMove(ctx context.Context, queries *sqlc.Queries, next, current model.Run, parameters sqlc.MoveRunParams) (int64, error) {
+	if err := oneAgent(next, current); err != nil {
+		return 0, err
+	}
 	kept, err := writeAssignment(ctx, queries, next.Assignment, current.Assignment)
 	if err != nil || !kept {
 		return 0, err
 	}
 	return queries.MoveRun(ctx, parameters)
+}
+
+// oneAgent refuses a move that would give a run's assignment another agent than the run's:
+// every assignment of a run goes to the one agent the run names, the first assignment's (B123).
+func oneAgent(next, current model.Run) error {
+	if next.Assignment == nil {
+		return nil
+	}
+	agent := next.Assignment.Agent
+	if next.AgentID == nil || *next.AgentID != agent || (current.AgentID != nil && *current.AgentID != agent) {
+		return fmt.Errorf("run %s's assignment names agent %s, not the run's: %w", next.ID, agent, model.ErrInvalid)
+	}
+	return nil
 }
 
 // moveWithin is one guarded move inside a transaction; losing its guard is model.ErrConflict.

@@ -268,3 +268,28 @@ func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	require.Contains(t, plan, "assignments_pkey", plan)
 	require.NotContains(t, plan, "Seq Scan", plan)
 }
+
+// Every assignment of a run names the run's one agent (B123): a move that gives it another agent
+// is refused and writes nothing.
+func TestAnAssignmentOfAnotherAgentThanTheRunsIsRefused(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	agent, other := agentKey(t, repositories), agentKey(t, repositories)
+	run := assigned(t, repositories, agent, uuid.New())
+
+	_, err := repositories.Runs.Move(t.Context(), run.ID, "reassign", func(current model.Run) (model.Run, error) {
+		moved := current
+		moved.State = model.RunStateFinished
+		moved.Verdict = model.VerdictErrored
+		reassigned := *current.Assignment
+		reassigned.Agent, reassigned.Fence = other, current.Fence()+1
+		moved.Assignment = &reassigned
+		return moved, nil
+	})
+
+	require.ErrorIs(t, err, model.ErrInvalid)
+	read, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, agent, read.Assignment.Agent)
+	require.Equal(t, model.RunStateRunning, read.State, "nothing written")
+}
