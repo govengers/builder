@@ -714,7 +714,9 @@ func TestAnAnsweredRunsStagesFactAndFigures(t *testing.T) {
 	for {
 		var pushed livewireclient.Push[api.RunFiguresItem]
 		select {
-		case pushed = <-figures:
+		case next, open := <-figures:
+			require.True(t, open, "the figures' subscription ended")
+			pushed = next
 		case <-bound:
 			t.Fatalf("the figures never counted two green runs within %s", testapplication.AwaitDeadline)
 		}

@@ -234,7 +234,7 @@ func newClock(t *testing.T) *clock {
 	}()
 	t.Cleanup(func() {
 		close(done)
-		<-reported
+		testapplication.Receive(t, reported, testapplication.AwaitDeadline, "reported")
 	})
 	return timer
 }

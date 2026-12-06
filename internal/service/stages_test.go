@@ -319,7 +319,7 @@ func TestTheStagesOfAKeptFileOfACancelledRunArriveAfterARefusal(t *testing.T) {
 			go func() { stopped <- dispatcher.Run(ctx) }()
 			application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
 			cancel()
-			require.NoError(t, <-stopped)
+			require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 			require.FileExists(t, filepath.Join(directory, "outcome.json"), "refused: the file stays")
 			require.Positive(t, synced.Load(), "and is synced: it carries the stages over a crash of the machine")
 

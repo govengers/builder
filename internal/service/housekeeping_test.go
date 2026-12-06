@@ -1047,7 +1047,7 @@ func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) 
 	commit := sync.OnceFunc(func() { close(record.commit) })
 	t.Cleanup(func() {
 		commit() // a failed assertion must not leave the transaction open under the database's teardown
-		<-record.committed
+		testapplication.Receive(t, record.committed, testapplication.AwaitDeadline, "record.committed")
 	})
 
 	// The client failed while the mark's transaction still holds its update: a plain read would

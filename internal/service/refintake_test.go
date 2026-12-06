@@ -803,8 +803,8 @@ func TestOnlyATreesOwnAnswerIsShared(t *testing.T) {
 			require.Eventually(t, func() bool { return application.Runs.CountWaiters(projectID, tree) == 1 }, 10*time.Second, time.Millisecond)
 			close(trees.release)
 
-			require.Error(t, <-led, "the leader's own end")
-			require.NoError(t, <-waited)
+			require.Error(t, testapplication.Receive(t, led, testapplication.AwaitDeadline, "led"), "the leader's own end")
+			require.NoError(t, testapplication.Receive(t, waited, testapplication.AwaitDeadline, "waited"))
 			queued, err := application.Runs.ByID(t.Context(), waiting.ID)
 			require.NoError(t, err)
 			require.Equal(t, model.RunStateQueued, queued.State, "the waiter counted itself")
@@ -1058,7 +1058,7 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 	go func() { stopped <- restarted.Run(ctx) }()
 	defer func() {
 		stop()
-		require.NoError(t, <-stopped)
+		require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "the dispatcher's end"))
 	}()
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
 	require.Contains(t, fmt.Sprint(reconciled["reconcile"]), "a moment's trouble", "the intake failed")
@@ -1140,7 +1140,7 @@ func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) 
 			}
 			requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), request, nil)
 			require.NoError(t, err)
-			<-timer.armed
+			testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 			if summary == model.SummaryNotAccepted {
 				pushDirectly(t, application, projectID, requested.RefName) // landed, never taken
 				fail.Store(true)
@@ -1207,7 +1207,7 @@ func TestAWindowAtTheStartMovesTheRunsDeadline(t *testing.T) {
 	go func() { stopped <- restarted.Run(ctx) }()
 	defer func() {
 		stop()
-		require.NoError(t, <-stopped)
+		require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "the dispatcher's end"))
 	}()
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
 	require.NotContains(t, reconciled, "degraded", "no failure: %v", reconciled)

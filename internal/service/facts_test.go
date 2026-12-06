@@ -91,7 +91,7 @@ func (f *factFixture) write(t *testing.T) {
 	go func() { ended <- f.facts.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()
-		require.NoError(t, <-ended)
+		require.NoError(t, testapplication.Receive(t, ended, testapplication.AwaitDeadline, "ended"))
 	})
 }
 
