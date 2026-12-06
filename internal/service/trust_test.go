@@ -32,6 +32,8 @@ type mirrorGraph struct {
 	walked  []string      // the heads walked, in order
 	gate    chan struct{} // when set, every walk waits for it once started
 	started chan struct{}
+	// stopFails fails every walk with a stop, as for a stop the mirror no longer holds.
+	stopFails bool
 }
 
 func newMirrorGraph() *mirrorGraph {
@@ -86,6 +88,9 @@ func (g *mirrorGraph) FirstParentMarks(ctx context.Context, _ uuid.UUID, walk gi
 	}
 	g.mutex.Lock()
 	defer g.mutex.Unlock()
+	if g.stopFails && stop != "" {
+		return false, errors.New("fatal: bad revision")
+	}
 	reached := map[string]bool{} // what the stop reaches is left out, as `head ^stop` does
 	for commit := stop; commit != ""; commit = g.parents[commit] {
 		reached[commit] = true
@@ -737,4 +742,75 @@ func TestAMoveBackThatBypassedTheWithdrawalIsRebuilt(t *testing.T) {
 	fixture.awaitTrust(t, "m3", model.TrustSnapshot)
 	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "m2"))
 	require.Equal(t, model.TrustClean, fixture.lookup(t, "m1"))
+}
+
+func TestAReconcileThatFailsAgainAfterARecoveryIsRetriedAgain(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	fixture.projects.failures = 1
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "k1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "k1", model.TrustClean) // the first reconcile failed and its retry succeeded
+
+	fixture.projects.mutex.Lock()
+	fixture.projects.failures = 1
+	fixture.projects.mutex.Unlock()
+	graph.move("main", graph.commit("k1", "k2"))
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "k2", model.TrustClean)
+}
+
+func TestAReconcileStillFailingAtAPeriodsEndIsRetriedInTheNext(t *testing.T) {
+	periods := &leadingPeriods{}
+	fixture := newTrustFixtureLeading(t, periods, 100, 1000)
+	fixture.projects.failures = 1 << 20 // the record is down for the whole first period
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "q1"))
+	fixture.run(t)
+	time.Sleep(100 * time.Millisecond) // the reconcile failed and waits on the ladder
+
+	fixture.projects.mutex.Lock()
+	fixture.projects.failures = 1 // the next period's first reconcile fails once more
+	fixture.projects.mutex.Unlock()
+	periods.pauseOnce()
+
+	fixture.awaitTrust(t, "q1", model.TrustClean)
+}
+
+func TestAnAdditionsWalkWhoseStopFailsIsFollowedByARebuild(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "s1", "s2"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "s2", model.TrustClean)
+
+	graph.mutex.Lock()
+	graph.stopFails = true
+	graph.mutex.Unlock()
+	graph.move("main", graph.commit("s1", "t2")) // its stop, s2, fails: a rebuild from t2
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "t2", model.TrustClean)
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "s2"))
+}
+
+func TestADropKeepsTheWithdrawals(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000, "main", "release")
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2", "a3"))
+	graph.move("release", graph.commit("", "r1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+	fixture.withdrawFrom(t, "main", "a3") // the publication fails: the mirror stays at a3
+
+	unlock, err := fixture.locks.Lock(t.Context(), fixture.project) // a change of the origin's settings
+	require.NoError(t, err)
+	fixture.trust.Drop(fixture.project)
+	unlock()
+	fixture.trust.Rebuild(fixture.project)
+
+	fixture.awaitTrust(t, "r1", model.TrustClean)
+	fixture.never(t, "a3", "the rebuild after a drop keeps the withdrawal")
+	fixture.never(t, "a1", "the rebuild after a drop keeps the withdrawal")
 }

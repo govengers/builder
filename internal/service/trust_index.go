@@ -26,7 +26,9 @@ type trustIndex struct {
 	// withdrawals are the heads protected branches were withdrawn from, per project and branch: a
 	// branch is not built while the mirror still shows that head (B114), whatever the index holds
 	// of the project, through a drop and a period's end; a successful protected step or the
-	// branch's install at another head lifts it, the project's forgetting drops it.
+	// branch's install at another head lifts it, the project's forgetting drops it. The branch's
+	// own forgetting keeps it: a published deletion is a successful step, which lifts it, and a
+	// branch that left the patterns and returns reads snapshot until the next successful step.
 	withdrawals map[uuid.UUID]map[string]string
 }
 
