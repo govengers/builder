@@ -330,10 +330,10 @@ func TestALeaderThatFindsTheEpochRaisedOnItsReturnExits(t *testing.T) {
 	awaitState(t, leader.candidate, leadership.StatePaused)
 	_, err := test.Exec(t.Context(), "UPDATE leadership SET epoch = epoch + 1 WHERE singleton") // another process led meanwhile
 	require.NoError(t, err)
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 
 	require.ErrorIs(t, testapplication.Receive(t, leader.ended, leaderEvent, "the leader's end"), leadership.ErrDeposed, "fail-stop (B81)")
-	leader.ended <- nil // for the cleanup
+	testapplication.Send(t, leader.ended, nil, leaderEvent, "leader.ended") // for the cleanup
 	require.Empty(t, leader.resumed, "a deposed leader reconciles nothing")
 }
 
@@ -363,7 +363,7 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	require.ErrorIs(t, leader.Available(), leadership.ErrNotLeading)
 	require.ErrorIs(t, leader.Ready(t.Context()), leadership.ErrNotLeading)
 
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.Equal(t, epoch, leader.Epoch(), "a resume keeps the epoch")
@@ -417,7 +417,7 @@ func TestAStatementWhoseCurrentSessionWasLostPausesTheLeader(t *testing.T) {
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "statement"), "any write's loss pauses (B81)")
 
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
@@ -434,15 +434,15 @@ func TestAResumeWhoseReconciliationFailsStaysPausedAndTriesAgain(t *testing.T) {
 			return nil
 		}
 	})
-	failures <- errors.New("the reconciliation failed")
+	testapplication.Send(t, failures, errors.New("the reconciliation failed"), leaderEvent, "failures")
 	test := administration(t, url)
 	terminate(t, test, lockSession(t, test, leader.candidate))
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "a failed reconciliation leads nothing")
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.NotZero(t, lockSession(t, test, leader.candidate), "on a lock session of its own")
@@ -465,7 +465,7 @@ func TestALockSessionLostWhileTheServerEstablishesLeadsNothing(t *testing.T) {
 	})
 	terminate(t, test, lockSession(t, test, leader.candidate))
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	establishing := testapplication.Receive(t, held, leaderEvent, "the establishing reconciliation")
 	terminate(t, test, lockSession(t, test, leader.candidate)) // lost while it establishes
@@ -475,7 +475,7 @@ func TestALockSessionLostWhileTheServerEstablishesLeadsNothing(t *testing.T) {
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.NotEqual(t, leadership.StateLeading, state(leader.candidate), "never leading without the lock")
 
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
@@ -529,7 +529,7 @@ func TestACommitOfUnknownOutcomePausesKeepsTheLockAndIsSettledByTheDrain(t *test
 	err = leadership.MigrateAlone(t.Context(), url, repository.NewLeadershipRepository(), func(context.Context, *sql.DB) error { return nil })
 	require.ErrorIs(t, err, leadership.ErrLeaderRunning, "no migration while the paused server holds the lock")
 
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.Equal(t, locking, lockSession(t, test, leader.candidate), "the resume drained on the kept lock session")
@@ -558,7 +558,7 @@ func TestATransactionBorrowedBeforeAWithdrawalCannotCommitAfterIt(t *testing.T) 
 	require.ErrorIs(t, transaction.Commit(detached), leadership.ErrNotLeading, "the session sends nothing after the withdrawal (B81)")
 	require.Zero(t, marks(t, test), "the write never committed")
 
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.Zero(t, marks(t, test))
@@ -635,7 +635,7 @@ func TestAStartWhoseReconciliationFailsPausesInsteadOfExiting(t *testing.T) {
 	}()
 	testapplication.Receive(t, paused, leaderEvent, "the pause")
 	require.Equal(t, leadership.StatePaused, state(leader), "the start pauses like any loss (B81), the server does not exit")
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	awaitState(t, leader, leadership.StateLeading)
 	require.Len(t, attempts, 2)
 	stop()
@@ -745,7 +745,7 @@ func TestACommitItsCallerCutPausesUnlessTheTransactionWasReadOnly(t *testing.T) 
 	require.Error(t, cutCommit(pgx.TxOptions{}), "a transaction that may write")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "what it changed is not read from its statements: it may have written")
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
@@ -879,7 +879,7 @@ func TestACommitOfAHiddenWriteItsCallerCutPauses(t *testing.T) {
 			require.Error(t, transaction.Commit(ctx))
 			require.Equal(t, leadership.StatePaused, state(leader.candidate), "its commit without an answer may have landed")
 			testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
-			leader.resumes <- struct{}{}
+			testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 			testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 			awaitState(t, leader.candidate, leadership.StateLeading)
 		})
@@ -931,7 +931,7 @@ func TestAFactWriteWhoseConnectionIsLostAfterItsCommitPausesTheServer(t *testing
 	require.Error(t, err, "the write's outcome is unknown, never a success")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "paused before the write's error returned")
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
-	leader.resumes <- struct{}{}
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }

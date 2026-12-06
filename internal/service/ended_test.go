@@ -32,7 +32,7 @@ func TestAnExecutionWhoseRunAnotherServerFinishedEndsElsewhere(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("working\n", started))
 	run := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 
 	other, err := service.NewDispatcher(&service.DispatcherOptions{ // the other server's start
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
@@ -45,7 +45,7 @@ func TestAnExecutionWhoseRunAnotherServerFinishedEndsElsewhere(t *testing.T) {
 	go func() { stopped <- other.Run(ctx) }()
 	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "outcome": "success", "reconcile.running_finished": "1"})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 
 	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "run.verdict": "ended_elsewhere"})
 	finished, err := application.Runs.ByID(t.Context(), run)
