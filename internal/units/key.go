@@ -108,22 +108,32 @@ const workspace = "/workspace"
 // the resolver, since a ".." behind a link climbs from where the link leads. False for an absolute
 // path outside /workspace, which the image digest keys (B121).
 func TreePath(logged, workingDirectory string) (string, bool) {
-	var joined string
-	switch {
-	case logged == workspace || strings.HasPrefix(logged, workspace+"/"):
-		joined = strings.TrimPrefix(logged, workspace)
-	case strings.HasPrefix(logged, "/"):
-		return "", false
-	default:
-		joined = workingDirectory + "/" + logged
+	if strings.HasPrefix(logged, "/") {
+		inTree, inside := belowMount(logged)
+		return strings.Join(inTree, "/"), inside
 	}
-	return strings.Join(splitPath(joined), "/"), true
+	return strings.Join(splitPath(workingDirectory+"/"+logged), "/"), true
+}
+
+// belowMount answers an absolute path's components below the mount point /workspace, as the file
+// system reads the path: any number of slashes is one, and ".." at "/" stays at "/"; false for a
+// path outside the tree.
+func belowMount(absolute string) ([]string, bool) {
+	components := splitPath(absolute)
+	for len(components) > 0 && components[0] == ".." {
+		components = components[1:]
+	}
+	if len(components) == 0 || components[0] != strings.TrimPrefix(workspace, "/") {
+		return nil, false
+	}
+	return components[1:], true
 }
 
 // ResolveDirectory answers where a tree path that names a directory leads, every link on the way
 // followed: the working directory a `chdir` into it leaves; false when it is no directory of the
-// tree. It keys nothing: the caller puts the chdir's path itself into Inputs.Extra, so a link the
-// chdir crosses is keyed by its text.
+// tree. It keys nothing, and the input log cannot make up for it: Go logs the directory a chdir
+// reached, not the path it was given, so a link a chdir crosses outside the closure is a read the
+// log does not record, which B121 wants declared in `inputs` or its package `uncached`.
 func (l *Layout) ResolveDirectory(ctx context.Context, treePath string) (string, bool, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -145,7 +155,7 @@ func (l *Layout) InClosure(closure []string, treePath string) bool {
 	current := int32(0)
 	for index, name := range components {
 		found, holds := l.dirs[current].children[name]
-		if name == ".." || !holds || found.mode == ModeSymlink {
+		if name == ".." || !holds || found.mode == ModeSymlink || found.mode == ModeSubmodule {
 			return false
 		}
 		if found.dir >= 0 && index == len(components)-1 {
@@ -183,9 +193,14 @@ type keyer struct {
 
 func (k *keyer) present(entry Entry) { k.keyed[entry.Path] = KeyEntry(entry) }
 
-// absent keys a path the tree does not hold: the first missing component of a walk, which no
-// present entry can share.
-func (k *keyer) absent(treePath string) { k.keyed[treePath] = KeyEntry{Path: treePath, Mode: Absent} }
+// absent keys a path the tree does not hold, and never over a present entry: a declared glob that
+// matches nothing is keyed absent under its own text, which can name a file the closure keys (a
+// name with pattern characters, `[a].txt`, that its glob does not match).
+func (k *keyer) absent(treePath string) {
+	if _, keyed := k.keyed[treePath]; !keyed {
+		k.keyed[treePath] = KeyEntry{Path: treePath, Mode: Absent}
+	}
+}
 
 // TreePart answers the tree part of a unit's key, sorted (B121): every file and symbolic link of
 // each closure directory and of its subdirectories that are no package of their own (`testdata`
@@ -462,12 +477,13 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 			if err != nil {
 				return reached{}, err
 			}
-			switch {
-			case text == workspace || strings.HasPrefix(text, workspace+"/"):
-				current, components = 0, append(splitPath(strings.TrimPrefix(text, workspace)), components...)
-			case strings.HasPrefix(text, "/"):
-				return reached{outside: true, directory: -1}, nil
-			default:
+			if strings.HasPrefix(text, "/") {
+				inTree, inside := belowMount(text)
+				if !inside {
+					return reached{outside: true, directory: -1}, nil
+				}
+				current, components = 0, append(inTree, components...)
+			} else {
 				components = append(splitPath(text), components...)
 			}
 		case found.dir >= 0:

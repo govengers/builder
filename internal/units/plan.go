@@ -36,7 +36,7 @@ type Layout struct {
 	modulePath string
 	dirs       []directory        // dirs[0] is the root
 	names      map[string]string  // the names read so far, so equal names share one string; nil once read
-	mutex      sync.Mutex         // guards imports, unparsed and links: a cached layout serves several plans
+	mutex      sync.Mutex         // guards imports, unparsed and links: a cached layout serves several plans; held across the git reads that fill them, which is accepted for now
 	modules    map[int32]bool     // directories, the root excluded, with a go.mod of their own
 	imports    map[int32][]string // a directory's import paths, once parsed
 	unparsed   map[int32]string   // a directory whose import clauses could not all be read: the file

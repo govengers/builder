@@ -10,9 +10,11 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/units"
@@ -758,4 +760,72 @@ func TestALinkBelowAReachedDirectoryCountsOnce(t *testing.T) {
 	require.NoError(t, err)
 	_, err = layout.TreePart(t.Context(), []string{"b"}, units.Inputs{})
 	require.NoError(t, err, "5 001 links, each counted once")
+}
+
+// A declared glob that matches nothing is keyed absent under its own text, never over the present
+// file of that name: `[a].txt` is a file, and the pattern `[a].txt` matches only `a.txt`.
+func TestAnAbsentGlobNeverHidesAPresentFile(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["b/testdata/[a].txt"] = "one\n"
+	declared := units.Inputs{Declared: []string{"b/testdata/[a].txt"}}
+	changed := module()
+	changed["b/testdata/[a].txt"] = "two\n"
+	require.NotEqual(t, keyOf(t, files, "b", declared), keyOf(t, changed, "b", declared), "the file stays keyed by its content")
+}
+
+// Above the root every ".." stays at "/", and "//workspace" is "/workspace": both lead back into the
+// tree.
+func TestPathsAboveTheRootComeBackThroughTheMountPoint(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["shared/dir/data.txt"] = "data\n"
+	changed := module()
+	changed["shared/dir/data.txt"] = "changed\n"
+	for _, links := range []map[string]string{
+		{"b/testdata/up": "../../../../../../workspace/shared/dir/data.txt"}, // more ".." than its depth and one
+		{"b/up": "//workspace/shared/dir/data.txt"},
+		{"b/up": "/../workspace/shared/dir/data.txt"},
+	} {
+		require.NotEqual(t, keyOfTree(t, files, links, units.Inputs{}), keyOfTree(t, changed, links, units.Inputs{}), "%v", links)
+	}
+	for logged, expected := range map[string]string{"//workspace/x": "x", "/../workspace/x": "x", "/workspace//a/../b": "a/../b"} {
+		treePath, inside := units.TreePath(logged, "")
+		require.True(t, inside, logged)
+		require.Equal(t, expected, treePath, logged)
+	}
+	_, inside := units.TreePath("//etc/passwd", "")
+	require.False(t, inside)
+}
+
+// InClosure's other guards: a file of another module below a closure directory, and a submodule
+// entry, are never the closure's own.
+func TestInClosuresOtherModulesAndSubmodules(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["b/nested/go.mod"], files["b/nested/notes.txt"] = "module example.com/nested\n", "notes\n"
+	tree := treeOf(files)
+	tree.files["b/vendored"] = file{content: "commit", mode: units.ModeSubmodule}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	require.False(t, layout.InClosure([]string{"b"}, "b/nested/notes.txt"), "another module")
+	require.False(t, layout.InClosure([]string{"b"}, "b/vendored"), "a submodule")
+	require.True(t, layout.InClosure([]string{"b"}, "b/b.go"))
+}
+
+// A cached layout serves several plans at once: its lazy reads are guarded (run with -race).
+func TestALayoutServesPlansAtOnce(t *testing.T) {
+	t.Parallel()
+	layout := read(t, module())
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			closure, err := layout.Closure(t.Context(), "a")
+			if err == nil {
+				_, err = layout.TreePart(t.Context(), closure.Directories, units.Inputs{Extra: []string{"docs/readme.md"}})
+			}
+			assert.NoError(t, err)
+		})
+	}
+	group.Wait()
 }
