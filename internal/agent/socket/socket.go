@@ -255,11 +255,12 @@ func (s *Socket) Run(ctx context.Context) error {
 }
 
 // healable says whether a leader's return can heal a loss that ended with code: not a refused key
-// (4401), which waits for an admin, nor another version (4409), which waits for an upgrade, nor
+// (4401), which waits for an admin, nor another version (4409), which waits for an upgrade, nor a
+// server that executes the runs itself (4410), which waits for its host's switch, nor
 // another connection of the key that replaced this one (4000), whatever the agent holds. Each is
 // dialled again at the backoff, without the holding cap.
 func healable(code int) bool {
-	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseReplaced
+	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseServerExecutes && code != protocol.CloseReplaced
 }
 
 // pause waits before the next dial: wait with up to a fifth of jitter, then at most BackoffCap,
@@ -322,9 +323,10 @@ func (s *Socket) connect(ctx context.Context) ending {
 const versionSayInterval = time.Minute
 
 // sayRefusal says whether a connection that ended with code goes on a wide event: every one but a
-// refusal for another version, which only once per versionSayInterval.
+// refusal for another version or by a server that executes itself, which only once per
+// versionSayInterval.
 func (s *Socket) sayRefusal(code int, now time.Time) bool {
-	if code != protocol.CloseVersion {
+	if code != protocol.CloseVersion && code != protocol.CloseServerExecutes {
 		return true
 	}
 	if !s.versionSaid.IsZero() && now.Sub(s.versionSaid) < versionSayInterval {

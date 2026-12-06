@@ -457,6 +457,22 @@ func TestALeaderOfAnotherVersionIsRefusedWith4409(t *testing.T) {
 	require.Len(t, side.connectionEvents(), 1, "said once a minute, not at every dial")
 }
 
+// A server that executes the runs itself refuses with 4410: the agent dials again at its backoff,
+// past the holding cap, and says it once a minute (W8g).
+func TestAServerThatExecutesItselfIsDialledAtTheBackoffAndSaidOnceAMinute(t *testing.T) {
+	t.Parallel()
+	rhythm := quick
+	rhythm.BackoffCap = time.Second
+	executes := newFrameServer(t, closeWith(protocol.CloseServerExecutes))
+	side := run(t, executes.server.URL, "bld_key", rhythm)
+	side.holding.Store(true)
+	time.Sleep(2500 * time.Millisecond)
+	gap, dials := executes.largestGap()
+	require.GreaterOrEqual(t, dials, 2)
+	require.Greater(t, gap, 300*time.Millisecond, "past the holding cap")
+	require.Len(t, side.connectionEvents(), 1, "said once a minute, not at every dial")
+}
+
 // Only a refusal for another version is said once a minute: every other ended connection, a refused
 // key's among them, is said at each dial (B82, B130).
 func TestARefusedKeyIsSaidAtEveryDial(t *testing.T) {

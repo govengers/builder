@@ -39,6 +39,7 @@ func newAgents(options *applicationOptions, businessServices *services, feedErro
 	}
 	sockets, err := controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
 		AgentHub: businessServices.agents, KeyService: businessServices.keys, WorkspaceBounds: options.Execution.treeBounds(),
+		ServerExecutes: options.Execution.executionMode == executionServer,
 	})
 	if err != nil {
 		return nil, err

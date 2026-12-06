@@ -374,6 +374,8 @@ type ExecutionOptions struct {
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
+	// ServerExecutes refuses every agent's hello with 4410, as a server with EXECUTION=server does.
+	ServerExecutes bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
