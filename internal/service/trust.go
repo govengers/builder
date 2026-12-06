@@ -105,8 +105,8 @@ func (s *TrustService) Lookup(ctx context.Context, project uuid.UUID, generation
 // Withdraw drops protected branches' marks before the publication that moves them otherwise than
 // forward or deletes them (TrustWithdrawal, B114); the fetch's end builds them again from their new
 // heads. The caller holds the project's lock.
-func (s *TrustService) Withdraw(project uuid.UUID, branches []string) {
-	s.index.withdraw(project, branches)
+func (s *TrustService) Withdraw(project uuid.UUID, heads map[string]string) {
+	s.index.withdraw(project, heads)
 }
 
 // Drop forgets the project's index in the step of a change of its origin generation, before the
@@ -297,8 +297,8 @@ func (s *TrustService) walk(ctx context.Context, build trustBuild) {
 		s.reconcile(ctx, build.project) // deleted meanwhile: the reconcile forgets it
 		return
 	}
-	if head == walk.head {
-		return
+	if head == walk.head || head == walk.withdrawnFrom {
+		return // nothing new, or still the head the branch was withdrawn from
 	}
 	marks, rebuild, err := s.marks(ctx, build, walk, head)
 	if err != nil {
@@ -332,14 +332,13 @@ func (s *TrustService) marks(ctx context.Context, build trustBuild, walk walkSta
 		return nil
 	}
 	if walk.head != "" {
-		more, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Stop: walk.head, Limit: s.index.perBranch}, collect)
-		if err != nil {
+		if _, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Stop: walk.head, Limit: s.index.perBranch}, collect); err != nil {
 			return nil, false, err
 		}
-		if !more && len(marks) > 0 && marks[len(marks)-1].Parent == walk.head {
+		if len(marks) > 0 && marks[len(marks)-1].Parent == walk.head {
 			return withoutParents(marks), false, nil
 		}
-		marks = nil // more commits than the branch's cap, or additions that do not join: a rebuild (B114)
+		marks = nil // additions that do not join, more of them than the branch's cap among them: a rebuild (B114)
 	}
 	if _, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Limit: s.index.perBranch}, collect); err != nil {
 		return nil, false, err

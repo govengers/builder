@@ -178,7 +178,11 @@ func (f *trustFixture) withdraw(t *testing.T, branches ...string) {
 	t.Helper()
 	unlock, err := f.locks.Lock(t.Context(), f.project)
 	require.NoError(t, err)
-	f.trust.Withdraw(f.project, branches)
+	heads := map[string]string{}
+	for _, branch := range branches {
+		heads[branch] = "" // the installed head
+	}
+	f.trust.Withdraw(f.project, heads)
 	unlock()
 }
 
@@ -404,4 +408,27 @@ func TestTheIndexsGaugeCountsItsMarksWhileWalksInstall(t *testing.T) {
 	require.Len(t, families, 1)
 	require.Equal(t, "builder_trust_index_commits", families[0].GetName())
 	require.InDelta(t, 4, families[0].GetMetric()[0].GetGauge().GetValue(), 0)
+}
+
+func TestAPublicationThatFailedAfterItsWithdrawalKeepsTheBranchWithoutMarks(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000, "main", "release")
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "v1", "v2"))
+	graph.move("release", graph.commit("", "w1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "v2", model.TrustClean)
+	fixture.awaitTrust(t, "w1", model.TrustClean)
+
+	fixture.withdraw(t, "main") // a force push's publication withdraws main, then fails: the mirror keeps v2
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "w1", model.TrustClean) // the index answers again, without main
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "v2"), "never built again from the head it was withdrawn from")
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "v1"))
+
+	graph.move("main", graph.commit("v1", "x2")) // a later publication succeeds
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+	fixture.awaitTrust(t, "x2", model.TrustClean)
+	require.Equal(t, model.TrustClean, fixture.lookup(t, "v1"))
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "v2"))
 }

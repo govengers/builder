@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"sync"
@@ -46,6 +47,9 @@ type branchMarks struct {
 	head    string
 	marks   []git.TrustMark
 	version uint64 // raised by every move of the branch and every removal of its marks
+	// withdrawnFrom is the head a withdrawal took the branch from: the branch is not built while
+	// the mirror still holds it (the publication failed after its removals, B114).
+	withdrawnFrom string
 }
 
 // treeMark is a branch's newest commit of a tree and how many of its marks have the tree.
@@ -133,6 +137,10 @@ func (i *trustIndex) track(project uuid.UUID, generation int64, defaultBranch st
 			trust.branches[branch] = marks
 			trust.pending[branch] = true
 		}
+		if marks.withdrawnFrom != "" && head == marks.withdrawnFrom {
+			delete(trust.pending, branch) // its publication failed: the index answers without it
+			continue
+		}
 		if marks.head != head {
 			stale = append(stale, branch)
 		}
@@ -157,6 +165,8 @@ type walkStart struct {
 	epoch   uint64
 	version uint64
 	head    string
+	// withdrawnFrom is the head the branch was withdrawn from, not to be built from again.
+	withdrawnFrom string
 }
 
 // start answers the walk's record for a branch, false for a branch the index does not hold.
@@ -169,23 +179,25 @@ func (i *trustIndex) start(project uuid.UUID, branch string) (walkStart, bool) {
 	if !found {
 		return walkStart{}, false
 	}
-	return walkStart{epoch: trust.epoch, version: marks.version, head: marks.head}, true
+	return walkStart{epoch: trust.epoch, version: marks.version, head: marks.head, withdrawnFrom: marks.withdrawnFrom}, true
 }
 
 // withdraw drops the branches' marks before the change that causes it (B114: a move that is not
-// forward, a deletion, a forced delivery) and raises their versions; each is built again from its
-// new head. The caller holds the project's lock.
-func (i *trustIndex) withdraw(project uuid.UUID, branches []string) {
+// forward, a deletion, a forced delivery) and raises their versions. Each is built again from its
+// new head, never from the head it is moved from (heads; the installed one when not given): while
+// the mirror holds that head, the branch stays without marks. The caller holds the project's lock.
+func (i *trustIndex) withdraw(project uuid.UUID, heads map[string]string) {
 	trust := i.project(project)
 	if trust == nil {
 		return
 	}
-	for _, branch := range branches {
+	for branch, from := range heads {
 		marks, found := trust.branches[branch]
 		if !found {
 			continue
 		}
 		trust.remove(branch, len(marks.marks))
+		marks.withdrawnFrom = cmp.Or(from, marks.head, marks.withdrawnFrom)
 		marks.head, marks.version = "", marks.version+1
 		trust.pending[branch] = true
 	}
@@ -200,7 +212,7 @@ func (i *trustIndex) install(project uuid.UUID, branch string, walk walkStart, h
 		return false
 	}
 	trust.remove(branch, len(branchMarks.marks))
-	branchMarks.head = head
+	branchMarks.head, branchMarks.withdrawnFrom = head, ""
 	trust.prepend(branch, marks)
 	i.evict(trust, branch)
 	delete(trust.pending, branch)
