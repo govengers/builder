@@ -647,9 +647,14 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			hold := make(chan struct{})
 			t.Cleanup(func() { close(hold) })
 			fake := newFrameServer(t, func(conn *websocket.Conn) {
-				if !testCase.answer {
-					conn.SetCloseHandler(func(int, string) error { <-hold; return nil })
-				}
+				conn.SetCloseHandler(func(code int, _ string) error {
+					if !testCase.answer {
+						<-hold
+						return nil
+					}
+					time.Sleep(600 * time.Millisecond) // a slow answer: the agent's pings (every 200 ms) must not end the wait
+					return conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+				})
 				welcome(conn)
 			})
 			rhythm := quick
@@ -657,7 +662,11 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			side := run(t, fake.server.URL, "bld_key", rhythm)
 			<-side.welcomes
 			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			bound := 300 * time.Millisecond
+			if testCase.answer {
+				bound = 5 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), bound)
 			defer cancel()
 
 			stopping := time.Now()

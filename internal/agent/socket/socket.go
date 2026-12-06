@@ -500,6 +500,9 @@ func (s *Socket) ping(ctx context.Context, current *connection, done <-chan stru
 			s.closeAtStop(current, time.Now().Add(s.rhythm.CloseTimeout))
 			return
 		case <-ticker.C:
+			if current.closing.Load() {
+				continue // after the stop's close nothing is written; the close's own deadline bounds the wait
+			}
 			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
 				_ = conn.Close() // a write that fails ends the connection
 				return
