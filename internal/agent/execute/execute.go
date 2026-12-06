@@ -312,7 +312,7 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// RemoveOrphanLogs removes every run's log that no kept outcome names, no execution writes and
+// RemoveOrphanLogs removes every run's log, and an assignment's results (B123), that no kept outcome names, no execution writes and
 // held does not keep (the runs the agent's state machine holds a pair of): an agent that ended
 // between a pair's end and its relay's removal left it, and no hook names it again. The agent
 // calls it at its start with the leftovers, before it offers a slot (B86, B89). A run's release
@@ -339,7 +339,8 @@ func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 		if _, err := os.Stat(filepath.Join(directory, outcomeFile)); writing || held(run) || !errors.Is(err, os.ErrNotExist) {
 			continue // executing, held by the state machine, or its outcome names it (or cannot be read: kept)
 		}
-		errs = append(errs, removeDurably(directory, "log"))
+		// an assignment's results without its outcome are an end's between the two writes (B123)
+		errs = append(errs, removeDurably(directory, resultsFile), removeDurably(directory, "log"))
 	}
 	return errors.Join(errs...)
 }

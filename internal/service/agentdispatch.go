@@ -57,6 +57,9 @@ type AgentDispatch struct {
 	endedMeanwhile map[uuid.UUID]bool
 	// verdicts are the agents' verdicts not written yet, by run and agent (agentverdict.go).
 	verdicts map[verdictKey]*pendingVerdict
+	// pendingResults are the references of unitResults whose finished has not come yet
+	// (agentresults.go).
+	pendingResults map[resultsKey]protocol.ResultsReference
 	// forgetting are the agents whose forgotten session's hello is being reconciled (B85).
 	forgetting map[uuid.UUID]*forgottenHello
 	// settling are the assignments that left running in a pause and still wait for their
@@ -143,7 +146,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
-		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, forgetting: map[uuid.UUID]*forgottenHello{},
+		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]assignment{}, readRun: options.RunService.ByID,
 		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent,
 		endedSince: options.RunService.EndedOnAgentsSince,

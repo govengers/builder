@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,5 +89,68 @@ func TestAWelcomesWorkspaceBoundsArePositiveOrMissing(t *testing.T) {
 		data, err := json.Marshal(welcome)
 		require.NoError(t, err)
 		require.ErrorIs(t, protocol.Decode(data, &protocol.Welcome{}), protocol.ErrMalformed, bounds)
+	}
+}
+
+// An assignment's results reach the leader as the bytes their reference names: the frame writes
+// them compact and escaped, and the reference is taken of exactly that (B123).
+func TestUnitResultsArriveAsTheirReferenceNames(t *testing.T) {
+	t.Parallel()
+	frame, reference, err := protocol.NewUnitResults(uuid.New(), 2, json.RawMessage("{ \"units\": [ \"a<b\" ] }"))
+	require.NoError(t, err)
+	data, err := json.Marshal(frame)
+	require.NoError(t, err)
+	var decoded protocol.UnitResults
+	require.NoError(t, protocol.Decode(data, &decoded))
+	require.Equal(t, reference, protocol.ReferenceOf(decoded.Results))
+	require.Equal(t, "{\"units\":[\"a\\u003cb\"]}", string(decoded.Results), "compact, with HTML characters escaped")
+	require.Equal(t, int64(len(decoded.Results)), reference.Length)
+
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: uuid.New(), Fence: 1, UnitResults: &reference}
+	data, err = json.Marshal(finished)
+	require.NoError(t, err)
+	require.NoError(t, protocol.Decode(data, &protocol.Finished{}))
+	finished.UnitResults = &protocol.ResultsReference{Length: 3, SHA256: "ABC"}
+	data, err = json.Marshal(finished)
+	require.NoError(t, err)
+	require.ErrorIs(t, protocol.Decode(data, &protocol.Finished{}), protocol.ErrMalformed, "a reference no results can have")
+
+	_, _, err = protocol.NewUnitResults(uuid.New(), 1, json.RawMessage(`"`+strings.Repeat("x", protocol.MaximumUnitResultsBytes)+`"`))
+	require.Error(t, err, "results past the bound")
+	_, _, err = protocol.NewUnitResults(uuid.New(), 1, json.RawMessage("{\"a\":\"\xff\xfe\"}"))
+	require.ErrorContains(t, err, "not UTF-8", "the leader's Decode would refuse them at every resend")
+	require.ErrorIs(t, protocol.Decode([]byte(`{"type":"unitResults","assignment":"`+uuid.NewString()+`","fence":1}`), &protocol.UnitResults{}),
+		protocol.ErrMalformed, "no results")
+}
+
+// A reference names results a frame can carry: a length of 1 to the bound and a SHA-256 in
+// lowercase hex; a finished or a hello's held entry with another is malformed (B123).
+func TestAResultsReferenceNamesResultsAFrameCanCarry(t *testing.T) {
+	t.Parallel()
+	digest := strings.Repeat("ab", 32)
+	for reference, valid := range map[protocol.ResultsReference]bool{
+		{Length: 1, SHA256: digest}:                                    true,
+		{Length: protocol.MaximumUnitResultsBytes, SHA256: digest}:     true,
+		{Length: 0, SHA256: digest}:                                    false,
+		{Length: protocol.MaximumUnitResultsBytes + 1, SHA256: digest}: false,
+		{Length: 1, SHA256: strings.ToUpper(digest)}:                   false,
+		{Length: 1, SHA256: digest[:62]}:                               false,
+	} {
+		finished, err := json.Marshal(protocol.Finished{Type: protocol.TypeFinished, Assignment: uuid.New(), Fence: 1, UnitResults: &reference})
+		require.NoError(t, err)
+		held, err := json.Marshal(protocol.Held{Assignment: uuid.New(), Fence: 1, UnitResults: &reference})
+		require.NoError(t, err)
+		hello, err := json.Marshal(protocol.Hello{
+			Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+			Limits: protocol.Limits{CPUs: 1, Memory: 1, Processes: 1}, Holding: []json.RawMessage{held},
+		})
+		require.NoError(t, err)
+		if valid {
+			require.NoError(t, protocol.Decode(finished, &protocol.Finished{}), "%+v", reference)
+			require.NoError(t, protocol.Decode(hello, &protocol.Hello{}), "%+v", reference)
+		} else {
+			require.ErrorIs(t, protocol.Decode(finished, &protocol.Finished{}), protocol.ErrMalformed, "%+v", reference)
+			require.ErrorIs(t, protocol.Decode(hello, &protocol.Hello{}), protocol.ErrMalformed, "the hello's held entry: %+v", reference)
+		}
 	}
 }
