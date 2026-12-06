@@ -267,7 +267,7 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	d.mutex.Lock()
 	for _, run := range running {
 		if run.AgentID != nil {
-			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+			d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.Fence()}
 			d.track(run)
 		}
 	}
@@ -302,7 +302,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 			continue // the copy has the log its verdict reported: complete
 		}
 		if remaining := endedAt.Add(logCompletion).Sub(now); remaining > 0 {
-			d.endCopyIn(run.ID, assignment{agent: *run.AgentID, fence: run.AssignmentFence}, remaining)
+			d.endCopyIn(run.ID, assignment{agent: *run.AgentID, fence: run.Fence()}, remaining)
 			d.logs.End(run.ID)
 		}
 	}
@@ -335,12 +335,12 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 			continue
 		}
 		delete(d.settling, run.ID)
-		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.AssignmentFence}
+		d.running[run.ID] = assignment{agent: *run.AgentID, fence: run.Fence()}
 		d.track(run)
 		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
 		agent := d.agents[*run.AgentID]
 		_, written := d.writing[run.ID]
-		if !written && agent != nil && !agent.delivered[run.ID] && run.AgentSession != nil && *run.AgentSession == agent.session {
+		if !written && agent != nil && !agent.delivered[run.ID] && run.TakenBy(agent.session) {
 			deliveries = append(deliveries, delivery{agent: agent, run: run})
 		}
 	}
@@ -542,7 +542,7 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		we.Failure(err)
 		return
 	case assignSent:
-		we.Int64("run.fence", assigned.AssignmentFence).Int64("assign.seq", seq)
+		we.Int64("run.fence", assigned.Fence()).Int64("assign.seq", seq)
 	}
 	we.String("assign.outcome", outcome).Success()
 	d.assign()
@@ -575,7 +575,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		d.mutex.Unlock()
 		return assignEnded, 0
 	}
-	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.AssignmentFence}
+	d.running[assigned.ID] = assignment{agent: agent.key, fence: assigned.Fence()}
 	d.track(*assigned)
 	d.armBackstop(*assigned)
 	if d.agents[agent.key] != agent || agent.delivered[assigned.ID] {
@@ -595,7 +595,7 @@ func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent 
 	case err != nil:
 		return nil, err
 	case run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == agent.key &&
-		run.AgentSession != nil && *run.AgentSession == agent.session:
+		run.TakenBy(agent.session):
 		return run, nil
 	}
 	return nil, model.ErrConflict
@@ -645,7 +645,7 @@ func (d *AgentDispatch) retryLater() {
 // seq 0 for welcome's.
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
+		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
 		Manifest: []protocol.ManifestImage{{Reference: run.Image}}, Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}

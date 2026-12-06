@@ -45,7 +45,7 @@ UPDATE runs SET
     server_version = @server_version,
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
-    agent_id = @agent_id, agent_session = @agent_session, assignment_fence = @assignment_fence,
+    agent_id = @agent_id,
     queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
     started_at = CASE WHEN @state::text = 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
@@ -56,8 +56,8 @@ UPDATE runs SET
     -- key's lock (design B74)
     judged_order = CASE WHEN @judged::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN @state::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
--- the fence too (B83): an agent's frame about an earlier assignment of the run changes nothing
-WHERE id = @id AND state = @expected_state AND assignment_fence = @expected_fence
+-- (an agent's run's assignment is written and guarded beside it: WriteAssignment, B83)
+WHERE id = @id AND state = @expected_state
     AND (NOT @guard_maintenance::boolean OR maintenance_until IS NOT DISTINCT FROM sqlc.narg(expected_maintenance_until)::timestamptz);
 
 -- name: GetRunPushTokenHash :one

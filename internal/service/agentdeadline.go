@@ -95,7 +95,7 @@ func (d *AgentDispatch) armBackstop(run model.Run) {
 	if run.AgentID == nil || run.StartedAt == nil {
 		return
 	}
-	d.armBackstopIn(run.ID, *run.AgentID, run.AssignmentFence, time.Until(run.StartedAt.Add(backstopBefore+run.Recipe.Timeout+backstopAfter)))
+	d.armBackstopIn(run.ID, *run.AgentID, run.Fence(), time.Until(run.StartedAt.Add(backstopBefore+run.Recipe.Timeout+backstopAfter)))
 }
 
 // armBackstopIn arms the backstop of the run's assignment of fence after delay; the caller holds
@@ -220,7 +220,7 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		return
 	}
 	for _, run := range running {
-		end.run, end.fence = run.ID, run.AssignmentFence
+		end.run, end.fence = run.ID, run.Fence()
 		d.giveUp(ctx, end)
 	}
 }
@@ -318,26 +318,26 @@ func reconcileHello(hello model.AgentConnection, running []model.Run) helloActio
 	actions := helloActions{excluded: map[uuid.UUID]bool{}, forgotten: hello.Forgotten, session: hello.Session}
 	if hello.Forgotten != nil {
 		for _, run := range running {
-			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.AssignmentFence, summary: model.SummaryLostAgent})
+			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.Fence(), summary: model.SummaryLostAgent})
 			actions.excluded[run.ID] = true
 		}
 		return actions
 	}
 	for _, run := range running {
-		held := slices.IndexFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == run.ID && held.Fence == run.AssignmentFence })
+		held := slices.IndexFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == run.ID && held.Fence == run.Fence() })
 		abandoned := slices.ContainsFunc(hello.Abandoned, func(stopped model.HeldRun) bool {
-			return stopped.Run == run.ID && stopped.Fence == run.AssignmentFence
+			return stopped.Run == run.ID && stopped.Fence == run.Fence()
 		})
-		sameSession := run.AgentSession != nil && *run.AgentSession == hello.Session
+		sameSession := run.TakenBy(hello.Session)
 		switch {
 		case held >= 0 && hello.Holding[held].Verdict != nil:
 			actions.verdicts = append(actions.verdicts, finishedOf(run.ID, *hello.Holding[held].Verdict))
 			actions.excluded[run.ID] = true
 		case abandoned:
-			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.AssignmentFence, summary: model.SummaryLostAgent})
+			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.Fence(), summary: model.SummaryLostAgent})
 			actions.excluded[run.ID] = true
 		case !sameSession:
-			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.AssignmentFence, summary: model.SummaryAgentRestarted})
+			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.Fence(), summary: model.SummaryAgentRestarted})
 			actions.excluded[run.ID] = true
 		}
 	}

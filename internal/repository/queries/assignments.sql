@@ -1,0 +1,27 @@
+-- name: WriteAssignment :execrows
+-- Writes an assignment as a move decided it (B83), guarded like a run's move: a new one only
+-- while none of its id exists (expected_fence 0), a written one only while it still has the
+-- fence and state the move saw. A new fence's write is a new assignment of the same id, assigned
+-- now; ended_at is the database's clock when it leaves `assigned`.
+INSERT INTO assignments (
+    id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at,
+    verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages
+)
+SELECT @id, @run_id, @kind, sqlc.narg(unit), sqlc.narg(attempt), @agent_id, @agent_session, @fence, @state, clock_timestamp(),
+       CASE WHEN @state::text = 'assigned' THEN NULL ELSE clock_timestamp() END,
+       sqlc.narg(verdict), sqlc.narg(exit_code), @summary, sqlc.narg(image_digest), sqlc.narg(log_bytes),
+       sqlc.narg(delivered_at), sqlc.narg(reported_at), sqlc.narg(agent_stages)
+-- a row to conflict with: a new one, or one that exists (never a written one made anew)
+WHERE @expected_fence::bigint = 0 OR EXISTS (SELECT 1 FROM assignments WHERE assignments.id = @id)
+ON CONFLICT (id) DO UPDATE SET
+    agent_id = excluded.agent_id, agent_session = excluded.agent_session, fence = excluded.fence, state = excluded.state,
+    assigned_at = CASE WHEN excluded.fence <> assignments.fence THEN excluded.assigned_at ELSE assignments.assigned_at END,
+    ended_at = CASE WHEN excluded.state = 'assigned' THEN NULL ELSE coalesce(assignments.ended_at, excluded.ended_at) END,
+    verdict = excluded.verdict, exit_code = excluded.exit_code, summary = excluded.summary, image_digest = excluded.image_digest,
+    log_bytes = excluded.log_bytes, delivered_at = excluded.delivered_at, reported_at = excluded.reported_at,
+    agent_stages = excluded.agent_stages
+WHERE assignments.fence = @expected_fence AND assignments.state = @expected_state;
+
+-- name: ListAssignmentsByIDs :many
+-- The assignments of these ids: the M3 runs' ones, whose ids are their runs' (B130).
+SELECT * FROM assignments WHERE id = ANY(@ids::uuid[]);

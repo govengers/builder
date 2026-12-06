@@ -154,13 +154,13 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		if d.endedMeanwhile[run.ID] {
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
-		d.running[run.ID] = assignment{agent: agent.key, fence: run.AssignmentFence}
+		d.running[run.ID] = assignment{agent: agent.key, fence: run.Fence()}
 		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {
 			agent.delivered[run.ID] = true
 		}
-		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] {
+		if run.TakenBy(hello.Session) && !agent.delivered[run.ID] {
 			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = true
 		}
@@ -199,7 +199,7 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, running []model.Run) ([]protocol.Settled, error) {
 	settled := []protocol.Settled{}
 	for _, held := range holding {
-		if slices.ContainsFunc(running, func(run model.Run) bool { return run.ID == held.Run && run.AssignmentFence == held.Fence }) {
+		if slices.ContainsFunc(running, func(run model.Run) bool { return run.ID == held.Run && run.Fence() == held.Fence }) {
 			continue
 		}
 		run, err := d.runs.ByID(ctx, held.Run)
@@ -230,8 +230,8 @@ func (d *AgentDispatch) unknownRun(key uuid.UUID, held model.HeldRun, why string
 // settledOf is the `settled` of a report of the agent under fence about run, if the record has
 // moved past that assignment: the run ended, or it runs under another agent or fence.
 func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, bool) {
-	ours := run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == key && run.AssignmentFence == fence
-	if ours || (!run.State.Ended() && run.AssignmentFence <= fence) {
+	ours := run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == key && run.Fence() == fence
+	if ours || (!run.State.Ended() && run.Fence() <= fence) {
 		return protocol.Settled{}, false
 	}
 	return protocol.Settled{Type: protocol.TypeSettled, Assignment: run.ID, Fence: fence, State: string(run.State)}, true

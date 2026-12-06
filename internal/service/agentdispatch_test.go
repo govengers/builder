@@ -342,8 +342,10 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	// The assignment's commit landed, its answer did not (the server's pool is paused).
-	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'running', agent_id = $2, agent_session = $3,
-		assignment_fence = assignment_fence + 1 WHERE id = $1`, lost, keyID, hello.Session)
+	_, err := observer.Exec(t.Context(), `
+		WITH assigned AS (UPDATE runs SET state = 'running', agent_id = $2 WHERE id = $1 RETURNING id)
+		INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at)
+		SELECT id, id, 'command', $2, $3, 1, 'assigned', clock_timestamp() FROM assigned`, lost, keyID, hello.Session)
 	require.NoError(t, err)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})

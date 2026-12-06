@@ -59,7 +59,7 @@ func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, logs: newLogs(t)}
 
 	dispatch.mutex.Lock()
-	seq := dispatch.sendAssign(agent, model.Run{ID: uuid.New(), AssignmentFence: 1})
+	seq := dispatch.sendAssign(agent, model.Run{ID: uuid.New(), Assignment: &model.Assignment{Fence: 1}})
 
 	require.Equal(t, int64(1), seq)
 	require.Equal(t, closeInternalError, connection.code)
@@ -90,7 +90,7 @@ func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
 	dispatch, agent := newDispatchOf(t, connection)
-	run := model.Run{ID: uuid.New(), AssignmentFence: 1}
+	run := model.Run{ID: uuid.New(), Assignment: &model.Assignment{Fence: 1}}
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = agent.key, 1, 1
 	dispatch.running[run.ID] = assignment{agent: agent.key, fence: 1} // the resume's read of the record
 
@@ -210,14 +210,14 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 	dispatch.metrics = metrics
 	dispatch.revoking = map[uuid.UUID]bool{}
 	dispatch.graces = map[uuid.UUID]*deadline{agent.key: {stop: func() bool { return true }}}
-	run := model.Run{ID: uuid.New(), AssignmentFence: 2}
+	run := model.Run{ID: uuid.New(), Assignment: &model.Assignment{Fence: 2}}
 	ended := make(chan string, 1)
 	dispatch.runningOf = func(_ context.Context, key uuid.UUID) ([]model.Run, error) {
 		require.Equal(t, agent.key, key)
 		return []model.Run{run}, nil
 	}
 	dispatch.giveUpOn = func(_ context.Context, id, key uuid.UUID, fence int64, summary string) (*model.Run, error) {
-		require.Equal(t, []any{run.ID, agent.key, run.AssignmentFence}, []any{id, key, fence})
+		require.Equal(t, []any{run.ID, agent.key, run.Fence()}, []any{id, key, fence})
 		ended <- summary
 		return &run, nil
 	}
@@ -270,9 +270,9 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	reported := uuid.New() // its verdict reported an empty log, which its copy holds
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
 		return []model.Run{
-			{ID: recent, AgentID: &agent.key, AssignmentFence: 3, CancelledAt: &endedRecently},
-			{ID: old, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedLongAgo},
-			{ID: reported, AgentID: &agent.key, AssignmentFence: 1, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
+			{ID: recent, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 3}, CancelledAt: &endedRecently},
+			{ID: old, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedLongAgo},
+			{ID: reported, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
 		}, nil
 	}
 
