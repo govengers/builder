@@ -4539,6 +4539,12 @@
           "remove",
           "assign",
           "deliver",
+          "fetch",
+          "claim",
+          "fixtures",
+          "apply",
+          "handoff",
+          "collect",
           "report",
           "record",
           "verdict"
