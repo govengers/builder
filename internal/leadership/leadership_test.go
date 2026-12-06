@@ -879,7 +879,7 @@ func TestACommitOfAHiddenWriteItsCallerCutPauses(t *testing.T) {
 			require.Error(t, transaction.Commit(ctx))
 			require.Equal(t, leadership.StatePaused, state(leader.candidate), "its commit without an answer may have landed")
 			testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
-			leader.resumes <- struct{}{}
+			testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
 			testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 			awaitState(t, leader.candidate, leadership.StateLeading)
 		})
