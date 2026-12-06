@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
 
 	"github.com/govengers/builder/pkg/api"
@@ -119,7 +120,8 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 }
 
 // retryable says whether a run's request may be sent again: the server answered that it cannot
-// serve now (502, 503, 504), the transport's own resend of an attempt met its Idempotency-Key, or
+// serve now (502, 503, 504), the transport's own resend of an attempt met its Idempotency-Key
+// (not_replayable, in_progress), or
 // no answer came while ctx still lives and the failure may heal within the request's bound: a
 // refused connection or a timeout (a server that restarts), not a host that does not resolve or a
 // TLS handshake that failed (see unhealable).
@@ -127,14 +129,14 @@ func retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if client.IsNotReplayable(err) {
+	var refusal *client.Error
+	if client.IsNotReplayable(err) || (errors.As(err, &refusal) && refusal.Code == livewire.CodeInProgress) {
 		// net/http sent an attempt again by itself, under the attempt's Idempotency-Key, after
-		// its answer was lost on a reused connection: the server ran it, and refuses to replay an
-		// answer that held a push token. The next attempt carries a key of its own and is answered
-		// by the request id (B131).
+		// its answer was lost on a reused connection: the server ran it and refuses to replay an
+		// answer that held a push token, or still runs it. The next attempt carries a key of its
+		// own and is answered by the request id, once the first committed (B131).
 		return true
 	}
-	var refusal *client.Error
 	if errors.As(err, &refusal) {
 		switch refusal.Status {
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

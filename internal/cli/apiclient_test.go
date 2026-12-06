@@ -210,16 +210,17 @@ func checkRequest() cli.RunRequest {
 // Answers of requestServer beside a status. neverAnswered never comes: the client's own timeout
 // ends the attempt. notReplayable is livewire's refusal to replay an answer that held a secret,
 // which an attempt meets when Go's transport sent it again by itself under its Idempotency-Key
-// after its answer was lost on a reused connection. conflict is any other 409, such as a request
-// id that names another request.
+// after its answer was lost on a reused connection; inProgress is its answer while the first
+// attempt still runs. conflict is any other 409, such as a request id that names another request.
 const (
 	neverAnswered = -1
 	notReplayable = -2
 	conflict      = -3
+	inProgress    = -4
 )
 
 // requestServer answers a run's request with answers in turn (a status, neverAnswered,
-// notReplayable or conflict; the last one repeats) and keeps the request id of every attempt. Each attempt
+// notReplayable, inProgress or conflict; the last one repeats) and keeps the request id of every attempt. Each attempt
 // waits for an answer 200 ms at most.
 func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []string) {
 	t.Helper()
@@ -233,6 +234,9 @@ func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []strin
 		status := answers[min(len(requestIDs), len(answers))-1]
 		mutex.Unlock()
 		switch status {
+		case inProgress:
+			writer.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(writer, `{"code":"in_progress","message":"the same request is still in progress"}`)
 		case conflict:
 			writer.WriteHeader(http.StatusConflict)
 			_, _ = io.WriteString(writer, `{"code":"conflict","message":"conflict"}`)
@@ -292,15 +296,22 @@ func TestARunsRequestIsRetriedWithTheSameRequestID(t *testing.T) {
 // the same Idempotency-Key; the server ran it and refuses to replay its answer, which held the push
 // token. That refusal is no final answer: the next attempt carries a key of its own and gets the
 // run by its request id (B131). The real resend: TestTheCLIGetsItsRunThoughTheTransportResentIt.
+// A resend that meets the first attempt still running gets in_progress, the same way: the next
+// attempt, after its wait, finds the run by its request id once the first committed.
 func TestARunsRequestOutlastsARefusalToReplay(t *testing.T) {
 	t.Parallel()
-	apiClient, sent := requestServer(t, notReplayable, http.StatusCreated)
+	for name, refusal := range map[string]int{"not replayable": notReplayable, "in progress": inProgress} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			apiClient, sent := requestServer(t, refusal, refusal, http.StatusCreated)
 
-	requested, err := apiClient.RequestRun(t.Context(), checkRequest())
+			requested, err := apiClient.RequestRun(t.Context(), checkRequest())
 
-	require.NoError(t, err)
-	require.Equal(t, runID, requested.Run.ID)
-	require.Len(t, sent(), 2)
+			require.NoError(t, err)
+			require.Equal(t, runID, requested.Run.ID)
+			require.Len(t, sent(), 3)
+		})
+	}
 }
 
 // An attempt the server never answers is sent again once the client gave up on it: the request
