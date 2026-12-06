@@ -24,6 +24,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 	"github.com/govengers/builder/internal/units"
 )
 
@@ -669,7 +670,7 @@ func recordGroups(t *testing.T, path string, groups map[int]int) {
 // groupsGone tells whether every recorded process group has ended.
 func groupsGone(groups map[int]int) bool {
 	for _, group := range groups {
-		if syscall.Kill(-group, 0) == nil {
+		if !testprocess.GroupGone(group) {
 			return false
 		}
 	}
