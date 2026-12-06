@@ -146,7 +146,7 @@ func awaitFigures(t *testing.T, pushes <-chan client.Push[api.RunFiguresItem], w
 }
 
 // noonZone names the IANA zone of whole hours from UTC (Etc/GMT, its sign inverted) in whose day
-// now lies near noon.
+// now lies near noon: testapplication.NoonZone's arithmetic, for the server's TIME_ZONE.
 func noonZone(now time.Time) string {
 	offset := 12 - now.UTC().Hour() // -11 to +12 hours
 	if offset == 0 {

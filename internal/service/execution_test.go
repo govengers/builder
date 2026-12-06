@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -194,7 +195,7 @@ func TestAnExecutionOfARunCancelledBeforeItStartedDoesNothing(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	blocking := requestRef(t, application, commit)
-	require.Equal(t, blocking, <-started)
+	require.Equal(t, blocking, testapplication.Receive(t, started, testapplication.AwaitDeadline, "started"))
 	waiting := requestRef(t, application, commit)
 	_, err := application.Runs.Cancel(asAdmin(t, application), waiting)
 	require.NoError(t, err, "a queued run waiting for a slot is cancelled")
@@ -234,7 +235,7 @@ func newClock(t *testing.T) *clock {
 	}()
 	t.Cleanup(func() {
 		close(done)
-		<-reported
+		testapplication.Receive(t, reported, testapplication.AwaitDeadline, "reported")
 	})
 	return timer
 }
@@ -360,7 +361,7 @@ func TestAWaitingRunWithoutPushIsCancelledAtItsDeadline(t *testing.T) {
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	delay := <-timer.armed
+	delay := testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	require.InDelta(t, (10 * time.Minute).Seconds(), delay.Seconds(), 60, "the deadline counts from the request")
 
 	timer.fireAll()
@@ -390,9 +391,9 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	started := make(chan uuid.UUID, 2)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	running := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	decided := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	// the verdict of decided was kept beside its log, its write to the record never happened
 	encoded, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
 	require.NoError(t, err)
@@ -419,7 +420,7 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 		"reconcile.leftover_sandboxes": "2",
 	})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 
 	errored, err := application.Runs.ByID(t.Context(), running)
 	require.NoError(t, err)
@@ -475,7 +476,7 @@ func TestADeadlineTakesAPushThatLandedButWasNotTaken(t *testing.T) {
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	commit := pushDirectly(t, application, projectID, requested.RefName)
 
 	timer.fireAll()
@@ -641,14 +642,14 @@ func TestALeftoverThatCannotBeRemovedHoldsASlot(t *testing.T) {
 	go func() { stopped <- dispatcher.Run(ctx) }()
 	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.leftovers_stuck": "1"})
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports the held slot")
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 
 	application.Execution.Sandboxes.LeaveBehind(leftover, nil)
 	timer.fireAll()
 	application.Events.AwaitFields(t, map[string]string{"name": "startup.leftover", "run.id": leftover.String(), "outcome": "success"})
 	require.NoError(t, dispatcher.Ready(t.Context()))
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 	run, err := application.Runs.ByID(t.Context(), queued)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, run.State, "the silent feed offered nothing; the slot is free again for the next offer")
@@ -699,7 +700,7 @@ func TestADeadlineThatMeetsAPushIsDecidedWhenThePushEnds(t *testing.T) {
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	release, err := application.Execution.Intake.Admit(t.Context(), requested.ID)
 	require.NoError(t, err)
 	timer.fireAll()
@@ -726,7 +727,7 @@ func TestAPushIsRegisteredAgainstTheDeadlineFromItsAuthentication(t *testing.T) 
 	ended := make(chan struct{})
 	intake.AfterPush(run.ID, func() { close(ended) })
 	intake.Done(push)
-	<-ended
+	testapplication.Receive(t, ended, testapplication.AwaitDeadline, "ended")
 
 	_, err = intake.Authenticate(t.Context(), "builder", requested.ID.String(), "bldpush_wrong", true)
 	require.Error(t, err)
@@ -755,7 +756,7 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- dispatcher.Run(ctx) }()
-	<-timer.armed // the leftover holds a slot and waits for its next removal
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed") // the leftover holds a slot and waits for its next removal
 
 	dispatcher.TakeSlot(run) // a start came; the loop decided to turn it away
 	application.Execution.Sandboxes.LeaveBehind(run, nil)
@@ -764,7 +765,7 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	dispatcher.TurnAway(ctx, run) // the turn-away frees the slot
 	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "run.verdict": "green"})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 }
 
 // A reconciliation that fails while a retry of the dispatcher's is pending ends Run with its
@@ -905,9 +906,9 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 	started := make(chan uuid.UUID, 2)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	empty := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	cutOff := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(empty), "outcome.json"), nil, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(empty), "outcome.json.new"), []byte(`{"verdict":"green"}`), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(cutOff), "outcome.json"), []byte(`{"verdict":"gre`), 0o600))
@@ -925,7 +926,7 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 		"name": "startup.reconcile", "outcome": "success", "reconcile.running_finished": "2", "reconcile.running_with_verdict": "0",
 	})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 
 	for _, run := range []uuid.UUID{empty, cutOff} {
 		// The first dispatcher sees the run end and stops its execution, which keeps the stages it
@@ -976,4 +977,99 @@ func TestTheOutcomeOfASetupThatFailedIsSyncedBeforeTheRecordIsWritten(t *testing
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictErrored, finished.Verdict)
 	require.NoFileExists(t, filepath.Join(directory, "outcome.json"), "the record holds it, the file goes")
+}
+
+// The caches of what the image's tools made are the image's (B70): a run on another image gets a
+// fresh go-build and golangci-lint cache, a run on the same image its own again, and the download
+// caches are the project's, whatever the image.
+func TestAnImageSwitchGivesTheToolsCachesAFreshStart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, commit := project(t, application)
+	fresh := true
+	executed := func() model.Job {
+		t.Helper()
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit, Fresh: &fresh}, nil)
+		require.NoError(t, err)
+		require.Equal(t, model.VerdictGreen, awaitExecution(t, application, application.AwaitIntake(t, requested.ID).ID).Verdict)
+		jobs := application.Execution.Sandboxes.Jobs()
+		return jobs[len(jobs)-1]
+	}
+	path := func(job model.Job, name string) string {
+		for _, cache := range job.Caches {
+			if cache.Name == name {
+				return cache.Path
+			}
+		}
+		t.Fatalf("no cache %s", name)
+		return ""
+	}
+
+	first := executed()
+	require.Equal(t, testapplication.DigestOf("example.com/sandbox:1"), first.ImageDigest, "the job names the image it was given")
+	require.NoError(t, os.WriteFile(filepath.Join(path(first, "go-build"), "testexpire.txt"), []byte("a result of the old tools"), 0o600))
+	application.Execution.Sandboxes.SetDigest("example.com/sandbox:1", "sha256:"+strings.Repeat("b", 64)) // the tag moved to a new image
+	switched := executed()
+	require.NotEqual(t, path(first, "go-build"), path(switched, "go-build"), "another image, a fresh build cache")
+	require.NoFileExists(t, filepath.Join(path(switched, "go-build"), "testexpire.txt"))
+	require.NotEqual(t, path(first, "golangci-lint"), path(switched, "golangci-lint"))
+	require.Equal(t, path(first, "go-mod"), path(switched, "go-mod"), "downloads are the project's")
+	require.Equal(t, path(first, "bun"), path(switched, "bun"))
+	require.Equal(t, filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-mod"), path(switched, "go-mod"))
+
+	namespace := filepath.Dir(path(switched, "go-build"))
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(namespace, old, old))
+	again := executed()
+	require.Equal(t, path(switched, "go-build"), path(again, "go-build"), "the same image, its own cache again")
+	used, err := os.Stat(namespace)
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now(), used.ModTime(), time.Hour, "every use marks it, so housekeeping keeps it")
+
+	// The runs ended and their sandboxes are gone: the first image's caches are in use no more,
+	// and go once their time is past.
+	firstImage := filepath.Dir(path(first, "go-build"))
+	require.NoError(t, os.Chtimes(firstImage, old, old))
+	pass(t, application)
+	require.NoDirExists(t, firstImage, "released with its run's sandbox")
+}
+
+// The executor's image step fails the run before any cache is made: a pull that finds no image is
+// errored "the image is missing", its step is stamped, and the run's log says it pulled (B8, B70).
+func TestAnImageThatCannotBePulledErrorsTheRunBeforeItsCaches(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, commit := project(t, application)
+	application.Execution.Sandboxes.SetDigest("example.com/sandbox:1", "") // the runtime does not hold it
+	application.Execution.Sandboxes.FailImage(fmt.Errorf("pull example.com/sandbox:1: %w: pull access denied", model.ErrImageMissing))
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.True(t, strings.HasPrefix(run.Summary, "the image is missing"), run.Summary)
+	require.NotNil(t, run.Stages.ImageReady, "the image's step counts, though it failed (B8)")
+	require.Nil(t, run.Stages.NetworkCreated)
+	require.NoDirExists(t, filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images"), "no cache made")
+	require.Empty(t, application.Execution.Sandboxes.Jobs(), "no sandbox created")
+	log, err := os.ReadFile(application.Execution.Logs.Path(run.ID))
+	require.NoError(t, err)
+	require.Contains(t, string(log), "pulling the image example.com/sandbox:1", "the run's log says it pulled")
+}
+
+// An execution that panics after it took its image's caches releases them all the same: a leaked
+// use would keep them from housekeeping for good (B70).
+func TestAnExecutionThatPanicsReleasesItsImageCaches(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	took := false
+	application.Execution.Sandboxes.OnCreate(func(model.Job) {
+		took = application.Execution.Executions.UsesImageCaches(run)
+		panic("the runtime client broke")
+	})
+	func() {
+		defer func() { require.NotNil(t, recover()) }()
+		application.Execution.Executions.Execute(t.Context(), run)
+	}()
+	require.True(t, took, "the run used its image's caches when its sandbox was created")
+	require.False(t, application.Execution.Executions.UsesImageCaches(run), "released, though the execution panicked")
 }

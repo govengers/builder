@@ -156,7 +156,10 @@ func newOriginHarnessWith(t *testing.T, interval time.Duration, atOnce int, conf
 		defer close(harness.done)
 		_ = harness.service.Run(ctx)
 	}()
-	t.Cleanup(func() { cancel(); <-harness.done })
+	t.Cleanup(func() {
+		cancel()
+		testapplication.Receive(t, harness.done, testapplication.AwaitDeadline, "harness.done")
+	})
 	return harness
 }
 
