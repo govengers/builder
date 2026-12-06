@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -155,6 +156,28 @@ func TestALinkAChdirCrossedChangesTheKey(t *testing.T) {
 	}
 	require.NotEqual(t, key("docs", "/workspace/docs"), key("docs2", "/workspace/docs"), "chdir link")
 	require.NotEqual(t, key("deep/x", "/workspace/deep/docs"), key("other/x", "/workspace/deep/docs"), "chdir link/../docs")
+}
+
+// The key of a marked set is the same every time and for any order of its paths (B24), though a
+// directory is keyed twice there: by its tree id and as a bone of the skeleton (review of #186).
+func TestASkeletonsKeyIsDeterministic(t *testing.T) {
+	t.Parallel()
+	tree := treeOf(module())
+	for link, text := range map[string]string{"link": "docs", "b/up": "..", "away": "/etc"} {
+		tree.files[link] = file{content: text, mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	extra := []string{units.SkeletonMark, "docs", "b", "link", "docs/readme.md", "missing", "_ignored", "nested"}
+	keys := map[string]bool{}
+	for round := range 100 {
+		shuffled := slices.Clone(extra)
+		rand.New(rand.NewPCG(uint64(round), 1)).Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] }) //nolint:gosec // G404: a fixed seed per round, so a failure repeats
+		part, err := layout.TreePart(t.Context(), []string{"a", "b"}, units.Inputs{Extra: shuffled})
+		require.NoError(t, err)
+		keys[units.FullKey("static", part, nil)] = true
+	}
+	require.Len(t, keys, 1)
 }
 
 // A tree of more links than one key follows leaves a unit that changed directory uncached (B121);

@@ -1,6 +1,7 @@
 package units
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -661,10 +662,16 @@ func splitPath(treePath string) []string {
 	return components
 }
 
+// sortedEntries answers the entries in a total order, path then mode then id, each once: the key
+// hashes them in this order (B24), whatever order the maps they were gathered in gave. One path may
+// stay twice with different modes, a directory keyed by its tree id beside its skeleton entry:
+// they say different things, and keeping both keeps the order total without choosing between them.
 func sortedEntries(entries []KeyEntry) []KeyEntry {
 	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(a, b KeyEntry) int { return strings.Compare(a.Path, b.Path) })
-	return slices.CompactFunc(sorted, func(a, b KeyEntry) bool { return a == b })
+	slices.SortFunc(sorted, func(a, b KeyEntry) int {
+		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Mode, b.Mode), strings.Compare(a.ID, b.ID))
+	})
+	return slices.Compact(sorted)
 }
 
 // digest hashes lines, each prefixed by its length, so no path (git allows any byte but NUL in
