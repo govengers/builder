@@ -113,10 +113,10 @@ func (r *Repositories) ResetMirror(ctx context.Context, project uuid.UUID, urlGe
 // mirrorTransaction runs one `git update-ref --stdin` transaction of the mirror's refs, under the
 // repository's refs lock like every ref write (B75): a lock file a killed transaction left fails
 // it with git's "File exists", and the write removes the stale locks under that lock held
-// exclusive and runs once more. git is ended with SIGTERM, never a kill mid-transaction, so it
-// removes its own lock files.
+// exclusive and runs once more. git is ended with SIGTERM, never a kill mid-transaction, as every
+// ref writer is (gitSharingRefs), so it removes its own lock files.
 func (r *Repositories) mirrorTransaction(ctx context.Context, project uuid.UUID, commands string) error {
-	_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands), interrupt: true})
+	_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands)})
 	return err
 }
 

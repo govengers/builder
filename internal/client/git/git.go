@@ -577,7 +577,8 @@ type gitCall struct {
 	// refs is the repository whose refs git writes: it runs under that repository's refs lock,
 	// shared and inherited (refs.go, B75). Empty for a git that writes no project's refs.
 	refs string
-	// interrupt ends git with SIGTERM when ctx ends, so a ref transaction removes its lock files.
+	// interrupt ends git with SIGTERM when ctx ends, so a ref transaction removes its lock files;
+	// gitSharingRefs sets it for every ref writer.
 	interrupt bool
 }
 

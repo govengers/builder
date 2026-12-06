@@ -394,6 +394,13 @@ func TestAConsolidationOutlivingItsServerKeepsTheLock(t *testing.T) {
 // a call's context or of its server does: its locks stay behind.
 func killedTransaction(t *testing.T, repository, commands string) {
 	t.Helper()
+	endedTransaction(t, repository, commands, syscall.SIGKILL)
+}
+
+// endedTransaction starts git update-ref --stdin on the repository with commands, waits until git
+// prepared the transaction (it holds its locks then), and ends it with signal.
+func endedTransaction(t *testing.T, repository, commands string, signal syscall.Signal) {
+	t.Helper()
 	command := exec.CommandContext(t.Context(), "git", "-C", repository, "update-ref", "--stdin")
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "LANG=C")
 	input, err := command.StdinPipe()
@@ -407,8 +414,8 @@ func killedTransaction(t *testing.T, repository, commands string) {
 	for lines.Scan() && lines.Text() != "prepare: ok" {
 	}
 	require.Equal(t, "prepare: ok", lines.Text(), "git prepared the transaction")
-	require.NoError(t, command.Process.Signal(syscall.SIGKILL))
-	_ = command.Wait() // killed: the test's doing
+	require.NoError(t, command.Process.Signal(signal))
+	_ = command.Wait() // ended: the test's doing
 }
 
 // lockFiles answers the lock files below the repository's refs/ and its packed-refs.lock.
@@ -967,4 +974,73 @@ func TestTheRecoveriesOfOneUnitOfWorkAddUpOnItsEvent(t *testing.T) {
 	require.Equal(t, 3, fields["git.ref_lock_recovery.files"])
 	require.GreaterOrEqual(t, fields["git.ref_lock_recovery.oldest_seconds"], 3599, "the older of the two recoveries' oldest")
 	require.Equal(t, filepath.Base(path), fields["git.ref_lock_recovery.repository"])
+}
+
+// git ended with SIGTERM in the middle of a ref transaction removes its own lock files, where a
+// kill leaves them (B75): the reason every ref writer of the server is interrupted, never killed.
+func TestAnInterruptedTransactionRemovesItsOwnLocks(t *testing.T) {
+	t.Parallel()
+	runs := []uuid.UUID{uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())}
+	repositories, project, _ := pinnedRepository(t, runs...)
+	path := repositories.Path(project)
+	endedTransaction(t, path, "delete refs/pins/"+runs[0].String()+"\ndelete refs/pins/"+runs[1].String()+"\n", syscall.SIGTERM)
+	require.Empty(t, lockFiles(t, path), "interrupted: no lock left")
+	require.Len(t, strings.Fields(gitOutput(t, path, "for-each-ref", "refs/pins/")), 6, "nothing committed")
+}
+
+// stallingGit is git, except that update-ref and receive-pack hold packed-refs.lock in the
+// repository they write, as a transaction does, until they are asked to end: SIGTERM removes the
+// lock, a kill leaves it.
+func stallingGit(t *testing.T) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), "git")
+	writeExecutable(t, program, `#!/bin/sh
+directory=""; previous=""; writer=""; last=""
+for argument in "$@"; do
+	[ "$previous" = "-C" ] && directory="$argument"
+	case "$argument" in update-ref) writer=1 ;; receive-pack) writer=1; receiving=1 ;; esac
+	previous="$argument"; last="$argument"
+done
+[ -n "$receiving" ] && directory="$last"
+if [ -n "$writer" ]; then
+	trap 'rm -f "$directory/packed-refs.lock"; exit 143' TERM
+	touch "$directory/packed-refs.lock"
+	while :; do sleep 0.05; done
+fi
+exec git "$@"
+`)
+	return program
+}
+
+// Every ref writer of the server is interrupted when its context ends, never killed: its git
+// removes its own lock files (B75).
+func TestEveryRefWriterIsInterruptedNotKilled(t *testing.T) {
+	t.Parallel()
+	run := uuid.Must(uuid.NewV7())
+	repositories, project, commit := pinnedRepository(t, run)
+	path := repositories.Path(project)
+	gitOutput(t, path, "update-ref", "refs/runs/"+run.String(), commit)
+	stalling, err := git.New(&git.Options{Runner: process.Exec{}, Program: stallingGit(t), DataDirectory: filepath.Dir(filepath.Dir(path)), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	for name, call := range map[string]func(ctx context.Context) error{
+		"Receive": func(ctx context.Context) error {
+			return stalling.Receive(ctx, project, run, strings.NewReader(""), io.Discard)
+		},
+		"Accept": func(ctx context.Context) error {
+			return stalling.Accept(ctx, project, run, model.Snapshot{Commit: commit}, false)
+		},
+		"Pin":           func(ctx context.Context) error { return stalling.Pin(ctx, project, uuid.Must(uuid.NewV7()), commit) },
+		"Unpin":         func(ctx context.Context) error { return stalling.Unpin(ctx, project, run) },
+		"Discard":       func(ctx context.Context) error { return stalling.Discard(ctx, project, run) },
+		"DeleteRunRefs": func(ctx context.Context) error { return stalling.DeleteRunRefs(ctx, project, []uuid.UUID{run}) },
+		"ResetMirror":   func(ctx context.Context) error { return stalling.ResetMirror(ctx, project, 2) },
+		"PublishMirror": func(ctx context.Context) error {
+			return stalling.PublishMirror(ctx, project, 1, []git.MirrorRefUpdate{{Branch: "main", New: commit}})
+		},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		require.Error(t, call(ctx), name)
+		cancel()
+		require.NoFileExists(t, filepath.Join(path, "packed-refs.lock"), "%s: interrupted, never killed mid-transaction", name)
+	}
 }
