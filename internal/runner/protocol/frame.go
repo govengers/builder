@@ -2,7 +2,9 @@
 // (design B87). One unix socket carries frames in both directions: one byte type, four bytes
 // big-endian length, then the payload. The payload of `output` is the command's raw bytes, that of
 // `release` is empty, every other payload is one JSON object. Version 1 is described in
-// docs/design.md B87; a change of a frame's meaning raises Version.
+// docs/design.md B87, version 2 adds the job's `directory` (B130); a change of a frame's meaning
+// raises Version. The runner is the agent's own binary, mounted into the sandbox, so both sides
+// always speak the same version.
 package protocol
 
 import (
@@ -13,7 +15,7 @@ import (
 )
 
 // Version is the protocol's version; the runner sends it in `hello`.
-const Version = 1
+const Version = 2
 
 // MaximumPayload bounds every frame's payload (B87: at most 1 MiB), so a reader never holds more
 // than one such buffer per frame, whatever its peer announces.

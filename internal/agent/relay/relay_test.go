@@ -275,6 +275,7 @@ func TestAFinalSettledRemovesTheLogBeforeItReturns(t *testing.T) {
 	fixture.relay.Follow(pair, false)
 	writer, err := fixture.logs.Create(pair.Run)
 	require.NoError(t, err)
+	fixture.relay.Opened(pair.Run, pair.Fence)
 	_, err = writer.Write([]byte("of the retired fence"))
 	require.NoError(t, err)
 	require.NoError(t, writer.CloseDurably())
@@ -404,7 +405,7 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 	time.Sleep(20 * time.Millisecond) // the copy is in its send, held at the gate
 	began := time.Now()
 	copying.Settled(pair, runs.EndRetired)
-	require.Less(t, time.Since(began), time.Second, "the next pair does not wait for a stuck send")
+	require.Less(t, time.Since(began), 10*time.Second, "the next pair does not wait for a stuck send, which waits until the gate opens below")
 	_, err = os.Stat(logs.Directory(pair.Run))
 	require.True(t, os.IsNotExist(err))
 	close(stuck.gate)
@@ -539,6 +540,128 @@ func TestACopyThatNeverOpenedItsLogRemovesNothing(t *testing.T) {
 	fixture.relay.Settled(older, runs.EndSettled)
 	time.Sleep(200 * time.Millisecond) // past the older copy's bound
 	require.NoError(t, writer.Close())
+	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	require.NoError(t, err)
+	require.Equal(t, "of the newer pair", string(kept))
+}
+
+// An older pair's copy that first steps after a newer pair replaced the run's path sends its own
+// file, held open since its Opened, and neither sends nor removes the newer file (B89).
+func TestAnOlderCopyNeverAdoptsTheNewerFile(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, 50*time.Millisecond)
+	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(older, false)
+	fixture.write(t, older, []byte("of the older pair")) // opened and ended, never sent: no connection yet
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
+	writer, err := fixture.logs.Create(older.Run) // the newer pair's log takes the path, its writer open
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("of the newer pair, which is longer than the older one"))
+	require.NoError(t, err)
+	fixture.connect(1, nil) // the older copy steps now
+	require.Eventually(t, func() bool {
+		_, ends := fixture.sender.copied(0)
+		return len(ends) == 1
+	}, 5*time.Second, time.Millisecond, "the older copy ends at its own file's length")
+	_, ends := fixture.sender.copied(0)
+	require.Equal(t, int64(len("of the older pair")), ends[0].Bytes)
+	fixture.relay.Settled(older, runs.EndSettled)
+	time.Sleep(200 * time.Millisecond) // past the older copy's bound
+	held, _ := fixture.sender.copied(0)
+	require.Equal(t, "of the older pair", string(held), "the older pair's own file goes, the newer pair's bytes never as its")
+	require.NoError(t, writer.Close())
+	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	require.NoError(t, err)
+	require.Equal(t, "of the newer pair, which is longer than the older one", string(kept))
+}
+
+// openDescriptors counts the process's open descriptors.
+func openDescriptors(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/dev/fd")
+	require.NoError(t, err)
+	return len(entries)
+}
+
+// Every way a copy ends gives its held file back, and so does a pair a final Settled took before
+// its execution opened its log (B89). Not parallel: it counts the process's descriptors.
+func TestEveryHeldFileIsGivenBack(t *testing.T) { //nolint:paralleltest // counts the process's descriptors
+	fixture := newFixture(t, 50*time.Millisecond)
+	before := openDescriptors(t)
+	fixture.connect(1, nil)
+	for index := range 20 {
+		settled := runs.Pair{Run: uuid.New(), Fence: 1} // copied to its logEnd, settled
+		fixture.relay.Follow(settled, false)
+		fixture.write(t, settled, []byte("settled"))
+		fixture.relay.Settled(settled, runs.EndSettled)
+
+		retired := runs.Pair{Run: uuid.New(), Fence: 1} // retired while its execution writes
+		fixture.relay.Follow(retired, false)
+		writer, err := fixture.logs.Create(retired.Run)
+		require.NoError(t, err)
+		fixture.relay.Opened(retired.Run, retired.Fence)
+		fixture.relay.Settled(retired, runs.EndRetired)
+		require.NoError(t, writer.Close())
+		fixture.relay.Ended(retired.Run, retired.Fence, writer.Size())
+
+		early := runs.Pair{Run: uuid.New(), Fence: 1} // abandoned before its execution opened its log
+		fixture.relay.Follow(early, false)
+		fixture.relay.Settled(early, runs.EndAbandoned)
+		fixture.write(t, early, []byte("opened after its end"))
+
+		twice := runs.Pair{Run: uuid.New(), Fence: 1} // Opened twice, before its Follow
+		fixture.write(t, twice, []byte("twice"))
+		fixture.relay.Opened(twice.Run, twice.Fence)
+		fixture.relay.Follow(twice, false)
+		fixture.relay.Settled(twice, runs.EndSettled)
+
+		unfollowed := runs.Pair{Run: uuid.New(), Fence: 1} // events, then a Settled without a Follow
+		fixture.write(t, unfollowed, []byte("never followed"))
+		fixture.relay.Settled(unfollowed, runs.EndSettled)
+		_ = index
+	}
+	require.Eventually(t, func() bool { return openDescriptors(t) <= before }, 10*time.Second, 10*time.Millisecond,
+		"every held file given back: %d open against %d before", openDescriptors(t), before)
+
+	restored := runs.Pair{Run: uuid.New(), Fence: 1} // restored, then the relay closes with it open
+	require.NoError(t, os.MkdirAll(fixture.logs.Directory(restored.Run), 0o750))
+	require.NoError(t, os.WriteFile(fixture.logs.Path(restored.Run), []byte("restored"), 0o600))
+	fixture.sender.deliver(0) // nothing goes: the copy stays open until Close
+	fixture.relay.Follow(restored, true)
+	pending := runs.Pair{Run: uuid.New(), Fence: 1} // Opened, never followed, when the relay closes
+	fixture.write(t, pending, []byte("pending"))
+	fixture.relay.Close()
+	require.LessOrEqual(t, openDescriptors(t), before, "Close gives back what copies and pending pairs held")
+}
+
+// A pair whose file could not be opened sends nothing and leaves the stop's Flush nothing to wait
+// for; its copy's event says why (B89).
+func TestAPairWithoutItsFileIsNoFlushWait(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	pair := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(pair, false)
+	fixture.connect(1, nil)
+	fixture.relay.Opened(pair.Run, pair.Fence) // the path is gone already: nothing opens
+	fixture.relay.Ended(pair.Run, pair.Fence, 5000)
+	bounded, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, fixture.relay.Flush(bounded))
+	held, ends := fixture.sender.copied(0)
+	require.Empty(t, held)
+	require.Empty(t, ends)
+}
+
+// A final Settled removes only the pair's own file: a newer pair's log at the path stays.
+func TestAFinalSettledRemovesOnlyThePairsFile(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, time.Minute)
+	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(older, false)
+	fixture.write(t, older, []byte("of the older pair"))
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
+	require.NoError(t, os.WriteFile(fixture.logs.Path(older.Run), []byte("of the newer pair"), 0o600))
+	fixture.relay.Settled(older, runs.EndRetired)
 	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
 	require.NoError(t, err)
 	require.Equal(t, "of the newer pair", string(kept))

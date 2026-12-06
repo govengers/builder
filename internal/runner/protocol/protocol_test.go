@@ -101,19 +101,21 @@ func TestMalformedPayloadsBreakTheProtocol(t *testing.T) {
 		{"data after the object", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":1}{}`)}},
 		{"null", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`null`)}},
 		{"not JSON", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`nonce`)}},
-		{"empty command", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":[],"environment":[]}`)}},
-		{"variable without a name", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["=x"]}`)}},
-		{"variable without a value sign", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["PATH"]}`)}},
-		{"NUL in an argument", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["a\u0000b"],"environment":[]}`)}},
+		{"empty command", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":[],"environment":[],"directory":""}`)}},
+		{"variable without a name", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["=x"],"directory":""}`)}},
+		{"variable without a value sign", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["PATH"],"directory":""}`)}},
+		{"NUL in an argument", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["a\u0000b"],"environment":[],"directory":""}`)}},
+		{"NUL in the directory", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":[],"directory":"a\u0000b"}`)}},
+		{"missing directory", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":[]}`)}},
 		{"negative grace", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":-1}`)}},
 		{"grace over the bound", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":3601}`)}},
 		{"release with a payload", protocol.Frame{Type: protocol.TypeRelease, Payload: []byte(`{}`)}},
 		{"wrong field type", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"nonce":"1"}`)}},
 		{"missing field", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{}`)}},
-		{"missing environment", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"]}`)}},
+		{"missing environment", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"directory":""}`)}},
 		{"null scalar", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":null}`)}},
-		{"null environment", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":null}`)}},
-		{"null in an array", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true",null],"environment":[]}`)}},
+		{"null environment", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":null,"directory":""}`)}},
+		{"null in an array", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true",null],"environment":[],"directory":""}`)}},
 		{"duplicate key", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":30,"graceSeconds":0}`)}},
 		{"key in another case", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"Nonce":1}`)}},
 		{"trailing garbage", protocol.Frame{Type: protocol.TypeProbe, Payload: []byte(`{"nonce":1} x`)}},
@@ -181,7 +183,7 @@ func TestAJobWithoutVariablesTravelsAsAnEmptyList(t *testing.T) {
 	t.Parallel()
 	frame, err := protocol.Encode(protocol.Job{Command: []string{"true"}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"command":["true"],"environment":[]}`, string(frame.Payload))
+	require.JSONEq(t, `{"command":["true"],"environment":[],"directory":""}`, string(frame.Payload))
 	_, err = protocol.DecodeFromAgent(frame)
 	require.NoError(t, err)
 }

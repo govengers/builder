@@ -290,6 +290,44 @@ func TestACommandThatCannotStartIsFailedAndNothingRuns(t *testing.T) {
 	}
 }
 
+// A job runs in its directory below the workspace; a directory the runner refuses is `failed` and
+// nothing runs (B130).
+func TestAJobRunsInItsDirectory(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	require.NoError(t, os.MkdirAll(filepath.Join(agent.process.Dir, "internal", "service"), 0o750))
+	job := runnertest.Shell(`pwd`)
+	job.Directory = "internal/service"
+	_, output, exited := agent.Run(job)
+	require.Equal(t, 0, exited.Status)
+	require.Equal(t, filepath.Join(agent.process.Dir, "internal", "service")+"\n", output)
+
+	refused := startRunner(t, runnerSettings{})
+	job.Directory = "../outside"
+	refused.Send(job)
+	failed := runnertest.Expect[protocol.Failed](refused.Agent)
+	require.Contains(t, failed.Reason, "the job's directory")
+	refused.Send(protocol.Release{})
+	require.Equal(t, 0, refused.waitForExit())
+}
+
+// A script found through a relative PATH entry runs, in the workspace and in a job's directory: the
+// lookup answers it relative, so its interpreter opens it after the chdir, not by the directory's
+// descriptor path, which close-on-exec takes away (B130).
+func TestAScriptFoundThroughARelativePathRuns(t *testing.T) {
+	t.Parallel()
+	for _, directory := range []string{"", "internal/service"} {
+		agent := startRunner(t, runnerSettings{})
+		bin := filepath.Join(agent.process.Dir, directory, "bin")
+		require.NoError(t, os.MkdirAll(bin, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "script-tool"), []byte("#!/bin/sh\necho ran \"$0\"\n"), 0o755)) //nolint:gosec // G306: an executable script
+		job := protocol.Job{Command: []string{"script-tool"}, Environment: []string{"PATH=bin:/usr/bin:/bin"}, Directory: directory}
+		_, output, exited := agent.Run(job)
+		require.Equal(t, 0, exited.Status, "%q: %s", directory, output)
+		require.Equal(t, "ran ./bin/script-tool\n", output, "%q", directory)
+	}
+}
+
 func TestOrphansAndZombiesAreReapedAndADescendantHoldingThePipeIsKilled(t *testing.T) {
 	t.Parallel()
 	agent := startRunner(t, runnerSettings{})

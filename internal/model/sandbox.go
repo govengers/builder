@@ -61,12 +61,15 @@ var (
 // Job is what a sandbox runs (B70): the run's command from its execution, in the image, with
 // the workspace and the caches mounted.
 type Job struct {
-	Run       uuid.UUID
-	Image     string
-	Command   []string
-	Timeout   time.Duration
-	Workspace string  // the directory mounted at /workspace
-	Caches    []Cache // each mounted at /cache/<name>
+	Run   uuid.UUID
+	Image string
+	// ImageDigest is the image's id when the caller resolved it already (Sandboxes.Image); empty,
+	// Create resolves it.
+	ImageDigest string
+	Command     []string
+	Timeout     time.Duration
+	Workspace   string  // the directory mounted at /workspace
+	Caches      []Cache // each mounted at /cache/<name>
 }
 
 // Cache is one cache directory of a project, mounted at /cache/<Name> (B21) and named to the
@@ -75,15 +78,19 @@ type Cache struct {
 	Name     string
 	Variable string
 	Path     string // the directory on the host; empty in SandboxCaches
+	// PerImage is a cache of what the image's tools made (Go's build and test results, the
+	// linter's analyses): one per image digest, since Go keys a test's result on its sources, not
+	// on the tools it runs (B70). Downloads (modules, packages) are content-addressed and shared.
+	PerImage bool
 }
 
 // SandboxCaches are the caches every sandbox mounts (B70), the one list of them: a later package
 // makes it a setting of the project.
 var SandboxCaches = []Cache{
-	{Name: "go-build", Variable: "GOCACHE"},
+	{Name: "go-build", Variable: "GOCACHE", PerImage: true},
 	{Name: "go-mod", Variable: "GOMODCACHE"},
 	{Name: "bun", Variable: "BUN_INSTALL_CACHE_DIR"},
-	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE"},
+	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE", PerImage: true},
 }
 
 // Sandbox is a created sandbox of a job, ready to start.

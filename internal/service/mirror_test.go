@@ -173,3 +173,29 @@ func TestNewMirrorFetcherNeedsItsRepositories(t *testing.T) {
 	_, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{})
 	require.Error(t, err)
 }
+
+func TestAStepReadsItsSeedsAfterItsListingsDeletionsWerePublished(t *testing.T) {
+	lister := &listing{refs: []origin.Ref{ref("main")}}
+	var order []string
+
+	repositories := &fetches{}
+	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: repositories})
+	require.NoError(t, err)
+
+	_, err = fetcher.Step(t.Context(), service.MirrorStepRequest{
+		Project: uuid.New(), FetchID: uuid.New(), Step: service.MirrorStepProtected, Selection: selection, Lister: lister,
+		URL: "http://127.0.0.1/x/", Limits: model.NewFetchLimits(64),
+		Listed: func(context.Context, map[string]string) error {
+			order = append(order, "deletions published")
+			return nil
+		},
+		Seeds: func(context.Context) (map[string]string, error) {
+			order = append(order, "seeds read")
+			return map[string]string{"release/gone": "1"}, nil
+		},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"deletions published", "seeds read"}, order, "a seed the deletions removed is no seed")
+	require.Equal(t, map[string]string{"release/gone": "1"}, repositories.fetched[0].Seeds, "the fetch negotiates from the seeds read then")
+}

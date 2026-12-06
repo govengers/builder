@@ -200,3 +200,16 @@ func (d *Dispatcher) ReadChange(ctx context.Context, id uuid.UUID) (model.Run, e
 func (s *FactService) RollUp(ctx context.Context) {
 	s.rollUp(ctx)
 }
+
+// UsesImageCaches says whether the run's use of its image's caches is noted (imageCacheUse).
+func (s *ExecutionService) UsesImageCaches(run uuid.UUID) bool {
+	s.cacheUse.mutex.Lock()
+	defer s.cacheUse.mutex.Unlock()
+	_, used := s.cacheUse.runs[run]
+	return used
+}
+
+// NewRoomLedgerOf is a ledger of a volume whose free space free answers, with no memory bound.
+func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
+	return &RoomLedger{free: free, memory: func() (int64, bool) { return 0, false }}
+}

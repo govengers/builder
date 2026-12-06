@@ -72,7 +72,12 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	executor, err = agentexecute.New(agentexecute.Options{
 		DataDirectory: side.data, Shutdown: context.Background(), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
 		Cgroups: readsThen{Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, side: side}, Labels: map[string]string{"builder.test": "1"},
-		Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
+		Checkout: func(_ context.Context, assignment agentexecute.Assignment, workspace string) error {
+			if filepath.IsLocal(assignment.Directory) { // the tree has the job's directory, a refused one it does not
+				if err := os.MkdirAll(filepath.Join(workspace, assignment.Directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user enters it
+					return err
+				}
+			}
 			// writable by uid 1000 whatever user runs the suite: only a read-only mount refuses a write
 			for _, writable := range []string{workspace, filepath.Join(filepath.Dir(workspace), "outputs"), filepath.Join(filepath.Dir(workspace), "inputs")} {
 				if err := os.Chmod(writable, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
@@ -124,11 +129,26 @@ func (r readsThen) OOMKills(containerID string) (int64, error) {
 // does once the verdict was saved and sent; it answers the run's log file.
 func (s *agentSide) execute(t *testing.T, image string, timeout time.Duration, memory int64, command ...string) (agentexecute.Result, string) {
 	t.Helper()
+	return s.executeJob(t, agentexecute.Assignment{Image: image, Command: command, Timeout: timeout, Limits: agentexecute.Limits{Memory: memory}})
+}
+
+// executeIn is execute of command in directory below /workspace (B130), a minute's timeout and
+// 256 MiB.
+func (s *agentSide) executeIn(t *testing.T, directory string, command ...string) (agentexecute.Result, string) {
+	t.Helper()
+	return s.executeJob(t, agentexecute.Assignment{
+		Image: s.imageID, Command: command, Timeout: time.Minute, Limits: agentexecute.Limits{Memory: 256 << 20}, Directory: directory,
+	})
+}
+
+// executeJob runs job's image, command, timeout, memory and directory as a fresh assignment.
+func (s *agentSide) executeJob(t *testing.T, job agentexecute.Assignment) (agentexecute.Result, string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	assignment := agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: image, Command: command, Timeout: timeout,
-		Limits: agentexecute.Limits{CPUs: 1, Memory: memory, Processes: 128},
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: job.Image, Command: job.Command, Timeout: job.Timeout,
+		Limits: agentexecute.Limits{CPUs: 1, Memory: job.Limits.Memory, Processes: 128}, Directory: job.Directory,
 	}
 	result := s.executor.Execute(ctx, assignment)
 	require.NoError(t, result.Release(ctx))
@@ -295,4 +315,18 @@ func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 	require.ErrorIs(t, err, agentexecute.ErrOutputsTooLarge)
 	require.NoError(t, result.Release(ctx))
 	require.NoDirExists(t, result.Outputs)
+}
+
+// A job runs in its directory below /workspace, and one the runner refuses is errored before
+// anything runs (B130).
+func TestAJobRunsInItsDirectoryOnTheRuntime(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, output := side.executeIn(t, "internal/service", "pwd")
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, "/workspace/internal/service\n", output)
+
+	refused, _ := side.executeIn(t, "../etc", "pwd")
+	require.Equal(t, model.VerdictErrored, refused.Outcome.Verdict)
+	require.Contains(t, refused.Outcome.Summary, "the job's directory")
 }

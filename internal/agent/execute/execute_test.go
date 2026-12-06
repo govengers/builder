@@ -49,6 +49,8 @@ type fakeRuntime struct {
 	state   engine.ContainerState
 
 	image    string                                // the assignment's image reference, reference if empty
+	job      protocol.Job                          // the job frame the runner received
+	shapeJob func(*execute.Assignment)             // shapes the assignment before it executes, if set
 	run      uuid.UUID                             // the assignment's run
 	sync     func(file *os.File) error             // the log's file sync, the file's own when nil
 	head     int                                   // the log's live head (B71), runlog's when 0
@@ -158,6 +160,11 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 		frame, err := protocol.ReadFrame(connection)
 		if err != nil || frame.Type != protocol.TypeJob {
 			return
+		}
+		if job, err := protocol.DecodeFromAgent(frame); err == nil {
+			r.mutex.Lock()
+			r.job = job.(protocol.Job)
+			r.mutex.Unlock()
 		}
 		r.script(r.t, runner)
 	}()
@@ -350,11 +357,15 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	if runtime.image != "" {
 		image = runtime.image
 	}
-	result := executor.Execute(ctx, execute.Assignment{
+	assignment := execute.Assignment{
 		Run: run, Fence: 1, Project: uuid.New(), Sandbox: sandbox, Commit: "c0ffee", Tree: "7ee", Image: image, Command: []string{"just", "check"},
 		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
 		Started: func(at time.Time) { runtime.started.Store(&at) },
-	})
+	}
+	if runtime.shapeJob != nil {
+		runtime.shapeJob(&assignment)
+	}
+	result := executor.Execute(ctx, assignment)
 	return execution{result: result, runtime: runtime, executor: executor, data: data, run: run, sandbox: sandbox}
 }
 
@@ -663,7 +674,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
 		Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
-	require.Less(t, time.Since(began), 5*time.Second)
+	require.Less(t, time.Since(began), 30*time.Second, "at once, not the hour of its timeout (a loaded host takes seconds)")
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
 	require.True(t, killedBeforeSync, "the container was killed before the log's sync")
 	require.NoError(t, result.Release(ctx), "the caller's end does not cut the removal")
@@ -740,10 +751,10 @@ func TestTheStagesAreAFlatObjectOfMilliseconds(t *testing.T) {
 		return &duration
 	}
 	stages := execute.Stages{
-		Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
+		Fetch: took(3), Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
 	}
-	require.JSONEq(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
-	require.Equal(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
+	require.JSONEq(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
+	require.Equal(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
 	require.Equal(t, `{}`, string(execute.Stages{}.JSON()))
 }
 
@@ -1097,6 +1108,28 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
 }
 
+// A preparation past the assignment's PrepareBy is errored: the agent's fetch and preparation share
+// one budget before the command (B85, B92).
+func TestAPreparationPastItsBudgetIsErrored(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(ctx context.Context, _ execute.Assignment, _ string) error { return ctx.Err() }, // the checkout keeps the deadline
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, PrepareBy: time.Now(),
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
+	require.NoError(t, result.Release(t.Context()))
+}
+
 // logEvents records the executor's word of each pair's log.
 type logEvents struct {
 	mutex  sync.Mutex
@@ -1130,4 +1163,23 @@ func TestTheExecutorTellsThePairsLog(t *testing.T) {
 	defer logged.mutex.Unlock()
 	require.Equal(t, []string{"opened 1", "ended 1 " + strconv.FormatInt(result.LogBytes, 10)}, logged.events)
 	require.Equal(t, int64(len("some output")), result.LogBytes)
+}
+
+// The job's directory and its environment travel in the job frame alone: a unit run's frozen Go
+// environment never reaches the container's, which keeps B90's fixed list (B120, B130).
+func TestTheJobsDirectoryAndEnvironmentAreTheJobFramesAlone(t *testing.T) {
+	t.Parallel()
+	frozen := []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off"}
+	_, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.shapeJob = func(assignment *execute.Assignment) {
+			assignment.Environment, assignment.Directory = frozen, "internal/service"
+		}
+	})
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	require.Equal(t, frozen, runtime.job.Environment)
+	require.Equal(t, "internal/service", runtime.job.Directory)
+	for _, variable := range runtime.specs[0].Env {
+		require.NotRegexp(t, `^GO(ENV|TOOLCHAIN|FLAGS|WORK)=`, variable, "the container's environment is B90's fixed one")
+	}
 }

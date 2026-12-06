@@ -128,6 +128,7 @@ type Run struct {
 	DeliveredAt        *time.Time
 	ReportedAt         *time.Time
 	Units              []byte
+	AgentStages        []byte
 }
 
 type RunFact struct {
