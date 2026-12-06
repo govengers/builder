@@ -1,0 +1,67 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
+)
+
+// The built server without EXECUTION executes with the agents (W8g): it starts and leads with no
+// usable container runtime, is ready, says that the default chose (degraded), exports
+// builder_execution{mode="agent"}, completes its housekeeping passes, and a pushed run waits queued
+// for an agent.
+func TestTheServerWithoutExecutionRunsWithTheAgentsAndNoRuntime(t *testing.T) {
+	t.Parallel()
+	server := startWith(t, launch{
+		database: postgres.Database(t), data: t.TempDir(), until: "startup.lead",
+		without: []string{"EXECUTION"}, environment: []string{"DOCKER_BINARY=/nonexistent/docker"},
+	})
+	said := server.events.await(t, 30*time.Second, func(event map[string]any) bool { return event["name"] == "startup.execution" })
+	require.Equal(t, map[string]any{"mode": "agent", "defaulted": true}, said["execution"])
+	require.Equal(t, true, said["degraded"])
+
+	ready, err := http.Get(server.serverURL + "/api/ready") //nolint:noctx // a test's one call
+	require.NoError(t, err)
+	require.NoError(t, ready.Body.Close())
+	require.Equal(t, http.StatusOK, ready.StatusCode)
+	metrics, err := http.Get(server.metricsURL) //nolint:noctx // a test's one call
+	require.NoError(t, err)
+	exported, err := io.ReadAll(metrics.Body)
+	require.NoError(t, err)
+	require.NoError(t, metrics.Body.Close())
+	require.Contains(t, string(exported), `builder_execution{mode="agent"} 1`)
+	require.NotContains(t, string(exported), "builder_runtime_memory_kills_reported", "no runtime was asked")
+
+	pass := server.events.await(t, 30*time.Second, func(event map[string]any) bool {
+		housekeeping, found := event["housekeeping"].(map[string]any)
+		return found && housekeeping["result"] != nil
+	})
+	require.Equal(t, "completed", pass["housekeeping"].(map[string]any)["result"])
+
+	admin := server.client(t, adminKey)
+	_, err = admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+		recipe("check", 60, "sh", "-c", "echo ok"),
+	}}, nil)
+	require.NoError(t, err)
+	requested := server.submit(t, admin, "check")
+	require.Eventually(t, func() bool {
+		run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+		require.NoError(t, err)
+		return run.State == "queued"
+	}, 30*time.Second, 50*time.Millisecond)
+	require.Never(t, func() bool {
+		run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+		require.NoError(t, err)
+		return run.State != "queued"
+	}, time.Second, 100*time.Millisecond, "no agent: it waits")
+	require.False(t, strings.Contains(server.events.text(), `"startup.runtime"`), "no engine report")
+}
