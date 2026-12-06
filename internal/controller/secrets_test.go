@@ -24,24 +24,30 @@ const (
 // rawAPI sends a request with the admin's key and answers the status and the raw body.
 func rawAPI(t *testing.T, application *testapplication.Application, method, path string, body any) (int, string) {
 	t.Helper()
-	return rawAPIAs(t, application, testapplication.AdminKey, "", method, path, body)
+	return rawCall(t, application, apiCall{key: testapplication.AdminKey, method: method, path: path, body: body})
 }
 
-// rawAPIAs sends a request with the key and, when set, an Idempotency-Key.
-func rawAPIAs(t *testing.T, application *testapplication.Application, key, idempotencyKey, method, path string, body any) (int, string) {
+// apiCall is one request of rawCall: the key, an Idempotency-Key when set, and the body.
+type apiCall struct {
+	key, idempotencyKey, method, path string
+	body                              any
+}
+
+// rawCall sends the call and answers the status and the raw body.
+func rawCall(t *testing.T, application *testapplication.Application, call apiCall) (int, string) {
 	t.Helper()
 	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
+	if call.body != nil {
+		encoded, err := json.Marshal(call.body)
 		require.NoError(t, err)
 		reader = bytes.NewReader(encoded)
 	}
-	request, err := http.NewRequestWithContext(t.Context(), method, application.BaseURL()+path, reader)
+	request, err := http.NewRequestWithContext(t.Context(), call.method, application.BaseURL()+call.path, reader)
 	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Authorization", "Bearer "+call.key)
 	request.Header.Set("Content-Type", "application/json")
-	if idempotencyKey != "" {
-		request.Header.Set("Idempotency-Key", idempotencyKey)
+	if call.idempotencyKey != "" {
+		request.Header.Set("Idempotency-Key", call.idempotencyKey)
 	}
 	response, err := application.Server.Client().Do(request)
 	require.NoError(t, err)
@@ -99,7 +105,7 @@ func TestTheOriginSecretsNeverLeaveTheServer(t *testing.T) {
 	requireNoSecret(t, "the refusal", both, originToken)
 
 	idempotency := uuid.NewString()
-	status, rotated := rawAPIAs(t, application, testapplication.AdminKey, idempotency, http.MethodPost, "/projects/private/origin-webhook-secret", nil)
+	status, rotated := rawCall(t, application, apiCall{key: testapplication.AdminKey, idempotencyKey: idempotency, method: http.MethodPost, path: "/projects/private/origin-webhook-secret"})
 	require.Equal(t, http.StatusOK, status, rotated)
 	var secret api.OriginWebhookSecretItem
 	require.NoError(t, json.Unmarshal([]byte(rotated), &secret))
@@ -108,7 +114,7 @@ func TestTheOriginSecretsNeverLeaveTheServer(t *testing.T) {
 	status, again := rawAPI(t, application, http.MethodGet, "/projects/private", nil)
 	require.Equal(t, http.StatusOK, status)
 	requireNoSecret(t, "a later read", again, originToken, secret.Secret)
-	status, repeated := rawAPIAs(t, application, testapplication.AdminKey, idempotency, http.MethodPost, "/projects/private/origin-webhook-secret", nil)
+	status, repeated := rawCall(t, application, apiCall{key: testapplication.AdminKey, idempotencyKey: idempotency, method: http.MethodPost, path: "/projects/private/origin-webhook-secret"})
 	require.Equal(t, http.StatusConflict, status, "a repeat of the key does not answer the secret again")
 	requireNoSecret(t, "a repeat's answer", repeated, secret.Secret)
 	var records string
@@ -154,9 +160,9 @@ func TestOnlyAnAdminWritesTheOriginSecretsAndOnlyForAnHTTPSOrigin(t *testing.T) 
 	_, memberKey := application.IssueKey(t, "member", model.RoleMember)
 	credential := map[string]any{"originCredential": map[string]string{"user": "builder", "token": originToken}}
 
-	status, _ = rawAPIAs(t, application, memberKey, "", http.MethodPatch, "/projects/private", credential)
+	status, _ = rawCall(t, application, apiCall{key: memberKey, method: http.MethodPatch, path: "/projects/private", body: credential})
 	require.Equal(t, http.StatusForbidden, status, "a member sets no credential")
-	status, body := rawAPIAs(t, application, memberKey, "", http.MethodPost, "/projects/private/origin-webhook-secret", nil)
+	status, body := rawCall(t, application, apiCall{key: memberKey, method: http.MethodPost, path: "/projects/private/origin-webhook-secret"})
 	require.Equal(t, http.StatusForbidden, status, "a member makes no webhook secret")
 	require.NotContains(t, body, "whsec_")
 
