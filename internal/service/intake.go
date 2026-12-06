@@ -563,9 +563,11 @@ func defaultKeepReserve(recoveryTimeout time.Duration) time.Duration {
 const keepShare = 10
 
 // keepFloor is the least a keep gets of a long enough window: above the slowest keep measured,
-// while the default window's count keeps 24 s, its own 20 s timeout and the read before it. A
-// count that fits is never cut for the keep (review of PR #30) outranks a wider margin for a rare
-// slow keep; the push's wide event carries both durations to measure it on real hosts (B92).
+// while the default window's count keeps 24 s, its own 20 s timeout and 4 s for the read before
+// it and its wait for a slot (7 s before). A count that fits is never cut for the keep (review of
+// PR #30) outranks a wider margin for a rare slow keep; a slot wait over 4 s ends the count at the
+// window, and the push is kept and counted later with its whole timeout. The push's wide event
+// carries both durations to measure it on real hosts (B92).
 const keepFloor = 6 * time.Second
 
 // defaultRecoveryTimeout bounds taking a push after its client went (B66).

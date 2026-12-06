@@ -101,6 +101,9 @@ const CountsAtOnce = countsAtOnce
 // DefaultRecoveryTimeout is the recovery window of a push's taking when none is set (B66).
 const DefaultRecoveryTimeout = defaultRecoveryTimeout
 
+// KeepReserve is the part of a push's recovery window the service keeps for keeping it.
+func (s *IntakeService) KeepReserve() time.Duration { return s.keepReserve() }
+
 // DefaultKeepReserve is the keep's part of a recovery window when none is set (B92).
 var DefaultKeepReserve = defaultKeepReserve
 
