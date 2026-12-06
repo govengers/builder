@@ -116,7 +116,7 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	}
 	d.mutex.Unlock()
 	if agent != nil && !build {
-		agent.settle(id, fence, model.RunStateFinished)
+		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
 	}
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)
 }

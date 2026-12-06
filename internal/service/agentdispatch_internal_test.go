@@ -29,7 +29,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
 
-	dispatch.Withdraw(run, model.RunStateCancelled)
+	dispatch.Withdraw(model.Run{ID: run, State: model.RunStateCancelled})
 	dispatch.mutex.Lock()
 	ended := dispatch.written(agent, run)
 	dispatch.mutex.Unlock()
@@ -110,8 +110,8 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}}
 	first, second := uuid.New(), uuid.New()
 
-	agent.settle(first, 1, model.RunStateCancelled)
-	agent.settle(second, 1, model.RunStateFinished)
+	agent.settle(first, 1, model.RunStateCancelled, false)
+	agent.settle(second, 1, model.RunStateFinished, false)
 	require.Empty(t, connection.frames, "before the welcome")
 	agent.open()
 

@@ -32,6 +32,7 @@ import (
 type AgentDispatch struct {
 	hub            *AgentHub
 	runs           *RunService
+	cacheWriters   CacheWriters
 	logs           *runlog.Logs
 	emitter        wideevent.Emitter
 	attemptTimeout time.Duration
@@ -145,8 +146,9 @@ type AgentDispatchOptions struct {
 	RecordAttemptTimeout time.Duration
 	AfterFunc            func(delay time.Duration, work func()) func() bool
 	// Stages observes a verdict's stage durations (the execution's, B8); Registerer and Namespace
-	// take the dispatch's metrics.
+	// take the dispatch's metrics. CacheWriters decide `settled`'s promote (B94).
 	VerdictBackoff func(attempt int) time.Duration
+	CacheWriters   CacheWriters
 	Stages         StageObserver
 	Registerer     prometheus.Registerer
 	Namespace      string
@@ -163,15 +165,15 @@ type StageObserver interface {
 // NewAgentDispatch checks the options and follows the hub's connections.
 func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	if options == nil || options.AgentHub == nil || options.RunService == nil || options.Logs == nil || options.Emitter == nil ||
-		options.Stages == nil || options.Registerer == nil {
-		return nil, errors.New("agent dispatch: AgentHub, RunService, Logs, Emitter, Stages and Registerer are required")
+		options.Stages == nil || options.Registerer == nil || options.CacheWriters == nil {
+		return nil, errors.New("agent dispatch: AgentHub, RunService, Logs, Emitter, Stages, Registerer and CacheWriters are required")
 	}
 	metrics, err := newDispatchMetrics(options.Registerer, options.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("agent dispatch: register metrics: %w", err)
 	}
 	dispatch := &AgentDispatch{
-		hub: options.AgentHub, runs: options.RunService, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
+		hub: options.AgentHub, runs: options.RunService, cacheWriters: options.CacheWriters, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
@@ -217,7 +219,8 @@ func (d *AgentDispatch) Offer(run uuid.UUID, queuedAt time.Time) {
 // Withdraw implements Agents: a run that ended in the record leaves the queue, and its agent gets
 // `settled` (B83), after its welcome; one whose assignment is being written is marked, so its
 // assign is never sent, and one ended while a welcome is prepared is in no welcome.
-func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
+func (d *AgentDispatch) Withdraw(ended model.Run) {
+	run := ended.ID
 	d.mutex.Lock()
 	d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run })
 	if _, written := d.writing[run]; written {
@@ -239,12 +242,13 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 	agent := d.agents[held.agent]
 	_, units := d.unitRuns[run]
 	_, withheld := d.withheld[run]
+	ctx := d.ctx
 	d.mutex.Unlock()
 	if found && agent != nil {
-		agent.settle(run, held.fence, state)
+		agent.settle(run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence))
 	}
 	if units || withheld {
-		d.unitsRunEnded(run, state)
+		d.unitsRunEnded(run, ended.State)
 	}
 }
 
@@ -486,7 +490,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		}
 		d.mutex.Unlock()
 		if err == nil && agent != nil && current.State.Ended() {
-			agent.settle(run, held.fence, current.State)
+			agent.settle(run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence))
 		}
 	}
 	d.mutex.Lock()

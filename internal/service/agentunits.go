@@ -234,7 +234,7 @@ func (d *AgentDispatch) unitsRunEnded(run uuid.UUID, state model.RunState) {
 	ctx := d.ctx
 	d.mutex.Unlock()
 	if withheld && agent != nil {
-		agent.settle(build.id, build.fence, model.RunStateFinished)
+		agent.settle(build.id, build.fence, model.RunStateFinished, false)
 	}
 	if ctx == nil || len(held) == 0 {
 		return

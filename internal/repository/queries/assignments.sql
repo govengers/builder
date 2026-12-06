@@ -26,7 +26,7 @@ WHERE assignments.fence = @expected_fence AND assignments.state = @expected_stat
 
 -- name: ListHeadAssignmentsOfRuns :many
 -- The first assignment of each of these runs: an M3 run's command, whose id is its run's (B130),
--- or a units run's build (B120); one each, by the uniqueness of a run's kind (00045).
+-- or a units run's build (B120); one each, by the uniqueness of a run's kind (00046).
 SELECT * FROM assignments WHERE run_id = ANY(@runs::uuid[]) AND kind IN ('command', 'build');
 
 -- name: AdoptRunningAssignments :execrows

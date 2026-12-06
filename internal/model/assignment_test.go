@@ -70,3 +70,14 @@ func TestAnAssignmentIsGivenUpOnceByItsAgentAndFence(t *testing.T) {
 	_, err = held.GivenUpOn(model.GiveUp{Agent: agent, Fence: 3, Summary: model.SummaryLostAgent})
 	require.ErrorIs(t, err, model.ErrConflict, "another fence")
 }
+
+// An assignment's bound (B85, B123): a unit's is its timeout plus its sandbox's 30 s of grace, so
+// the binary's own timeout reports first; a build's, and an M3 command's, the recipe's timeout.
+func TestAnAssignmentsBoundIsItsKinds(t *testing.T) {
+	t.Parallel()
+	run := model.Run{Recipe: model.Recipe{Timeout: time.Hour, Units: &model.Units{Timeout: 10 * time.Minute}}}
+
+	require.Equal(t, 10*time.Minute+30*time.Second, run.AssignmentBound(model.AssignmentKindUnit))
+	require.Equal(t, time.Hour, run.AssignmentBound(model.AssignmentKindBuild))
+	require.Equal(t, time.Hour, run.AssignmentBound(model.AssignmentKindCommand))
+}

@@ -70,7 +70,7 @@ SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, a
 `
 
 // The first assignment of each of these runs: an M3 run's command, whose id is its run's (B130),
-// or a units run's build (B120); one each, by the uniqueness of a run's kind (00045).
+// or a units run's build (B120); one each, by the uniqueness of a run's kind (00046).
 func (q *Queries) ListHeadAssignmentsOfRuns(ctx context.Context, runs []uuid.UUID) ([]Assignment, error) {
 	rows, err := q.db.Query(ctx, listHeadAssignmentsOfRuns, runs)
 	if err != nil {
