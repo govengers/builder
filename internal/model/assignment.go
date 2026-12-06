@@ -124,3 +124,17 @@ func (a Assignment) Held() bool { return a.State == AssignmentStateAssigned }
 func (a Assignment) IsOf(agent uuid.UUID, fence int64) bool {
 	return a.Held() && a.Agent == agent && a.Fence == fence
 }
+
+// UnitSandboxGrace is what a unit's sandbox lives beyond its test binary's timeout: the agent
+// ends the sandbox at timeoutSeconds plus it, so the binary's own timeout reports first (B123).
+const UnitSandboxGrace = 30 * time.Second
+
+// AssignmentBound is how long an assignment of the run may run on its agent (B85's backstop
+// counts it): a command and a build the recipe's timeout, a unit its timeout plus its sandbox's
+// grace.
+func (r Run) AssignmentBound(kind AssignmentKind) time.Duration {
+	if kind == AssignmentKindUnit && r.Recipe.Units != nil {
+		return r.Recipe.Units.WithDefaults(r.Recipe.Timeout).Timeout + UnitSandboxGrace
+	}
+	return r.Recipe.Timeout
+}

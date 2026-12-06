@@ -661,6 +661,11 @@ func (s *RunService) HeldAssignments(ctx context.Context) ([]model.Assignment, e
 	return s.runs.HeldAssignments(ctx)
 }
 
+// AssignmentByID reads an assignment, or model.ErrNotFound.
+func (s *RunService) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.Assignment, error) {
+	return s.runs.AssignmentByID(ctx, id)
+}
+
 // HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
 func (s *RunService) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
 	return s.runs.HeldAssignmentsOfAgent(ctx, agent)

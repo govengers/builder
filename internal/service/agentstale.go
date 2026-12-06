@@ -50,7 +50,7 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generatio
 		return
 	}
 	if owner, owned := d.running[moved.ID]; owned && owner.agent == key && owner.fence == stale.Fence {
-		d.running[moved.ID] = assignment{agent: key, fence: moved.Fence()}
+		d.running[moved.ID] = dispatched{agent: key, fence: moved.Fence()}
 		d.rebindCopy(moved.ID, key, stale.Fence, moved.Fence())
 		d.armBackstop(*moved)
 	}
