@@ -95,6 +95,7 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	recorded := newEvents()
 	registry := telemetry.NewRegistry()
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
@@ -144,6 +145,7 @@ func TestTheEventStreamWaitsForTheFirstHello(t *testing.T) {
 	t.Cleanup(refusing.Close)
 	runtimeSocket, _, streams := runtimeCounting(t)
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
@@ -164,6 +166,7 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 	t.Parallel()
 	for _, serverURL := range []string{"http://", "builder.example.com", "ftp://builder.example.com", "https://user:secret@builder.example.com", "/relative"} {
 		_, err := agent.NewHost(&agent.HostOptions{
+			Architecture:    architecture,
 			WorkspaceBounds: &checkout.Bounds{},
 			ServerURL:       serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
 			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
@@ -178,3 +181,6 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "wss://builder.example.com/team%2Fbuild/api/v1/agents/socket", url, "an escaped base keeps its encoding")
 }
+
+// architecture is what the test agents' hellos name (B130).
+var architecture = protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"}

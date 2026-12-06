@@ -105,17 +105,25 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 		"no key":                        {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
 		"an unknown key":                {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
 		"a member's key":                {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
-		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseVersion},
+		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseVersion},
 		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
 		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
 		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
 		"a key that does not authenticate with another version": {
-			dial: testapplication.AgentDial{Key: memberKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseUnauthorized,
+			dial: testapplication.AgentDial{Key: memberKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseUnauthorized,
 		},
 		"a first frame that is not UTF-8": {dial: testapplication.AgentDial{Key: agentKey}, hello: "{\"type\":\"hello\",\"version\":\"\xff\"}", code: websocket.CloseInvalidFramePayloadData},
 		"a version with a NUL": {
 			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
 			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1\u0000","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
+		},
+		"a hello without an architecture (B130)": {
+			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
+			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
+		},
+		"a hello of an architecture the agents do not run on (B130)": {
+			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
+			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","goarch":"riscv64","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
 		},
 		"a hello with free slots": {
 			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,

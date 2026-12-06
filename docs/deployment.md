@@ -242,6 +242,15 @@ within the rest of 25 s, closes the WebSockets with 1001 and stops the live engi
 stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
 executes a queued one again (design B66). Give the container a grace period of at least 30 s.
 
+## Upgrading the server and the agents
+
+The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
+subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409 and the
+agent does not dial again on its own, so an upgrade that changes the version restarts the server and every agent
+together: stop the agents, then the server, deploy both, start the server, then the agents. Runs in flight end as
+at an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its
+data directory unchanged.
+
 ## Running with Docker Compose
 
 `deploy/compose` runs the server and PostgreSQL 18 on one Docker host; its `README.md` has the commands and

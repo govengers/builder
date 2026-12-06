@@ -62,7 +62,7 @@ const (
 // runner's acknowledgement of exec (`started.at`) when it comes; it runs in the execution's
 // supervision and must return at once.
 type Assignment struct {
-	Run         uuid.UUID
+	ID          uuid.UUID
 	Fence       int64
 	Project     uuid.UUID
 	Sandbox     uuid.UUID
@@ -393,7 +393,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	writer, err := e.freshLog(assignment)
 	if err != nil {
 		if e.options.Logged != nil {
-			e.options.Logged.Ended(assignment.Run, assignment.Fence, 0) // the pair's last word of its log
+			e.options.Logged.Ended(assignment.ID, assignment.Fence, 0) // the pair's last word of its log
 		}
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
@@ -440,27 +440,27 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 // written from before the removal, so no orphan sweep takes the log being opened.
 func (e *Executor) freshLog(assignment Assignment) (logFile, error) {
 	e.mutex.Lock()
-	e.writers[assignment.Run] = nil
+	e.writers[assignment.ID] = nil
 	e.mutex.Unlock()
 	forget := func() {
 		e.mutex.Lock()
-		delete(e.writers, assignment.Run)
+		delete(e.writers, assignment.ID)
 		e.mutex.Unlock()
 	}
-	if err := os.Remove(e.options.Logs.Path(assignment.Run)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(e.options.Logs.Path(assignment.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		forget()
 		return nil, err
 	}
-	writer, err := e.options.openLog(assignment.Run)
+	writer, err := e.options.openLog(assignment.ID)
 	if err != nil {
 		forget()
 		return nil, err
 	}
 	e.mutex.Lock()
-	e.writers[assignment.Run] = writer
+	e.writers[assignment.ID] = writer
 	e.mutex.Unlock()
 	if e.options.Logged != nil {
-		e.options.Logged.Opened(assignment.Run, assignment.Fence)
+		e.options.Logged.Opened(assignment.ID, assignment.Fence)
 	}
 	return writer, nil
 }
@@ -473,17 +473,17 @@ func (e *Executor) freshLog(assignment Assignment) (logFile, error) {
 func (e *Executor) closeLog(assignment Assignment, writer logFile) (int64, error) {
 	closeErr := writer.CloseDurably()
 	if closeErr == nil {
-		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
+		closeErr = syncUp(e.options.Logs.Directory(assignment.ID))
 	}
 	e.mutex.Lock()
-	delete(e.writers, assignment.Run)
+	delete(e.writers, assignment.ID)
 	e.mutex.Unlock()
 	var size int64
 	if closeErr == nil {
 		size = writer.Size()
 	}
 	if e.options.Logged != nil {
-		e.options.Logged.Ended(assignment.Run, assignment.Fence, size)
+		e.options.Logged.Ended(assignment.ID, assignment.Fence, size)
 	}
 	return size, closeErr
 }

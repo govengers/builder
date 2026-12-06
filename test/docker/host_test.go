@@ -67,15 +67,15 @@ func newLeaderOfOneRun(t *testing.T, assign protocol.Assign) *leaderOfOneRun {
 				return
 			}
 			frameType, _ := protocol.TypeOf(data)
-			var event protocol.RunEvent
+			var event protocol.AssignmentEvent
 			switch {
-			case frameType == protocol.TypeStarted && json.Unmarshal(data, &event) == nil && event.Run == assign.Run:
+			case frameType == protocol.TypeStarted && json.Unmarshal(data, &event) == nil && event.Assignment == assign.Assignment:
 				leader.started <- struct{}{}
 			case frameType == protocol.TypeFinished:
 				var finished protocol.Finished
 				if json.Unmarshal(data, &finished) == nil {
 					leader.finished <- finished
-					_ = conn.WriteJSON(protocol.Settled{Type: protocol.TypeSettled, Run: finished.Run, Fence: finished.Fence, State: "finished"})
+					_ = conn.WriteJSON(protocol.Settled{Type: protocol.TypeSettled, Assignment: finished.Assignment, Fence: finished.Fence, State: "finished"})
 				}
 			}
 		}
@@ -139,13 +139,14 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 	require.NoError(t, err)
 	run := uuid.New()
 	leader := newLeaderOfOneRun(t, protocol.Assign{
-		Type: protocol.TypeAssign, Run: run, Fence: 1, Seq: 1, Project: uuid.New(), Image: image,
+		Type: protocol.TypeAssign, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Image: image,
 		Command: []string{"sh", "-c", command}, Timeout: 60,
 	})
 	seen := &eventsSeen{}
 	instance := uuid.New()
 	emitter := wideevent.EmitterFunc(func(*wideevent.Event) {})
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
 		Emitter: emitter, Registerer: telemetry.NewRegistry(), Namespace: "builder", StopBound: 5 * time.Second,
@@ -262,3 +263,12 @@ func TestAJobPastItsMemoryEndsThroughTheHostsEvents(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond, "the daemon's oom event reached the executor through the Host")
 	t.Log("daemon sent oom: routed")
 }
+
+// architecture is what the agent's hello names (B130): this host's own, at its baseline.
+var architecture = func() protocol.Architecture {
+	architecture, err := agent.HostArchitecture("v1", "v8.0")
+	if err != nil {
+		panic(err)
+	}
+	return architecture
+}()

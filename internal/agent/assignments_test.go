@@ -39,7 +39,7 @@ type fakeExecutions struct {
 	removeLeftovers func(ctx context.Context) error
 	proof           error
 	sweep           func(held func(uuid.UUID) bool) // the orphan logs' sweep, if set
-	unpinStale      func(held func(uuid.UUID) bool) // the stale pins' removal, if set
+	unpinStale      func(held func(runs.Pair) bool) // the stale pins' removal, if set
 	unpinStaleError error                           // what it answers
 }
 
@@ -54,7 +54,7 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 
 func (f fakeExecutions) ProveCgroups(context.Context) error { return f.proof }
 
-func (f fakeExecutions) UnpinStale(_ context.Context, held func(uuid.UUID) bool) error {
+func (f fakeExecutions) UnpinStale(_ context.Context, held func(runs.Pair) bool) error {
 	if f.unpinStale != nil {
 		f.unpinStale(held)
 	}
@@ -92,7 +92,7 @@ func (greenRuns) Execute(_ context.Context, assign protocol.Assign, started func
 	return runs.Execution{
 		Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}, Digest: "sha256:" + string(make64('a')), Stages: json.RawMessage(`{}`),
 		Release: func(context.Context) (runs.Release, error) {
-			return runs.Release{Sandbox: "sandbox-" + assign.Run.String()}, nil
+			return runs.Release{Sandbox: "sandbox-" + assign.Assignment.String()}, nil
 		},
 	}
 }
@@ -119,7 +119,7 @@ func newMemoryStore() *memoryStore {
 func (s *memoryStore) WriteOutcome(held protocol.Held) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.outcomes[runs.Pair{Run: held.Run, Fence: held.Fence}] = held
+	s.outcomes[runs.Pair{Assignment: held.Assignment, Fence: held.Fence}] = held
 	return nil
 }
 
@@ -143,7 +143,7 @@ func (s *memoryStore) Outcomes() ([]protocol.Held, error) {
 func (s *memoryStore) WriteReleased(released protocol.Released) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.released[runs.Pair{Run: released.Run, Fence: released.Fence}] = released
+	s.released[runs.Pair{Assignment: released.Assignment, Fence: released.Fence}] = released
 	return nil
 }
 
@@ -255,6 +255,7 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 		bounds = &checkout.Bounds{}
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: bounds,
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -320,11 +321,11 @@ func TestAKeptOutcomeOutlastsTheAgentsRestart(t *testing.T) {
 	store := newMemoryStore()
 	exit := 0
 	require.NoError(t, store.WriteOutcome(protocol.Held{
-		Run: assign.Run, Fence: assign.Fence, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &exit},
 		Digest: "sha256:" + string(make64('b')), Stages: json.RawMessage(`{}`),
 	}))
 	hosted(t, application, key, uuid.New(), store) // the restarted process: another session
-	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	finished := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the kept outcome, not the agent restarted")
 	require.Eventually(t, store.empty, liveness, 10*time.Millisecond, "settled: the kept outcome goes")
 }
@@ -342,9 +343,9 @@ func TestAForgottenSessionLetsGoOfWhatItHolds(t *testing.T) {
 	require.NoError(t, err)
 	store := newMemoryStore()
 	exit := 0
-	require.NoError(t, store.WriteOutcome(protocol.Held{Run: assign.Run, Fence: assign.Fence, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &exit}}))
+	require.NoError(t, store.WriteOutcome(protocol.Held{Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &exit}}))
 	hosted(t, application, key, session, store) // the stopped process wakes up: the same session
-	ended := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	ended := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictErrored, ended.Verdict)
 	require.Equal(t, model.SummaryLostAgent, ended.Summary)
 	require.Eventually(t, store.empty, liveness, 10*time.Millisecond, "settled: the agent lets go of it")
@@ -355,7 +356,7 @@ type blockingRuns struct{ started chan uuid.UUID }
 
 func (b blockingRuns) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	started(time.Now())
-	b.started <- assign.Run
+	b.started <- assign.Assignment
 	<-ctx.Done()
 	return runs.Execution{
 		Outcome: protocol.Outcome{Verdict: "errored", Summary: "stopped"},
@@ -373,6 +374,7 @@ func TestTheAgentsStopFinishesItsRunsErrored(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -513,7 +515,7 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 			return
 		}
 		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
-		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
+		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
 		for _, frame := range after {
 			_ = conn.WriteJSON(frame)
 		}
@@ -526,7 +528,7 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 			fake.frames = append(fake.frames, data)
 			fake.mutex.Unlock()
 			if frameType, _ := protocol.TypeOf(data); settles && frameType == protocol.TypeFinished {
-				_ = conn.WriteJSON(protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"})
+				_ = conn.WriteJSON(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "finished"})
 			}
 		}
 	}))
@@ -581,6 +583,7 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -603,7 +606,7 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 	require.NoError(t, <-ended)
 	<-leader.closed
 	frames := leader.received(t)
-	released := slices.IndexFunc(frames, func(frame any) bool { r, ok := frame.(protocol.Released); return ok && r.Run == run })
+	released := slices.IndexFunc(frames, func(frame any) bool { r, ok := frame.(protocol.Released); return ok && r.Assignment == run })
 	require.GreaterOrEqual(t, released, 0, "the stopped run's released reached the leader")
 	last, ok := frames[len(frames)-1].(protocol.CapacityReport)
 	require.True(t, ok, "the last frame is a capacity")
@@ -621,6 +624,7 @@ func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockedRemovals{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -647,7 +651,7 @@ type blockedRemovals struct{ started chan uuid.UUID }
 
 func (b blockedRemovals) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	started(time.Now())
-	b.started <- assign.Run
+	b.started <- assign.Assignment
 	<-ctx.Done()
 	return runs.Execution{
 		Outcome: protocol.Outcome{Verdict: "errored", Summary: "stopped"},
@@ -738,10 +742,11 @@ func (r *relayFake) Settled(pair runs.Pair, why runs.Ending) {
 func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	t.Parallel()
 	run := uuid.New()
-	leader := newLeaderFake(t, run, true, protocol.Resend{Type: protocol.TypeResend, Run: run, Offset: 3})
+	leader := newLeaderFake(t, run, true, protocol.Resend{Type: protocol.TypeResend, Assignment: run, Offset: 3})
 	runtimeSocket, _ := runtimeAnswering(t)
 	relay := &relayFake{}
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -763,9 +768,9 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	relay.mutex.Lock()
 	defer relay.mutex.Unlock()
 	require.Equal(t, int64(3), relay.resends[0].Offset)
-	require.Equal(t, runs.Pair{Run: run, Fence: 1}, relay.settled[0])
+	require.Equal(t, runs.Pair{Assignment: run, Fence: 1}, relay.settled[0])
 	require.Equal(t, []runs.Ending{runs.EndSettled}, relay.endings)
-	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, relay.followed)
+	require.Equal(t, []runs.Pair{{Assignment: run, Fence: 1}}, relay.followed)
 	require.Equal(t, []bool{false}, relay.restored, "a starting pair's log is not final")
 	require.Equal(t, 1, relay.closed, "closed once the agent ended")
 	require.Equal(t, []string{"follow", "settled", "flush", "close"}, relay.order, "flushed after its hooks, closed last: no call after Close")
@@ -781,6 +786,7 @@ func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -838,6 +844,7 @@ func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	proving := make(chan struct{})
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -884,6 +891,7 @@ func relayHostBuilt(t *testing.T, hosts relayHosting) (cancel func(), ended <-ch
 	t.Helper()
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       hosts.leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -904,7 +912,7 @@ func TestTheRelayFollowsAKeptOutcomeRestored(t *testing.T) {
 	t.Parallel()
 	kept := newMemoryStore()
 	decided := uuid.New()
-	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: decided, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: decided, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
 	relay := &relayFake{}
 	slowFactory := func(*socket.Socket) agent.Relay { // a hook before the relay exists would be lost
 		time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a relay that takes its time to be built
@@ -916,7 +924,7 @@ func TestTheRelayFollowsAKeptOutcomeRestored(t *testing.T) {
 	require.Eventually(t, func() bool {
 		relay.mutex.Lock()
 		defer relay.mutex.Unlock()
-		return slices.Contains(relay.followed, runs.Pair{Run: decided, Fence: 1})
+		return slices.Contains(relay.followed, runs.Pair{Assignment: decided, Fence: 1})
 	}, liveness, 10*time.Millisecond, "the relay learned the kept outcome's log")
 	cancel()
 	require.NoError(t, <-ended)
@@ -937,7 +945,7 @@ func TestTheRelayIsFlushedAfterTheStopsLastFrames(t *testing.T) {
 	relay.atFlush = func() {
 		sawFinished <- assert.Eventually(t, func() bool {
 			frames := leader.received(t)
-			finished := slices.ContainsFunc(frames, func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Run == run })
+			finished := slices.ContainsFunc(frames, func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Assignment == run })
 			if !finished {
 				return false
 			}
@@ -959,11 +967,12 @@ func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 	t.Parallel()
 	kept := newMemoryStore()
 	restored := uuid.New()
-	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: restored, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: restored, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}}))
 	leader := newLeaderFake(t, restored, true) // it settles the restored outcome's finished
 	sweptHeld, unpinHeld := make(chan bool, 1), make(chan bool, 1)
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
@@ -975,8 +984,10 @@ func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 					assert.Eventually(t, kept.empty, liveness, 10*time.Millisecond, "the settled outcome is removed before the sweep")
 					return nil
 				},
-				sweep:      func(held func(uuid.UUID) bool) { sweptHeld <- held(restored) },
-				unpinStale: func(held func(uuid.UUID) bool) { unpinHeld <- held(restored) && !held(uuid.New()) },
+				sweep: func(held func(uuid.UUID) bool) { sweptHeld <- held(restored) },
+				unpinStale: func(held func(runs.Pair) bool) {
+					unpinHeld <- held(runs.Pair{Assignment: restored, Fence: 1}) && !held(runs.Pair{Assignment: restored, Fence: 2})
+				},
 			}, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -1036,6 +1047,7 @@ func TestAFailedPinSweepStopsNothing(t *testing.T) {
 	events := newEvents()
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
+		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: events.emitter(),

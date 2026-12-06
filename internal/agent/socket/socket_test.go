@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -128,7 +129,7 @@ func TestTheAgentIsWelcomedWithAGeneration(t *testing.T) {
 	require.NoError(t, side.socket.Send(welcome.Generation, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2, Occupied: nil}))
 	require.ErrorIs(t, side.socket.Send(welcome.Generation-1, protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 2}),
 		socket.ErrOtherGeneration, "a frame of an older generation never goes out")
-	logBytes := protocol.EncodeLog(protocol.LogBytes{Run: uuid.New(), Fence: 1, Data: []byte("x")})
+	logBytes := protocol.EncodeLog(protocol.LogBytes{Assignment: uuid.New(), Fence: 1, Data: []byte("x")})
 	require.ErrorIs(t, side.socket.SendBinary(welcome.Generation-1, logBytes), socket.ErrOtherGeneration,
 		"a binary frame of an older generation never goes out either")
 	time.Sleep(3 * quick.IdleTimeout) // pings keep it: neither side ends an answered connection
@@ -406,6 +407,31 @@ func TestRefusalsAfterTheUpgradeBackOffAsTheirCodeSays(t *testing.T) {
 	require.LessOrEqual(t, gap, rhythm.BackoffCap+150*time.Millisecond, "never past the cap, jitter included")
 }
 
+// A leader of another protocol version is refused with 4409 before the hello, both ways (B130).
+func TestALeaderOfAnotherVersionIsRefusedWith4409(t *testing.T) {
+	t.Parallel()
+	frames := make(chan string, 8)
+	upgrader := websocket.Upgrader{Subprotocols: []string{"builder-agent.1"}}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, data, err := conn.ReadMessage()
+		var closed *websocket.CloseError
+		if errors.As(err, &closed) {
+			frames <- strconv.Itoa(closed.Code)
+			return
+		}
+		frames <- string(data)
+	}))
+	t.Cleanup(server.Close)
+	side := run(t, server.URL, "bld_key", quick)
+	require.Equal(t, strconv.Itoa(protocol.CloseVersion), <-frames, "closed with 4409, no hello")
+	require.False(t, side.socket.Connected())
+}
+
 // Two agents on one key replace each other: a connection that ends with 4000 does not reset the
 // backoff, so the conflict settles at the cap instead of a replacement at once (B82).
 func TestAReplacedConnectionKeepsItsBackoff(t *testing.T) {
@@ -425,7 +451,7 @@ func TestAMalformedKnownFrameClosesWith1007(t *testing.T) {
 	t.Parallel()
 	fake := newFrameServer(t, func(conn *websocket.Conn) {
 		welcome(conn)
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"assign","run":"not a uuid"}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"assign","assignment":"not a uuid"}`))
 	})
 	run(t, fake.server.URL, "bld_key", quick)
 	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-fake.codes)

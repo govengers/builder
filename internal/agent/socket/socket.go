@@ -358,6 +358,17 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	return ending{welcomed: true, err: err}
 }
 
+// refuseAnotherVersion closes a connection whose server chose another subprotocol with 4409, before
+// the hello, as the leader refuses an agent of another version (B130); the error carries the code.
+func refuseAnotherVersion(conn *websocket.Conn, deadline time.Time) error {
+	if conn.Subprotocol() == protocol.Subprotocol {
+		return nil
+	}
+	refusal := &websocket.CloseError{Code: protocol.CloseVersion, Text: "the agent speaks " + protocol.Subprotocol}
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(refusal.Code, refusal.Text), deadline)
+	return fmt.Errorf("the server speaks %q: %w", conn.Subprotocol(), refusal)
+}
+
 // listen installs the connection's ping and pong handlers before its greeting. Before the welcome
 // a pong is written by the dial's deadline and nothing counts for the self-fence's clock (the
 // server has not shown that it leads, B85); from the welcome on every frame feeds it and keeps the
@@ -383,8 +394,12 @@ func (s *Socket) alive(current *connection) error {
 	return current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
 }
 
-// greet sends the hello and reads the welcome by deadline, the dial's.
+// greet sends the hello and reads the welcome by deadline, the dial's; a server of another version
+// gets no hello.
 func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welcome, error) {
+	if err := refuseAnotherVersion(current.conn, deadline); err != nil {
+		return nil, err
+	}
 	if err := current.writeBy(s.hello(), deadline); err != nil {
 		return nil, s.closeCause(current, deadline, noWelcomeIfLate(fmt.Errorf("hello: %w", err)))
 	}

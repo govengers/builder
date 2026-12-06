@@ -17,6 +17,7 @@ import (
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/runs"
 )
 
 // objectsFailing answers each Fetch with the next of failures, then nil, and records the calls.
@@ -70,7 +71,7 @@ func running(t *testing.T, background func(ctx context.Context) error) {
 	})
 }
 
-// A run's objects are fetched first, pinned by its id: a commit the server lacks for now is fetched
+// A run's objects are fetched first, pinned by its assignment and fence: a commit the server lacks for now is fetched
 // again, any other failure ends the run errored with the fetch's stage, and the pin goes in every
 // case (B80, B92, B99, B117).
 func TestTheRunsObjectsAreFetchedFirst(t *testing.T) {
@@ -79,15 +80,15 @@ func TestTheRunsObjectsAreFetchedFirst(t *testing.T) {
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: nil, Runtime: nil, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
 	running(t, executions.Background)
 	run, commit := uuid.New(), "0123456789abcdef0123456789abcdef01234567"
-	execution := executions.Execute(t.Context(), protocol.Assign{Run: run, Fence: 1, Project: uuid.New(), Commit: commit}, func(time.Time) {})
+	execution := executions.Execute(t.Context(), protocol.Assign{Assignment: run, Fence: 1, Project: uuid.New(), Commit: commit}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)
 	require.Contains(t, execution.Outcome.Summary, "the run's objects could not be fetched: ")
 	require.Contains(t, execution.Outcome.Summary, "no repository")
-	require.Equal(t, []string{run.String() + "@" + commit, run.String() + "@" + commit}, objects.fetches, "the missing commit was fetched again")
+	require.Equal(t, []string{run.String() + "-1@" + commit, run.String() + "-1@" + commit}, objects.fetches, "the missing commit was fetched again")
 	require.Empty(t, objects.unpins(), "nothing unpins on the verdict's path")
 	_, err := execution.Release(t.Context())
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{run.String()}) }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{run.String() + "-1"}) }, 5*time.Second, 10*time.Millisecond,
 		"the release has the background unpin what a failed fetch pinned")
 	var stages map[string]int64
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
@@ -109,7 +110,7 @@ func TestTheCheckoutUnpinsOnceItSucceeded(t *testing.T) {
 			return nil
 		})
 		run := uuid.New()
-		err := checkout(t.Context(), execute.Assignment{Run: run, Project: uuid.New()}, t.TempDir())
+		err := checkout(t.Context(), execute.Assignment{ID: run, Fence: 3, Project: uuid.New()}, t.TempDir())
 		if failing {
 			require.Error(t, err)
 			time.Sleep(50 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
@@ -117,7 +118,7 @@ func TestTheCheckoutUnpinsOnceItSucceeded(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err)
-		require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{run.String()}) }, 5*time.Second, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{run.String() + "-3"}) }, 5*time.Second, 10*time.Millisecond)
 	}
 }
 
@@ -126,7 +127,7 @@ func TestAFetchsSummaryNamesNoPath(t *testing.T) {
 	t.Parallel()
 	objects := &objectsFailing{failures: []error{fmt.Errorf("hostshare: hold the objects of /var/lib/builder/git/x.git: the gate: %w: context deadline exceeded", hostshare.ErrHeld)}}
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: nil, Runtime: nil, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
-		t.Context(), protocol.Assign{Run: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+		t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
 	require.Equal(t, "the run's objects could not be fetched: the project's repository was under maintenance", execution.Outcome.Summary)
 }
 
@@ -143,15 +144,17 @@ func (p *pinsKept) UnpinAllBut(_ context.Context, keep func(pin string) bool) er
 	return nil
 }
 
-// The start's unpin keeps a held run's pin and a pin that names no run, and takes every other
-// run's (B92).
-func TestUnpinStaleKeepsHeldRuns(t *testing.T) {
+// The start's unpin keeps a held pair's pin and a pin that names no pair, and takes every other
+// pair's, another fence of a held assignment's among them, and a version-1 agent's pin of a run
+// (B92, B130).
+func TestUnpinStaleKeepsHeldPairs(t *testing.T) {
 	t.Parallel()
 	held, left := uuid.New(), uuid.New()
-	objects := &pinsKept{kept: map[string]bool{held.String(): false, left.String(): false, "pool-sandbox": false}}
+	heldPin, otherFence, leftPin := held.String()+"-2", held.String()+"-1", left.String()+"-1"
+	objects := &pinsKept{kept: map[string]bool{heldPin: false, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": false}}
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: nil, Runtime: nil, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
-	require.NoError(t, executions.UnpinStale(t.Context(), func(run uuid.UUID) bool { return run == held }))
-	require.Equal(t, map[string]bool{held.String(): true, left.String(): false, "pool-sandbox": true}, objects.kept)
+	require.NoError(t, executions.UnpinStale(t.Context(), func(pair runs.Pair) bool { return pair == runs.Pair{Assignment: held, Fence: 2} }))
+	require.Equal(t, map[string]bool{heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true}, objects.kept)
 }
 
 // A fetch cut by the budget before the command names that it ran out of its time (B92).
@@ -159,6 +162,6 @@ func TestAFetchOutOfItsTimeSaysSo(t *testing.T) {
 	t.Parallel()
 	objects := &objectsFailing{failures: []error{fmt.Errorf("hostshare: fetch 1 commits: %w: signal: killed", context.DeadlineExceeded)}}
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}}).Execute(
-		t.Context(), protocol.Assign{Run: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+		t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
 	require.Equal(t, "the run's objects could not be fetched: the fetch ran out of its time", execution.Outcome.Summary)
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -17,9 +18,9 @@ import (
 	"github.com/google/uuid"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 1; another version is refused with
+// Subprotocol is the WebSocket subprotocol of version 2 (B130); another version is refused with
 // CloseVersion.
-const Subprotocol = "builder-agent.1"
+const Subprotocol = "builder-agent.2"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
 const Route = "/api/v1/agents/socket"
@@ -35,7 +36,7 @@ const (
 	CloseTryAgain     = 1013 // the server could not check the agent's key: dial again
 )
 
-// The frame types of version 1 this package decodes.
+// The frame types of version 2 this package decodes.
 const (
 	TypeHello    = "hello"
 	TypeWelcome  = "welcome"
@@ -100,43 +101,78 @@ type Capacity struct {
 	Free int `json:"free"`
 }
 
-// RunFence names one assignment of a run: the run and its fence (B83).
-type RunFence struct {
-	Run   uuid.UUID `json:"run"`
-	Fence int64     `json:"fence"`
+// AssignmentFence names one assignment of a run: the run and its fence (B83).
+type AssignmentFence struct {
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
 }
 
-// Hello is the agent's first frame (B82): its process's session and version, its limits and
-// slots (none free yet), the runs whose slots it occupies, the runs it holds an outcome or a
-// running sandbox of and the runs it stopped for a lost leader.
+// Architecture is an agent's Go architecture (B130): GoArch, amd64 or arm64, and the level the
+// unit runs' binaries are built for, GoAMD64 (v1 to v4) on amd64 or GoARM64 (v8.0 to v9.5, with
+// ",lse" or ",crypto") on arm64.
+type Architecture struct {
+	GoArch  string `json:"goarch"`
+	GoAMD64 string `json:"goamd64,omitempty"`
+	GoARM64 string `json:"goarm64,omitempty"`
+}
+
+// The levels Go accepts in GOAMD64 and GOARM64.
+var (
+	goamd64Level = regexp.MustCompile(`^v[1-4]$`)
+	goarm64Level = regexp.MustCompile(`^v(8\.[0-9]|9\.[0-5])(,(lse|crypto))*$`)
+)
+
+// CheckArchitecture refuses an architecture other than amd64 or arm64, or a level Go does not
+// accept for it. A function, not a method: Hello embeds Architecture and would take a method up.
+func CheckArchitecture(architecture Architecture) error {
+	switch architecture.GoArch {
+	case "amd64":
+		if !goamd64Level.MatchString(architecture.GoAMD64) || architecture.GoARM64 != "" {
+			return fmt.Errorf("goarch amd64: goamd64 v1 to v4 and no goarm64, not %q and %q", architecture.GoAMD64, architecture.GoARM64)
+		}
+	case "arm64":
+		if !goarm64Level.MatchString(architecture.GoARM64) || architecture.GoAMD64 != "" {
+			return fmt.Errorf("goarch arm64: goarm64 v8.0 to v9.5 and no goamd64, not %q and %q", architecture.GoARM64, architecture.GoAMD64)
+		}
+	default:
+		return fmt.Errorf("goarch %q: amd64 or arm64", architecture.GoArch)
+	}
+	return nil
+}
+
+// Hello is the agent's first frame (B82, B130): its process's session and version, its
+// architecture, its limits and slots (none free yet), the runs whose slots it occupies, the
+// assignments it holds an outcome or a running sandbox of and the ones it stopped for a lost
+// leader.
 type Hello struct {
-	Type      string            `json:"type"`
-	Session   uuid.UUID         `json:"session"`
-	Version   string            `json:"version"`
+	Type    string    `json:"type"`
+	Session uuid.UUID `json:"session"`
+	Version string    `json:"version"`
+	Architecture
 	Limits    Limits            `json:"limits"`
 	Capacity  Capacity          `json:"capacity"`
 	Occupied  []uuid.UUID       `json:"occupied"`
 	Holding   []json.RawMessage `json:"holding"`
-	Abandoned []RunFence        `json:"abandoned"`
+	Abandoned []AssignmentFence `json:"abandoned"`
 }
 
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
 // its outcome, the outcome and the digest of the image it ran.
 type Held struct {
-	Run      uuid.UUID       `json:"run"`
-	Fence    int64           `json:"fence"`
-	Outcome  *Outcome        `json:"outcome"`
-	Digest   string          `json:"digest"`
-	LogBytes int64           `json:"logBytes"`
-	Stages   json.RawMessage `json:"stages"`
+	Assignment uuid.UUID       `json:"assignment"`
+	Fence      int64           `json:"fence"`
+	Outcome    *Outcome        `json:"outcome"`
+	Digest     string          `json:"digest"`
+	LogBytes   int64           `json:"logBytes"`
+	Stages     json.RawMessage `json:"stages"`
 }
 
-// HeldRuns are the entries of the hello's holding list (B86).
-func (h *Hello) HeldRuns() []Held {
+// HeldAssignments are the entries of the hello's holding list (B86).
+func (h *Hello) HeldAssignments() []Held {
 	runs := make([]Held, 0, len(h.Holding))
 	for _, held := range h.Holding {
 		var entry Held
-		if json.Unmarshal(held, &entry) == nil && entry.Run != uuid.Nil {
+		if json.Unmarshal(held, &entry) == nil && entry.Assignment != uuid.Nil {
 			runs = append(runs, entry)
 		}
 	}
@@ -158,15 +194,18 @@ func (h *Hello) validate() error {
 	case h.Capacity.Free != 0:
 		return errors.New("capacity.free is 0 in a hello: the leader learns the free slots from capacity")
 	}
+	if err := CheckArchitecture(h.Architecture); err != nil {
+		return err
+	}
 	for _, raw := range h.Holding {
 		var held Held
 		switch err := json.Unmarshal(raw, &held); {
 		case err != nil:
 			return fmt.Errorf("holding: %w", err)
-		case held.Run == uuid.Nil || held.Fence <= 0:
+		case held.Assignment == uuid.Nil || held.Fence <= 0:
 			return errors.New("holding: each entry names a run and its fence")
 		case held.LogBytes < 0 || held.LogBytes > MaximumLogBytes:
-			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Run, MaximumLogBytes)
+			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Assignment, MaximumLogBytes)
 		}
 	}
 	return nil
@@ -232,23 +271,23 @@ func (c *CapacityReport) validate() error {
 // Assign gives an agent a run (B83): its fence, the sequence of the connection's assignments
 // (0 in welcome), what it runs and the bytes of its log the leader has.
 type Assign struct {
-	Type     string            `json:"type"`
-	Run      uuid.UUID         `json:"run"`
-	Fence    int64             `json:"fence"`
-	Seq      int64             `json:"seq"`
-	Project  uuid.UUID         `json:"project"`
-	Commit   string            `json:"commit"`
-	Tree     string            `json:"tree"`
-	Image    string            `json:"image"`
-	Command  []string          `json:"command"`
-	Timeout  int64             `json:"timeout"` // seconds
-	Manifest []ManifestImage   `json:"manifest"`
-	Fixtures []json.RawMessage `json:"fixtures"`
-	LogBytes int64             `json:"logBytes"`
+	Type       string            `json:"type"`
+	Assignment uuid.UUID         `json:"assignment"`
+	Fence      int64             `json:"fence"`
+	Seq        int64             `json:"seq"`
+	Project    uuid.UUID         `json:"project"`
+	Commit     string            `json:"commit"`
+	Tree       string            `json:"tree"`
+	Image      string            `json:"image"`
+	Command    []string          `json:"command"`
+	Timeout    int64             `json:"timeout"` // seconds
+	Manifest   []ManifestImage   `json:"manifest"`
+	Fixtures   []json.RawMessage `json:"fixtures"`
+	LogBytes   int64             `json:"logBytes"`
 }
 
 func (a *Assign) validate() error {
-	if a.Type != TypeAssign || a.Run == uuid.Nil || a.Fence <= 0 {
+	if a.Type != TypeAssign || a.Assignment == uuid.Nil || a.Fence <= 0 {
 		return errors.New("assign: a run and its fence")
 	}
 	return nil
@@ -261,18 +300,18 @@ type ManifestImage struct {
 	Digest    string `json:"digest"`
 }
 
-// RunEvent is a frame of an agent about one assignment: accepted, started (B87).
-type RunEvent struct {
-	Type    string    `json:"type"`
-	Run     uuid.UUID `json:"run"`
-	Fence   int64     `json:"fence"`
-	Sandbox string    `json:"sandbox,omitempty"` // accepted: ready or cold
-	At      time.Time `json:"at"`
+// AssignmentEvent is a frame of an agent about one assignment: accepted, started (B87).
+type AssignmentEvent struct {
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
+	Sandbox    string    `json:"sandbox,omitempty"` // accepted: ready or cold
+	At         time.Time `json:"at"`
 }
 
-func (e *RunEvent) validate() error {
+func (e *AssignmentEvent) validate() error {
 	// a zero at would record delivered_at 0001-01-01 and observe a launch of 0 s
-	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Run == uuid.Nil || e.Fence <= 0 || e.At.IsZero() {
+	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Assignment == uuid.Nil || e.Fence <= 0 || e.At.IsZero() {
 		return errors.New("an accepted or started frame names a run, its fence and when it happened")
 	}
 	return nil
@@ -288,17 +327,17 @@ type Outcome struct {
 // Finished is an agent's verdict of its assignment (B86): the outcome, the digest of the image it
 // ran, its log's length and its stage times.
 type Finished struct {
-	Type     string          `json:"type"`
-	Run      uuid.UUID       `json:"run"`
-	Fence    int64           `json:"fence"`
-	Outcome  Outcome         `json:"outcome"`
-	Digest   string          `json:"digest"`
-	LogBytes int64           `json:"logBytes"`
-	Stages   json.RawMessage `json:"stages"`
+	Type       string          `json:"type"`
+	Assignment uuid.UUID       `json:"assignment"`
+	Fence      int64           `json:"fence"`
+	Outcome    Outcome         `json:"outcome"`
+	Digest     string          `json:"digest"`
+	LogBytes   int64           `json:"logBytes"`
+	Stages     json.RawMessage `json:"stages"`
 }
 
 func (f *Finished) validate() error {
-	if f.Type != TypeFinished || f.Run == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
+	if f.Type != TypeFinished || f.Assignment == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
 		return fmt.Errorf("finished: a run, its fence and its log's length, 0 to %d", MaximumLogBytes)
 	}
 	return nil
@@ -310,15 +349,15 @@ const MaximumLogBytes = 15<<20 + 1<<20 + 4096
 
 // Released says an agent removed the sandbox of an assignment (B84): its slot is free.
 type Released struct {
-	Type    string          `json:"type"`
-	Run     uuid.UUID       `json:"run"`
-	Fence   int64           `json:"fence"`
-	Sandbox string          `json:"sandbox"`
-	Facts   json.RawMessage `json:"facts"`
+	Type       string          `json:"type"`
+	Assignment uuid.UUID       `json:"assignment"`
+	Fence      int64           `json:"fence"`
+	Sandbox    string          `json:"sandbox"`
+	Facts      json.RawMessage `json:"facts"`
 }
 
 func (r *Released) validate() error {
-	if r.Type != TypeReleased || r.Run == uuid.Nil || r.Fence <= 0 {
+	if r.Type != TypeReleased || r.Assignment == uuid.Nil || r.Fence <= 0 {
 		return errors.New("released: a run and its fence")
 	}
 	return nil
@@ -327,14 +366,14 @@ func (r *Released) validate() error {
 // Settled tells an agent that a run of its assignment ended in the record (B83): it stops an
 // active pair.
 type Settled struct {
-	Type  string    `json:"type"`
-	Run   uuid.UUID `json:"run"`
-	Fence int64     `json:"fence"`
-	State string    `json:"state"`
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
+	State      string    `json:"state"`
 }
 
 func (s *Settled) validate() error {
-	if s.Type != TypeSettled || s.Run == uuid.Nil {
+	if s.Type != TypeSettled || s.Assignment == uuid.Nil {
 		return errors.New("settled: a run")
 	}
 	return nil
@@ -342,13 +381,13 @@ func (s *Settled) validate() error {
 
 // Resend asks the agent for a run's log from offset on: the leader's copy ends there (B89).
 type Resend struct {
-	Type   string    `json:"type"`
-	Run    uuid.UUID `json:"run"`
-	Offset int64     `json:"offset"`
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Offset     int64     `json:"offset"`
 }
 
 func (r *Resend) validate() error {
-	if r.Type != TypeResend || r.Run == uuid.Nil || r.Offset < 0 {
+	if r.Type != TypeResend || r.Assignment == uuid.Nil || r.Offset < 0 {
 		return errors.New("resend: a run and an offset")
 	}
 	return nil
@@ -357,14 +396,14 @@ func (r *Resend) validate() error {
 // LogEnd is the agent's word that a run's log file is closed at bytes (B89): the leader's copy is
 // complete once it has them.
 type LogEnd struct {
-	Type  string    `json:"type"`
-	Run   uuid.UUID `json:"run"`
-	Fence int64     `json:"fence"`
-	Bytes int64     `json:"bytes"`
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
+	Bytes      int64     `json:"bytes"`
 }
 
 func (l *LogEnd) validate() error {
-	if l.Type != TypeLogEnd || l.Run == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 || l.Bytes > MaximumLogBytes {
+	if l.Type != TypeLogEnd || l.Assignment == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 || l.Bytes > MaximumLogBytes {
 		return errors.New("logEnd: a run, its fence and the log's length")
 	}
 	return nil
@@ -377,10 +416,10 @@ const LogHeader = 32
 // LogBytes is one binary frame of a run's log (B89): the bytes of the run's log of fence that
 // begin at offset.
 type LogBytes struct {
-	Run    uuid.UUID
-	Fence  int64
-	Offset int64
-	Data   []byte
+	Assignment uuid.UUID
+	Fence      int64
+	Offset     int64
+	Data       []byte
 }
 
 // DecodeLog parses a binary frame; a frame shorter than its header, or with a fence or offset
@@ -392,8 +431,8 @@ func DecodeLog(frame []byte) (LogBytes, error) {
 	decoded := LogBytes{
 		Fence: int64(binary.BigEndian.Uint64(frame[16:24])), Offset: int64(binary.BigEndian.Uint64(frame[24:32])), Data: frame[LogHeader:], //nolint:gosec // G115: a value above the range is refused below
 	}
-	copy(decoded.Run[:], frame[:16])
-	if decoded.Run == uuid.Nil || decoded.Fence <= 0 || decoded.Offset < 0 {
+	copy(decoded.Assignment[:], frame[:16])
+	if decoded.Assignment == uuid.Nil || decoded.Fence <= 0 || decoded.Offset < 0 {
 		return LogBytes{}, fmt.Errorf("%w: a log frame needs a run, a fence and an offset", ErrMalformed)
 	}
 	return decoded, nil
@@ -402,7 +441,7 @@ func DecodeLog(frame []byte) (LogBytes, error) {
 // EncodeLog is the binary frame of log bytes.
 func EncodeLog(log LogBytes) []byte {
 	frame := make([]byte, LogHeader, LogHeader+len(log.Data))
-	copy(frame, log.Run[:])
+	copy(frame, log.Assignment[:])
 	binary.BigEndian.PutUint64(frame[16:24], uint64(log.Fence))  //nolint:gosec // G115: a fence is positive
 	binary.BigEndian.PutUint64(frame[24:32], uint64(log.Offset)) //nolint:gosec // G115: an offset is not negative
 	return append(frame, log.Data...)

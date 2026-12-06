@@ -124,13 +124,13 @@ func (s *agentSide) execute(t *testing.T, image string, timeout time.Duration, m
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	assignment := agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: image, Command: command, Timeout: timeout,
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: image, Command: command, Timeout: timeout,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: memory, Processes: 128},
 	}
 	result := s.executor.Execute(ctx, assignment)
 	require.NoError(t, result.Release(ctx))
 	require.NoDirExists(t, filepath.Join(s.data, "agent", "sandboxes", assignment.Sandbox.String()), "the release removes the sandbox's directory")
-	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.Run.String(), "log"))
+	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.ID.String(), "log"))
 	if !errors.Is(err, os.ErrNotExist) {
 		require.NoError(t, err)
 	}

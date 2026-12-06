@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +28,7 @@ type Executions interface {
 	RemoveLeftovers(ctx context.Context) error
 	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
 	Background(ctx context.Context) error
-	UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error
+	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) error
 	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
@@ -35,7 +36,7 @@ type Executions interface {
 }
 
 // ExecutionsOf adapts W8f's executor to Executions: each assignment's objects are fetched into the
-// agent's store first (stage `fetch`, B80, B92, B99), pinned by the run's id until the execution
+// agent's store first (stage `fetch`, B80, B92, B99), pinned by the pair (pairPin) until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
 // the job's environment of B87. The workspace's checkout reads the store itself: the execution,
 // and with it the checkout, starts only once the run's fetch succeeded. The start check of B88
@@ -98,7 +99,7 @@ const (
 )
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
-	pin := assign.Run.String()
+	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
 	unpin := func() { e.unpins.Queue(assign.Project, pin) } // in the background: no run waits for it
 	began := time.Now()
 	budget := began.Add(preparationBudget)
@@ -113,9 +114,9 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	}
 	sandbox := uuid.New()
 	result := e.executor.Execute(ctx, execute.Assignment{
-		Run: assign.Run, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
+		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		Environment: []string{"BUILDER_RUN_ID=" + assign.Run.String()}, Limits: e.limits, Started: started, PrepareBy: budget,
+		Environment: []string{"BUILDER_RUN_ID=" + assign.Assignment.String()}, Limits: e.limits, Started: started, PrepareBy: budget,
 	})
 	result.Stages.Fetch = &fetched
 	return runs.Execution{
@@ -179,17 +180,58 @@ func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Chec
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.Queue(assignment.Project, assignment.Run.String())
+		unpins.Queue(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
 		return nil
 	}
 }
 
-func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Run) }
+func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Assignment) }
 
-func (e *executions) UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error {
+// pairPin is the pin of a pair's objects (B92): its assignment's id and its fence, so a pair's unpin
+// still queued never takes the pin of the assignment's next fence (an M3 assignment's id is its
+// run's, which a reassignment keeps).
+func pairPin(pair runs.Pair) string {
+	return pair.Assignment.String() + "-" + strconv.FormatInt(pair.Fence, 10)
+}
+
+// pinKind is what a pin in the agent's object store names.
+type pinKind int
+
+const (
+	pinOther   pinKind = iota // none of the runs path's: kept
+	pinOfPair                 // a pair's, pairPin
+	pinOfRunV1                // a version-1 agent's pin of a run (B130): no pair of this process holds it
+)
+
+// pinnedPair reads a pin: the pair pairPin named, or what else it is.
+func pinnedPair(pin string) (runs.Pair, pinKind) {
+	if _, err := uuid.Parse(pin); err == nil && len(pin) == uuidLength {
+		return runs.Pair{}, pinOfRunV1
+	}
+	if len(pin) <= uuidLength || pin[uuidLength] != '-' {
+		return runs.Pair{}, pinOther
+	}
+	assignment, err := uuid.Parse(pin[:uuidLength])
+	fence, fenceErr := strconv.ParseInt(pin[uuidLength+1:], 10, 64)
+	if err != nil || fenceErr != nil || fence <= 0 || pairPin(runs.Pair{Assignment: assignment, Fence: fence}) != pin {
+		return runs.Pair{}, pinOther
+	}
+	return runs.Pair{Assignment: assignment, Fence: fence}, pinOfPair
+}
+
+// uuidLength is the length of a UUID's canonical form, the one pairPin writes.
+const uuidLength = 36
+
+func (e *executions) UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) error {
 	return e.objects.UnpinAllBut(ctx, func(pin string) bool {
-		run, err := uuid.Parse(pin)
-		return err != nil || held(run) // a pin that names no run is none of the runs path's
+		switch pair, kind := pinnedPair(pin); kind {
+		case pinOfPair:
+			return held(pair)
+		case pinOfRunV1:
+			return false
+		default:
+			return true
+		}
 	})
 }
 

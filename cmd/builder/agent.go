@@ -73,6 +73,8 @@ type agentSettings struct {
 	sandboxProcesses       int
 	agentImage             string
 	cgroupRoot             string
+	unitGoAMD64            string
+	unitGoARM64            string
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -95,6 +97,8 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
 		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot), // the host's, read-only (B88)
 		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                // the agent's own image, B88's cgroup probe
+		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),           // the unit binaries' level on amd64, B130
+		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),         // and on arm64
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
@@ -120,13 +124,17 @@ func serveAgent() error {
 	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
 	registry := telemetry.NewRegistry()
 	agentDirectory := filepath.Join(values.dataDirectory, "agent")
-	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<run>/log (B89)
+	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<assignment>/log (B89)
 	logged := &runLogs{logs: logs}
 	if err != nil {
 		return err
 	}
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
+	}
+	architecture, err := agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64) // before the lock: a wrong level takes no directory
+	if err != nil {
+		return err
 	}
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values.dataDirectory, registry)
@@ -140,7 +148,8 @@ func serveAgent() error {
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Architecture: architecture,
+		Version:      version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
