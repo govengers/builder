@@ -165,7 +165,7 @@ func (r *RunRepository) Request(ctx context.Context, projectName string, prepare
 			}
 		}
 		stored, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
+			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe),
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
@@ -430,7 +430,7 @@ func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, per
 func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, maximumAge time.Duration) (*model.Run, error) {
 	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
 		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest,
-		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Kind: string(key.Kind),
+		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Units: keyUnits(key), Kind: string(key.Kind),
 		TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		MaximumAgeSeconds: maximumAge.Seconds(),
 	})
@@ -477,7 +477,7 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
 			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom, ServerVersion: optionalText(next.ServerVersion),
 			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
-			ProjectID:    key.Project, Command: key.Command, Kind: string(key.Kind),
+			ProjectID:    key.Project, Command: key.Command, Units: keyUnits(key), Kind: string(key.Kind),
 			TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			MaximumAgeSeconds: maximumAge.Seconds(),
 		})
@@ -573,7 +573,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
-			Name: row.Recipe, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
@@ -766,4 +766,13 @@ func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]
 		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
 	}
 	return runs, nil
+}
+
+// keyUnits is the units declaration of an answer key as the lookup compares it: nil for a
+// command recipe, whose column is null (B130).
+func keyUnits(key model.AnswerKey) []byte {
+	if key.Units == "" {
+		return nil
+	}
+	return []byte(key.Units)
 }

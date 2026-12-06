@@ -458,6 +458,7 @@ type AnswerKey struct {
 	ImageDigest     string
 	ExecutionPolicy string
 	Command         []string
+	Units           string // the recipe's canonical units declaration (B119, B130), "" for a command
 	Kind            RecipeKind
 	Timeout         time.Duration
 }
@@ -468,6 +469,9 @@ func (k AnswerKey) LockID() int64 {
 	hash := fnv.New64a()
 	_, _ = fmt.Fprintf(hash, "%s\x00%s\x00%s\x00%s\x00%s\x00%q\x00%s\x00%d", k.Project, k.Tree, k.WorkspaceCommit, k.ImageDigest,
 		k.ExecutionPolicy, k.Command, k.Kind, k.Timeout) // a hash.Hash never fails to write
+	if k.Units != "" {
+		_, _ = fmt.Fprintf(hash, "\x00%s", k.Units) // a command recipe's number stays what it was
+	}
 	return int64(hash.Sum64()) //nolint:gosec // G115: the lock's number is the hash's bits
 }
 
@@ -475,7 +479,7 @@ func (k AnswerKey) LockID() int64 {
 func (r Run) AnswerKey() AnswerKey {
 	return AnswerKey{
 		Project: r.ProjectID, Tree: r.Tree, WorkspaceCommit: r.WorkspaceCommit, ImageDigest: r.ImageDigest, ExecutionPolicy: r.ExecutionPolicy,
-		Command: r.Recipe.Command, Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout,
+		Command: r.Recipe.Command, Units: r.Recipe.UnitsCanonical(), Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout,
 	}
 }
 

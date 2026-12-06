@@ -26,3 +26,12 @@ func TestAReportListsTheLatestEventsSinceItsStart(t *testing.T) {
 	require.Contains(t, report, fmt.Sprint("event-", reportLines+1, "]"), "the latest is listed")
 	require.Len(t, strings.Split(strings.TrimSuffix(report, "\n"), "\n"), reportLines+1)
 }
+
+// Every hour of the day has a noon zone: now lies between noon and one in it.
+func TestEveryHourHasANoonZone(t *testing.T) {
+	t.Parallel()
+	for hour := range 24 {
+		now := time.Date(2026, 12, 6, hour, 30, 0, 0, time.UTC)
+		require.Equal(t, 12, now.In(NoonZone(now)).Hour(), "at %s", now)
+	}
+}

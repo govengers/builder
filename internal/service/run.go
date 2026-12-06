@@ -163,6 +163,13 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
+		if recipe.Units != nil {
+			// a recipe with units is stored and keyed now (B119, B130) and executed from W11's second
+			// slice on; until then a run of it is refused, never run as a command it does not have
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
+				"recipe": fmt.Sprintf("recipe %s declares units, which this server does not run yet", recipe.Name),
+			}}
+		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID, RequestID: run.RequestID,

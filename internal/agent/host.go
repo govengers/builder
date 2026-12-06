@@ -26,8 +26,9 @@ import (
 // DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
 // client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
-// stop is done (B86): the bound of every sandbox's removal, Store keeps their outcomes and releases (FileStore).
-// Relay, nil until W8f-2b, copies the runs' logs to the leader (B89).
+// stop is done (B86): the bound of every sandbox's removal. Store keeps their outcomes and
+// releases (FileStore). Relay, nil until W8f-2b, builds the log relay (B89) once the agent's
+// socket exists, the one it sends through.
 type HostOptions struct {
 	ServerURL    string
 	Key          string
@@ -44,18 +45,35 @@ type HostOptions struct {
 	StopBound  time.Duration
 	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
-	Relay      Relay
+	Relay      func(sender *socket.Socket) Relay
 }
 
-// Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
-// reads the log lengths a welcome names, sends once a connection delivers, and learns which pairs
-// the leader settled, so it removes a log only once it is complete there. Nothing is sent while
-// the agent is fenced: no connection delivers then.
+// Relay copies the runs' logs to the leader (B89, W8f-2b). It is safe for concurrent use: its
+// methods are called from the socket's reader, the state machine's hooks, the stop's task and
+// Start's return at once.
+//
+// Resend answers the leader's `resend`. Welcomed reads the log lengths a welcome names and sends
+// nothing: the connection does not deliver yet. Deliver starts the sends once a connection
+// delivers. Nothing is sent while the agent is fenced: no connection delivers then.
+//
+// Follow and Settled come from the state machine (runs.Options): Follow names a pair whose log the
+// relay copies (restored: the log is final on disk, the relay ends it itself); Settled says the
+// leader wants no more of a pair's log, and why. Settled must stay short, stop the pair's copy and
+// remove what the reason allows at once: the run's next pair starts only once it returned, and its
+// log has the same path.
+//
+// Flush, at the agent's stop, waits until the copies sent what their logs hold, and logEnd where a
+// log is complete, on the delivering connection, or until ctx ends: nil at once without one; what
+// it could not send the next start sends (B86, B89). Close ends its copies; the Host calls it
+// last, once the state machine ended: no method is called after it.
 type Relay interface {
 	Resend(data []byte) error
 	Welcomed(welcome protocol.Welcome)
 	Deliver()
-	Settled(pair runs.Pair)
+	Follow(pair runs.Pair, restored bool)
+	Settled(pair runs.Pair, why runs.Ending)
+	Flush(ctx context.Context) error
+	Close()
 }
 
 // Host is the agent's work as who it is: the socket to the leading server, the runtime's client
@@ -142,10 +160,10 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	runtime, executions, opened := side.runtime, side.executions, side.opened
 	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
-	relay := h.options.Relay
+	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
-		LogBytes: executions.LogBytes, Settled: settledOf(relay),
+		LogBytes: executions.LogBytes, Follow: relay.follow, Settled: relay.settled,
 		Send: func(generation int64, frame any) error {
 			if h.sending != nil {
 				h.sending()
@@ -161,18 +179,22 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		shut() // the removals still running end; what they left is the next start's leftover (B86)
 		machine.Close()
 		machine.Wait()
+		relay.close() // last: no hook of the machine runs after its end
 	}()
-	if err := machine.Restore(); err != nil {
-		return err
-	}
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
-		Welcomed: welcomedOf(machine, relay), Frame: frameOf(machine, relay), Delivering: deliveringOf(machine, relay),
+		Welcomed: relay.welcomedOf(machine), Frame: relay.frameOf(machine), Delivering: relay.deliveringOf(machine),
 		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
 		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
 	if err != nil {
+		return err
+	}
+	if h.options.Relay != nil {
+		relay.relay = h.options.Relay(connection) // a factory that answers nil leaves the agent without one
+	}
+	if err := machine.Restore(); err != nil { // the socket starts only below: still before the hello (B86)
 		return err
 	}
 	h.machine.Store(machine)
@@ -182,8 +204,9 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// go out on it; the stop's task ends them all once it is done.
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
-	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine)}, []task{
+	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
 		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
+		executions.Background,
 		runtime.Watch,
 	})
 }
@@ -226,7 +249,7 @@ func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeS
 }
 
 // stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
-func (h *Host) stop(ctx context.Context, machine *runs.Machine) task {
+func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) task {
 	return func(running context.Context) error {
 		select {
 		case <-ctx.Done():
@@ -241,6 +264,7 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine) task {
 		defer cancel()
 		machine.Stop(bounded)
 		machine.Flush(bounded)
+		relay.flush(bounded) // the runs' last output and logEnd, after their final frames
 		return errStopDone
 	}
 }
@@ -258,11 +282,14 @@ func routeEvent(executions Executions, event events.Message) {
 	}
 }
 
+// relayed hands the log relay what is its own, nothing while there is none (W8f-2b).
+type relayed struct{ relay Relay }
+
 // frameOf hands the leader's `resend` to the relay and every other frame to the machine.
-func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []byte) error {
+func (r *relayed) frameOf(machine *runs.Machine) func(frameType string, data []byte) error {
 	return func(frameType string, data []byte) error {
-		if frameType == protocol.TypeResend && relay != nil {
-			return relay.Resend(data)
+		if frameType == protocol.TypeResend && r.relay != nil {
+			return r.relay.Resend(data)
 		}
 		return machine.Frame(frameType, data)
 	}
@@ -270,31 +297,52 @@ func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []b
 
 // welcomedOf tells the machine of a welcome, then the relay, which only reads it: the connection
 // delivers nothing yet.
-func welcomedOf(machine *runs.Machine, relay Relay) func(welcome protocol.Welcome) {
+func (r *relayed) welcomedOf(machine *runs.Machine) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
 		machine.Welcomed(welcome)
-		if relay != nil {
-			relay.Welcomed(welcome)
+		if r.relay != nil {
+			r.relay.Welcomed(welcome)
 		}
 	}
 }
 
 // deliveringOf tells the machine that a connection delivers, then the relay.
-func deliveringOf(machine *runs.Machine, relay Relay) func() {
+func (r *relayed) deliveringOf(machine *runs.Machine) func() {
 	return func() {
 		machine.Deliver()
-		if relay != nil {
-			relay.Deliver()
+		if r.relay != nil {
+			r.relay.Deliver()
 		}
 	}
 }
 
-// settledOf is the machine's Settled for the relay, nil without one.
-func settledOf(relay Relay) func(pair runs.Pair) {
-	if relay == nil {
-		return nil
+// follow is the machine's Follow for the relay.
+func (r *relayed) follow(pair runs.Pair, restored bool) {
+	if r.relay != nil {
+		r.relay.Follow(pair, restored)
 	}
-	return relay.Settled
+}
+
+// flush flushes the relay at the agent's stop, nothing without one; what it could not send the
+// next start sends.
+func (r *relayed) flush(ctx context.Context) {
+	if r.relay != nil {
+		_ = r.relay.Flush(ctx) // best effort within the stop's bound (B86)
+	}
+}
+
+// close closes the relay, nothing without one.
+func (r *relayed) close() {
+	if r.relay != nil {
+		r.relay.Close()
+	}
+}
+
+// settled is the machine's Settled for the relay.
+func (r *relayed) settled(pair runs.Pair, why runs.Ending) {
+	if r.relay != nil {
+		r.relay.Settled(pair, why)
+	}
 }
 
 // stopBound bounds the agent's stop (B86): its runs' verdicts, removals and last frames within a
@@ -309,7 +357,7 @@ var errStopDone = errors.New("the agent stopped")
 // proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
 // created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
 func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
-	if err := h.removeLeftovers(ctx, executions); err != nil {
+	if err := h.removeLeftovers(ctx, executions, machine); err != nil {
 		return err
 	}
 	if err := executions.ProveCgroups(ctx); err != nil {
@@ -325,20 +373,26 @@ func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs
 	return nil
 }
 
-// removeLeftovers removes what an earlier process of the agent left in the runtime (B86), again
-// with backoff while something is left. It ends with ctx.
-func (h *Host) removeLeftovers(ctx context.Context, executions Executions) error {
+// removeLeftovers removes what an earlier process of the agent left in the runtime (B86) and the
+// logs no kept outcome names of runs the machine does not hold (B89), again with backoff while
+// something is left. It ends with ctx.
+func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machine *runs.Machine) error {
 	began := time.Now()
 	attempts := 0
 	wait := 500 * time.Millisecond
 	for {
 		attempts++
 		err := executions.RemoveLeftovers(ctx)
+		if err == nil { // and the logs no kept outcome names, but never one of a run the machine holds (B89)
+			err = executions.RemoveOrphanLogs(machine.Holds)
+		}
+
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
 		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
 		if err == nil {
 			we.Success()
 			we.Emit()
+			h.unpinStale(ctx, executions, machine)
 			return nil
 		}
 		we.Bool("degraded", true).Failure(err)
@@ -351,6 +405,16 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions) error
 			return ctx.Err()
 		}
 		wait = min(2*wait, 30*time.Second)
+	}
+}
+
+// unpinStale removes the pins of runs the machine does not hold (B92); a failure costs only space,
+// is said on a wide event and stops nothing: the next start tries again.
+func (h *Host) unpinStale(ctx context.Context, executions Executions, machine *runs.Machine) {
+	if err := executions.UnpinStale(ctx, machine.Holds); err != nil {
+		we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
+		we.Bool("degraded", true).Failure(err)
+		we.Emit()
 	}
 }
 

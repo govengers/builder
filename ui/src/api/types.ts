@@ -108,12 +108,24 @@ export interface ProjectItem {
 export interface Recipe {
   name: string
   command: string[] | null
+  units?: RecipeUnits
   timeoutSeconds: number
   kind: RecipeKind
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeKind */
 export type RecipeKind = 'check' | 'full'
+
+/** github.com/govengers/builder/pkg/api.RecipeUnits */
+export interface RecipeUnits {
+  kind: UnitKind
+  packages: string[] | null
+  tags?: string[]
+  flags?: UnitFlag[]
+  timeoutSeconds?: number
+  inputs?: Record<string, string[] | null>
+  uncached?: string[]
+}
 
 /** github.com/govengers/builder/pkg/api.RequestRunRequest */
 export interface RequestRunRequest {
@@ -162,6 +174,7 @@ export interface RunItem {
   project: string
   recipe: string
   command: string[] | null
+  units?: RecipeUnits
   timeoutSeconds: number
   kind: RecipeKind
   image: string
@@ -234,6 +247,12 @@ export interface StageTotal {
   milliseconds: number
   runs: number
 }
+
+/** github.com/govengers/builder/pkg/api.UnitFlag */
+export type UnitFlag = '-race' | '-shuffle=on' | '-short'
+
+/** github.com/govengers/builder/pkg/api.UnitKind */
+export type UnitKind = 'go'
 
 /** github.com/govengers/builder/pkg/api.UpdateProjectRequest */
 export interface UpdateProjectRequest {

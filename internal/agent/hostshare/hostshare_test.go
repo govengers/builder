@@ -143,7 +143,7 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 	_, err = store.Fetch(ctx, server.project, "run", commit)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.ErrorContains(t, err, "the lock was held")
+	require.ErrorIs(t, err, hostshare.ErrHeld, "the wait ended while the collection held the lock")
 	require.NoError(t, collection.Close())
 	_, err = store.Fetch(t.Context(), server.project, "run", commit)
 	require.NoError(t, err)
@@ -740,4 +740,19 @@ func commitInto(repository string, files map[string]string, parent string) strin
 		panic(commit)
 	}
 	return strings.TrimSpace(commit)
+}
+
+// UnpinAllBut deletes every pin keep does not keep, in every store, and keeps the rest (B92).
+func TestUnpinAllButKeepsOnlyTheKeptPins(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	store := server.store(t)
+	for _, pin := range []string{"held", "left"} {
+		_, err := store.Fetch(t.Context(), server.project, pin, commit)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.UnpinAllBut(t.Context(), func(pin string) bool { return pin == "held" }))
+	pins := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/")
+	require.Equal(t, "refs/pins/held/"+commit, pins)
 }

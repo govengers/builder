@@ -74,3 +74,23 @@ func TestARunsWholePathIsSyncedAtEveryWrite(t *testing.T) { //nolint:paralleltes
 	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Run: run, Fence: 1}))
 	require.Equal(t, path, synced, "and so does every later write")
 }
+
+// A run's directory removed between its creation and the file's (the older fence's last file and
+// its empty directory going) is made again: the newer fence's outcome is kept (B89). Not parallel:
+// it sets a package seam.
+func TestAKeptFileIsWrittenWhenItsDirectoryWentInBetween(t *testing.T) { //nolint:paralleltest // sets a package variable
+	directory := execute.RunDirectory(t.TempDir(), uuid.New())
+	removals := 0
+	*execute.DirectoryMade = func() {
+		if removals < 2 {
+			removals++
+			require.NoError(t, os.Remove(directory))
+		}
+	}
+	t.Cleanup(func() { *execute.DirectoryMade = nil })
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Run: uuid.New(), Fence: 2}))
+	require.Equal(t, 2, removals)
+	read, err := execute.ReadOutcome(directory)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), read.Fence)
+}

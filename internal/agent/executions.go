@@ -12,8 +12,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/model"
 )
 
 // Executions executes the agent's assignments on its runtime (W8f): the state machine's
@@ -23,31 +25,59 @@ type Executions interface {
 	runs.Executor
 	LogBytes(pair runs.Pair) int64
 	RemoveLeftovers(ctx context.Context) error
+	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
+	Background(ctx context.Context) error
+	UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error
 	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
 }
 
-// ExecutionsOf adapts W8f's executor to Executions: each assignment runs in a sandbox of its own
-// id (never reused, B90) under the agent's limits, with the job's environment of B87. The start
-// check of B88 probes the runtime's cgroups with probeImage, the agent's own image, by the id the
-// runtime answers for it (B74).
-func ExecutionsOf(executor *execute.Executor, runtime execute.Runtime, limits protocol.Limits, probeImage string) Executions {
-	return &executions{
-		executor:   executor,
-		runtime:    runtime,
-		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
-		probeImage: probeImage,
+// ExecutionsOf adapts W8f's executor to Executions: each assignment's objects are fetched into the
+// agent's store first (stage `fetch`, B80, B92, B99), pinned by the run's id until the execution
+// ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
+// the job's environment of B87. The workspace's checkout reads the store itself: the execution,
+// and with it the checkout, starts only once the run's fetch succeeded. The start check of B88
+// probes the runtime's cgroups with probeImage, the agent's own image, by the id the runtime
+// answers for it (B74).
+func ExecutionsOf(options ExecutionsOptions) Executions {
+	unpins := options.Unpins
+	if unpins == nil {
+		unpins = NewUnpinner(options.Objects, nil)
 	}
+	limits := options.Limits
+	return &executions{
+		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
+		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		probeImage: options.ProbeImage,
+	}
+}
+
+// ExecutionsOptions are ExecutionsOf's dependencies: W8f's executor, the runtime's client, the
+// agent's object store, the unpinner that removes the runs' pins in the background (one of its own
+// when nil; the checkout's UnpinningCheckout queues on the same one), the sandboxes' limits and
+// the agent's own image for B88's probe.
+type ExecutionsOptions struct {
+	Executor   *execute.Executor
+	Runtime    execute.Runtime
+	Objects    hostshare.Objects
+	Unpins     *Unpinner
+	Limits     protocol.Limits
+	ProbeImage string
 }
 
 type executions struct {
 	executor   *execute.Executor
 	runtime    execute.Runtime
+	objects    hostshare.Objects
+	unpins     *Unpinner
 	limits     execute.Limits
 	probeImage string
 }
+
+// Background removes the runs' pins until ctx, the agent's shutdown, ends.
+func (e *executions) Background(ctx context.Context) error { return e.unpins.Run(ctx) }
 
 func (e *executions) ProveCgroups(ctx context.Context) error {
 	id, err := e.runtime.Digest(ctx, e.probeImage)
@@ -57,13 +87,37 @@ func (e *executions) ProveCgroups(ctx context.Context) error {
 	return e.executor.ProveCgroups(ctx, id)
 }
 
+// The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation
+// share preparationBudget, the 15 minutes of preparation B85's backstop allows before the
+// command; the fetch waits for the server's hold within it, again with backoff while the server's
+// repository lacks the commit, and the preparation gets what the fetch left.
+const (
+	fetchBackoffFirst = 500 * time.Millisecond
+	fetchBackoffCap   = 10 * time.Second
+	preparationBudget = 15 * time.Minute
+)
+
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
+	pin := assign.Run.String()
+	unpin := func() { e.unpins.Queue(assign.Project, pin) } // in the background: no run waits for it
+	began := time.Now()
+	budget := began.Add(preparationBudget)
+	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
+	fetched := time.Since(began)
+	if err != nil {
+		return runs.Execution{
+			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
+			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
+			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
+		}
+	}
 	sandbox := uuid.New()
 	result := e.executor.Execute(ctx, execute.Assignment{
 		Run: assign.Run, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		Environment: []string{"BUILDER_RUN_ID=" + assign.Run.String()}, Limits: e.limits, Started: started,
+		Environment: []string{"BUILDER_RUN_ID=" + assign.Run.String()}, Limits: e.limits, Started: started, PrepareBy: budget,
 	})
+	result.Stages.Fetch = &fetched
 	return runs.Execution{
 		Outcome: protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary},
 		Digest:  result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(),
@@ -71,12 +125,77 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
 			}
+			unpin() // what the checkout left pinned, once the sandbox is gone; the slot does not wait for it
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
 }
 
+// fetch copies the commit's objects into the store under pin by budget, again with backoff while
+// the server's repository lacks the commit; any other failure ends it.
+func (e *executions) fetch(ctx context.Context, budget time.Time, project uuid.UUID, pin, commit string) error {
+	bounded, cancel := context.WithDeadline(ctx, budget)
+	defer cancel()
+	wait := fetchBackoffFirst
+	for {
+		_, err := e.objects.Fetch(bounded, project, pin, commit)
+		if !errors.Is(err, hostshare.ErrCommitMissing) {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-bounded.Done():
+			timer.Stop()
+			return errors.Join(err, bounded.Err())
+		}
+		wait = min(2*wait, fetchBackoffCap)
+	}
+}
+
+// fetchSummary is the verdict of a run whose objects could not be fetched: its cause named, never a
+// path of the agent's host.
+func fetchSummary(err error) string {
+	switch {
+	case errors.Is(err, hostshare.ErrHeld):
+		return "the run's objects could not be fetched: the project's repository was under maintenance"
+	case errors.Is(err, hostshare.ErrCommitMissing):
+		return "the run's objects could not be fetched: the project's repository lacks the commit"
+	case errors.Is(err, hostshare.ErrNoRepository):
+		return "the run's objects could not be fetched: the server has no repository of the project"
+	case errors.Is(err, hostshare.ErrTimedOut), errors.Is(err, context.DeadlineExceeded):
+		return "the run's objects could not be fetched: the fetch ran out of its time"
+	case errors.Is(err, context.Canceled):
+		return "the run's objects could not be fetched: the run was stopped"
+	default:
+		return "the run's objects could not be fetched"
+	}
+}
+
+// UnpinningCheckout is checkout followed, once it succeeded, by the unpin of the run's objects,
+// queued on unpins: the workspace holds the tree then (B92), and the launch never waits for it.
+func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Checkout {
+	return func(ctx context.Context, assignment execute.Assignment, workspace string) error {
+		if err := checkout(ctx, assignment, workspace); err != nil {
+			return err
+		}
+		unpins.Queue(assignment.Project, assignment.Run.String())
+		return nil
+	}
+}
+
 func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Run) }
+
+func (e *executions) UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error {
+	return e.objects.UnpinAllBut(ctx, func(pin string) bool {
+		run, err := uuid.Parse(pin)
+		return err != nil || held(run) // a pin that names no run is none of the runs path's
+	})
+}
+
+func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
+	return e.executor.RemoveOrphanLogs(held)
+}
 
 func (e *executions) RemoveLeftovers(ctx context.Context) error {
 	return e.executor.RemoveLeftovers(ctx)

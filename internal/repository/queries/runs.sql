@@ -5,8 +5,8 @@
 -- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
 -- first answer, and its token, may never have reached the client. The run's id and its token's
 -- hash say which happened.
-INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
-VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id),
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id),
         CASE WHEN @state::text = 'queued' THEN now() END)
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
@@ -164,7 +164,8 @@ FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
   AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
-  AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
+  AND runs.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND runs.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+  AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
   AND runs.judged_order IS NOT NULL
 ORDER BY runs.judged_order DESC
 LIMIT 1;
@@ -186,7 +187,8 @@ WHERE runs.id = @id AND runs.state = 'queued'
     WHERE judged.project_id = @project_id AND judged.tree_hash = @tree_hash AND judged.image_digest = @image_digest
       AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
-      AND judged.command = @command::text[] AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
+      AND judged.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND judged.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+      AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
       AND judged.judged_order IS NOT NULL
     ORDER BY judged.judged_order DESC
     LIMIT 1)
