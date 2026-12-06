@@ -281,6 +281,12 @@ func (l *eventLoop) start(job protocol.Job) (*command, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = directory.Close() }() // the command's chdir is done once start returns
+	defer func() { _ = directory.Close() }() // the command's chdir is done once startIn returns
+	return l.startIn(directory, job)
+}
+
+// startIn starts the job's command in the opened directory, through its descriptor: never by the
+// job's path, which a component swapped since the open would move (B130).
+func (l *eventLoop) startIn(directory *os.File, job protocol.Job) (*command, error) {
 	return start(job, dirPath(directory), l.runner.options.Environment)
 }
