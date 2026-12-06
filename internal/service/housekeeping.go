@@ -100,9 +100,8 @@ type HousekeepingService struct {
 	// seam before an entry is looked at again under its claim.
 	cacheBound     int64
 	beforeEviction func(name string)
-	// cacheSizes are the projects' image caches as measured last (farUnderBound).
-	cacheSizesMutex sync.Mutex
-	cacheSizes      map[uuid.UUID]cacheSize
+	// cacheSizes are the projects' image caches as measured last (imagecache.Sizes.FarUnder).
+	cacheSizes imagecache.Sizes
 	// serverExecutes: the caches of living projects are the server's own executor's (B70).
 	serverExecutes bool
 	now            func() time.Time
@@ -157,7 +156,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now, serverExecutes: options.ServerExecutes,
-		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, defaultCacheProjectMaximumBytes),
+		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
 		remover:    remover{beforeOpen: options.BeforeOpen}, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
@@ -800,7 +799,7 @@ type passReport struct {
 	// cacheRemovals are the project caches the pass removed (B70): project, cache, unused seconds;
 	// cacheEvictions what it evicted from projects over their bound (boundImageCaches).
 	cacheRemovals  []map[string]any
-	cacheEvictions []cacheEvictionReport
+	cacheEvictions []imagecache.Eviction
 	// staleLocks are the stale ref locks the pass removed, per repository; refLocksBusy the
 	// repositories whose refs lock a live writer held past the pass's wait (B75).
 	staleLocks   []staleLock
@@ -913,7 +912,7 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
 	we.Set("housekeeping.cache_removals", append([]map[string]any{}, r.cacheRemovals...)).
-		Set("housekeeping.cache_evictions", cacheEvictionFields(r.cacheEvictions))
+		Set("housekeeping.cache_evictions", imagecache.EvictionFields(r.cacheEvictions))
 	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks)).Set("housekeeping.ref_locks_busy", r.refLocksBusy)
 }
 

@@ -32,3 +32,8 @@ func FactMilliseconds(run model.Run) (map[string]*int64, int64) {
 func (r *ProjectRepository) SetMirroredPage(size int32) {
 	r.mirroredPage = size
 }
+
+// SetKeyIDBound sets how many key IDs in use the start check reads at most.
+func (r *ProjectRepository) SetKeyIDBound(bound int32) {
+	r.keyIDBound = bound
+}

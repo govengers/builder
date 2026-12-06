@@ -238,6 +238,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
 		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.housekeeping.cacheProjectMaximumGibibytes),
+		config.String("SEAL_KEYS").Default("").Sensitive().Into(&values.origin.sealKeys),                // required once a project holds an origin secret (B116)
 		config.StringArray("ORIGIN_ALLOWED_NETWORKS").Default(nil).Into(&values.origin.allowedNetworks), // empty: every public address, no private one (B110)
 		config.Int("ORIGIN_FETCH_INTERVAL_SECONDS").Default(10).Into(&values.origin.fetchIntervalSeconds),
 		config.Int("ORIGIN_PACK_MAXIMUM_MEBIBYTES").Default(1024).Into(&values.origin.packMaximumMebibytes),
@@ -422,6 +423,7 @@ type services struct {
 	fetcher   *service.MirrorFetcher
 	publisher *service.MirrorPublisher
 	origins   *originRequests
+	secrets   *service.OriginSecrets
 }
 
 // dispatcherSlots answers the dispatcher's slots to the figures: the figures are an observer of
@@ -440,7 +442,7 @@ func (d *dispatcherSlots) slots() (inUse, total int) {
 
 // newApplication wires stores, repositories, services, the registry and the engine, the job
 // worker and the router, in this order (LAY-002).
-func newApplication(options *applicationOptions) (*application, error) {
+func newApplication(ctx context.Context, options *applicationOptions) (*application, error) {
 	feedErrors, err := server.NewChangeFeedErrors(options.Emitter, options.Metrics)
 	if err != nil {
 		return nil, err
@@ -454,9 +456,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The clients before the services that use them (LAY-002): the run service pins commits and
-	// counts trees in the git repositories (B75, B92).
-	reached, businessServices, err := newClientsAndServices(options, livewireStores, jobStore)
+	reached, businessServices, err := newClientsAndServices(ctx, options, livewireStores, jobStore)
 	if err != nil {
 		return nil, err
 	}
@@ -532,18 +532,18 @@ func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(er
 // newClientsAndServices builds the clients before the services that use them (LAY-002): the run
 // service pins commits and counts trees in the git repositories (B75, B92), the mirror publishes
 // into them (B111).
-func newClientsAndServices(options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store) (*clients, *services, error) {
+func newClientsAndServices(ctx context.Context, options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store) (*clients, *services, error) {
 	reached, err := newClients(options.Execution, options.Installation, options.Metrics, options.Emitter)
 	if err != nil {
 		return nil, nil, err
 	}
-	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
+	businessServices, err := newServices(ctx, options, livewireStores.audit, jobStore, reached.remote)
 	return reached, businessServices, err
 }
 
 // newServices builds the business services; the run service pins commits and counts trees in
 // remote (B75, B92).
-func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
+func newServices(ctx context.Context, options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
 	pool := options.Pool
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
 	projectRepository, projectFailure := repository.NewProjectRepository(&repository.ProjectRepositoryOptions{Pool: pool, Auditor: auditor})
@@ -566,10 +566,17 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository, housekeepingRepository, locks); err != nil {
 		return nil, err
 	}
+	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
+		return nil, err
+	}
+	if err := requireSealKeys(ctx, created.secrets, projectRepository, options.Emitter); err != nil {
+		return nil, err
+	}
 	var failures [6]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{
 		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
+		Secrets: created.secrets,
 	})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,

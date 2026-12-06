@@ -145,19 +145,7 @@ func start(t *testing.T, environment ...string) *builder {
 // names, its address known.
 func startWith(t *testing.T, options launch) *builder {
 	t.Helper()
-	binary := os.Getenv("E2E_BINARY")
-	require.NotEmpty(t, binary, "E2E_BINARY names the server binary: just test-e2e")
-	command := exec.CommandContext(context.WithoutCancel(t.Context()), binary) //nolint:gosec // G702: the suite runs the binary the recipe built
-	fakeDocker := os.Getenv("E2E_FAKEDOCKER")
-	require.NotEmpty(t, fakeDocker, "E2E_FAKEDOCKER names the fake container runtime: just test-e2e")
-	command.Env = append(os.Environ(),
-		"DATABASE_URL="+options.database, "BOOTSTRAP_ADMIN_KEY="+adminKey,
-		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
-		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker), under
-		// M1's executor, which the default no longer is (W8g); a test's environment may name the agents.
-		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(), "EXECUTION=server",
-	)
-	command.Env = append(command.Env, options.environment...)
+	command := serverCommand(t, options)
 	events, err := command.StderrPipe()
 	require.NoError(t, err)
 	require.NoError(t, command.Start())
@@ -180,6 +168,25 @@ func startWith(t *testing.T, options launch) *builder {
 		t.Fatalf("the server stopped before %s: %v\n%s", options.until, *started.exit, started.events.text())
 		return nil
 	}
+}
+
+// serverCommand is the server binary's command as launch says, not started.
+func serverCommand(t *testing.T, options launch) *exec.Cmd {
+	t.Helper()
+	binary := os.Getenv("E2E_BINARY")
+	require.NotEmpty(t, binary, "E2E_BINARY names the server binary: just test-e2e")
+	command := exec.CommandContext(context.WithoutCancel(t.Context()), binary) //nolint:gosec // G702: the suite runs the binary the recipe built
+	fakeDocker := os.Getenv("E2E_FAKEDOCKER")
+	require.NotEmpty(t, fakeDocker, "E2E_FAKEDOCKER names the fake container runtime: just test-e2e")
+	command.Env = append(os.Environ(),
+		"DATABASE_URL="+options.database, "BOOTSTRAP_ADMIN_KEY="+adminKey,
+		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
+		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker), under
+		// M1's executor, which the default no longer is (W8g); a test's environment may name the agents.
+		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(), "EXECUTION=server",
+	)
+	command.Env = append(command.Env, options.environment...)
+	return command
 }
 
 // stop sends SIGTERM unless the server ended already and requires a clean end (LAY-003).

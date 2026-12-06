@@ -28,6 +28,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/relay"
 	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/probe"
 	"github.com/govengers/builder/internal/runlog"
@@ -73,10 +74,14 @@ type agentSettings struct {
 	sandboxMemoryMebibytes int
 	sandboxProcesses       int
 	sandboxTmpfsMebibytes  int
-	agentImage             string
-	cgroupRoot             string
-	unitGoAMD64            string
-	unitGoARM64            string
+	// cacheProjectMaximumGibibytes bounds each project's image caches on the agent (B70, B90),
+	// cacheProjectMaximumBytes in bytes once checked.
+	cacheProjectMaximumGibibytes int
+	cacheProjectMaximumBytes     int64
+	agentImage                   string
+	cgroupRoot                   string
+	unitGoAMD64                  string
+	unitGoARM64                  string
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
 }
@@ -100,6 +105,7 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
 		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(model.DefaultSandboxTmpfsMebibytes).Into(&values.sandboxTmpfsMebibytes), // B90: /tmp in memory, 0 for none
+		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.cacheProjectMaximumGibibytes),                  // B70's bound, per project
 		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot),                                       // the host's, read-only (B88)
 		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                                                      // the agent's own image, B88's cgroup probe
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                                 // the unit binaries' level on amd64, B130
@@ -114,6 +120,9 @@ func loadAgentSettings() (*agentSettings, error) {
 	if err := model.CheckSandboxTmpfs(int64(values.sandboxTmpfsMebibytes)*mebibyte, int64(values.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w",
 			values.sandboxTmpfsMebibytes, values.sandboxMemoryMebibytes, err)
+	}
+	if values.cacheProjectMaximumBytes, err = imagecache.ProjectMaximumBytes(values.cacheProjectMaximumGibibytes); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	// before the lock: a level the host cannot run, or Go does not read, takes no directory
 	if values.architecture, err = agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64); err != nil {
@@ -203,7 +212,7 @@ func executionsOf(
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
 			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
-			Registerer: observed.registerer, Namespace: "builder",
+			Registerer: observed.registerer, Namespace: "builder", CacheProjectMaximumBytes: values.cacheProjectMaximumBytes,
 		})
 		if err != nil {
 			return nil, err

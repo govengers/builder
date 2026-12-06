@@ -80,6 +80,29 @@ func TestTheAgentRefusesATmpfsThatDoesNotFitTheSandboxsMemory(t *testing.T) { //
 	require.NoError(t, err, "0 is no tmpfs")
 }
 
+// The agent bounds each project's image caches by CACHE_PROJECT_MAXIMUM_GIBIBYTES, 10 by default,
+// and refuses at its start a bound outside 1 to 10240, as the server does (B70, B90).
+func TestTheAgentsCacheBoundIsChecked(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	values, err := loadAgentSettings()
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("no architecture a hello can name")
+	}
+	require.NoError(t, err)
+	require.Equal(t, int64(10)<<30, values.cacheProjectMaximumBytes)
+	for _, refused := range []string{"0", "10241"} {
+		t.Setenv("CACHE_PROJECT_MAXIMUM_GIBIBYTES", refused)
+		_, err = loadAgentSettings()
+		require.ErrorContains(t, err, "CACHE_PROJECT_MAXIMUM_GIBIBYTES must be 1 to 10240", refused)
+	}
+	t.Setenv("CACHE_PROJECT_MAXIMUM_GIBIBYTES", "10240")
+	values, err = loadAgentSettings()
+	require.NoError(t, err, "the edge")
+	require.Equal(t, int64(10240)<<30, values.cacheProjectMaximumBytes)
+}
+
 // The agent's settings name its architecture from its own GOARCH and both levels, and refuse a level
 // Go does not read, the other CPU type's too, before the agent takes its directory (B130).
 func TestTheAgentsSettingsNameItsArchitecture(t *testing.T) { //nolint:paralleltest // t.Setenv
